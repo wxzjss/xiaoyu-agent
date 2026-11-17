@@ -1,0 +1,14 @@
+# 依赖
+node_modules/
+
+# 数据（会话 / 日志 / 人设 / 模型 key）
+data/
+
+# 前端构建产物
+ui/dist/
+
+# 临时
+*.log
+_tmp/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,198 @@
+# 小鱼Agent v1
+
+> 一个自用的桌面 Agent 平台。Electron 外壳 + 零依赖 Node 内核 + 多 provider + 统一审批 + 可回放 trace。
+>
+> 这一版是**重构版**：老版本（`../`）功能多但结构坏了。v1 重建了骨架，功能按需回迁。
+
+---
+
+## 快速开始
+
+```bash
+# 1. 装依赖（只装 Electron / React / esbuild）
+npm install
+
+# 2. 构建前端
+npm run build:ui
+
+# 3. 起桌面窗口
+npm start
+
+# 或者只起服务，用浏览器打开
+npm run server
+```
+
+打开后点右上【设置】→ 模型 → 填一个端点（接口地址 / 模型名 / Key）→ 测连通 → 保存。
+
+---
+
+## 和 v0 的关系
+
+| | v0（老版本） | v1（这一版） |
+|---|---|---|
+| 源码 | 69,106 行 / 115 个模块 | 5,828 行 / 40 个模块 |
+| 最大单文件 | server.mjs 16,690 行 | App.jsx 338 行 |
+| API 路由 | 204 个挤在 1 个文件 | 21 个分散在 7 个文件 |
+| 前端 | 24,740 行单 HTML | React 组件化 |
+| 测试 | 0 | 20 条，全绿 |
+| 模型协议 | 只 OpenAI 兼容 | OpenAI / Anthropic / Gemini |
+| 工具协议 | 无 | MCP 客户端 |
+| 审批 | 只管 UI 动作 | 所有工具统一过闸 |
+| 日志 | 散落五处 | 单一出口，JSONL |
+| trace | 无 | 每轮可回放 |
+
+**v0 的目录一个字节都没改**，随时能回去。
+
+---
+
+## 架构
+
+九层，自下而上：
+
+```
+server/     HTTP 层：router + routes/*（21 个接口，分 7 个域）
+core/       Agent 循环：loop / context / compress / turn-state / events
+llm/        模型层：index（路由）+ providers/{openai,anthropic,gemini}
+tools/      工具层：注册表 + 一工具一文件
+safety/     安全层：policy（判）+ approval（问）+ sandbox（隔离）
+proto/mcp/  协议层：MCP 客户端 + 桥接
+store/      存储层：会话 / 人设 / 设置 / 模型 / 迁移
+obs/        观测层：log（JSONL）+ trace（每轮可回放）
+ui/         界面层：React + 设计 token 照抄 v0
+```
+
+### 层间铁律
+
+- `core` 不知道 `llm` 是什么品牌
+- `llm` 不知道 `tools` 存在
+- `tools` 不知道 `ui` 存在
+- **所有工具调用都必须过 `tools/index.mjs` 的 dispatch，审批在出口做**
+
+### 为什么这么分
+
+v0 的教训：`server.mjs` 一个文件装了 9 个子系统，任何一处语法错误整个 app 起不来；`ui-guard` 的护栏写在工具内部，于是 `run_command` 就漏了。
+
+v1 把「判断」和「执行」拆开，把「审批」放到唯一出口 —— 想漏都漏不掉。
+
+---
+
+## 安全模型
+
+三层，逐层收窄：
+
+**第一层 策略（policy.mjs）**
+- 路径白名单：工作区内自由读写，区外要问
+- 危险命令表：`rm -rf` / `format` / `del /s /q` / 管道下载执行 → 直接拒
+- 只读命令白名单：`ls` / `cat` / `git status` → 放行
+- 判不准 → 问（不是放行）
+
+**第二层 审批（approval.mjs）**
+- 三态：allow / deny / ask
+- ask 走 SSE 推到界面，60 秒不答按拒绝（失败关闭）
+- 每次决策写日志
+
+**第三层 隔离（sandbox.mjs）**
+- 环境变量净化：子进程拿不到 API Key / Token / 私钥
+- cwd 锁定工作区
+- 超时杀进程树
+- 输出限额
+
+**说清楚做不到什么**：这是「防呆 + 防误伤 + 防泄密」，不是「防定向攻击」。
+真正的强隔离要靠 OS 账号分权，那属于部署层。
+
+---
+
+## 观测
+
+两套，用途不同：
+
+- `data/logs/YYYY-MM-DD.jsonl` —— 系统视角，跨模块，按天分文件
+- `data/traces/<turnId>.jsonl` —— 事务视角，一轮一个文件，逐步可回放
+
+每一步都记：`turn.start` → `llm.request` → `llm.response` → `tool.call` → `tool.result` → `turn.end`。
+
+出问题不用猜，直接看 trace。
+
+---
+
+## MCP
+
+在 `data/mcp.json` 里配：
+
+```json
+{
+  "servers": [
+    {
+      "name": "filesystem",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:/tmp"]
+    }
+  ]
+}
+```
+
+重启后工具会以 `mcp__<server>__<tool>` 的名字出现。
+MCP 工具一律按 `exec` 风险处理（server 说它只读不算数）。
+
+---
+
+## 数据迁移
+
+```bash
+node scripts/migrate.mjs --dry   # 看会迁多少
+node scripts/migrate.mjs         # 真迁
+```
+
+迁什么：会话、会话记忆、人设、模型端点。
+老目录只读，不覆盖，幂等（跑两次结果一样）。
+
+---
+
+## 目录
+
+```
+v1/
+├─ electron/      主进程 + 安全桥
+├─ src/
+│  ├─ core/       循环 / 上下文 / 压缩 / 轮次状态
+│  ├─ llm/        模型路由 + 三个 provider
+│  ├─ tools/      工具注册表 + fs / shell / web / meta / memory
+│  ├─ safety/     策略 / 审批 / 隔离
+│  ├─ proto/mcp/  MCP 客户端
+│  ├─ store/      会话 / 人设 / 设置 / 模型 / 迁移
+│  ├─ obs/        日志 / trace
+│  └─ server/     路由 + 接口
+├─ ui/            React 界面
+├─ test/          冒烟测试
+├─ scripts/       迁移等维护脚本
+└─ docs/PLAN.md   重构计划书
+```
+
+---
+
+## 本期没做（v0 有，按需回迁）
+
+QQ 桥 / OneBot / 语音 TTS / 视频背景 / 背景音乐 / 手机端 APK / 自动更新 / 团队模式 / 子 agent
+
+接口留了，实现没搬。要哪个说一声。
+
+---
+
+## 测试
+
+```bash
+npm test
+```
+
+20 条，覆盖：
+- 服务层：health / 404 / 会话增删
+- 循环层：纯文本 / 一次工具 / 三次工具 / 工具真执行
+- 安全层：递归删除拒 / 强制删除拒 / 下载执行拒 / 未知命令问 / 越界写问
+- 压缩层：阈值不触发 / 触发折叠 / 单条压头尾
+- 估算层：中英文 token 差
+
+---
+
+## 许可
+
+MIT

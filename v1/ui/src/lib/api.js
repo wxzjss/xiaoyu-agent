@@ -32,7 +32,7 @@ export const api = {
   saveRules: (text) => req('/api/settings/rules', { method: 'POST', body: { text } }),
   savePersona: (text) => req('/api/settings/persona', { method: 'POST', body: { text } }),
 
-  answerApproval: (id, yes) => req('/api/ask-approval', { method: 'POST', body: { id, yes } }),
+  answerApproval: (id, yes, remember) => req('/api/ask-approval', { method: 'POST', body: { id, yes, remember: remember === true } }),
   stop: (sessionId) => req('/api/stop', { method: 'POST', body: { sessionId } }),
 };
 

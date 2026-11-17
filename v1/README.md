@@ -89,8 +89,11 @@ v1 把「判断」和「执行」拆开，把「审批」放到唯一出口 —�
 
 **第二层 审批（approval.mjs）**
 - 三态：allow / deny / ask
-- ask 走 SSE 推到界面，60 秒不答按拒绝（失败关闭）
-- 每次决策写日志
+- ask 走 SSE 推到界面，25 秒不答按拒绝（失败关闭）
+- 弹窗三个选项：不许 / 允许这一次 / **允许，以后这类别问**
+- 「以后别问」记进 `data/trusted.json`，按命令首词归纳（`dir *` / `git status *`）
+- 危险模式永远进不了信任表（policy 层直接拒，连问都不问）
+- 同一轮里同类命令只问一次，不会一条条烦你
 
 **第三层 隔离（sandbox.mjs）**
 - 环境变量净化：子进程拿不到 API Key / Token / 私钥
@@ -134,6 +137,30 @@ v1 把「判断」和「执行」拆开，把「审批」放到唯一出口 —�
 
 重启后工具会以 `mcp__<server>__<tool>` 的名字出现。
 MCP 工具一律按 `exec` 风险处理（server 说它只读不算数）。
+
+---
+
+## 打包成 exe
+
+```bash
+npm run pack:dir    # 只出解压版 → dist/installer/win-unpacked/小鱼Agent.exe
+npm run pack:exe    # 出安装包 + 免安装单文件
+```
+
+产物在 `dist/installer/`：
+
+| 文件 | 说明 |
+|---|---|
+| `XiaoyuAgent-v1.0.0-Setup-x64.exe` | NSIS 安装包，可选安装目录、建桌面快捷方式 |
+| `XiaoyuAgent-v1.0.0-Portable.exe` | 免安装单文件，拷走就能用 |
+| `win-unpacked/小鱼Agent.exe` | 解压版，调试用 |
+
+**数据位置**（打包版和源码版不一样，这是故意的）：
+
+- 源码态：项目内 `data/`
+- 打包版：`%APPDATA%\小鱼Agent-v1\data\` —— 因为 app.asar 只读，写不进去；带 `-v1` 是为了不和 v0 的 `%APPDATA%\小鱼Agent\data` 撞车（两边会话格式不一样，实测撞过）
+
+卸载不删数据（`deleteAppDataOnUninstall: false`）。
 
 ---
 

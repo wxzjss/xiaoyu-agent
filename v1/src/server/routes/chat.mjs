@@ -59,7 +59,7 @@ on('POST', '/api/chat', async (req, res) => {
       setTimeout(() => {
         if (ASK_WAITERS.has(id)) {
           ASK_WAITERS.delete(id);
-          resolve(false);
+          resolve({ yes: false, remember: false });
         }
       }, 60000);
     });
@@ -109,13 +109,14 @@ on('POST', '/api/ask-approval', async (req, res) => {
   const b = await readBody(req);
   const id = String(b.id || '');
   const yes = b.yes === true;
+  const remember = b.remember === true;
   const fn = ASK_WAITERS.get(id);
   if (fn) {
     ASK_WAITERS.delete(id);
-    fn(yes);
+    fn({ yes, remember });
   }
   /* 也走一遍 approval 模块的挂起表（两条路都通） */
-  answer(id, yes);
+  answer(id, yes, remember);
   json(res, 200, { ok: true });
 });
 

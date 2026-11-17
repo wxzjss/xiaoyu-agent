@@ -1,26 +1,79 @@
 {
   "name": "xiaoyu-agent-v1",
-  "version": "1.0.0-alpha.1",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "小鱼Agent v1 —— 分层重构版：Electron 桌面 + 多 provider + 统一审批 + 可回放 trace",
+  "description": "小鱼Agent —— 桌面 Agent 平台：九层架构 + 多 provider + 统一审批 + 可回放 trace",
   "main": "electron/main.cjs",
   "license": "MIT",
+  "author": "xiaoyu",
   "scripts": {
     "start": "node scripts/start.mjs",
     "server": "node src/main.mjs",
     "dev": "node src/main.mjs",
     "build:ui": "node ui/build.mjs",
+    "pack:dir": "node ui/build.mjs && electron-builder --win --dir",
+    "pack:exe": "node ui/build.mjs && electron-builder --win",
     "test": "node --test test/*.test.mjs",
-    "check": "node --test test/*.test.mjs"
+    "check": "node --test test/*.test.mjs",
+    "verify": "node scripts/verify-real.mjs"
   },
   "devDependencies": {
     "electron": "^38.0.0-beta.6",
+    "electron-builder": "^26.15.3",
     "esbuild": "^0.28.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "dependencies": {
     "ws": "^8.22.1"
+  },
+  "build": {
+    "appId": "com.xiaoyu.agent",
+    "productName": "小鱼Agent",
+    "copyright": "小鱼Agent",
+    "directories": {
+      "output": "dist/installer",
+      "buildResources": "assets"
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "ui/dist/**/*",
+      "package.json",
+      "!**/*.map",
+      "!**/*.bak*",
+      "!**/test/**"
+    ],
+    "asar": false,
+    "electronDist": "../node_modules/electron/dist",
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "assets/xiaoyu.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "小鱼Agent",
+      "installerIcon": "assets/xiaoyu.ico",
+      "uninstallerIcon": "assets/xiaoyu.ico",
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "XiaoyuAgent-v${version}-Setup-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "XiaoyuAgent-v${version}-Portable.${ext}"
+    }
   }
 }

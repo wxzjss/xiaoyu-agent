@@ -185,12 +185,12 @@ export default function App() {
     setBusy(false);
   };
 
-  const answer = async (yes) => {
+  const answer = async (yes, remember = false) => {
     const a = ask;
     setAsk(null);
     if (!a) return;
     try {
-      await api.answerApproval(a.id, yes);
+      await api.answerApproval(a.id, yes, remember);
     } catch {
       /* noop */
     }

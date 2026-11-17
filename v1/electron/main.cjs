@@ -9,13 +9,31 @@
  */
 const { app, BrowserWindow, shell, dialog, ipcMain, Notification } = require('electron');
 const path = require('node:path');
+const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
+
+/**
+ * 启动日志 —— GUI 程序没有 stderr，出问题只能靠这个文件。
+ * 位置：%APPDATA%/小鱼Agent/startup.log
+ */
+const BOOT_LOG = path.join(process.env.APPDATA || process.env.HOME || '.', '小鱼Agent-v1', 'startup.log');
+function bootLog(msg) {
+  try {
+    fs.mkdirSync(path.dirname(BOOT_LOG), { recursive: true });
+    fs.appendFileSync(BOOT_LOG, `${new Date().toISOString()} [${process.pid}] ${msg}\n`);
+  } catch {
+    /* noop */
+  }
+}
+bootLog('=== main.cjs 开始加载 ===');
+bootLog('resourcesPath=' + (process.resourcesPath || 'n/a') + ' defaultApp=' + String(process.defaultApp) + ' execPath=' + process.execPath);
 
 /**
  * 防御：如果不是在 Electron 里跑，说明 ELECTRON_RUN_AS_NODE 之类的变量在作祟。
  * 直接说清楚，别让用户对着「Cannot read properties of undefined (reading 'whenReady')」发呆。
  */
 if (!process.versions.electron) {
+  bootLog('FATAL: 不是 electron 进程');
   console.error(
     '\n[启动失败] 当前进程不是 Electron。\n' +
       '原因：环境变量 ELECTRON_RUN_AS_NODE 被设置了。\n' +
@@ -23,12 +41,31 @@ if (!process.versions.electron) {
   );
   process.exit(1);
 }
+bootLog('electron ok, version=' + process.versions.electron);
 
 /* 关掉一堆没用的警告，留真正的错误 */
 process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = '';
 
 let mainWindow = null;
 let backend = null;
+
+/**
+ * 单实例锁 —— 防止开两个窗口抢同一个端口。
+ * 第二个实例直接把已有窗口叫到前面然后退出。
+ */
+const gotLock = app.requestSingleInstanceLock();
+bootLog('singleInstanceLock=' + gotLock);
+if (!gotLock) {
+  bootLog('已有实例在跑，本实例退出');
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
 
 /** 起后端（ESM，动态 import）
  *
@@ -38,8 +75,12 @@ let backend = null;
  */
 async function bootBackend() {
   const entry = path.join(__dirname, '..', 'src', 'main.mjs');
+  bootLog('bootBackend entry=' + entry + ' exists=' + fs.existsSync(entry));
   const mod = await import(pathToFileURL(entry).href);
-  return mod.start();
+  bootLog('模块已加载，开始 start()');
+  const r = await mod.start();
+  bootLog('start() 返回 url=' + r.url);
+  return r;
 }
 
 function createWindow(url) {
@@ -77,6 +118,7 @@ function createWindow(url) {
 }
 
 app.whenReady().then(async () => {
+  bootLog('app.whenReady 触发');
   /* 系统通知：审批提醒用 */
   ipcMain.on('xy:notify', (e, { title, body }) => {
     try {
@@ -88,8 +130,11 @@ app.whenReady().then(async () => {
 
   try {
     backend = await bootBackend();
+    bootLog('后端就绪，开始建窗口');
     createWindow(backend.url);
+    bootLog('窗口已创建');
   } catch (e) {
+    bootLog('FATAL 启动失败: ' + String(e?.stack || e?.message || e));
     dialog.showErrorBox('启动失败', String(e?.stack || e?.message || e));
     app.quit();
   }

@@ -54,6 +54,8 @@ export async function runTurn(o) {
     askFn: o.askFn,
     signal: o.signal,
     approvalTimeout: o.approvalTimeout,
+    /* 本轮审批记忆：同类命令问过一次就不再问，避免连等超时 */
+    approvalMemo: new Map(),
   };
 
   let fullText = '';

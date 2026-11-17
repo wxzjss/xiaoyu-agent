@@ -617,6 +617,61 @@ qq-bridge / qq-onebot / qq-media / qq-server / napcat-runtime / voice-runtime / 
 
 ---
 
+## 16. 交付标准（「做完了」的定义）
+
+> 这一节是后来补的。起因：第一版汇报说「做完了」，但交付物只有源码，
+> 用户要的是能双击的 exe。所以把「做完」的定义写死：**没有 exe，就不叫做完。**
+
+### 16.1 七条硬指标
+
+| # | 指标 | 验收方式 | 状态 |
+|---|---|---|---|
+| 1 | 有 `.exe`，双击能开窗 | 真双击，看到窗口 | ✅ 已验（用户截图确认） |
+| 2 | 窗口里能聊天 | 填真端点，发一句，收到回复 | ✅ 已验（打包版 4.2s） |
+| 3 | 能调工具 | 让它读文件，看到工具卡片 | ✅ 已验（list_dir 成功） |
+| 4 | 危险操作弹确认 | 让它删文件，弹「不许/允许」 | ✅ 已验（收到 tool.ask，超时按拒绝） |
+| 5 | 数据在 `%APPDATA%`，卸载不丢 | 装完看目录，卸载后目录还在 | ✅ 已验（`%APPDATA%\小鱼Agent-v1\data`） |
+| 6 | 免安装版也能跑 | 拷到别的目录双击 | ✅ 已验（`D:\_xyportable_test` 独立跑通） |
+| 7 | 源码版与打包版行为一致 | 各跑一遍同一句话 | ✅ 已验（两边都 PASS） |
+
+### 16.4 实测暴露的第三个问题：审批把会话卡死
+
+**现象**：`dir /a` 这种只读命令被判成 `unknown` → ask → 60 秒超时 → deny。
+连问三轮，会话卡死 3 分钟。
+
+**根因**：只读白名单太窄，只认裸 `dir`，不认 `dir /a`。
+
+**修法（三层）**：
+1. 白名单补齐带开关的形式（`dir /a`、`ls -la`、`Get-ChildItem`…）
+2. 超时从 60s 降到 25s
+3. 新增 `safety/trust.mjs`：审批弹窗第三个按钮「允许，以后这类别问」→ 记进 `data/trusted.json`
+   - 模式粒度：`dir /a /s` → `dir *`；`git status --x` → `git status *`
+   - 危险模式永远进不来（policy 层直接 deny，连问都不问）
+   - 本轮内同类命令只问一次（`approvalMemo`）
+
+**实测效果**：`dir /a` 从 60 秒降到 4.7 秒，0 次询问。信任表记住后同类命令 0 次询问。
+
+### 16.2 打包必须处理的路径问题
+
+| 问题 | 处理 |
+|---|---|
+| `app.asar` 只读，`data/` 写不进去 | `IS_PACKAGED` 为真时数据目录改到 `%APPDATA%/小鱼Agent/data` |
+| `sandbox/` 在 asar 里也不可写 | 打包态工作区挪到 `DATA_DIR/workspace` |
+| ESM `import()` 不认 `D:\...` | 用 `pathToFileURL().href` |
+| `ELECTRON_RUN_AS_NODE` 残留 | 启动器 spawn 前删掉 |
+| 开两个实例抢端口 | `requestSingleInstanceLock()` |
+| asar 里 ESM 可能加载失败 | 本期 `asar: false`，稳定优先，体积换可靠性 |
+
+### 16.3 交付物清单
+
+- `dist/installer/XiaoyuAgent-v1.0.0-Setup-x64.exe` —— 安装包
+- `dist/installer/XiaoyuAgent-v1.0.0-Portable.exe` —— 免安装单文件
+- `dist/installer/win-unpacked/小鱼Agent.exe` —— 解压版
+- `README.md` —— 怎么用
+- `docs/PLAN.md` —— 这份计划
+
+---
+
 ## 15. 待决问题
 
 | # | 问题 | 需要谁定 | 状态 |

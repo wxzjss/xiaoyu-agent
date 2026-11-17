@@ -79,6 +79,13 @@ export const READONLY_COMMANDS = [
   /^(git\s+(status|log|diff|show|branch|remote|rev-parse))\b/i,
   /^(node|npm|pnpm|yarn)\s+(-v|--version)$/i,
   /^(python|python3)\s+--version$/i,
+  /* 带常见只读开关的（实测漏了这些，白白问了 60 秒） */
+  /^(dir)\s+(\/[a-z]+\s*)*$/i,
+  /^(ls)\s+(-[a-zA-Z]+\s*)+$/i,
+  /^(cat|type|head|tail)\s+\S+$/i,
+  /^(pwd|whoami|hostname|date|uname|ver)\s*$/i,
+  /* 纯查看环境 */
+  /^(Get-Location|Get-ChildItem|Get-Process|Get-Date|Get-Item)\b[^|;]*$/i,
 ];
 
 /**

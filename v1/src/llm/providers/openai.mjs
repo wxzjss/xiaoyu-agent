@@ -7,8 +7,13 @@
 import { sseJson } from '../sse.mjs';
 import { withRetry, makeAbort, retryAfterMs } from '../retry.mjs';
 
-/** 组装请求体。导出是为了能单测（不联网也能验结构）。 */
-export function buildBody({ model, messages, tools, temperature, maxTokens }) {
+/**
+ * 组装请求体。导出是为了能单测（不联网也能验结构）。
+ *
+ * `reasoning` 是思考档位翻译过来的字段，形如 { reasoning_effort: 'high' }。
+ * 注意：调用方在「关」档时**不会传这个** —— 见 core/thinking.mjs 的铁律 1。
+ */
+export function buildBody({ model, messages, tools, temperature, maxTokens, reasoning }) {
   const body = {
     model,
     messages: normalizeMessages(messages),
@@ -24,6 +29,10 @@ export function buildBody({ model, messages, tools, temperature, maxTokens }) {
   }
   if (typeof temperature === 'number') body.temperature = temperature;
   if (typeof maxTokens === 'number') body.max_tokens = maxTokens;
+  /* 思考档位：只有调用方明确给了才加，绝不给默认值 */
+  if (reasoning && typeof reasoning === 'object') {
+    Object.assign(body, reasoning);
+  }
   return body;
 }
 
@@ -66,10 +75,10 @@ function stringifyContent(c) {
  * @returns {Promise<{text, toolCalls, usage, finishReason}>}
  */
 export async function stream(opts) {
-  const { baseURL, apiKey, model, messages, tools, signal, onDelta, onUsage, onRequest, temperature, maxTokens, fetchImpl } = opts;
+  const { baseURL, apiKey, model, messages, tools, signal, onDelta, onUsage, onRequest, temperature, maxTokens, reasoning, fetchImpl } = opts;
   const f = fetchImpl || globalThis.fetch;
   const url = String(baseURL || '').replace(/\/+$/, '') + '/chat/completions';
-  const body = buildBody({ model, messages, tools, temperature, maxTokens });
+  const body = buildBody({ model, messages, tools, temperature, maxTokens, reasoning });
 
   return withRetry(
     async () => {

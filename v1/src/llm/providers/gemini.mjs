@@ -74,7 +74,7 @@ function parseArgs(v) {
   }
 }
 
-export function buildBody({ messages, tools, temperature, maxTokens }) {
+export function buildBody({ messages, tools, temperature, maxTokens, reasoning }) {
   const conv = convertMessages(messages);
   const body = { contents: conv.contents };
   if (conv.systemInstruction) body.systemInstruction = conv.systemInstruction;
@@ -92,6 +92,10 @@ export function buildBody({ messages, tools, temperature, maxTokens }) {
   const gen = {};
   if (typeof temperature === 'number') gen.temperature = temperature;
   if (typeof maxTokens === 'number') gen.maxOutputTokens = maxTokens;
+  /* 思考档位：Gemini 用 thinkingConfig.thinkingBudget */
+  if (reasoning && typeof reasoning.thinkingBudget === 'number') {
+    gen.thinkingConfig = { thinkingBudget: reasoning.thinkingBudget };
+  }
   if (Object.keys(gen).length) body.generationConfig = gen;
   return body;
 }
@@ -113,11 +117,11 @@ function sanitizeSchema(s) {
 }
 
 export async function stream(opts) {
-  const { baseURL, apiKey, model, messages, tools, signal, onDelta, onUsage, onRequest, temperature, maxTokens, fetchImpl } = opts;
+  const { baseURL, apiKey, model, messages, tools, signal, onDelta, onUsage, onRequest, temperature, maxTokens, reasoning, fetchImpl } = opts;
   const f = fetchImpl || globalThis.fetch;
   const root = String(baseURL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
   const url = `${root}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-  const body = buildBody({ messages, tools, temperature, maxTokens });
+  const body = buildBody({ messages, tools, temperature, maxTokens, reasoning });
 
   return withRetry(
     async () => {

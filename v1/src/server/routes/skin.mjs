@@ -40,6 +40,10 @@ on('POST', '/api/skin', async (req, res) => {
     volume: typeof b.volume === 'number' ? b.volume : undefined,
     file: typeof b.file === 'string' ? b.file : undefined,
     musicFile: typeof b.musicFile === 'string' ? b.musicFile : undefined,
+    /* 主题染色 */
+    autoTheme: typeof b.autoTheme === 'boolean' ? b.autoTheme : undefined,
+    themeLock: typeof b.themeLock === 'string' ? b.themeLock : undefined,
+    themeStrength: typeof b.themeStrength === 'number' ? b.themeStrength : undefined,
   });
   json(res, 200, { ok: true, skin: next });
 });

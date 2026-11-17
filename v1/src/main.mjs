@@ -14,6 +14,7 @@ import { VERSION } from './version.mjs';
 import * as mcpStore from './store/mcp.mjs';
 import { connect as mcpConnect } from './proto/mcp/client.mjs';
 import { bridge } from './proto/mcp/bridge.mjs';
+import * as sessions from './store/sessions.mjs';
 
 /** UI 构建产物目录：优先 dist，退回源码目录（开发态）。 */
 function pickUiDir() {
@@ -67,6 +68,16 @@ export async function start(o = {}) {
       console.log(`  ${url}`);
       console.log(`  工作区 ${config.workspace}`);
       console.log(`  路由 ${routes} 条\n`);
+
+      /* 兜底清理：前端切走时删空会话是主路径，但程序崩过就漏了。
+         启动时扫一遍，超过 24 小时的空壳全清掉。 */
+      sessions
+        .purgeEmpty(24 * 60 * 60 * 1000)
+        .then((r) => {
+          if (r.removed) info('main', 'purge_empty', { removed: r.removed });
+        })
+        .catch(() => {});
+
       return {
         url,
         port: actual,

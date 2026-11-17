@@ -9,6 +9,8 @@ import { json, readBody, openSse } from '../http.mjs';
 import * as sessions from '../../store/sessions.mjs';
 import * as models from '../../store/models.mjs';
 import { runTurn } from '../../core/loop.mjs';
+import { maybeAutoName } from '../../core/autoname.mjs';
+import * as chronicle from '../../store/chronicle.mjs';
 import { toolSpecs } from '../../tools/index.mjs';
 import { answer } from '../../safety/approval.mjs';
 import { info, warn } from '../../obs/log.mjs';
@@ -17,7 +19,7 @@ import { info, warn } from '../../obs/log.mjs';
 const RUNNING = new Map();
 
 /** 聊天会话能用的工具 —— 权限白名单，写死在这里，不靠提示词约束。 */
-const CHAT_TOOLS = ['plan', 'note', 'memory_add', 'memory_search'];
+const CHAT_TOOLS = ['plan', 'note', 'memory_add', 'memory_search', 'chronicle_search', 'chronicle_catalog', 'chronicle_read', 'kb_search', 'kb_list', 'peer_list', 'peer_read', 'peer_send'];
 
 on('POST', '/api/chat', async (req, res) => {
   const body = await readBody(req);
@@ -99,6 +101,28 @@ on('POST', '/api/chat', async (req, res) => {
       }
       await sessions.save(session.id, latest);
     }
+
+    /* 9. 记进岁月史书 —— 这是「流水账」，写进去就不再改。
+       失败不影响对话，史书是附加账本。 */
+    chronicle
+      .record({
+        sessionId: session.id,
+        sessionTitle: latest?.title || session.title,
+        type: session.type,
+        agentId: session.agentId,
+        turnId: out.turnId,
+        user: text,
+        assistant: out.text,
+      })
+      .catch(() => {});
+
+    /* 自动命名：聊到第 10 条还没名字，让 AI 起一个。
+       放在回复之后做，不占用户等待时间；失败也不影响这轮对话。 */
+    await maybeAutoName(latest || session, endpoint)
+      .then((r) => {
+        if (r.ok) sse.send('session.renamed', { id: session.id, title: r.title });
+      })
+      .catch(() => {});
 
     sse.send('turn.done', { sessionId: session.id, turnId: out.turnId, usage: out.usage });
   } catch (e) {

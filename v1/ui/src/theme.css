@@ -752,3 +752,120 @@ code, pre, .mono {
 .pending-att b:hover {
   color: var(--err);
 }
+
+/* ---------- 主题染色：全局颜色过渡 ---------- */
+
+:root {
+  /* 染色时这些值会被内联覆盖；这里是默认深灰 */
+  --bg: #000000;
+  --panel: #171a21;
+  --panel-2: #1c2029;
+  --raise: #22262f;
+  --border: #262b35;
+  --accent: #4f8cff;
+  --text: #e8ecf4;
+  --dim: #8b93a5;
+}
+
+/* 颜色变化要平滑，不然画面一动界面就闪 */
+body,
+.root,
+.sidebar,
+.topbar,
+.titlebar,
+.composer,
+button,
+input,
+textarea,
+.bubble,
+.toolcard,
+.toolcard-head,
+.toolcard-body,
+.session,
+.msg {
+  transition: background-color .9s ease, border-color .9s ease, color .35s ease;
+}
+
+/* 有视频背景时，面板要半透明让染色透出来 */
+.has-bg .root {
+  background: color-mix(in srgb, var(--bg) 72%, transparent) !important;
+}
+.has-bg .sidebar {
+  background: color-mix(in srgb, var(--panel) 86%, transparent) !important;
+  backdrop-filter: blur(10px);
+}
+.has-bg .topbar,
+.has-bg .titlebar,
+.has-bg .composer {
+  background: color-mix(in srgb, var(--panel) 82%, transparent) !important;
+  backdrop-filter: blur(10px);
+}
+
+/* ---------- 思考档位下拉 ---------- */
+
+.think-wrap {
+  position: relative;
+}
+.think-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  font-size: 12px;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--dim);
+  border-radius: 6px;
+}
+.think-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.think-btn .caret {
+  font-size: 9px;
+  opacity: .7;
+}
+.think-menu {
+  position: absolute;
+  right: 0;
+  top: 34px;
+  width: 260px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 5px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .6);
+  z-index: 40;
+}
+.think-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 9px;
+  border: none;
+  background: transparent;
+  border-radius: 6px;
+}
+.think-item:hover {
+  background: var(--hover);
+}
+.think-item.on {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.ti-label {
+  flex: 0 0 34px;
+  font-size: 13px;
+  color: var(--text);
+}
+.think-item.on .ti-label {
+  color: var(--accent);
+  font-weight: 600;
+}
+.ti-desc {
+  flex: 1;
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.4;
+}

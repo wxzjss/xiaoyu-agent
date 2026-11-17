@@ -5,7 +5,7 @@
  *   data/sessions/<id>.json
  */
 import { readFile, writeFile, readdir, unlink, mkdir, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { DATA_DIR } from '../config.mjs';
 
 const DIR = join(DATA_DIR, 'sessions');
@@ -46,6 +46,12 @@ export async function create({ title = '新会话', model = '', type = 'work', a
     workspace: kind === 'work' ? workspace || '' : '',
     /** 思考档位 */
     thinking: 'medium',
+    /** 名字是不是 AI 起的 */
+    titleAuto: false,
+    /** 用户手动改过名 —— 锁死，AI 不许再动 */
+    titleLocked: false,
+    /** 自动命名试了几次（上限 3） */
+    titleTries: 0,
     createdAt: now,
     updatedAt: now,
     messages: [],
@@ -64,6 +70,9 @@ export async function load(id) {
     if (!s.agentId) s.agentId = '';
     if (!s.workspace) s.workspace = '';
     if (!s.thinking) s.thinking = 'medium';
+    if (typeof s.titleAuto !== 'boolean') s.titleAuto = false;
+    if (typeof s.titleLocked !== 'boolean') s.titleLocked = false;
+    if (typeof s.titleTries !== 'number') s.titleTries = 0;
     return s;
   } catch {
     return null;
@@ -128,9 +137,87 @@ export async function remove(id) {
 }
 
 /** 改名。 */
+/**
+ * 手动改名 —— 顺便把名字锁上。
+ *
+ * 为什么要锁：用户一旦自己起过名，说明他在意这个名字。
+ * 之后 AI 再自动改掉就是抢东西。
+ */
 export async function rename(id, title) {
   const s = await load(id);
   if (!s) return null;
   s.title = String(title || '').slice(0, 200) || s.title;
+  s.titleLocked = true;
+  s.titleAuto = false;
   return save(id, s);
+}
+
+/**
+ * AI 自动改名 —— 只在「没锁 + 没超次数」时才写。
+ * @returns {Promise<{ok:boolean, title?:string, reason?:string}>}
+ */
+export async function autoRename(id, title) {
+  const s = await load(id);
+  if (!s) return { ok: false, reason: 'no_session' };
+  if (s.titleLocked) return { ok: false, reason: 'locked' };
+  if (s.titleTries >= 3) return { ok: false, reason: 'tries_exhausted' };
+
+  const clean = String(title || '').trim().slice(0, 60);
+  if (!clean) {
+    s.titleTries += 1;
+    await save(id, s);
+    return { ok: false, reason: 'empty' };
+  }
+
+  s.title = clean;
+  s.titleAuto = true;
+  s.titleLocked = false;
+  s.titleTries += 1;
+  await save(id, s);
+  return { ok: true, title: clean };
+}
+
+/** 记一次失败尝试（模型没给出合格答案时用）。 */
+export async function bumpTitleTries(id) {
+  const s = await load(id);
+  if (!s) return;
+  s.titleTries = (s.titleTries || 0) + 1;
+  await save(id, s);
+}
+
+/**
+ * 清理空会话（兜底）。
+ *
+ * 为什么需要：前端切走时删是主路径，但程序崩了、强关机，
+ * 前端来不及删，就会攒一堆空壳。
+ *
+ * @param {number} olderThanMs 只清创建时间早于这个的
+ * @param {Set<string>} keep   要保留的会话 id（比如正在生成的）
+ */
+export async function purgeEmpty(olderThanMs = 24 * 60 * 60 * 1000, keep = new Set()) {
+  await ensure();
+  let files = [];
+  try {
+    files = await readdir(DIR);
+  } catch {
+    return { removed: 0 };
+  }
+  let removed = 0;
+  const cutoff = Date.now() - olderThanMs;
+  for (const f of files) {
+    if (!f.endsWith('.json') || f.startsWith('_')) continue;
+    const id = basename(f, '.json');
+    if (keep.has(id)) continue;
+    const s = await load(id);
+    if (!s) continue;
+    if ((s.messages?.length || 0) > 0) continue;
+    if ((s.createdAt || 0) > cutoff) continue;
+    try {
+      await unlink(fileOf(id));
+      removed++;
+    } catch {
+      /* noop */
+    }
+  }
+  return { removed };
 }

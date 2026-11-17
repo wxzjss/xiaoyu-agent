@@ -83,7 +83,7 @@ function parseArgs(v) {
   }
 }
 
-export function buildBody({ model, messages, tools, temperature, maxTokens, system }) {
+export function buildBody({ model, messages, tools, temperature, maxTokens, system, reasoning }) {
   const conv = convertMessages(messages);
   const body = {
     model,
@@ -101,16 +101,21 @@ export function buildBody({ model, messages, tools, temperature, maxTokens, syst
     }));
   }
   if (typeof temperature === 'number') body.temperature = temperature;
+  /* 思考档位：Anthropic 用 thinking.budget_tokens，且必须小于 max_tokens */
+  if (reasoning && reasoning.type === 'enabled') {
+    const budget = Math.min(reasoning.budget_tokens || 4096, (maxTokens || 8192) - 1024);
+    if (budget >= 1024) body.thinking = { type: 'enabled', budget_tokens: budget };
+  }
   return body;
 }
 
 export async function stream(opts) {
-  const { baseURL, apiKey, model, messages, tools, signal, onDelta, onUsage, onRequest, temperature, maxTokens, system, fetchImpl } = opts;
+  const { baseURL, apiKey, model, messages, tools, signal, onDelta, onUsage, onRequest, temperature, maxTokens, system, reasoning, fetchImpl } = opts;
   const f = fetchImpl || globalThis.fetch;
   const root = String(baseURL || 'https://api.anthropic.com').replace(/\/+$/, '');
   /* 允许用户填 https://api.anthropic.com 或 https://api.anthropic.com/v1 */
   const url = /\/v1$/.test(root) ? root + '/messages' : root + '/v1/messages';
-  const body = buildBody({ model, messages, tools, temperature, maxTokens, system });
+  const body = buildBody({ model, messages, tools, temperature, maxTokens, system, reasoning });
 
   return withRetry(
     async () => {

@@ -22,6 +22,15 @@ import * as metaNote from './meta/note.mjs';
 import * as memAdd from './memory/add.mjs';
 import * as memSearch from './memory/search.mjs';
 import * as fileSend from './file/send.mjs';
+import * as chronSearch from './chronicle/search.mjs';
+import * as chronCatalog from './chronicle/catalog.mjs';
+import * as chronRead from './chronicle/read.mjs';
+import * as kbAdd from './knowledge/add.mjs';
+import * as kbSearch from './knowledge/search.mjs';
+import * as kbList from './knowledge/list.mjs';
+import * as peerSend from './peer/send.mjs';
+import * as peerList from './peer/list.mjs';
+import * as peerRead from './peer/read.mjs';
 
 /** 注册表：name → 定义。 */
 const REGISTRY = new Map();
@@ -34,7 +43,13 @@ function register(mod) {
   REGISTRY.set(mod.name, mod);
 }
 
-for (const m of [fsRead, fsWrite, fsList, fsSearch, shellRun, webSearch, webFetch, metaPlan, metaNote, memAdd, memSearch, fileSend]) {
+for (const m of [
+  fsRead, fsWrite, fsList, fsSearch, shellRun, webSearch, webFetch,
+  metaPlan, metaNote, memAdd, memSearch, fileSend,
+  chronSearch, chronCatalog, chronRead,
+  kbAdd, kbSearch, kbList,
+  peerSend, peerList, peerRead,
+]) {
   register(m);
 }
 

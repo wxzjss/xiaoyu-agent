@@ -31,6 +31,13 @@ export const DEFAULTS = {
   musicFile: '',
   /** 音量 0~1 */
   volume: 0.35,
+  /** 主题跟随背景（抽帧染色） */
+  autoTheme: true,
+  /** 锁定色，空 = 不锁 */
+  themeLock: '',
+  /** 染色强度 0~1 */
+  themeStrength: 0.6,
+
 };
 
 export async function read() {

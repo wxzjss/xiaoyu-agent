@@ -287,7 +287,143 @@ describe('safety.trust', () => {
   });
 });
 
-/* ---------------------------------------------------------------- 端到端 */
+/* ---------------------------------------------------------------- 思考档位 */
+
+let T;
+before(async () => {
+  T = await import('../src/core/thinking.mjs');
+});
+
+describe('core.thinking', () => {
+  test('七档都在', () => {
+    for (const l of ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'auto']) {
+      assert.ok(T.LEVELS.includes(l), l);
+    }
+    assert.equal(T.LABELS.off, '关');
+    assert.equal(T.LABELS.max, '极限');
+    assert.equal(T.LABELS.auto, '自动');
+  });
+
+  test('「关」不发任何思考字段（铁律）', () => {
+    const p = T.paramsFor('off', { provider: 'openai' }, {});
+    assert.equal(p.skipReasoning, true);
+    assert.equal(p.reasoning, undefined);
+  });
+
+  test('openai 方言发 reasoning_effort', () => {
+    const p = T.paramsFor('high', { provider: 'openai' }, {});
+    assert.equal(p.reasoning.reasoning_effort, 'high');
+  });
+
+  test('anthropic 发 thinking.budget_tokens 且小于 max_tokens', () => {
+    const p = T.paramsFor('high', { provider: 'anthropic' }, {});
+    assert.equal(p.reasoning.type, 'enabled');
+    assert.ok(p.reasoning.budget_tokens < p.maxTokens);
+  });
+
+  test('已知不认就别发', () => {
+    const p = T.paramsFor('max', { provider: 'openai' }, { noReasoning: true });
+    assert.equal(p.skipReasoning, true);
+    assert.equal(p.reasoning, undefined);
+  });
+
+  test('降级链能一路降到底', () => {
+    assert.equal(T.degrade('max'), 'xhigh');
+    assert.equal(T.degrade('low'), 'off');
+    assert.equal(T.degrade('off'), null);
+  });
+
+  test('自动档会看关键词', () => {
+    assert.equal(T.autoPick({ text: '仔细想一下这个架构' }), 'max');
+    assert.equal(T.autoPick({ text: '帮我重构这段代码' }), 'high');
+    assert.equal(T.autoPick({ text: '在吗' }), 'off');
+    assert.equal(T.autoPick({ text: '随便聊聊今天天气怎么样呢我觉得还行吧', historyLen: 20 }), 'medium');
+  });
+
+  test('400 判定要认得出思考参数问题', () => {
+    assert.equal(T.isThinkingUnsupported(new Error('unsupported reasoning_effort')), true);
+    assert.equal(T.isThinkingUnsupported(new Error('rate limit')), false);
+  });
+});
+
+/* ---------------------------------------------------------------- 主题染色 */
+
+describe('ui.theme', () => {
+  test('HSL 往返转换不丢色相', async () => {
+    const { rgbToHsl, hslToHex } = await import('../ui/src/lib/theme.js');
+    const h = rgbToHsl(79, 140, 255);
+    const hex = hslToHex(h.h, h.s, h.l);
+    assert.match(hex, /^#[0-9a-f]{6}$/);
+    /* 蓝色系，蓝通道最大 */
+    const b = parseInt(hex.slice(5, 7), 16);
+    const r = parseInt(hex.slice(1, 3), 16);
+    assert.ok(b > r, `${hex} 应该是偏蓝`);
+  });
+
+  test('配色推导：色相统一，面板压暗', async () => {
+    const { derivePalette } = await import('../ui/src/lib/theme.js');
+    const p = derivePalette({ h: 200, s: 60, l: 50 }, 0.6);
+    assert.ok(p['--panel']);
+    assert.ok(p['--accent']);
+    /* 面板亮度要低（前两位十六进制小） */
+    const panelL = parseInt(p['--panel'].slice(1, 3), 16);
+    assert.ok(panelL < 0x40, `面板应该暗，实际 ${p['--panel']}`);
+  });
+
+  test('灰视频不染色，给中性蓝', async () => {
+    const { derivePalette } = await import('../ui/src/lib/theme.js');
+    const p = derivePalette({ h: 0, s: 2, l: 50 }, 0.6);
+    /* 饱和度为 0 时面板该是灰的（三通道接近） */
+    const hex = p['--panel'];
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    assert.ok(Math.abs(r - g) < 12 && Math.abs(g - b) < 12, `应该是灰的，实际 ${hex}`);
+  });
+});
+
+/* ---------------------------------------------------------------- 自动命名 */
+
+let A;
+before(async () => {
+  A = await import('../src/core/autoname.mjs');
+});
+
+describe('core.autoname', () => {
+  test('抠标题：优先【】', () => {
+    assert.equal(A.cleanTitle('【深夜改代码】'), '【深夜改代码】');
+    assert.equal(A.cleanTitle('标题是【摸鱼中】\n解释一堆'), '【摸鱼中】');
+  });
+
+  test('抠标题：没括号就自己加', () => {
+    assert.equal(A.cleanTitle('"修bug"'), '【修bug】');
+  });
+
+  test('抠标题：太长或空要返回空串', () => {
+    assert.equal(A.cleanTitle('这是一段非常非常长的说明文字完全超出了标题应该有的长度'), '');
+    assert.equal(A.cleanTitle(''), '');
+  });
+
+  test('不够 10 条不触发', () => {
+    const s = { messages: Array(5).fill({ role: 'user' }), titleLocked: false, titleTries: 0, titleAuto: false };
+    assert.equal(A.shouldAutoName(s).reason, 'not_enough');
+  });
+
+  test('够 10 条该触发', () => {
+    const s = { messages: Array(10).fill({ role: 'user' }), titleLocked: false, titleTries: 0, titleAuto: false };
+    assert.equal(A.shouldAutoName(s).should, true);
+  });
+
+  test('手动改过名就锁死', () => {
+    const s = { messages: Array(20).fill({ role: 'user' }), titleLocked: true, titleTries: 0, titleAuto: false };
+    assert.equal(A.shouldAutoName(s).reason, 'locked');
+  });
+
+  test('试了 3 次就放弃', () => {
+    const s = { messages: Array(20).fill({ role: 'user' }), titleLocked: false, titleTries: 3, titleAuto: false };
+    assert.equal(A.shouldAutoName(s).reason, 'tries_exhausted');
+  });
+});
 
 describe('e2e', () => {
   test('POST /api/chat 走完整链路：SSE 里能收到 delta 和 turn.done', async () => {

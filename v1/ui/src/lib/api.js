@@ -18,6 +18,7 @@ export const api = {
   /** newSession('标题') 或 newSession({ title, type, agentId }) */
   newSession: (opts) => req('/api/sessions', { method: 'POST', body: typeof opts === 'string' ? { title: opts } : opts || {} }),
   getSession: (id) => req('/api/sessions/' + encodeURIComponent(id)),
+  deleteSession: (id) => req('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' }),
   delSession: (id) => req('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' }),
   renameSession: (id, title) =>
     req(`/api/sessions/${encodeURIComponent(id)}/rename`, { method: 'POST', body: { title } }),

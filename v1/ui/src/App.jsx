@@ -9,6 +9,7 @@ import TitleBar from './components/TitleBar.jsx';
 import VideoBg from './components/VideoBg.jsx';
 import Music from './components/Music.jsx';
 import PlusMenu from './components/PlusMenu.jsx';
+import ThinkingPicker from './components/ThinkingPicker.jsx';
 import { useFileDrop, DropOverlay } from './components/DropZone.jsx';
 
 let _uid = 0;
@@ -102,6 +103,19 @@ export default function App() {
   }, [items, notes]);
 
   const openSession = async (id) => {
+    /* 空会话回收：没发过消息就切走 → 直接删掉，别攒一堆空壳。
+       正在生成的会话不动（busy）。 */
+    if (sessionId && sessionId !== id && !busy) {
+      const cur = sessions.find((s) => s.id === sessionId);
+      if (cur && cur.messages === 0) {
+        try {
+          await api.deleteSession(sessionId);
+          setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+        } catch {
+          /* 删不掉就算了，后端有兜底清理 */
+        }
+      }
+    }
     try {
       const r = await api.getSession(id);
       const s = r.session;
@@ -199,6 +213,10 @@ export default function App() {
               }
               case 'tool.ask':
                 setAsk(data);
+                break;
+              case 'session.renamed':
+                setSessions((prev) => prev.map((s) => (s.id === data.id ? { ...s, title: data.title } : s)));
+                pushNote('', `会话自动命名为「${data.title}」`);
                 break;
               case 'turn.done':
               case 'turn.aborted':
@@ -374,17 +392,7 @@ export default function App() {
           <span className="model" title={model}>
             {model}
           </span>
-          <span className="think" title="思考档位：快/中/深">
-            {[
-              ['low', '快'],
-              ['medium', '中'],
-              ['high', '深'],
-            ].map(([k, t]) => (
-              <button key={k} className={thinking === k ? 'on' : ''} onClick={() => changeThinking(k)}>
-                {t}
-              </button>
-            ))}
-          </span>
+          <ThinkingPicker value={thinking} onChange={changeThinking} />
           <Music />
           <button onClick={() => setShowSettings(true)}>设置</button>
         </header>

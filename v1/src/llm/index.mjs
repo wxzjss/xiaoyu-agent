@@ -28,6 +28,32 @@ export function guessProvider(baseURL = '') {
 }
 
 /**
+ * 非流式调用：把流的文本收完一次性返回。
+ *
+ * 为什么不做真正的非流式请求：三个 provider 各写一遍非流式分支，
+ * 和流式的字段处理会分叉，以后改一处忘一处。
+ * 收完流只多花一点点流量，换来「只有一条代码路径」。
+ *
+ * @returns {Promise<{text:string, usage?:object}>}
+ */
+export async function complete(opts) {
+  let text = '';
+  let usage;
+  const out = await stream({
+    ...opts,
+    onDelta: (d) => {
+      text += d;
+      opts.onDelta?.(d);
+    },
+    onUsage: (u) => {
+      usage = u;
+      opts.onUsage?.(u);
+    },
+  });
+  return { text: text || out.text || '', usage: usage || out.usage, toolCalls: out.toolCalls };
+}
+
+/**
  * @param {object} opts
  * @param {object} opts.endpoint   { provider, baseURL, apiKey, model }
  * @param {Array}  opts.messages

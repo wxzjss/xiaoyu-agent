@@ -17,7 +17,7 @@ import { createTrace, newTurnId } from '../obs/trace.mjs';
 import { info, warn } from '../obs/log.mjs';
 import { EV, STOP } from './events.mjs';
 import { config } from '../config.mjs';
-import { paramsFor } from './thinking.mjs';
+import { resolve as resolveThinking, paramsFor, degrade, labelOf, isThinkingUnsupported } from './thinking.mjs';
 
 /**
  * 跑一轮对话。
@@ -62,6 +62,8 @@ export async function runTurn(o) {
   let fullText = '';
   let stopReason = STOP.DONE;
   let round = 0;
+  /* 自动档要用的两个信号：最后一条用户消息、上一轮工具调用次数 */
+  const lastUserText = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
 
   info('core.loop', 'turn.start', { turnId, session: state.sessionId, msgs: messages.length });
   emit(EV.TURN_START, { turnId, sessionId: state.sessionId });
@@ -104,14 +106,27 @@ export async function runTurn(o) {
       });
 
       /* ---- 2. 调模型 ---- */
-      const gen = paramsFor(o.thinking);
-      const res = await llmStream({
+      const resolved = resolveThinking(o.thinking, {
+        text: lastUserText,
+        historyLen: messages.length,
+        lastToolCalls: state.toolCalls || 0,
+      });
+      const gen = paramsFor(resolved, state.endpoint, { noReasoning: isNoReasoning(state.endpoint) });
+
+      if (round === 0) {
+        emit(EV.NOTICE, { level: 'info', message: `思考档位：${labelOf(o.thinking)}${o.thinking === 'auto' ? ` → ${labelOf(resolved)}` : ''}` });
+        trace.step('thinking', { set: o.thinking, resolved });
+      }
+
+      const res = await callWithThinkingFallback({
         endpoint: state.endpoint,
         messages: outbound,
         tools: o.tools || [],
-        maxTokens: gen.maxTokens,
-        temperature: gen.temperature,
+        gen,
+        level: resolved,
         signal: o.signal,
+        trace,
+        emit,
         onDelta: (d) => {
           fullText += d;
           emit(EV.DELTA, { text: d });
@@ -244,5 +259,66 @@ function safeArgs(a) {
     return s.length > 500 ? s.slice(0, 500) + '…' : s;
   } catch {
     return '[不可序列化]';
+  }
+}
+
+/* ────────────────── 思考档位的降级链 ────────────────── */
+
+/**
+ * 已知「不认思考字段」的端点集合。
+ * 试失败一次就记进来，以后对它一个思考字段都不发 —— 省一次 400 往返。
+ */
+const NO_REASONING = new Set();
+
+function endpointKey(ep) {
+  if (!ep) return '';
+  try {
+    return new URL(ep.baseURL || '').host + '/' + (ep.model || '');
+  } catch {
+    return (ep.baseURL || '') + '/' + (ep.model || '');
+  }
+}
+
+export function isNoReasoning(ep) {
+  return NO_REASONING.has(endpointKey(ep));
+}
+
+/**
+ * 带降级的调用。
+ *
+ * 为什么要这个：xhigh / max 不是 OpenAI 官方值，遇到不认的网关直接 400。
+ * 不能把 400 甩给用户，要自己往下降一档重试。
+ * 降到最低还不行，就认定这个模型不吃思考字段，永久记下来。
+ */
+async function callWithThinkingFallback({ endpoint, gen, level, trace, emit, ...rest }) {
+  let cur = gen;
+  let curLevel = level;
+  let attempts = 0;
+
+  for (;;) {
+    attempts++;
+    try {
+      return await llmStream({ endpoint, ...rest, maxTokens: cur.maxTokens, temperature: cur.temperature, reasoning: cur.reasoning });
+    } catch (e) {
+      /* 只处理「思考字段不被认」这一类，别的错误原样抛出 */
+      const canRetry = isThinkingUnsupported(e) && attempts < 6;
+      if (!canRetry) throw e;
+
+      const next = degrade(curLevel);
+      if (!next) {
+        /* 已经降到「关」还报错 → 这个模型根本不支持，永久记住 */
+        NO_REASONING.add(endpointKey(endpoint));
+        trace.step('thinking.no_reasoning', { endpoint: endpointKey(endpoint), message: e.message });
+        emit(EV.NOTICE, { level: 'warn', message: '这个模型不认思考参数，以后不再发送' });
+        curLevel = 'off';
+        cur = paramsFor('off', endpoint, {});
+        continue;
+      }
+
+      trace.step('thinking.degrade', { from: curLevel, to: next, message: e.message });
+      emit(EV.NOTICE, { level: 'warn', message: `这个模型不认「${labelOf(curLevel)}」档，自动降到「${labelOf(next)}」` });
+      curLevel = next;
+      cur = paramsFor(next, endpoint, {});
+    }
   }
 }

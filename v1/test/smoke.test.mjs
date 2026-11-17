@@ -186,6 +186,31 @@ describe('core.loop', () => {
       await f.close();
     }
   });
+
+  test('危险命令被闸门拦在循环里（模型看不到执行结果）', async () => {
+    const f = createFakeLLM({
+      script: [
+        { toolCalls: [{ id: 'bad', name: 'run_command', args: { command: 'rm -rf /' } }] },
+        { text: '被拦了' },
+      ],
+    });
+    const { url } = await f.listen();
+    try {
+      await runTurn({
+        sessionId: 't5',
+        messages: [{ role: 'user', content: '删库跑路' }],
+        endpoint: { provider: 'openai', baseURL: url, apiKey: 'x', model: 'fake' },
+        tools: [],
+      });
+      const last = f.requests[f.requests.length - 1];
+      const toolMsgs = last.messages.filter((m) => m.role === 'tool');
+      assert.ok(toolMsgs.length > 0, '应该有一条 tool 结果');
+      assert.ok(String(toolMsgs[0].content).includes('已拦截'), '结果里必须写明被拦截');
+      assert.ok(!String(toolMsgs[0].content).includes('rm -rf'), '不该把危险命令原文回灌');
+    } finally {
+      await f.close();
+    }
+  });
 });
 
 /* ---------------------------------------------------------------- 安全层 */
@@ -232,7 +257,51 @@ describe('safety.policy', () => {
   });
 });
 
-/* ---------------------------------------------------------------- 压缩层 */
+/* ---------------------------------------------------------------- 端到端 */
+
+describe('e2e', () => {
+  test('POST /api/chat 走完整链路：SSE 里能收到 delta 和 turn.done', async () => {
+    /* 先把端点指向假 LLM */
+    const f = createFakeLLM({ script: [{ text: '收到啦' }] });
+    const { url: fakeUrl } = await f.listen();
+
+    const dataDir = process.env.XY_DATA;
+    const { writeFileSync, mkdirSync } = await import('node:fs');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(
+      join(dataDir, 'models.json'),
+      JSON.stringify({
+        current: 'test',
+        endpoints: [{ id: 'test', name: 'fake', provider: 'openai', baseURL: fakeUrl, model: 'fake', apiKey: 'x' }],
+      })
+    );
+
+    const app = await start({ port: 0, uiDir: TMP, mcp: false });
+    try {
+      const created = await fetch(app.url + '/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'e2e' }),
+      }).then((r) => r.json());
+
+      const res = await fetch(app.url + '/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: created.session.id, text: '你好' }),
+      });
+      assert.equal(res.status, 200);
+      assert.ok(String(res.headers.get('content-type')).includes('text/event-stream'));
+
+      const text = await res.text();
+      assert.ok(text.includes('llm.delta'), 'SSE 里应该有 llm.delta');
+      assert.ok(text.includes('收到啦'), '应该收到模型文本');
+      assert.ok(text.includes('turn.done'), 'SSE 里应该有 turn.done');
+    } finally {
+      await app.close();
+      await f.close();
+    }
+  });
+});
 
 describe('core.compress', () => {
   test('不超阈值时原样返回', () => {

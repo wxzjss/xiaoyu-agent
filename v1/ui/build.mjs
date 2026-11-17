@@ -25,6 +25,8 @@ await build({
   jsx: 'automatic',
   minify: true,
   sourcemap: false,
+  /* 中文不转 \uXXXX：产物小一点，出问题时也好搜 */
+  charset: 'utf8',
   loader: { '.js': 'jsx' },
   define: { 'process.env.NODE_ENV': '"production"' },
 });

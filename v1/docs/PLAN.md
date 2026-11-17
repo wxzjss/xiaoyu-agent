@@ -408,12 +408,12 @@ qq-bridge / qq-onebot / qq-media / qq-server / napcat-runtime / voice-runtime / 
 
 | 项 | 计划 | 实际 |
 |---|---|---|
-| 源码行数 | — | 5,828 行 / 40 个模块 |
-| 最大单文件 | ≤800 行 | 338 行（App.jsx） |
+| 源码行数 | — | 5,897 行 / 62 个文件 |
+| 最大单文件 | ≤800 行 | 341 行（smoke.test.mjs） |
 | API 路由 | 分层 | 21 条 / 7 个路由文件 |
 | 工具 | 核心 6 个起 | 11 个 + MCP 动态桥接 |
 | Provider | 3 个 | 3 个（openai / anthropic / gemini） |
-| 测试 | 20+ | 20 条，全绿 |
+| 测试 | 20+ | 22 条，全绿 |
 | 前端 | React 组件化 | 6 个组件 + 设计 token 照抄 v0 |
 | 迁移 | 会话/人设/底线/模型 | 4 类全部支持 + dry-run |
 

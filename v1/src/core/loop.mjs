@@ -17,6 +17,7 @@ import { createTrace, newTurnId } from '../obs/trace.mjs';
 import { info, warn } from '../obs/log.mjs';
 import { EV, STOP } from './events.mjs';
 import { config } from '../config.mjs';
+import { paramsFor } from './thinking.mjs';
 
 /**
  * 跑一轮对话。
@@ -67,7 +68,12 @@ export async function runTurn(o) {
   trace.step('turn.start', { session: state.sessionId, msgs: messages.length });
 
   try {
-    const system = await buildSystemPrompt({ sessionId: state.sessionId, tools: o.tools || [] });
+    const system = await buildSystemPrompt({
+      sessionId: state.sessionId,
+      tools: o.tools || [],
+      agentId: o.agentId || '',
+      type: o.type || 'work',
+    });
 
     for (;;) {
       if (o.signal?.aborted) {
@@ -98,10 +104,13 @@ export async function runTurn(o) {
       });
 
       /* ---- 2. 调模型 ---- */
+      const gen = paramsFor(o.thinking);
       const res = await llmStream({
         endpoint: state.endpoint,
         messages: outbound,
         tools: o.tools || [],
+        maxTokens: gen.maxTokens,
+        temperature: gen.temperature,
         signal: o.signal,
         onDelta: (d) => {
           fullText += d;
@@ -173,6 +182,10 @@ export async function runTurn(o) {
           blocked: result.blocked === true,
           chars: text.length,
           ms: result.ms,
+          /* 她发出来的文件：前端渲染成下载卡片 */
+          outbox: result.outbox,
+          /* 预览要给前端：不然流式阶段点开卡片是空的，看起来像「展不开」 */
+          preview: text.length > 8000 ? text.slice(0, 8000) + `\n…[还有 ${text.length - 8000} 字，会话结束后完整可见]` : text,
         });
         trace.step('tool.result', {
           id: tc.id,

@@ -16,6 +16,9 @@ import { info, warn } from '../../obs/log.mjs';
 /** 正在跑的轮次：sessionId → AbortController */
 const RUNNING = new Map();
 
+/** 聊天会话能用的工具 —— 权限白名单，写死在这里，不靠提示词约束。 */
+const CHAT_TOOLS = ['plan', 'note', 'memory_add', 'memory_search'];
+
 on('POST', '/api/chat', async (req, res) => {
   const body = await readBody(req);
   const text = String(body.text || '').trim();
@@ -24,7 +27,7 @@ on('POST', '/api/chat', async (req, res) => {
   /* 1. 会话：没有就新建 */
   let session = body.sessionId ? await sessions.load(body.sessionId) : null;
   if (!session) {
-    session = await sessions.create({ title: text.slice(0, 30) });
+    session = await sessions.create({ title: text.slice(0, 30), type: body.type || 'work' });
   }
 
   /* 2. 端点 */
@@ -66,11 +69,18 @@ on('POST', '/api/chat', async (req, res) => {
 
   /* 7. 跑 */
   try {
+    /* 按会话类型过滤工具：聊天会话只有聊天类 */
+    const allSpecs = toolSpecs();
+    const specs = session.type === 'chat' ? allSpecs.filter((t) => CHAT_TOOLS.includes(t.name)) : allSpecs;
+
     const out = await runTurn({
       sessionId: session.id,
       messages: session.messages,
       endpoint,
-      tools: toolSpecs(),
+      tools: specs,
+      agentId: session.agentId,
+      type: session.type,
+      thinking: session.thinking,
       emit,
       askFn,
       signal: ac.signal,

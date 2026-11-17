@@ -21,6 +21,9 @@ import './routes/models.mjs';
 import './routes/settings.mjs';
 import './routes/tools.mjs';
 import './routes/traces.mjs';
+import './routes/skin.mjs';
+import './routes/agents.mjs';
+import './routes/files.mjs';
 
 /**
  * 创建 HTTP 服务。

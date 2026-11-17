@@ -21,6 +21,7 @@ import * as metaPlan from './meta/plan.mjs';
 import * as metaNote from './meta/note.mjs';
 import * as memAdd from './memory/add.mjs';
 import * as memSearch from './memory/search.mjs';
+import * as fileSend from './file/send.mjs';
 
 /** 注册表：name → 定义。 */
 const REGISTRY = new Map();
@@ -33,7 +34,7 @@ function register(mod) {
   REGISTRY.set(mod.name, mod);
 }
 
-for (const m of [fsRead, fsWrite, fsList, fsSearch, shellRun, webSearch, webFetch, metaPlan, metaNote, memAdd, memSearch]) {
+for (const m of [fsRead, fsWrite, fsList, fsSearch, shellRun, webSearch, webFetch, metaPlan, metaNote, memAdd, memSearch, fileSend]) {
   register(m);
 }
 
@@ -108,6 +109,7 @@ export async function dispatch({ name, args = {}, ctx = {} }) {
     const result = {
       text: clip(text),
       images: out?.images,
+      outbox: out?.outbox,
       isError: out?.isError === true,
       ms: Date.now() - started,
     };

@@ -1,6 +1,6 @@
 {
   "name": "xiaoyu-agent-v1",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "小鱼Agent —— 桌面 Agent 平台：九层架构 + 多 provider + 统一审批 + 可回放 trace",
@@ -40,6 +40,8 @@
       "electron/**/*",
       "src/**/*",
       "ui/dist/**/*",
+      "assets/**/*",
+      "persona/**/*",
       "package.json",
       "!**/*.map",
       "!**/*.bak*",
@@ -51,11 +53,15 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         },
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "icon": "assets/xiaoyu.ico"

@@ -22,8 +22,17 @@ const DEFAULT_RULES = `【底线】
 - 主人让你做的事，做完要说清做了什么、结果是什么。
 - 做不到就说不做到，再给一个能做到的替代方案。`;
 
-/** 读人格文件（没有就用默认）。 */
-export async function loadPersona() {
+/** 读人格文件（没有就用默认）。
+ *
+ * 聊天会话走 data/agents/<agentId>.md —— 那是从 v0 原样复制过来的小鱼/小鲸；
+ * 工作会话走 data/persona.md —— 用户自己维护的那份。
+ */
+export async function loadPersona(agentId = '', type = 'work') {
+  if (type === 'chat' && agentId) {
+    const { get } = await import('../store/agents.mjs');
+    const t = await get(agentId);
+    if (t.trim()) return t.trim();
+  }
   for (const f of [join(DATA_DIR, 'persona.md')]) {
     try {
       const t = await readFile(f, 'utf8');
@@ -61,24 +70,33 @@ export async function loadMemory(sessionId) {
  * 拼系统提示。
  * @returns {Promise<string>}
  */
-export async function buildSystemPrompt({ sessionId, tools = [] } = {}) {
-  const [persona, rules, memory] = await Promise.all([loadPersona(), loadRules(), loadMemory(sessionId)]);
+export async function buildSystemPrompt({ sessionId, tools = [], agentId = '', type = 'work' } = {}) {
+  const [persona, rules, memory] = await Promise.all([loadPersona(agentId, type), loadRules(), loadMemory(sessionId)]);
 
   const parts = [persona, '', rules];
 
-  parts.push('', '【工作区】');
-  parts.push(`你只能自由读写 ${config.workspace} 里面的东西。工作区外要主人点头。`);
+  if (type === 'chat') {
+    /* 聊天会话：不给她工具使用的心态，明确「你就是来聊天的」 */
+    parts.push('', '【现在是聊天】');
+    parts.push('这是聊天会话，不是干活。别主动查文件、别跑命令、别调工具 —— 除非主人明确要你记点什么。');
+    parts.push('放轻松，像平时一样说话就行。');
+  } else {
+    parts.push('', '【工作区】');
+    parts.push(`你只能自由读写 ${config.workspace} 里面的东西。工作区外要主人点头。`);
+  }
 
   if (memory) {
     parts.push('', '【这个会话的记忆】');
     parts.push(memory);
   }
 
-  parts.push('', '【工具使用】');
-  parts.push('- 能用工具查证的就别猜。');
-  parts.push('- 一个文件一次读完，别来回读。');
-  parts.push('- 危险动作会弹确认框，被拒了就换办法，别硬撞。');
-  if (tools.length) parts.push(`- 现在可用：${tools.map((t) => t.name).join('、')}`);
+  if (type !== 'chat') {
+    parts.push('', '【工具使用】');
+    parts.push('- 能用工具查证的就别猜。');
+    parts.push('- 一个文件一次读完，别来回读。');
+    parts.push('- 危险动作会弹确认框，被拒了就换办法，别硬撞。');
+    if (tools.length) parts.push(`- 现在可用：${tools.map((t) => t.name).join('、')}`);
+  }
 
   return parts.join('\n');
 }

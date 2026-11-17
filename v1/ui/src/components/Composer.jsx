@@ -1,13 +1,13 @@
 import React, { useRef, useState } from 'react';
 
 /** 输入区：Enter 发送，Shift+Enter 换行。 */
-export default function Composer({ onSend, busy, onStop }) {
+export default function Composer({ onSend, busy, onStop, leftSlot, canSendEmpty = false }) {
   const [text, setText] = useState('');
   const ref = useRef(null);
 
   const submit = () => {
     const t = text.trim();
-    if (!t || busy) return;
+    if ((!t && !canSendEmpty) || busy) return;
     setText('');
     onSend(t);
     if (ref.current) ref.current.style.height = 'auto';
@@ -23,6 +23,7 @@ export default function Composer({ onSend, busy, onStop }) {
   return (
     <div className="composer">
       <div className="composer-inner">
+        {leftSlot}
         <textarea
           ref={ref}
           value={text}
@@ -41,7 +42,7 @@ export default function Composer({ onSend, busy, onStop }) {
             停止
           </button>
         ) : (
-          <button className="send" onClick={submit} disabled={!text.trim()}>
+          <button className="send" onClick={submit} disabled={!text.trim() && !canSendEmpty}>
             发送
           </button>
         )}

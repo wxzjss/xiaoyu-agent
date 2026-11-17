@@ -29,6 +29,7 @@ export default function ToolCard({ item }) {
         <span className="name">{label}</span>
         {item.blocked && <span style={{ color: 'var(--warn)' }}>已拦截</span>}
         {item.ms != null && <span>{Math.round(item.ms)}ms</span>}
+        {item.chars ? <span className="chars">{fmt(item.chars)}字</span> : null}
         <span className="chev">{open ? '▾' : '▸'}</span>
       </div>
       {open && (
@@ -47,4 +48,10 @@ function safeJson(o) {
   } catch {
     return String(o);
   }
+}
+
+function fmt(n) {
+  if (n < 1000) return String(n);
+  if (n < 10000) return (n / 1000).toFixed(1) + 'k';
+  return Math.round(n / 1000) + 'k';
 }

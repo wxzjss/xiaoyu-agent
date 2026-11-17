@@ -15,11 +15,15 @@ export const api = {
   health: () => req('/api/health'),
 
   listSessions: () => req('/api/sessions'),
-  newSession: (title) => req('/api/sessions', { method: 'POST', body: { title } }),
+  /** newSession('标题') 或 newSession({ title, type, agentId }) */
+  newSession: (opts) => req('/api/sessions', { method: 'POST', body: typeof opts === 'string' ? { title: opts } : opts || {} }),
   getSession: (id) => req('/api/sessions/' + encodeURIComponent(id)),
   delSession: (id) => req('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' }),
   renameSession: (id, title) =>
     req(`/api/sessions/${encodeURIComponent(id)}/rename`, { method: 'POST', body: { title } }),
+  clearSession: (id) => req(`/api/sessions/${encodeURIComponent(id)}/clear`, { method: 'POST', body: {} }),
+  setSessionConfig: (id, cfg) => req(`/api/sessions/${encodeURIComponent(id)}/config`, { method: 'POST', body: cfg }),
+  listAgents: () => req('/api/agents'),
 
   models: () => req('/api/models'),
   saveModel: (ep) => req('/api/models', { method: 'POST', body: ep }),
@@ -33,6 +37,7 @@ export const api = {
   savePersona: (text) => req('/api/settings/persona', { method: 'POST', body: { text } }),
 
   answerApproval: (id, yes, remember) => req('/api/ask-approval', { method: 'POST', body: { id, yes, remember: remember === true } }),
+  upload: (sessionId, name, data) => req('/api/upload', { method: 'POST', body: { sessionId, name, data } }),
   stop: (sessionId) => req('/api/stop', { method: 'POST', body: { sessionId } }),
 };
 

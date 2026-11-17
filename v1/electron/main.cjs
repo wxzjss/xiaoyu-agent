@@ -48,6 +48,30 @@ process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = '';
 
 let mainWindow = null;
 let backend = null;
+let pendingClose = false;
+
+/* 窗口状态文件：记住大小和位置，下次照着开 */
+const WIN_STATE = path.join(process.env.APPDATA || process.env.HOME || '.', '小鱼Agent-v1', 'window.json');
+
+function loadWinState() {
+  try {
+    return JSON.parse(fs.readFileSync(WIN_STATE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function saveWinState(win) {
+  try {
+    if (!win || win.isDestroyed()) return;
+    const b = win.getNormalBounds ? win.getNormalBounds() : win.getBounds();
+    const state = { ...b, maximized: win.isMaximized() };
+    fs.mkdirSync(path.dirname(WIN_STATE), { recursive: true });
+    fs.writeFileSync(WIN_STATE, JSON.stringify(state), 'utf8');
+  } catch {
+    /* noop */
+  }
+}
 
 /**
  * 单实例锁 —— 防止开两个窗口抢同一个端口。
@@ -84,12 +108,20 @@ async function bootBackend() {
 }
 
 function createWindow(url) {
+  const st = loadWinState();
+  const isFirst = !st;
+
   mainWindow = new BrowserWindow({
-    width: 1180,
-    height: 800,
-    minWidth: 880,
-    minHeight: 560,
+    width: st?.width || 1180,
+    height: st?.height || 800,
+    x: st?.x,
+    y: st?.y,
+    minWidth: 900,
+    minHeight: 600,
     show: false,
+    /* 无边框：系统灰边在深色界面上割裂感太强，自绘 */
+    frame: false,
+    titleBarStyle: 'hidden',
     backgroundColor: '#000000',
     title: '小鱼Agent',
     autoHideMenuBar: true,
@@ -103,8 +135,20 @@ function createWindow(url) {
     },
   });
 
-  mainWindow.once('ready-to-show', () => mainWindow.show());
+  mainWindow.once('ready-to-show', () => {
+    /* 首次启动：最大化（不是真全屏，保留任务栏）
+       之后：按上次记的状态 */
+    if (isFirst || st?.maximized) mainWindow.maximize();
+    mainWindow.show();
+    bootLog('窗口已显示 maximized=' + mainWindow.isMaximized());
+  });
+
   mainWindow.loadURL(url);
+
+  mainWindow.on('resize', () => saveWinState(mainWindow));
+  mainWindow.on('move', () => saveWinState(mainWindow));
+  mainWindow.on('maximize', () => saveWinState(mainWindow));
+  mainWindow.on('unmaximize', () => saveWinState(mainWindow));
 
   /* 外链一律走系统浏览器，不在应用里开新窗 */
   mainWindow.webContents.setWindowOpenHandler(({ url: u }) => {
@@ -119,6 +163,25 @@ function createWindow(url) {
 
 app.whenReady().then(async () => {
   bootLog('app.whenReady 触发');
+
+  /* ---- 窗口控制：无边框后必须自己实现 ---- */
+  ipcMain.on('win:minimize', () => mainWindow?.minimize());
+  ipcMain.on('win:maximize', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+  });
+  ipcMain.on('win:close', () => mainWindow?.close());
+  ipcMain.on('win:fullscreen', () => {
+    if (!mainWindow) return;
+    mainWindow.setFullScreen(!mainWindow.isFullScreen());
+  });
+  /* 渲染进程问当前是不是最大化，用来换图标 */
+  ipcMain.handle('win:state', () => ({
+    maximized: mainWindow?.isMaximized() || false,
+    fullscreen: mainWindow?.isFullScreen() || false,
+  }));
+
   /* 系统通知：审批提醒用 */
   ipcMain.on('xy:notify', (e, { title, body }) => {
     try {

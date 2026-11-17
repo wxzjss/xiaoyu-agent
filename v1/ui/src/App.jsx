@@ -5,6 +5,11 @@ import ToolCard from './components/ToolCard.jsx';
 import Composer from './components/Composer.jsx';
 import Approval from './components/Approval.jsx';
 import Settings from './components/Settings.jsx';
+import TitleBar from './components/TitleBar.jsx';
+import VideoBg from './components/VideoBg.jsx';
+import Music from './components/Music.jsx';
+import PlusMenu from './components/PlusMenu.jsx';
+import { useFileDrop, DropOverlay } from './components/DropZone.jsx';
 
 let _uid = 0;
 const uid = () => 'tmp' + ++_uid;
@@ -19,6 +24,20 @@ export default function App() {
   const [model, setModel] = useState('');
   const [ask, setAsk] = useState(null);
   const [notes, setNotes] = useState([]);
+  const [thinking, setThinking] = useState('medium');
+  const [sessionType, setSessionType] = useState('work');
+  const [agentId, setAgentId] = useState('xiaoyu');
+  const [attachments, setAttachments] = useState([]);
+
+  /* 拖拽 / 粘贴上传 */
+  const { dragging } = useFileDrop({
+    sessionId,
+    onUploaded: (f) => {
+      setAttachments((prev) => [...prev, f]);
+      pushNote('', `已添加附件：${f.name}`);
+    },
+    onError: (m) => pushNote('err', m),
+  });
 
   const abortRef = useRef(null);
   const scrollRef = useRef(null);
@@ -48,6 +67,34 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /* ---------- 快捷键 ---------- */
+  useEffect(() => {
+    const onKey = (e) => {
+      /* F11 真全屏 / Esc 退出 */
+      if (e.key === 'F11') {
+        e.preventDefault();
+        window.desktop?.win?.fullscreen?.();
+        return;
+      }
+      if (e.key === 'Escape') {
+        /* 有弹窗时先关弹窗 */
+        if (ask) return setAsk(null);
+        if (showSettings) return setShowSettings(false);
+        /* 否则退出全屏 */
+        window.desktop?.win?.fullscreen?.();
+        return;
+      }
+      /* Ctrl+N 新会话 */
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        newChat();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ask, showSettings]);
+
   /* ---------- 自动滚到底 ---------- */
   useEffect(() => {
     const el = scrollRef.current;
@@ -62,6 +109,9 @@ export default function App() {
       setItems(toItems(s.messages || []));
       setNotes([]);
       setModel(s.model || model || '');
+      setThinking(s.thinking || 'medium');
+      setSessionType(s.type || 'work');
+      setAgentId(s.agentId || 'xiaoyu');
     } catch (e) {
       pushNote('err', '打开会话失败：' + e.message);
     }
@@ -73,8 +123,11 @@ export default function App() {
   /* ---------- 发消息 ---------- */
   const send = useCallback(
     async (text) => {
-      if (!text.trim() || busy) return;
-      pushItems([{ key: uid(), kind: 'msg', role: 'user', content: text }]);
+      const hasAtt = attachments.length > 0;
+      if ((!text.trim() && !hasAtt) || busy) return;
+      const atts = attachments;
+      pushItems([{ key: uid(), kind: 'msg', role: 'user', content: text, attachments: atts }]);
+      setAttachments([]);
       setBusy(true);
       setNotes([]);
       const ac = new AbortController();
@@ -90,9 +143,12 @@ export default function App() {
       }
 
       try {
+        const attachNote = hasAtt
+          ? '\n\n【附件】\n' + atts.map((a) => `- ${a.name}（${(a.size / 1024).toFixed(0)}KB，${a.mime}）`).join('\n')
+          : '';
         await chat({
           sessionId: sid,
-          text,
+          text: text + attachNote,
           signal: ac.signal,
           onEvent: (event, data) => {
             switch (event) {
@@ -128,7 +184,14 @@ export default function App() {
                 setItems((prev) =>
                   prev.map((it) =>
                     it.kind === 'tool' && it.id === data.id
-                      ? { ...it, state: data.ok ? 'ok' : 'err', ms: data.ms, blocked: data.blocked }
+                      ? {
+                          ...it,
+                          state: data.ok ? 'ok' : 'err',
+                          ms: data.ms,
+                          blocked: data.blocked,
+                          chars: data.chars,
+                          output: it.output || data.preview || '',
+                        }
                       : it
                   )
                 );
@@ -196,13 +259,57 @@ export default function App() {
     }
   };
 
-  const newChat = async () => {
-    const s = await api.newSession('新会话');
+  /* ---------- 会话设置 ---------- */
+  const changeThinking = async (l) => {
+    setThinking(l);
+    if (sessionId) api.setSessionConfig(sessionId, { thinking: l }).catch(() => {});
+  };
+
+  const switchAgent = async () => {
+    if (sessionType !== 'chat') return;
+    const next = agentId === 'xiaoyu' ? 'jingyuniang' : 'xiaoyu';
+    setAgentId(next);
+    if (sessionId) {
+      await api.setSessionConfig(sessionId, { agentId: next }).catch(() => {});
+      pushNote('', `现在和你说话的是「${next === 'xiaoyu' ? '小鱼' : '小鲸'}」`);
+    }
+  };
+
+  const clearCtx = async () => {
+    if (!sessionId) return;
+    if (!window.confirm('清空这个会话的所有消息？记忆本子不会动。')) return;
+    await api.clearSession(sessionId).catch(() => {});
+    setItems([]);
+    setNotes([]);
+  };
+
+  const exportSession = () => {
+    const lines = [`# ${sessions.find((s) => s.id === sessionId)?.title || '会话'}`, ''];
+    for (const it of items) {
+      if (it.kind === 'msg') lines.push(`${it.role === 'user' ? '**主人**' : '**小鱼**'}：${it.content}`, '');
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `xiaoyu-${sessionId || 'session'}.md`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+
+  const newChat = async (type = 'work') => {
+    const s = await api.newSession({
+      title: type === 'chat' ? '聊天' : '新会话',
+      type,
+      agentId: type === 'chat' ? agentId : '',
+    });
     const list = await api.listSessions();
     setSessions(list.sessions || []);
     setSessionId(s.session.id);
     setItems([]);
     setNotes([]);
+    setSessionType(s.session.type || type);
+    setAgentId(s.session.agentId || 'xiaoyu');
+    setThinking(s.session.thinking || 'medium');
   };
 
   const delChat = async (id) => {
@@ -216,11 +323,17 @@ export default function App() {
   };
 
   return (
-    <div className="app">
-      <aside className={'sidebar' + (collapsed ? ' collapsed' : '')}>
+    <div className="root">
+      <VideoBg />
+      <TitleBar title="小鱼Agent" />
+      <div className="app">
+        <aside className={'sidebar' + (collapsed ? ' collapsed' : '')}>
         <div className="sidebar-head">
-          <button onClick={newChat} style={{ flex: 1 }}>
-            + 新会话
+          <button onClick={() => newChat('work')} style={{ flex: 1 }} title="有工作区、全套工具">
+            + 工作
+          </button>
+          <button onClick={() => newChat('chat')} style={{ flex: 1 }} title="纯聊天、只能用聊天类工具">
+            + 聊天
           </button>
         </div>
         <div className="sidebar-list">
@@ -232,7 +345,10 @@ export default function App() {
               title={s.title}
             >
               <span className="t">{s.title || '未命名'}</span>
-              <span className="n">{s.messages}</span>
+              <span className="n" title={s.type === 'chat' ? '聊天会话' : '工作会话'}>
+                {s.type === 'chat' ? '聊' : '工'}
+                {s.messages}
+              </span>
               <button
                 onClick={(e) => {
                   e.stopPropagation();
@@ -258,6 +374,18 @@ export default function App() {
           <span className="model" title={model}>
             {model}
           </span>
+          <span className="think" title="思考档位：快/中/深">
+            {[
+              ['low', '快'],
+              ['medium', '中'],
+              ['high', '深'],
+            ].map(([k, t]) => (
+              <button key={k} className={thinking === k ? 'on' : ''} onClick={() => changeThinking(k)}>
+                {t}
+              </button>
+            ))}
+          </span>
+          <Music />
           <button onClick={() => setShowSettings(true)}>设置</button>
         </header>
 
@@ -274,7 +402,7 @@ export default function App() {
             it.kind === 'tool' ? (
               <ToolCard key={it.key} item={it} />
             ) : (
-              <Message key={it.key} role={it.role} content={it.content} />
+              <Message key={it.key} role={it.role} content={it.content} attachments={it.attachments} />
             )
           )}
 
@@ -285,7 +413,37 @@ export default function App() {
           ))}
         </div>
 
-        <Composer onSend={send} busy={busy} onStop={stop} />
+        {attachments.length > 0 && (
+          <div className="pending-atts">
+            {attachments.map((a, i) => (
+              <span key={i} className="pending-att">
+                {a.kind === 'image' ? '🖼' : '📄'} {a.name}
+                <b
+                  onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}
+                  title="移除"
+                >
+                  ×
+                </b>
+              </span>
+            ))}
+          </div>
+        )}
+        <Composer
+          onSend={send}
+          busy={busy}
+          onStop={stop}
+          canSendEmpty={attachments.length > 0}
+          leftSlot={
+            <PlusMenu
+              sessionType={sessionType}
+              onPickFiles={() => pushNote('', '文件上传下一版接，先用拖拽')}
+              onClear={clearCtx}
+              onExport={exportSession}
+              onOpenSettings={() => setShowSettings(true)}
+              onSwitchAgent={switchAgent}
+            />
+          }
+        />
       </main>
 
       {showSettings && (
@@ -299,6 +457,8 @@ export default function App() {
       )}
 
       {ask && <Approval data={ask} onAnswer={answer} />}
+      <DropOverlay show={dragging} />
+      </div>
     </div>
   );
 }

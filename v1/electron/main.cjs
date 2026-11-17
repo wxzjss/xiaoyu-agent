@@ -9,6 +9,20 @@
  */
 const { app, BrowserWindow, shell, dialog, ipcMain, Notification } = require('electron');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+/**
+ * 防御：如果不是在 Electron 里跑，说明 ELECTRON_RUN_AS_NODE 之类的变量在作祟。
+ * 直接说清楚，别让用户对着「Cannot read properties of undefined (reading 'whenReady')」发呆。
+ */
+if (!process.versions.electron) {
+  console.error(
+    '\n[启动失败] 当前进程不是 Electron。\n' +
+      '原因：环境变量 ELECTRON_RUN_AS_NODE 被设置了。\n' +
+      '解决：用 start.bat，或者 `npm start`（会自己清掉这个变量）。\n'
+  );
+  process.exit(1);
+}
 
 /* 关掉一堆没用的警告，留真正的错误 */
 process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = '';
@@ -16,9 +30,15 @@ process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = '';
 let mainWindow = null;
 let backend = null;
 
-/** 起后端（ESM，动态 import） */
+/** 起后端（ESM，动态 import）
+ *
+ * 注意：Windows 上不能把 `D:\...` 直接丢给 import()，
+ * ESM loader 只认 file:// URL，否则报 ERR_UNSUPPORTED_ESM_URL_SCHEME。
+ * 这个坑实测踩过一次。
+ */
 async function bootBackend() {
-  const mod = await import(path.join(__dirname, '..', 'src', 'main.mjs'));
+  const entry = path.join(__dirname, '..', 'src', 'main.mjs');
+  const mod = await import(pathToFileURL(entry).href);
   return mod.start();
 }
 

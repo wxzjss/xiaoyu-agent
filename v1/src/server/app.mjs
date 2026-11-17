@@ -11,7 +11,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { join, normalize, extname } from 'node:path';
 import { match, list, count } from './router.mjs';
 import { json, cors, mimeOf } from './http.mjs';
-import { info, error as logError } from '../obs/log.mjs';
+import { info, warn, error as logError } from '../obs/log.mjs';
 
 /* 路由模块：import 即注册 */
 import './routes/health.mjs';
@@ -48,13 +48,19 @@ export function createApp({ uiDir }) {
     if (pathname.startsWith('/api/')) {
       const hit = match(req.method, pathname);
       if (!hit) {
+        info('http', 'api_miss', { m: req.method, p: pathname });
         res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: '没有这个接口：' + pathname }));
         return;
       }
       try {
         await hit.handler(req, res, hit.params);
-        info('http', 'api', { m: req.method, p: pathname, ms: Date.now() - started });
+        /* status 必须记：只看 ms 看不出 4xx/5xx，实测踩过 */
+        const status = res.statusCode || 200;
+        const lv = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info';
+        const log = lv === 'error' ? logError : info;
+        if (lv === 'warn') warn('http', 'api', { m: req.method, p: pathname, status, ms: Date.now() - started });
+        else log('http', 'api', { m: req.method, p: pathname, status, ms: Date.now() - started });
       } catch (e) {
         logError('http', 'api_failed', { m: req.method, p: pathname, err: e });
         if (!res.headersSent) json(res, 500, { ok: false, error: e.message || String(e) });

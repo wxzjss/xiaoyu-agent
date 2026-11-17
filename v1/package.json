@@ -7,7 +7,7 @@
   "main": "electron/main.cjs",
   "license": "MIT",
   "scripts": {
-    "start": "electron .",
+    "start": "node scripts/start.mjs",
     "server": "node src/main.mjs",
     "dev": "node src/main.mjs",
     "build:ui": "node ui/build.mjs",

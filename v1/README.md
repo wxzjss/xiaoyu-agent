@@ -18,6 +18,7 @@ npm run build:ui
 # 3. 起桌面窗口
 npm start
 
+# Windows 上也可以直接双击 start.bat（会自己清掉 ELECTRON_RUN_AS_NODE）
 # 或者只起服务，用浏览器打开
 npm run server
 ```

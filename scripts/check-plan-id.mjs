@@ -15,6 +15,7 @@
 import { mkdtempSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
+import { makeTempDir } from './_tmp.mjs';
 
 /**
  * 【2026-11-18 加·先把历史残留扫掉】
@@ -64,7 +65,7 @@ function sweepStalePlanFiles() {
 sweepStalePlanFiles();
 
 /* 全程在临时目录里跑，绝不碰真实的 .state/plan */
-const dir = mkdtempSync(join(tmpdir(), 'plan-id-'));
+const dir = makeTempDir('plan-id-');
 process.env.MINI_AGENT_DATA = dir;
 
 const m = await import('../src/plan.mjs');

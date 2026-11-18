@@ -82,6 +82,7 @@ import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { startIsolated } from './_test-instance.mjs';
 import { connect } from './_cdp-connect.mjs';
+import { makeTempDir } from './_tmp.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -122,7 +123,7 @@ function preparePublic() {
     };
   }
   const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-old-front-'));
+  const dir = makeTempDir('xy-old-front-');
   for (const rel of ['index.html', 'ui/chat.js', 'ui/hub.js', 'ui/sessions.js']) {
     const buf = execFileSync('git', ['show', 'HEAD:public/' + rel], { cwd: ROOT, maxBuffer: 64 * 1024 * 1024 });
     const dst = path.join(dir, rel);

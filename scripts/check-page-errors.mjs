@@ -22,6 +22,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { connect } from './_cdp-connect.mjs';
+import { makeTempDir } from './_tmp.mjs';
 
 const PORT_NUM = Number(process.argv[2] || process.env.XY_CHECK_PORT || 8788);
 const BASE = 'http://127.0.0.1:' + PORT_NUM;
@@ -47,7 +48,7 @@ try {
   if (!health) { console.log('SKIP 页面报错检查：' + BASE + ' 没有服务在跑'); process.exit(0); }
   if (!EDGE) { console.log('SKIP 页面报错检查：找不到 Edge/Chrome'); process.exit(0); }
 
-  const profile = mkdtempSync(join(tmpdir(), 'xy-pageerr-'));
+  const profile = makeTempDir('xy-pageerr-');
   child = spawn(EDGE, ['--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
     '--disable-background-timer-throttling', '--remote-debugging-port=' + CDP_PORT,
     '--user-data-dir=' + profile, BASE + '/'], { stdio: 'ignore' });

@@ -21,6 +21,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { connect } from './_cdp-connect.mjs';
+import { makeTempDir } from './_tmp.mjs';
 
 /* 【端口】run-all-checks 跑的是隔离实例（XY_CHECK_PORT，默认 8950）——
  * 有它就跟着它走，别去操作主人正开着的 8788。手动跑的时候不设变量就是 8788。 */
@@ -85,7 +86,7 @@ async function typeAndSendByButton(text) {
     sid = String((s && (s.session || s) && (s.session || s).id) || '');
     if (!sid) { sk('插话预发送真机验收', '建会话失败'); return done(); }
 
-    const profile = mkdtempSync(join(tmpdir(), 'xy-presend-'));
+    const profile = makeTempDir('xy-presend-');
     child = spawn(EDGE, ['--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
       '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding', '--remote-debugging-port=' + CDP_PORT,

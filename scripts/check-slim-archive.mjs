@@ -23,11 +23,12 @@ import { mkdtempSync, writeFileSync, readdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeChecker } from './_harness_util.mjs';
+import { makeTempDir } from './_tmp.mjs';
 
 const t = makeChecker('compress / 原文存档回收');
 
 /* 隔离数据目录：绝不能拿主人真实的 .state/slim 做实验 */
-const dir = mkdtempSync(join(tmpdir(), 'xy-slim-'));
+const dir = makeTempDir('xy-slim-');
 process.env.MINI_AGENT_DATA = dir;
 process.env.SLIM_KEEP_MAX_MB = '1';   // 1MB 上限，方便造超编
 

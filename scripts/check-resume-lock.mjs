@@ -19,9 +19,10 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
+import { makeTempDir } from './_tmp.mjs';
 
 const __dir = dirname(fileURLToPath(import.meta.url));
-const dir = mkdtempSync(join(tmpdir(), 'resume-lock-'));
+const dir = makeTempDir('resume-lock-');
 process.env.MINI_AGENT_DATA = dir;
 
 const m = await import(pathToFileURL(join(__dir, '..', 'src', 'resume.mjs')).href);

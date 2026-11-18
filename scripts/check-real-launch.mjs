@@ -24,6 +24,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { connect } from './_cdp-connect.mjs';
 import { pickFreePort, probeCdp } from './_cdp-port.mjs';
+import { makeTempDir } from './_tmp.mjs';
 
 const PORT_NUM = Number(process.argv[2] || 8788);
 const BASE = 'http://127.0.0.1:' + PORT_NUM;
@@ -88,7 +89,7 @@ let child = null, cdp = null, sid = '';
 
     /* ── 起独立无头浏览器，打开这个会话 ── */
     CDP_PORT = await pickFreePort(9231);       // 挑一个真的没被占的（幽灵占用会让写死的端口永远起不来）
-    const profile = mkdtempSync(join(tmpdir(), 'xy-real-'));
+    const profile = makeTempDir('xy-real-');
     child = spawn(EDGE, [
       '--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
       '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',

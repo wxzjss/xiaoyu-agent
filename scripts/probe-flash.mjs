@@ -18,6 +18,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { connect } from './_cdp-connect.mjs';
+import { makeTempDir } from './_tmp.mjs';
 
 const PORT = 8788;
 const BASE = 'http://127.0.0.1:' + PORT;
@@ -44,7 +45,7 @@ let child = null, cdp = null, sid = '';
     sid = String((s && s.session && s.session.id) || s.id || '');
     console.log('临时会话 =', sid);
 
-    const profile = mkdtempSync(join(tmpdir(), 'xy-probe-'));
+    const profile = makeTempDir('xy-probe-');
     child = spawn(EDGE, ['--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
       '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding', '--remote-debugging-port=' + CDP_PORT,

@@ -15,8 +15,9 @@
 import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { makeTempDir } from './_tmp.mjs';
 
-const home = mkdtempSync(join(tmpdir(), 'chk-deleted-'));
+const home = makeTempDir('chk-deleted-');
 mkdirSync(join(home, '.state', 'sessions'), { recursive: true });
 process.env.MINI_AGENT_DATA = home;
 process.env.MINI_AGENT_QUIET = '1';

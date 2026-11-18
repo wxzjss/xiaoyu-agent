@@ -359,6 +359,8 @@ import {
    * 之前用裸 writeFileSync 直接盖，进程被杀那一刻会留半截 JSON。
    * 统一走 sessions-core 的 writeFileAtomic（tmp+fsync+rename+EPERM 重试）。 */
   writeFileAtomic,
+  /* 【2026-11-18】轮次 id —— 见 sessions-core 里 newTurnId 的注释 */
+  newTurnId,
 } from './sessions-core.mjs';
 
 /**
@@ -763,7 +765,7 @@ function publicSession(session) {
       /* 【2026-11-01 主人：插话要画在「我说到哪儿」的位置】steer=这条是主人生气时半路插进来的话；steerAt=他插话那一刻我已经说出多少字。前端靠这两个数把我那段话劈成两半，把他的话嵌在中间。老会话没有这两个字段，界面照老样子排末尾。 */
       /* 【2026-11-11】ts 兜底 _at：主流程的 userMsg 现在都带 at；老消息只有 assistant 补过 _at。
        * 老的 user 消息两个都没有 → 还是 0，前端就不画时间，历史数据不动。 */
-      turns.push({ role: 'user', ts: typeof m.at === 'number' ? m.at : (typeof m._at === 'number' ? m._at : 0), text: shown, atts, rewindId: i, edited, usage, who, sysNote: m._sysNote === true ? true : undefined,      steer: m._steer === true ? true : undefined,      steerAt: typeof m._atChars === 'number' ? m._atChars : undefined, });
+      turns.push({ role: 'user', turn: typeof m._turn === 'string' ? m._turn : undefined,  ts: typeof m.at === 'number' ? m.at : (typeof m._at === 'number' ? m._at : 0), text: shown, atts, rewindId: i, edited, usage, who, sysNote: m._sysNote === true ? true : undefined,      steer: m._steer === true ? true : undefined,      steerAt: typeof m._atChars === 'number' ? m._atChars : undefined, });
     }
     if (m.note === true) {
       /* 【2026-11-12】持久化的系统提示（note:true）：不冒充谁说话，给前端画 SysNote */
@@ -771,6 +773,7 @@ function publicSession(session) {
       continue;
     }
     else if (m.role === 'assistant') turns.push({
+      turn: typeof m._turn === 'string' ? m._turn : undefined, 
       role: 'assistant',
       ts: typeof m.at === 'number' ? m.at : 0,
       text,
@@ -4233,7 +4236,7 @@ function openLiveForQueuedTurn(sessionId) {
     /* 【2026-11-12 修】items 一开始就要有：插话处理里 `if (!Array.isArray(lv.items))
      * lv.items = []` 会顺手建，但那是插话先到的情况；排队轮先吐内容、items 一直
      * 缺着的话，appendLiveCache 会补建 —— 这里显式建好更稳。 */
-    const live = { sessionId, events: [], items: [], startedAt: Date.now(), done: false, endedAt: 0, queuedTurn: true };
+    const live = { sessionId, events: [], items: [], startedAt: Date.now(), done: false, endedAt: 0, queuedTurn: true, turnId: newTurnId() };
     liveLogs.set(sessionId, live);
     return live;
   } catch { return null; }
@@ -6496,6 +6499,14 @@ const server = createServer(async (req, res) => {
         return !!(t0 && t0.ac && t0.ac.signal && t0.ac.signal.aborted);
       })(),
       startedAt: live.startedAt,
+      /**
+       * 【2026-11-18 加·轮次 id】
+       *
+       * 前端拿它跟历史消息上的 `_turn` 对一下，就知道「这份直播清单是不是已经
+       * 落进正式历史了」—— 落进了就整段丢给历史去画，不用再靠正文文本猜。
+       * 老会话 / 老缓存没有这个字段，回 null，前端照旧走原来的兜底逻辑。
+       */
+      turnId: live.turnId || null,
       endedAt: live.endedAt ?? null,
       since,
       total: all.length,
@@ -11928,7 +11939,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
     // 这一轮的所有事件都先记进直播缓存，再往连接上写
     /* 【2026-11-10 D3】开新一轮前顺手扫一遍过期缓存（惰性清扫） */
     try { sweepLiveLogs(); } catch {}
-    const live = { sessionId, events: [], items: [], startedAt: Date.now(), done: false };
+    const live = { sessionId, events: [], items: [], startedAt: Date.now(), done: false, turnId: newTurnId() };
     liveLogs.set(sessionId, live);
     /**
      * 【2026-11-01 08:45 删掉了一段「send 还没定义就调用它」的残留】
@@ -12844,6 +12855,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
             }
           } catch { /* 标不上不影响说话 */ }
         }
+        /* 【2026-11-18】盖轮次号：前端靠它判断「直播那半是不是已经落进历史」，不再靠正文比对 */
+        if (!m._turn && live && live.turnId) m._turn = live.turnId;
         history.push(m);
         n++;
       }
@@ -12889,6 +12902,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           if (already) { committed.add(m); continue; }
           committed.add(m);
           if (!m._at) m._at = Date.now();
+        /* 【2026-11-18】盖轮次号：前端靠它判断「直播那半是不是已经落进历史」，不再靠正文比对 */
+          if (!m._turn && live && live.turnId) m._turn = live.turnId;
           history.push(m);
           added++;
         }
@@ -12908,6 +12923,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           }
           if (!ownerIn) continue;
           committed.add(m);
+        /* 【2026-11-18】盖轮次号：前端靠它判断「直播那半是不是已经落进历史」，不再靠正文比对 */
+          if (!m._turn && live && live.turnId) m._turn = live.turnId;
           history.push(m);
         }
         // 记账之后立刻写盘 —— 这才是主人要的「重启后照样在」
@@ -16017,7 +16034,7 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
         try {
           let live = liveLogs.get(sid);
           if (!live || live.done) {
-            live = { sessionId: sid, events: [], items: [], startedAt: Date.now(), done: false, endedAt: 0, queuedTurn: true };
+            live = { sessionId: sid, events: [], items: [], startedAt: Date.now(), done: false, endedAt: 0, queuedTurn: true, turnId: newTurnId() };
             liveLogs.set(sid, live);
           }
           /**

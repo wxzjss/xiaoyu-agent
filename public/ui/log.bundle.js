@@ -7757,6 +7757,8 @@
   var WINDOW = 40;
   function trimTurnsForLive(turns, opts = {}) {
     if (!Array.isArray(turns) || !turns.length) return turns;
+    const _byTurn = Number.isInteger(opts && opts.liveTurnIndex) ? opts.liveTurnIndex : -1;
+    if (_byTurn >= 0) return turns.slice(0, _byTurn);
     if (opts && opts.hasPending && !opts.pendingLanded) return turns;
     const _startedAt = Number(opts && opts.startedAt) || 0;
     for (let i = turns.length - 1; i >= 0; i--) {
@@ -8160,7 +8162,16 @@
         return false;
       }
     })();
-    const all = running ? trimTurnsForLive(snap.turns, { hasPending: _hasPending, pendingLanded: _pendingLanded, startedAt: snap.live && Number(snap.live.startedAt) || 0 }) : snap.turns;
+    const _liveTurnId = snap.live && typeof snap.live.turnId === "string" ? snap.live.turnId : "";
+    const _liveTurnIndex = (() => {
+      if (!_liveTurnId) return -1;
+      const t = Array.isArray(snap.turns) ? snap.turns : [];
+      for (let i = 0; i < t.length; i++) {
+        if (t[i] && t[i].turn === _liveTurnId) return i;
+      }
+      return -1;
+    })();
+    const all = running ? trimTurnsForLive(snap.turns, { hasPending: _hasPending, pendingLanded: _pendingLanded, startedAt: snap.live && Number(snap.live.startedAt) || 0, liveTurnIndex: _liveTurnIndex }) : snap.turns;
     const sid = snap.sid;
     let start = Number(getWindowStart(sid)) || 0;
     if (!isWindowTouched(sid)) start = Math.max(0, all.length - WINDOW);

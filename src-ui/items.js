@@ -61,6 +61,24 @@ export const WINDOW = 40;
 export function trimTurnsForLive(turns, opts = {}) {
   if (!Array.isArray(turns) || !turns.length) return turns;
   /**
+   * 【2026-11-18 加·有轮次 id 就按 id 裁 —— 这一条最准，所以放最前面】
+   *
+   * 上面那一大串注释（hasPending / startedAt / 下标推算）全是在**没有轮次标识**时
+   * 的猜测：靠"最后一条 user 是不是本轮"、"这条 assistant 的时间戳早不早于直播开工"
+   * 来推断哪一段该裁。判据越多，缝隙越多 —— 前后为此加了 12 个去重检查。
+   *
+   * 现在服务端每轮起手发一个 turnId，落盘时给这一轮的消息盖 `_turn`，
+   * 直播清单也带着同一个 turnId。于是"这一轮在历史里从第几条开始"变成一个**确定的数**：
+   *   · 找到第一条 `turn === live.turnId` 的下标 i → 历史只画 [0, i)，
+   *     i 之后全交给直播（直播里一定有完整一份）；
+   *   · 找不到（这一轮还没落盘）→ 返回 -1，走下面的老逻辑兜底。
+   *
+   * 老会话 / 老服务端没有这个字段 → `liveTurnIndex` 是 -1 → 行为跟以前一模一样，
+   * 不会因为这次改动变差。
+   */
+  const _byTurn = Number.isInteger(opts && opts.liveTurnIndex) ? opts.liveTurnIndex : -1;
+  if (_byTurn >= 0) return turns.slice(0, _byTurn);
+  /**
    * 【2026-11-11 再修·主人报「一个小鲸白名字、一个小鲸蓝名字，然后都不见了」】
    *
    * 上午那版写成「有 pending 就一律不裁」，放得太宽了：
@@ -772,7 +790,25 @@ export function buildMerged(snap) {
       });
     } catch { return false; }
   })();
-  const all = running ? trimTurnsForLive(snap.turns, { hasPending: _hasPending, pendingLanded: _pendingLanded, startedAt: (snap.live && Number(snap.live.startedAt)) || 0 }) : snap.turns;
+  /**
+   * 【2026-11-18 加·这一轮在历史里从第几条开始】
+   *
+   * 直播清单带着服务端发的 `turnId`，历史每个 turn 带着 `turn: <同一个 id>`。
+   * 扫一遍找出「本轮第一条已落盘消息」的下标，交给 trimTurnsForLive 精确裁剪。
+   *
+   * 找不到就是 -1（这一轮还没落盘 / 老数据没有这个字段）→ 走原来的兜底判据。
+   * 这就是为什么这次改动**不会让老会话变差**：没信息时行为完全不变。
+   */
+  const _liveTurnId = (snap.live && typeof snap.live.turnId === 'string') ? snap.live.turnId : '';
+  const _liveTurnIndex = (() => {
+    if (!_liveTurnId) return -1;
+    const t = Array.isArray(snap.turns) ? snap.turns : [];
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] && t[i].turn === _liveTurnId) return i;
+    }
+    return -1;
+  })();
+  const all = running ? trimTurnsForLive(snap.turns, { hasPending: _hasPending, pendingLanded: _pendingLanded, startedAt: (snap.live && Number(snap.live.startedAt)) || 0, liveTurnIndex: _liveTurnIndex }) : snap.turns;
   const sid = snap.sid;
 
   /* 窗口：只画最近 WINDOW 轮（长会话一次性建上万个节点会把主线程顶住） */

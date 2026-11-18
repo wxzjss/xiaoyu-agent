@@ -65,7 +65,7 @@ sweepStalePlanFiles();
 
 /* 全程在临时目录里跑，绝不碰真实的 .state/plan */
 const dir = mkdtempSync(join(tmpdir(), 'plan-id-'));
-process.env.XIAOYU_DATA_DIR = dir;
+process.env.MINI_AGENT_DATA = dir;
 
 const m = await import('../src/plan.mjs');
 const { planAction } = m;

@@ -64,6 +64,39 @@ t.ok('不用会被垫片拦掉的递归复制', !/cpSync\(join\(/.test(iso) && /
 const reset = read('scripts/check-reset.mjs');
 t.ok('check-reset 的数据目录跟着实例走（用 MINI_AGENT_DATA）',
   /const DATA = process\.env\.MINI_AGENT_DATA/.test(reset));
+
+/* 【2026-11-18 加·隔离变量名写错 = 假隔离】
+ *
+ * 这个坑害过三次，每次症状都一样「全 PASS 但测的是真数据」：
+ *   · check-plan-id.mjs 设 `XIAOYU_DATA_DIR`，自称「全程在临时目录里跑」，
+ *     实际一直在写主人的 .state/plan —— 攒了 37 个 test-<pid> 孤儿清单，
+ *     把 check-plan-session 报红两次。我当时判成「被 kill 掉没走到清理」，
+ *     真因是变量名错了，那个清理逻辑从头到尾没机会在正确目录上跑。
+ *   · check-peer-mail-ack.mjs 踩过同一个坑（注释里记着），但没堵源头。
+ *   · 2026-11-18 我自己写 check-mem-gc.mjs 又抄错一次，28 条守卫 7 条假绿。
+ *
+ * 真名是 MINI_AGENT_DATA（config.mjs 里读的就是它）。
+ * config.mjs 现在也认错名并警告，但**新脚本不该靠这个兜底**，所以这里静态钉住。 */
+const WRONG_ENV = /process\.env\.XIAOYU_DATA_DIR\s*=/;
+const isoFiles = fs.readdirSync('scripts').filter((f) => f.endsWith('.mjs'));
+const offenders = [];
+for (const f of isoFiles) {
+  let src = '';
+  try { src = fs.readFileSync('scripts/' + f, 'utf8'); } catch { continue; }
+  /* 只抓「赋值」形态；注释和历史说明里提到这个名字是允许的 */
+  if (WRONG_ENV.test(src)) offenders.push(f);
+}
+t.ok('没有检查脚本用错隔离变量名（XIAOYU_DATA_DIR 是无效的，真名是 MINI_AGENT_DATA）',
+  offenders.length === 0,
+  offenders.length ? '写错的：' + offenders.join(', ') : '');
+
+t.ok('check-plan-id 用对了隔离变量（它以前写错过，导致孤儿清单）',
+  /process\.env\.MINI_AGENT_DATA\s*=\s*dir/.test(read('scripts/check-plan-id.mjs')));
+
+t.ok('config.mjs 对错名有兜底（认得 XIAOYU_DATA_DIR 并警告）',
+  /_ALT_DATA\s*=\s*process\.env\.XIAOYU_DATA_DIR/.test(read('src/config.mjs')) &&
+  /环境变量名写错了/.test(read('src/config.mjs')));
+
 t.ok('check-reset 有本地兜底清理，接口没删到也不会留孤儿',
   /existsSync\(sessPath\(id\)\)[\s\S]{0,120}unlinkSync\(sessPath\(id\)\)/.test(reset));
 /* 按环境变量拼，别写死字面串 —— 上面那条「检查脚本不许写死主人目录」会连自己一起抓 */

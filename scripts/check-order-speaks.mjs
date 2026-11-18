@@ -36,9 +36,24 @@ async function chat(sid, msg, mainName = '小鱼') {
      */
     raw = await r.text();
   } catch (e) {
-    console.log('  ✘ 调用超时（90 秒没读完），上游模型太慢或挂了');
+    /**
+     * 【2026-11-18 改·超时/中断不要再把进程崩掉】
+     *
+     * 原来这里是 `process.exitCode = 1; throw e;` —— 本意是"让这条检查干脆地失败"，
+     * 实际效果是：顶层没有 try/catch 接得住，于是
+     *   DOMException [AbortError]: This operation was aborted
+     *   at ... check-order-speaks.mjs:24
+     * 直接喷一屏堆栈然后进程死掉（实测「上游模型 90 秒没读完」时必然发生）。
+     * 外层 `finally` 确实跑了（测试会话还是清干净的），但：
+     *   · 报告里看不到一句人话的「为什么红」，只有堆栈；
+     *   · `assert` 计数一条都没记，看着像"跑挂了"而不是"这一项没过"。
+     *
+     * 现在返回一个哨兵，让调用方按"顺序不对"正常判红 ——
+     * 反正 `seq: []` 跟 `want` 必然不相等，该红就红，但红得能看懂。
+     */
+    console.log('  ✘ 调用超时（90 秒没读完），上游模型太慢或挂了 —— 这条判红，不是代码回归');
     process.exitCode = 1;
-    throw e;
+    return { seq: [], said: '', timeout: true };
   } finally {
     clearTimeout(timer);
   }

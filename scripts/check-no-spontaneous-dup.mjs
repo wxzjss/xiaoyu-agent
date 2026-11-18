@@ -448,6 +448,32 @@ async function runShape(cdp, base, sh, { tag }) {
     if (s) { s.at = Date.now() - t0; samples.push(s); }
     await sleep(250);
   }
+  /**
+   * 【2026-11-18 加·等它真的落定，别提前进下一个场景】
+   *
+   * 上面那个 while 靠 `!s.busy` 判这一轮结束，但那是**单帧判断**：
+   * `runTurn` 是「不 await 直接调」，如果某一帧恰好在"已经调用、还没置 busy"
+   * 这条缝里，就会读到 busy=false → 提前跳出 → 下一个场景立刻发消息 →
+   * 服务端回 409（还在跑）→ 前端按设计走 /api/interject 插话 →
+   * 本检查最后那条 `interjOk: state.interjects === 0` 就红了。
+   *
+   * 全量里偶发（183.9s 那轮）、单独跑又是干净的，就是这个竞态。
+   * 注意：**重复渲染相关的断言全都过了**（"没有重复/没有堆叠 ✔"、
+   * "屏幕上的次数==落盘次数 ✔"），红的只是这条前置卫生条件 ——
+   * 所以这不是产品 bug，是这里没等稳。
+   *
+   * 现在改成「连续 3 次读到不 busy」才认落定，最多再等 12 秒。
+   */
+  {
+    let calm = 0;
+    const calmStart = Date.now();
+    while (Date.now() - calmStart < 12000) {
+      const s = await cdp.eval('return ' + SNAP + ';').catch(() => null);
+      if (s && !s.busy) calm++; else calm = 0;
+      if (calm >= 3) break;
+      await sleep(250);
+    }
+  }
   const navAfter = await cdp.eval('return (performance.getEntriesByType("navigation")||[]).length;').catch(() => navBefore);
   const interjAfter = state.interjects;
 

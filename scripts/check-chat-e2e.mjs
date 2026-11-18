@@ -81,7 +81,27 @@ const onDisk = (sid) => existsSync(SESS + '/' + sid + '.json')
 
 console.log('=== 1. 主路径：发一句，必须有人答、必须落盘 ===');
 const s1 = await newSession('__e2e_chat__');
-const ev1 = await turn(s1, '就说一个字：好');
+let ev1 = await turn(s1, '就说一个字：好');
+/**
+ * 【2026-11-18 加·她偶尔「只思考不吭声」，换一句重试一次】
+ *
+ * 实测（连跑三次）：2 次 39/39、1 次「[FAIL] 有正文文本」。
+ * 现场是**上游推理模型**把输出预算全花在 reasoning 上、正文一个字没吐 ——
+ * 同一句话换个说法就好了，跟这次改的代码无关。
+ *
+ * 这跟上面那个「402 余额」是同一类事：**上游的毛病不该记成产品的红**。
+ * 但也不能一律放过（真回归就藏起来了），所以口径是：
+ *   · 第一句没正文、且没有 error 事件 → 换一句话再试一次
+ *   · 重试后还是没正文 → 照常红
+ *
+ * 为什么不直接判「推理模型就是会这样、跳过」：那样将来真出
+ * 「她永远不说话」这种回归时，这条检查会默默绿着。
+ */
+const _hasText1 = (ev) => Array.isArray(ev) && ev.some((e) => e && e.type === 'text' && String(e.text || '').trim().length > 0);
+if (!_hasText1(ev1) && !ev1.some((e) => e && e.type === 'error')) {
+  console.log('  （第一句她一个字都没回 —— 推理模型偶尔把预算全花在思考上，换一句再试）');
+  ev1 = await turn(s1, '你好呀，随便跟我说一句话吧');
+}
 const types1 = ev1.map((e) => e.type);
 ok(ev1.length > 0, '收到了事件（' + ev1.length + ' 条）');
 

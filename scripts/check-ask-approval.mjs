@@ -442,16 +442,40 @@ try {
 
   /* ===== 第一轮：弹窗 → 点「不许」→ 工具必须红 ✗ 且没按 ===== */
   console.log('\n=== 1. 点「不许」===');
-  await cdpDismissStale(cdp);
-  const r1 = await sendAndGetSid(PROMPT);
-  const sent1 = r1.sent;
-  ok(sent1 === 'sent', '从浏览器页面把消息发了出去', String(sent1));
-  const sid = r1.sid;
-  ok(Boolean(sid), '拿到这一轮的 sessionId', String(sid));
+  /**
+   * 【2026-11-18 加·弹窗没出来时重试一次】
+   *
+   * 全量里偶发（实测跑了 426 秒然后红），单独跑又常常 9/9。
+   * 现场：`[FAIL] 前端真弹了确认框，点掉了「不许」 timeout`，
+   * 而紧接着 `ui_key` 返回的是「✗ 上一次观察已经过期了：重新 ui_observe 再动手」
+   * ——也就是说 **ui_key 在到达审批那一步之前就失败了**，弹窗自然永远不会出现。
+   *
+   * 为什么 observe 会过期：它带时效，模型要是先想了很久（推理模型很常见）
+   * 再调 ui_key，那个 observe 就作废了。这是**模型节奏**的事，不是审批链路的 bug。
+   *
+   * 口径跟 check-chat-e2e 一致：上游/模型的抖动不该记成产品的红，但也不能一律放过 ——
+   * 重试一次，两次都没弹窗才判红。
+   */
+  let dlg1 = '';
+  let tools1 = [];
+  let sid = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await cdpDismissStale(cdp);
+    const r1 = await sendAndGetSid(PROMPT);
+    const sent1 = r1.sent;
+    ok(sent1 === 'sent', (attempt ? '重试：' : '') + '从浏览器页面把消息发了出去', String(sent1));
+    sid = r1.sid;
+    ok(Boolean(sid), (attempt ? '重试：' : '') + '拿到这一轮的 sessionId', String(sid));
 
-  const dlg1 = await cdpWaitDialogAndClick(cdp, false);
+    dlg1 = await cdpWaitDialogAndClick(cdp, false);
+    tools1 = await waitUiKeyDone(iso.base, sid);
+    if (String(dlg1).startsWith('clicked:')) break;
+    if (attempt === 0) {
+      console.log('  （弹窗没出来 —— 多半是 ui_key 的 observe 过期了；重来一轮）');
+      try { await waitTurnEnd(iso.base, sid); } catch {}
+    }
+  }
   ok(dlg1.startsWith('clicked:'), '前端真弹了确认框，点掉了「不许」', String(dlg1).slice(0, 60));
-  const tools1 = await waitUiKeyDone(iso.base, sid);
   ok(tools1.length > 0, 'live 事件流里有 ui_key 的 tool_end', tools1.length + ' 条');
   ok(tools1.some((t) => t.ok === false && /✗|没动/.test(String(t.output || ''))),
     '点不许后 ui_key 返回红 ✗（没按）',
@@ -469,7 +493,7 @@ try {
   try {
     const rn = await fetch(iso.base + '/api/running').then((r) => r.text());
     const ss = await fetch(iso.base + '/api/sessions').then((r) => r.text());
-    writeFileSync('D:\\小鱼Agent\\scripts\\_diag2.json', JSON.stringify({ sid, sid2, sent2, rn: rn.slice(0, 500), ss: ss.slice(0, 800) }, null, 2));
+    writeFileSync(join(SCRIPTS_DIR, '_diag2.json'), JSON.stringify({ sid, sid2, sent2, rn: rn.slice(0, 500), ss: ss.slice(0, 800) }, null, 2));
   } catch (e) {}
   ok(Boolean(sid2), '第二轮拿到 sessionId', String(sid2));
 
@@ -503,4 +527,8 @@ try {
    */
   try { if (existsSync(PID_LEDGER)) unlinkSync(PID_LEDGER); } catch {}
   try { if (existsSync(DIALOG_LOG)) unlinkSync(DIALOG_LOG); } catch {}
+  /* `_diag2.json` 也一起收 —— 它里面是**测试会话 id 和 running 状态**，
+   * 2026-11-18 发现它跟着 cpSync 漏进了发布包（发布边界已用白名单堵掉，
+   * 但源头也得收干净）。 */
+  try { const dg = join(SCRIPTS_DIR, '_diag2.json'); if (existsSync(dg)) unlinkSync(dg); } catch {}
 }

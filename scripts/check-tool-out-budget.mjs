@@ -67,9 +67,21 @@ t.ok('_fillerRetried 每轮归零', /_fillerRetried = false;/.test(agentCode));
 
 /* ── ④ 真跑一遍：五种形态 ── */
 {
-  const at2 = tools.indexOf('async function clipToolResult');
-  const end2 = tools.indexOf('\n}\n', at2) + 2;
-  const body2 = tools.slice(at2, end2);
+  /**
+   * 【2026-11-18 修·截取源码不能假设 LF 换行】
+   *
+   * 原来写的是 `tools.indexOf('\n}\n', at2)` —— 要求 `}` 前后都是**纯 \n**。
+   * 可 git 在 Windows 上会把工作区写成 CRLF，这时文件里是 `\r\n}\r\n`，
+   * `'\n}\n'` 一个都匹配不着 → indexOf 返回 -1 → end2 = 1
+   * → `slice(130149, 1)` 得到空串 → 跑起来报 `clipToolResult is not defined`。
+   *
+   * 这个失败**跟被测代码没关系**，纯粹是检查脚本自己的换行假设错了。
+   * 现在改成「先归一化成 LF 再截」，谁也不用管工作区是哪种换行。
+   */
+  const toolsLF = tools.replace(/\r\n/g, '\n');
+  const at2 = toolsLF.indexOf('async function clipToolResult');
+  const end2 = toolsLF.indexOf('\n}\n', at2) + 2;
+  const body2 = toolsLF.slice(at2, end2);
   const harness = `
     const TOOL_OUT_MAX = 8000;
     const TOOL_OUT_READFILE = 20000;

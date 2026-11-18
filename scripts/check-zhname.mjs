@@ -64,11 +64,24 @@ try {
 
 console.log('\n=== 5. 生效份和仓库一致 ===');
 const LIVE = process.env.APPDATA + '/小鱼Agent/data/code/src/';
+/**
+ * 【2026-11-18 修·比对要归一化换行符】
+ *
+ * 原来这里是 `assert.strictEqual(a, b)` —— 逐字节比。
+ * 可 git 在 Windows 上会把工作区文件写成 CRLF（`core.autocrlf` 默认行为），
+ * 而同步到 `data/code/` 的那份是 LF。两边**内容一模一样**，只差 3687 个 \r，
+ * 于是这一项天天报红 —— 而 `sync-live.mjs` 那边说的是「161 个本来就一致」
+ * （它比对前先 `replace(/\r\n/g,'\n')` 归一化）。
+ *
+ * 两个脚本对「一致」的定义不同，就会一个说红一个说绿，谁也说不清。
+ * 现在统一成 sync-live 的口径：**忽略换行符差异**。
+ */
+const norm = (s) => String(s).replace(/\r\n/g, '\n');
 for (const f of ['tools.mjs', 'team.mjs', 'task-mode.mjs', 'name-zh.mjs']) {
   try {
     const a = fs.readFileSync(DIR + f, 'utf8');
     const b = fs.readFileSync(LIVE + f, 'utf8');
-    assert.strictEqual(a, b, '两边不一致');
+    assert.strictEqual(norm(a), norm(b), '两边不一致');
     ok(f + ' 一致');
   } catch (e) { bad(f, e.message); }
 }

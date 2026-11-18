@@ -63,6 +63,7 @@ const INCLUDE_FILES = [
   'package.json',
   'package-lock.json',
   'README.md',
+  'CHANGELOG.md',
   'LICENSE',
   '.env.example',
   '.gitignore',
@@ -112,6 +113,24 @@ const EXCLUDE_PATTERNS = [
    * 现在放宽成不带连字符：_patch 开头的无论后面接 - 还是 _ 一律不发。
    * 这一串前缀的共同点都是「我干活时临时敲的工具」：都不该带着本机路径出门。 */
   /^_t_/, /^_tmp/, /^_patch/, /^_peek-/, /^_dbg/, /^_cmp/, /^_hunt/, /^gen-actor-test\.mjs$/,
+  /**
+   * 【2026-11-18 加·`_` 开头的只放行 .mjs】
+   *
+   * 上面那一串是**黑名单**（_t_ / _tmp / _patch / _dbg …），一路加下来是打地鼠：
+   * 每次发现某个临时文件漏进发布包，就补一条前缀。
+   * 这次又漏了两个，而且比上次严重：
+   *   · `_diag2.json` —— 里面是**测试会话 id 和它的 running 状态**；
+   *   · `_live.out`   —— 是**完整系统提示词的转储**（16KB）。
+   * 两个都不在 .gitignore 里（只挡了 `_*.mjs`），于是 `cpSync` 从工作区直接拷走。
+   *
+   * 换成白名单口径：`scripts/` 下 `_` 开头的文件，**只有 .mjs 才可能是基建**
+   * （_base / _cdp-connect / _cdp-port / _harness_util / _test-instance / _ui-src …），
+   * 其余扩展名（.json / .out / .txt …）一律不发 —— 那些都是跑检查时落下的现场。
+   *
+   * 为什么这条值得单独写一段：发布边界是**安全边界**，
+   * 打地鼠式黑名单在这里是错的方法 —— 漏一个就是一次泄漏。
+   */
+  /^_(?!.*\.mjs$)/,
 
   /^run-all-checks\.mjs$/,
   /* 【2026-11-08 加·名字中间带 .bak 的备份会绕过扩展名规则】

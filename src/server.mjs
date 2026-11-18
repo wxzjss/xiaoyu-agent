@@ -362,6 +362,10 @@ import {
   /* 【2026-11-18】轮次 id —— 见 sessions-core 里 newTurnId 的注释 */
   newTurnId,
 } from './sessions-core.mjs';
+/* 【2026-11-18】设备环境预热：位置天气、亮度音量窗口。
+ * 都是「异步取、同步读」—— contextMessage 只读缓存，这里负责定时刷新。 */
+import { warmEnv } from './sysinfo.mjs';
+import { refreshDevice } from './device-info.mjs';
 
 /**
  * 界面文件目录。
@@ -16201,10 +16205,30 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       /* 【2026-11-15 加】把上次没跑完那一轮的柜子接回来（实时日志重放）。
        * 主人报「每次重启，最近的正在运行的柜子都会消失」—— 以前 liveLogs 纯内存，
        * 进程一退在跑的那一轮就没了。现在开机从 .state/live/*.jsonl 重放回内存。 */
-      try {
-        const _r = restoreLiveLogsFromDisk();
-        if (_r) console.log('[boot] 接回 ' + _r + ' 个未跑完的实时柜子');
-      } catch { /* 接不回来不影响启动 */ }
+        try {
+          const _r = restoreLiveLogsFromDisk();
+          if (_r) console.log('[boot] 接回 ' + _r + ' 个未跑完的实时柜子');
+        } catch { /* 接不回来不影响启动 */ }
+        /**
+         * 【2026-11-18 加·设备环境信息预热】
+         *
+         * 主人要她「知道当前时间、设备电量、所在地区与天气、屏幕亮度、音量与静音、
+         * 后台开着哪些窗口」。这几样分两类：
+         *   · 电量 / 时间 —— 同步就能读（电量问 WMI，带 60 秒缓存）；
+         *   · 位置天气 / 亮度音量窗口 —— 要发网络请求或起子进程（实测 1.6~3 秒）。
+         *
+         * contextMessage 是**同步**拼的，所以后一类绝不能在那里等 ——
+         * 这里开机先预热一次，之后定时刷新；contextMessage 只读上一次的结果。
+         * 拿不到就空着，一个字都不报错。
+         */
+        try { if (typeof warmEnv === 'function') warmEnv().catch(() => {}); } catch {}
+        try { if (typeof refreshDevice === 'function') refreshDevice().catch(() => {}); } catch {}
+        try {
+          const _warmEnvTimer = setInterval(() => { try { warmEnv().catch(() => {}); } catch {} }, 10 * 60 * 1000);
+          const _warmDevTimer = setInterval(() => { try { refreshDevice().catch(() => {}); } catch {} }, 60 * 1000);
+          if (_warmEnvTimer.unref) _warmEnvTimer.unref();
+          if (_warmDevTimer.unref) _warmDevTimer.unref();
+        } catch {}
       const actual = server.address().port;
       listeningPort = actual;
       /* 【2026-11-12 修·restart_self 永远报「不知道自己监听哪个端口」】

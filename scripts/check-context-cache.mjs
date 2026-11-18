@@ -46,6 +46,20 @@ process.env.MINI_AGENT_DATA = DIR;
 const agent = await import(pathToFileURL(path.join(ROOT, 'src', 'agent.mjs')).href);
 const plan = await import(pathToFileURL(path.join(ROOT, 'src', 'plan.mjs')).href);
 
+/**
+ * 【2026-11-18 加·剥掉「会随时间走」的那一块再比】
+ *
+ * 主人要求「她要能看到当前时间」，所以 context 末尾现在有一块【现在】
+ * （时间 + 设备电量）。它**每轮都变**，逐字节比对必然不等 —— 但那是设计如此。
+ *
+ * 真正要守的是**那一块之前**的稳定区：规矩、记忆本、清单，一个字都不许自己动。
+ * 所以比对前把【现在】整段切掉。
+ */
+function stablePart(text) {
+  const i = String(text || '').indexOf('\n\n【现在】');
+  return i < 0 ? String(text || '') : String(text || '').slice(0, i);
+}
+
 /** 两段文本第一个不同的位置；相同返回 -1 */
 function firstDiff(a, b) {
   const n = Math.min(a.length, b.length);
@@ -59,17 +73,17 @@ console.log('一、同一状态下连续两轮必须逐字节相同');
   plan.planAction(K, { action: 'clear' });
   const a = agent.contextMessage(K, {});
   const b = agent.contextMessage(K, {});
-  ok('空会话：两轮完全相同', a === b, a === b ? '' : '差在 ' + firstDiff(a, b));
+  ok('空会话：两轮稳定区完全相同', stablePart(a) === stablePart(b), stablePart(a) === stablePart(b) ? '' : '差在 ' + firstDiff(stablePart(a), stablePart(b)));
 
   plan.planAction(K, { action: 'create', goal: '稳定测试', steps: ['A', 'B', 'C'] });
   const c = agent.contextMessage(K, {});
   const d = agent.contextMessage(K, {});
-  ok('有清单：两轮完全相同', c === d, c === d ? '' : '差在 ' + firstDiff(c, d));
+  ok('有清单：两轮稳定区完全相同', stablePart(c) === stablePart(d), stablePart(c) === stablePart(d) ? '' : '差在 ' + firstDiff(stablePart(c), stablePart(d)));
 
   plan.planAction(K, { action: 'update', stepId: plan.loadPlan(K).steps[0].id, status: 'doing' });
   const e = agent.contextMessage(K, {});
   const f = agent.contextMessage(K, {});
-  ok('清单有 doing：两轮完全相同', e === f, e === f ? '' : '差在 ' + firstDiff(e, f));
+  ok('清单有 doing：两轮稳定区完全相同', stablePart(e) === stablePart(f), stablePart(e) === stablePart(f) ? '' : '差在 ' + firstDiff(stablePart(e), stablePart(f)));
 
   plan.planAction(K, { action: 'clear' });
 }
@@ -83,16 +97,28 @@ console.log('\n二、清单勾一步，只许影响尾部');
   plan.planAction(K, { action: 'update', stepId: plan.loadPlan(K).steps[0].id, status: 'doing' });
   const after = agent.contextMessage(K, {});
 
-  const at = firstDiff(before, after);
-  const affected = before.length - at;
-  const pct = affected / before.length;
+  /**
+   * 【2026-11-18 改·只量「稳定区」里的影响】
+   *
+   * 原来的量法是「整条 context 里差异从第几个字开始」。可末尾现在有一块【现在】
+   * （时间 + 电量），它**本来就每轮都变**，把它算进「勾一步的代价」是重复计算：
+   * 勾不勾那一步，它都要重发。
+   *
+   * 所以现在剥掉【现在】再量 —— 量出来的才是「勾这一步真正多废掉的缓存」。
+   */
+  const sb = stablePart(before);
+  const sa = stablePart(after);
+  const at = firstDiff(sb, sa);
+  const affected = sb.length - at;
+  const pct = affected / sb.length;
 
-  note('总长 ' + before.length + ' 字符，差异从第 ' + at + ' 字开始');
+  note('稳定区 ' + sb.length + ' 字符（末尾【现在】块不算，它每轮都变）');
+  note('差异从稳定区第 ' + at + ' 字开始');
   note('受影响 ' + affected + ' 字符（约 ' + Math.round(affected / 1.6) + ' token）= ' + (pct * 100).toFixed(1) + '%');
 
-  ok('清单在文本最末尾（差异起点 ≥ 总长的 95%）', at >= before.length * 0.95,
-    '起点 ' + at + ' / ' + before.length + ' = ' + (at / before.length * 100).toFixed(1) + '%');
-  ok('勾一步的影响不超过总长的 3%', pct <= 0.03,
+  ok('清单在稳定区最末尾（差异起点 ≥ 稳定区的 95%）', at >= sb.length * 0.95,
+    '起点 ' + at + ' / ' + sb.length + ' = ' + (at / sb.length * 100).toFixed(1) + '%');
+  ok('勾一步的影响不超过稳定区的 3%', pct <= 0.03,
     (pct * 100).toFixed(1) + '%');
 
   /* 回归护栏：如果哪天有人把清单塞回 rules 中间，这条会红 */

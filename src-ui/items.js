@@ -397,7 +397,19 @@ function turnToItems(turn, abs, userChars) {
 }
 
 /** 服务端的 liveItems → item。一个字段都不改，只补 key 和「谁说的」。 */
-function liveToItems(items, running) {
+/**
+ * 【2026-11-18 改·live 条目也带时间】
+ *
+ * 原来流式那几条的 ts 一律是 null —— 界面上就是「历史有完整时间、正在说的那条没有」。
+ * 主人要求「每条消息都显示发送时间」，所以把**本轮开工时刻**（live.startedAt）
+ * 传进来当它们的时间。
+ *
+ * 为什么用本轮开工时刻而不是逐条记时：服务端的事件里没有逐条时间戳，
+ * 而一轮通常几十秒内写完 —— 精确到分钟的话，整轮是同一分钟，没区别。
+ */
+function liveToItems(items, running, startedAt) {
+  /* 时间只在「有值且合理」时给，否则保持 null（界面上就不画，不占位） */
+  const T = (Number(startedAt) > 0) ? Number(startedAt) : null;
   const out = [];
   /* 【2026-11-11】流式气泡的署名用 turnSpeaker()（本轮谁在说话），
    * **不是** mainAgentName()（历史兜底固定小鱼）—— 切到小鲸时她正在说的话
@@ -452,7 +464,7 @@ function liveToItems(items, running) {
             who: speaker,
             bubbles: [String(it.t || '')],
             rewindId: null,
-            ts: null,
+            ts: T,
             edited: false,
             cont: false,
             isLive: true,
@@ -466,7 +478,7 @@ function liveToItems(items, running) {
         who: speaker,
         bubbles: [String(it.t || '')],
         rewindId: null,
-        ts: null,
+        ts: T,
         edited: false,
         cont: false,
         isLive: true,
@@ -531,7 +543,7 @@ function liveToItems(items, running) {
         spectator: Boolean(it.spectator),
         bubbles: [String(it.t || '')],
         rewindId: null,
-        ts: null,
+        ts: T,
         edited: false,
         cont: false,
         isLive: true,
@@ -693,9 +705,12 @@ function splitSteerAt(prev, steerItem, at) {
     key: String(prev.key || '') + '-sb',
     who: prev.who,
     bubbles: [last.slice(cut)],
-    /* 编辑/回退/分支/删除四颗按钮只给前半（同一个 turn 不许长出两套按钮） */
-    rewindId: null,
-    ts: null,
+      /* 编辑/回退/分支/删除四颗按钮只给前半（同一个 turn 不许长出两套按钮） */
+      rewindId: null,
+      /* 【2026-11-18 改】原来这里是 null —— 插话劈出来的后半截不显示时间，
+       * 屏幕上就成了「同一条回复，前半有时间、后半没有」。它本来就是同一条，
+       * 时间跟着前半走。 */
+      ts: (prev && prev.ts) || null,
     edited: false,
     cont: false,
     usage: null,
@@ -959,7 +974,7 @@ export function buildMerged(snap) {
   /* 【2026-11-11】isRunning 现在只要服务端说在跑就算 —— 清单可能还是空的（第一个字没到），
    * 这里加一道数组保护，空清单就当一个都不画，不会画出空气泡。 */
   const _liveItems = (snap.live && Array.isArray(snap.live.items)) ? snap.live.items : [];
-  const live = running ? liveToItems(_liveItems, true) : [];
+  const live = running ? liveToItems(_liveItems, true, (snap.live && Number(snap.live.startedAt)) || 0) : [];
   const noteItems = (snap.notes || []).map((n) => ({ kind: 'note', key: n.id, text: n.text, actions: n.actions || null }));
 
   return {

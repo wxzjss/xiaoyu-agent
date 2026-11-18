@@ -381,6 +381,38 @@ function echoReasoningAllowed() {
   return true;
 }
 
+/**
+ * 给一条消息盖上「它是什么时候说的」。
+ *
+ * 【2026-11-18 加·主人要求「她能看见以前每条消息的发送时间」】
+ *
+ * 只改**发出去的这一份**（wireMessage 返回的新对象），磁盘上的 content 一个字不动 ——
+ * 理由跟上面 normalizeToolPairing 一样：界面要显示原文，模型要看得懂时间，两边各要各的。
+ *
+ * 格式 `[2026-11-18 16:16]`：年月日 + 时分，一眼能算出「刚才 / 昨天 / 上周」。
+ * 不带秒 —— 每条都多 3 个字符，一屏几十条就是几百 token，而秒级精度对聊天没用。
+ *
+ * 只给 user / assistant 挂：tool 结果的时间对判断「谁什么时候说的」没意义，
+ * 而且 tool 内容常被上游严格校验，能不碰就不碰。
+ */
+function stampTime(m, out) {
+  try {
+    const ts = Number((m && (m.at || m._at)) || 0);
+    if (!(ts > 0)) return;
+    if (!out || (out.role !== 'user' && out.role !== 'assistant')) return;
+    const body = out.content;
+    if (typeof body !== 'string' || !body) return;
+    /* 幂等：万一同一条被 flow 走了两次，别叠成两层时间 */
+    if (/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] /.test(body)) return;
+    const d = new Date(ts);
+    if (!Number.isFinite(d.getTime()) || d.getTime() <= 0) return;
+    const p2 = (n) => String(n).padStart(2, '0');
+    const st = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate())
+      + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+    out.content = '[' + st + '] ' + body;
+  } catch { /* 标不上不影响说话 */ }
+}
+
 export function wireMessage(m) {
   if (!m || typeof m !== 'object') return m;
   const out = {};
@@ -392,6 +424,7 @@ export function wireMessage(m) {
   // 网关不接受 content:null（有些连字段缺了都报错），带工具调用的那种补成空串
   if (out.role === 'assistant' && (out.content === undefined || out.content === null)) out.content = '';
   if (out.role === 'tool' && out.content === undefined) out.content = '';
+  stampTime(m, out);
   return out;
 }
 /**

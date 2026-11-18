@@ -7942,7 +7942,8 @@
     }
     return out;
   }
-  function liveToItems(items, running) {
+  function liveToItems(items, running, startedAt) {
+    const T = Number(startedAt) > 0 ? Number(startedAt) : null;
     const out = [];
     const speaker = turnSpeaker();
     for (let i = 0; i < items.length; i++) {
@@ -7960,7 +7961,7 @@
               who: speaker,
               bubbles: [String(it.t || "")],
               rewindId: null,
-              ts: null,
+              ts: T,
               edited: false,
               cont: false,
               isLive: true
@@ -7974,7 +7975,7 @@
           who: speaker,
           bubbles: [String(it.t || "")],
           rewindId: null,
-          ts: null,
+          ts: T,
           edited: false,
           cont: false,
           isLive: true
@@ -8022,7 +8023,7 @@
           spectator: Boolean(it.spectator),
           bubbles: [String(it.t || "")],
           rewindId: null,
-          ts: null,
+          ts: T,
           edited: false,
           cont: false,
           isLive: true
@@ -8103,7 +8104,10 @@
       bubbles: [last.slice(cut)],
       /* 编辑/回退/分支/删除四颗按钮只给前半（同一个 turn 不许长出两套按钮） */
       rewindId: null,
-      ts: null,
+      /* 【2026-11-18 改】原来这里是 null —— 插话劈出来的后半截不显示时间，
+       * 屏幕上就成了「同一条回复，前半有时间、后半没有」。它本来就是同一条，
+       * 时间跟着前半走。 */
+      ts: prev && prev.ts || null,
       edited: false,
       cont: false,
       usage: null,
@@ -8249,7 +8253,7 @@
       isLive: true
     }));
     const _liveItems = snap.live && Array.isArray(snap.live.items) ? snap.live.items : [];
-    const live = running ? liveToItems(_liveItems, true) : [];
+    const live = running ? liveToItems(_liveItems, true, snap.live && Number(snap.live.startedAt) || 0) : [];
     const noteItems = (snap.notes || []).map((n) => ({ kind: "note", key: n.id, text: n.text, actions: n.actions || null }));
     return {
       running,

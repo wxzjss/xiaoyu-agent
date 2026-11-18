@@ -4147,6 +4147,9 @@
 .msgTime {
   margin-left: 8px; font-size: 11px; font-weight: 400;
   color: var(--dim, #98a2b3); opacity: .65; user-select: none;
+  /* 【2026-11-18】显示改成完整的「年-月-日 时:分:秒」，比原来的「时:分」长一截：
+   * 一行放不下时宁可整块换到下一行，也不要中间被折断成两截。 */
+  white-space: nowrap;
 }
 
 /* ─────────────────────────────────────────────────────────────
@@ -8895,20 +8898,45 @@ function attachDelBtn(wrap, at, msgAt) {
 /**
  * 【2026-11-05 加·给消息挂一个时间】
  *
- * 会话历史里原来没有时间可显示 —— 服务端现在每条消息都带 `at`（毫秒），
- * 这里只画「时:分」，完整时间放 title。老会话没有这个字段，就不画，不占位。
+ * 会话历史里原来没有时间可显示 —— 服务端现在每条消息都带 `at`（毫秒）。
+ * 老会话没有这个字段，就不画，不占位。
+ *
+ * 【2026-11-18 改·主人要求显示年月日】
+ *
+ * 原来只画「时:分」，主人看不出是今天还是上周说的 —— 长会话里隔天接着聊，
+ * 满屏都是 09:12 / 14:30，根本分不清哪条是昨天的。
+ * 现在画完整时间 `2026-11-18 16:16:05`（年月日 + 时分秒），悬停再给一份
+ * 带星期的中文长格式。
+ *
+ * 为什么保留秒：主人原话「要有年月日以及具体时间」——「具体」就具体到底。
+ * 11px 灰字，一行放得下；窄屏用 nowrap + 允许换行兜住（见 .msgTime 样式）。
  */
+function fmtMsgTime(ts) {
+  try {
+    const d = new Date(Number(ts));
+    if (!Number.isFinite(d.getTime()) || d.getTime() <= 0) return '';
+    const p2 = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate())
+      + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
+  } catch { return ''; }
+}
+
 function attachTime(wrap, ts) {
   if (!wrap || !ts) return;
   try {
     const d = new Date(Number(ts));
     if (!Number.isFinite(d.getTime()) || d.getTime() <= 0) return;
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
+    const full = fmtMsgTime(ts);
+    if (!full) return;
     const el = document.createElement('span');
     el.className = 'msgTime';
-    el.textContent = hh + ':' + mm;
-    el.title = d.toLocaleString();
+    el.textContent = full;
+    /* 悬停给一份中文长格式（带星期），排查「这条到底哪天的」时不用换算 */
+    try {
+      const wd = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
+      el.title = d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 星期' + wd
+        + ' ' + full.slice(11);
+    } catch { el.title = full; }
     wrap.appendChild(el);
   } catch {}
 }

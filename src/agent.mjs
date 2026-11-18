@@ -75,6 +75,13 @@ import { planTextFor, formatPlan, markToolTouched, resetToolTouched, planEmptyHi
 // 为什么不单开一条 system：很多网关会把 system 整段丢掉（今天实测过），
 // 只有 user 那趟是稳的。
 import { memoryText, readMemoryFor } from './my-memory.mjs';
+/* 【2026-11-18】设备状态（电量）—— 只拼进模型上下文，界面不显示。
+ * 见 sysinfo.mjs 的注释（带 60 秒缓存，避免每轮都起 PowerShell）。 */
+import { batteryText, envText } from './sysinfo.mjs';
+/* 【2026-11-18】亮度 / 音量 / 静音 / 后台窗口 —— 同样只进上下文，界面不显示。
+ * 注意：refreshDevice() 是**异步**的（一次约 1.6 秒），只能由 server 定时预热，
+ * 绝不能在这里 await —— contextMessage 是同步拼的。 */
+import { deviceText } from './device-info.mjs';
 import { featureOnFor, featureNameOfTool } from './features.mjs';
 
 /**
@@ -457,7 +464,55 @@ export function contextMessage(sessionId = 'default', opts = {}) {
   let _plan = '';
   try { _plan = progressBlock(sessionId); } catch { _plan = ''; }
   const _silent = retargetOwnerText(SILENT_COMPRESS_RULE, _who);
-  return [_head, _tail, _silent, _plan].filter(Boolean).join('\n\n');
+  /**
+   * 【2026-11-18 加·现在时间 + 设备电量（主人要求）】
+   *
+   * 主人原话：「我要求每条消息要显示发送时间，小鱼Agent发消息时能看到以前每条
+   * 消息的发送时间以及当前时间」「还要让她知道当前设备的电量（仅她知道，
+   * 不对用户前端显示）」。
+   *
+   * 放在整条消息的**最末尾**，理由跟清单一样：这一块**每轮都变**（时钟一直在走），
+   * 放前面会把后面的缓存全废掉。现在它后面什么都没有，每轮只废掉自己这几十个字。
+   *
+   * 附带解释每条消息前面那个 `[年-月-日 时:分]` 是什么 —— 那是 llm.mjs 的
+   * wireMessage 在**发出去的那一份**上加的（磁盘上的正文一个字没动）。
+   * 不解释一句的话，她会把那个方括号当成正文的一部分去模仿。
+   */
+  let _now = '';
+  try {
+    const _d = new Date();
+    const _p2 = (n) => String(n).padStart(2, '0');
+    const _wd = ['日', '一', '二', '三', '四', '五', '六'][_d.getDay()];
+    const _stamp = _d.getFullYear() + '-' + _p2(_d.getMonth() + 1) + '-' + _p2(_d.getDate())
+      + ' ' + _p2(_d.getHours()) + ':' + _p2(_d.getMinutes()) + ':' + _p2(_d.getSeconds());
+    const _lines = ['【现在】'];
+    _lines.push('· 现在时间：' + _stamp + '（星期' + _wd + '）');
+    _lines.push('· 每条历史消息前面都带着 [年-月-日 时:分]，那是它被说出来的时刻。'
+      + '说「刚才 / 昨天 / 上周 / 隔了多久」之前，先跟上面的时间比一下再开口，别凭感觉；'
+      + '那个方括号也不许模仿到你自己的回复里。');
+    /* 位置 / 天气（异步预热，这里只读上一次的结果；没预热到就不写） */
+    try {
+      const env = envText();
+      if (env.place) _lines.push('· 这台设备所在地区：' + env.place);
+      if (env.weather) _lines.push('· 那边现在的天气：' + env.weather);
+    } catch {}
+    let _bat = '';
+    try { _bat = batteryText(); } catch { _bat = ''; }
+    if (_bat) _lines.push('· 这台设备的电量：' + _bat + ' —— 只给你自己参考，界面上不显示；觉得该提醒主人充电就提醒');
+    /* 亮度 / 音量 / 静音 / 后台窗口（同样只读缓存） */
+    try {
+      const dv = deviceText();
+      const bits = [];
+      if (Number.isFinite(dv.bright)) bits.push('亮度 ' + dv.bright + '%');
+      if (Number.isFinite(dv.vol)) bits.push('音量 ' + dv.vol + '%' + (dv.mute ? '（**已静音**）' : ''));
+      if (bits.length) _lines.push('· 屏幕与声音：' + bits.join('，'));
+      if (Array.isArray(dv.wins) && dv.wins.length) {
+        _lines.push('· 后台开着的窗口（最多列 12 条）：' + dv.wins.join('；'));
+      }
+    } catch {}
+    _now = _lines.join('\n');
+  } catch { _now = ''; }
+  return [_head, _tail, _silent, _plan, _now].filter(Boolean).join('\n\n');
 }
 
 /**

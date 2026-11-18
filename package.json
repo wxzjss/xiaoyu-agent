@@ -11,6 +11,8 @@
     "server": "node src/server.mjs",
     "cli": "node src/cli.mjs",
     "selfcheck": "node src/selfcheck-cli.mjs",
+    "test": "node scripts/check-smoke.mjs",
+    "test:full": "node scripts/run-all-checks.mjs",
     "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File make-shortcut.ps1",
     "publish": "node scripts/preflight.mjs && node scripts/publish.mjs",
     "publish:dry": "node scripts/publish.mjs --dry",

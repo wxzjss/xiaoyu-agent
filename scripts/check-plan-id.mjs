@@ -12,9 +12,56 @@
  *
  * 跑法：node scripts/check-plan-id.mjs
  */
-import { mkdtempSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
+
+/**
+ * 【2026-11-18 加·先把历史残留扫掉】
+ *
+ * 撞到的真事：跑冒烟时这个检查被 harness 的 120 秒超时 kill 掉过几次，
+ * 每次在**真实的** %APPDATA%/.state/plan 里留 12 个 `test-<pid>*` 文件 ——
+ * 因为收尾那段（文件末尾）根本没机会跑。攒了 4 组 37 个，
+ * 把 `check-plan-session` 报成「有孤儿清单」红了两次（而那个检查本身没问题）。
+ *
+ * 光"收尾自己清"治不了：它只保证「正常退出时干净」，出事的恰是「非正常退出」。
+ * 所以开跑前先扫一遍历史残留 —— 上一轮被杀的垃圾，这一轮顺手收。
+ *
+ * 判据（三道，缺一不可，宁可漏删不可误删）：
+ *   ① 文件名形如 `test-<数字>`（本检查专属前缀，别的一概不碰）
+ *   ② 那个 pid 已经不在（进程早死了）——这条是主保险
+ *   ③ 文件超过 30 分钟没动（**跟 check-plan-session 判孤儿的 30 分钟对齐**，
+ *      不能更长：否则会有一段「它报了孤儿、我这边还没到点」的空档，又红一次）
+ *
+ * 关于 ③ 为什么敢用 30 分钟：冒烟是串行跑的，同期不会有第二个 check-plan-id 在写；
+ * 而且 ② 已经排除了「那个进程还活着」的情况 —— 活着就 continue，不会误删。
+ */
+function sweepStalePlanFiles() {
+  const dirs = [
+    join(homedir(), 'AppData', 'Roaming', '小鱼Agent', 'data', '.state', 'plan'),
+    join(process.cwd(), 'data', '.state', 'plan'),
+  ];
+  let n = 0;
+  const AGE_MS = 30 * 60 * 1000;
+  for (const d of dirs) {
+    let list = [];
+    try { list = readdirSync(d); } catch { continue; }
+    for (const f of list) {
+      const mm = /^test-(\d+)/.exec(f);
+      if (!mm) continue;                       // ① 不是本检查的格式
+      const pid = Number(mm[1]);
+      if (!Number.isFinite(pid) || pid <= 0) continue;
+      if (pid === process.pid) continue;        // 自己这次的不扫
+      let st;
+      try { st = statSync(join(d, f)); } catch { continue; }
+      if (Date.now() - st.mtimeMs < AGE_MS) continue;   // ③ 还新鲜，可能是别人正在写
+      try { process.kill(pid, 0); continue; } catch { /* ② 进程不在了 → 继续删 */ }
+      try { unlinkSync(join(d, f)); n++; } catch {}
+    }
+  }
+  if (n) console.log('（顺手清掉 ' + n + ' 个历史残留清单文件 —— 以前被超时杀掉的进程留下的）');
+}
+sweepStalePlanFiles();
 
 /* 全程在临时目录里跑，绝不碰真实的 .state/plan */
 const dir = mkdtempSync(join(tmpdir(), 'plan-id-'));

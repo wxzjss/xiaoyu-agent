@@ -47,6 +47,10 @@ import { browserTools } from './tools-browser.mjs';
 import { videoTools } from './tools-video.mjs';
 import { screenTools } from './tools-screen.mjs';
 import { uiToolDefs } from './tools-ui.mjs';
+/* 【2026-11-18 加】run_command 的命令级危险识别 + 审批（见 cmd-guard.mjs 文件头）。
+ * askApproval 用的是 ui-guard 那份（它只管「怎么问」，「问不问」由 cmd-guard 判）。 */
+import { judgeCommand, needAsk } from './cmd-guard.mjs';
+import { askApproval } from './ui-guard.mjs';
 /* 【2026-11-17 删】不再 import makeImageTool —— 「画图」整档下线了。 */
 import { makePptxTool, makeDocxTool, makeXlsxTool } from './tools-office.mjs';
 import { adminOn } from './admin-mode.mjs';
@@ -990,7 +994,11 @@ export const tools = [
       },
       required: ['command'],
     },
-    run({ command, timeout_ms, shell_hint }) {
+    /* 【2026-11-18 改·加 async】因为里面要 `await askApproval(...)` 问主人。
+     * 框架那边本来就是 `await tool.run(args, ctx)`（见 runTool），
+     * 改成 async 对调用方零影响 —— await 一个同步函数本来也合法，
+     * 反过来同步函数里 await 才是真的错。 */
+    async run({ command, timeout_ms, shell_hint }) {
       /* 【2026-11-15 加·后台模式见「杀自己」拦截之后】 */
 
       /**
@@ -1100,6 +1108,67 @@ export const tools = [
                 '被拦下的命令：' + raw.slice(0, 200),
               ];
           return head.join('\n');
+        }
+      }
+
+      /**
+       * 【2026-11-18 加·动真格之前问一声】
+       *
+       * 为什么要有这一段：`ui-guard` 那套审批只盖住了 UI 动作（点按钮/按键/打字），
+       * 而 **run_command 拿的是宿主全权限** —— 破坏力比点一个按钮大得多，
+       * 却一道审批都没有。外部诊断把这条列为「必须重做」，
+       * 但查过之后发现审批管道早就接通了（server.mjs 里有真 askApproval 注入：
+       * 60 秒超时兜底、abort 兜底、问不到就当不许、还带桌面通知），
+       * 缺的只是「run_command 这边没人去问」。
+       *
+       * 所以这里就是那一问。分级判定在 cmd-guard.mjs（可测、纯函数）。
+       *
+       * 【几个刻意的设计】
+       *  · **只在 needAsk 时问**，普通开发命令一条都不打扰 —— 问太勤主人会烦，
+       *    烦到最后把整个功能关掉，那才是最大的不安全。
+       *  · **问不到就不动**（fail-closed）。这是 ui-guard 立下的规矩，照抄。
+       *  · **管理员档免问**：主人开了管理员权限就是授权全权，再问一遍是浪费他时间。
+       *  · 返回 `ok:false` 且带 `✗` 前缀 —— 不然被拦下的命令会显示成绿勾，
+       *    主人看到「她做成了」实际啥都没干（ui-guard 踩过这个坑，见那儿注释）。
+       */
+      {
+        const rawForGuard = String(command || '');
+        const verdict = judgeCommand(rawForGuard);
+        if (needAsk(verdict.level)) {
+          const _ctx = ctxNow() || CTX;
+          const _admin = _ctx.adminMode === true;
+          if (!_admin) {
+            /**
+             * 【2026-11-18 加·弹窗里得是给主人看的话，不是给人看工具名】
+             *
+             * 前端那个确认框的模板是「她要动：{toolName}」「她要【{toolName}】来{reason}」。
+             * 这套模板是给 UI 动作（ui_delete / ui_key）写的，填进去正好通顺：
+             *   「她要动：ui_click」→ 她要【ui_click】来点「删除」按钮
+             *
+             * 但 run_command 填进去就成了：
+             *   「她要动：run_command」→ 她要【run_command】来递归删除盘根
+             * 主人根本不知道 run_command 是什么，也不知道要跑哪条命令。
+             *
+             * 所以这里把 toolName 写成**人话**（「跑一条命令」），
+             * 真正的命令原文放进 reason 里 —— 这才是主人判断要不要点头的依据。
+             */
+            const cmdOneLine = rawForGuard.replace(/\s+/g, ' ').trim().slice(0, 200);
+            const yes = await askApproval({
+              exec: _ctx,
+              toolName: '跑一条命令',
+              reason: verdict.why + '。命令是：' + cmdOneLine,
+            });
+            if (!yes) {
+              return {
+                ok: false,
+                text: '✗ 没动：这条命令会' + verdict.why + '，主人没有点头，就先不跑。\n\n'
+                  + '被拦下的命令：' + rawForGuard.slice(0, 300) + '\n\n'
+                  + '（真要跑，请主人自己开管理员档，或者在终端里手动执行；'
+                  + '我不能替他决定这种量级的事。）',
+              };
+            }
+            try { console.log('[cmd-guard] 主人允许了：' + verdict.id + '｜' + rawForGuard.slice(0, 120)); } catch {}
+          }
         }
       }
 

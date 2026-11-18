@@ -587,6 +587,21 @@ export async function runSubagent({
       outbox: [],
       pushEvent: parent?.pushEvent ?? null,
       stashFile: parent?.stashFile ?? null,
+      /**
+       * 【2026-11-18 加·把审批通道继承下去】
+       *
+       * 起因：run_command 接上「危险命令要先问主人」之后，子智能体那条路会出事 ——
+       * 子Agent 的工具上下文是这里新建的，**没有 askApproval**，
+       * 而 cmd-guard 的规矩是「问不到就不动」（失败关闭）。
+       * 于是子Agent 一跑 `rm -rf ./build` 这类命令就被当场拦死，
+       * 而主人那边**连问都没人问** —— 他派她出去干活，结果她寸步难行，
+       * 还看不出为什么。这比不拦更糟。
+       *
+       * 所以把父层那条通道原样递下去：弹窗还是弹在主人眼前，
+       * 「她要动：xxx」里写的是子Agent 要跑的命令 —— 主人一样能点头或拒绝。
+       * 父层没有（比如老的调用路径）就是 undefined，cmd-guard 那边自然会失败关闭。
+       */
+      askApproval: parent?.askApproval ?? null,
       subagentDepth: parentDepth + 1,
     },
     async () => {

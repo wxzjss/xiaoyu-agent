@@ -3577,6 +3577,44 @@ function json(res, code, obj) {
 const PENDING_ASKS = new Map();
 
 /**
+ * 【2026-11-18 加·审批通道的工厂函数】
+ *
+ * 原来这段逻辑**只写在主聊天路由那一处**（内联 27 行）。可全仓有 4 个地方
+ * 会建工具上下文：主聊天、worker 派发、续跑、断流后恢复。只有第一处接了审批，
+ * 另外三处 `askApproval` 是 undefined —— 而 cmd-guard 的规矩是「问不到就不动」。
+ *
+ * 于是那些路径上，任何危险命令都会被当场拦死，**主人连问都没被问**，
+ * 她只会看到「主人没有点头」然后寸步难行，还查不出原因。
+ *
+ * 所以抽成这一个函数，四处共用：行为完全一致（60s 超时、abort、桌面通知），
+ * 以后要改也只改这一处。
+ *
+ * @param {Function} send 往当前 SSE 推事件的函数
+ * @param {Function} notifyDesktop 桌面通知（可空）
+ * @param {AbortSignal} signal 这一轮的信号，掐了就算不许
+ */
+function makeAskApproval({ send, notifyDesktop, signal }) {
+  return ({ toolName, reason }) => new Promise((resolve) => {
+    const requestId = 'ask_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    let settled = false;
+    const finish = (yes, why) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      PENDING_ASKS.delete(requestId);
+      try { console.log('[ask] ' + requestId + ' tool=' + toolName + ' -> ' + (yes ? '允许' : '不许') + '（' + why + '）'); } catch {}
+      resolve(yes === true);
+    };
+    const timer = setTimeout(() => finish(false, '60s 超时'), 60000);
+    PENDING_ASKS.set(requestId, finish);
+    try { if (signal) signal.addEventListener('abort', () => finish(false, '本轮被掐'), { once: true }); } catch {}
+    try { send({ type: 'ask_approval', toolName: String(toolName || ''), reason: String(reason || ''), requestId }); }
+    catch (e) { finish(false, 'send 失败：' + String(e?.message || e)); }
+    try { if (notifyDesktop) notifyDesktop('ask-approval', '小鱼在等你确认', '她要动：' + String(toolName || '').slice(0, 40)); } catch {}
+  });
+}
+
+/**
  * 前情能插在哪儿（只认「安全缝」）。
  *
  * 上游网关按 OpenAI 协议验形状，一条死规矩：
@@ -4075,7 +4113,7 @@ async function startPeerTurn(sessionId) {
       } catch {}
       return -1;
     })();
-    const out = await runWithToolContext({ sessionId, snap, signal: ac.signal, outbox: null, pushEvent: (ev) => { try { send(ev); } catch {} }, stashFile: (f) => {
+    const out = await runWithToolContext({ sessionId, snap, signal: ac.signal, outbox: null, askApproval: makeAskApproval({ send, notifyDesktop: null, signal: ac.signal }), pushEvent: (ev) => { try { send(ev); } catch {} }, stashFile: (f) => {
         try {
           const ss = (typeof session !== 'undefined' && session) ? session : null;
           if (ss && Array.isArray(ss.messages) && f) {
@@ -4444,7 +4482,7 @@ async function startQueuedTurn(sessionId, queue = null) {
       } catch {}
       return -1;
     })();
-    const out = await runWithToolContext({ sessionId, snap, signal: ac.signal, outbox: null, pushEvent: (ev) => { try { send(ev); } catch {} }, stashFile: (f) => {
+    const out = await runWithToolContext({ sessionId, snap, signal: ac.signal, outbox: null, askApproval: makeAskApproval({ send, notifyDesktop: null, signal: ac.signal }), pushEvent: (ev) => { try { send(ev); } catch {} }, stashFile: (f) => {
         try {
           const ss = (typeof session !== 'undefined' && session) ? session : null;
           if (ss && Array.isArray(ss.messages) && f) {
@@ -5142,7 +5180,7 @@ async function resumeInterruptedTurn(onlySessionId) {
     };
 
 
-    const out = await runWithToolContext({ sessionId, snap, signal: ac.signal, outbox: null, pushEvent: (ev) => { try { send(ev); } catch {} }, stashFile: (f) => {
+    const out = await runWithToolContext({ sessionId, snap, signal: ac.signal, outbox: null, askApproval: makeAskApproval({ send, notifyDesktop: null, signal: ac.signal }), pushEvent: (ev) => { try { send(ev); } catch {} }, stashFile: (f) => {
         try {
           const ss = (typeof session !== 'undefined' && session) ? session : null;
           if (ss && Array.isArray(ss.messages) && f) {
@@ -13071,27 +13109,11 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
          * 现在在这里把通道接上：SSE 推 ask_approval 给前端 → 前端弹确认框（「她要动：xx」）
          * → 点允许/不许 POST /api/ask-approval → 这里 resolve。
          * 【失败关闭】60 秒没答复 = 不许；这一轮被掐（abort）也算不许 ——
-         * 问不到主人就不动，绝不「问不到就自己决定」。 */
-        askApproval: ({ toolName, reason }) => new Promise((resolve) => {
-          const requestId = 'ask_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-          let settled = false;
-          const finish = (yes, why) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            PENDING_ASKS.delete(requestId);
-            try { console.log('[ask] ' + requestId + ' ui=' + toolName + ' -> ' + (yes ? '允许' : '不许') + '（' + why + '）'); } catch {}
-            resolve(yes === true);
-          };
-          const timer = setTimeout(() => finish(false, '60s 超时'), 60000);
-          PENDING_ASKS.set(requestId, finish);
-          try { if (ac.signal) ac.signal.addEventListener('abort', () => finish(false, '本轮被掐'), { once: true }); } catch {}
-          try { send({ type: 'ask_approval', toolName: String(toolName || ''), reason: String(reason || ''), requestId }); }
-          catch (e) { finish(false, 'send 失败：' + String(e?.message || e)); }
-          /* 【2026-11-11 加·桌面通知】她卡在等主人点头（60 秒没人答就不动）——
-           * 主人切走了得喊一声。只报工具名（ui_delete 这种），不带 reason 全文。 */
-          try { notifyDesktop('ask-approval', '小鱼在等你确认', '她要动：' + String(toolName || '').slice(0, 40)); } catch {}
-        }),
+         * 问不到主人就不动，绝不「问不到就自己决定」。
+         *
+         * 【2026-11-18 改】逻辑抽成 makeAskApproval 了 —— 因为另外三处
+         * （worker 派发 / 续跑 / 断流恢复）也要用同一份，不能只有主轮有。 */
+        askApproval: makeAskApproval({ send, notifyDesktop, signal: ac.signal }),
         pushEvent: (ev) => { try { send(ev); } catch {} }, stashFile: (f) => {
         try {
           const ss = (typeof session !== 'undefined' && session) ? session : null;

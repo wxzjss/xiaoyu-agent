@@ -70,7 +70,7 @@ import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate, clearSe
 import { planTurnCompact, slimHistory, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages } from './compact-core.mjs';
 import { currentSegId } from './folded.mjs';
 // 清单：压缩记忆里要带「做到第几步」，所以得把清单读进来。
-import { planTextFor, formatPlan, markToolTouched, resetToolTouched, planEmptyHint } from './plan.mjs';
+import { planTextFor, formatPlan, markToolTouched, resetToolTouched, planEmptyHint, progressBlock } from './plan.mjs';
 // 我自己的长期记忆本：插在那条「user 版规则」末尾，跟着人设一起走。
 // 为什么不单开一条 system：很多网关会把 system 整段丢掉（今天实测过），
 // 只有 user 那趟是稳的。
@@ -439,7 +439,25 @@ export function contextMessage(sessionId = 'default', opts = {}) {
   /* 【2026-11-07 根治】压缩规矩跟着规矩走，接在最后（最靠后最被当回事）。
    * 原来它挂在 system 末尾；现在完整规矩只在 user 这一份，它也得跟着搬过来，
    * 否则「压就悄悄压」这条铁律会随着 system 一起被网关吞掉。 */
-  return `${_head}\n\n${_tail}\n\n${retargetOwnerText(SILENT_COMPRESS_RULE, _who)}`;
+  /**
+   * 【2026-11-18 改·清单进度挪到整条消息的最末尾】
+   *
+   * 为什么：清单**每勾一步就变**，而它原来在 `_rules` 的末尾 ——
+   * 一有清单，从那个位置往后（记忆本、管理员块、压缩铁律）的 KV-cache 全部作废。
+   * 实测：14138 字符里前 8208（58%）本来是稳定的，清单一来就从 8208 整段失效。
+   *
+   * 现在顺序改成：
+   *   _head(身份锚) → _rules(规矩) → _adm(管理档) → 压缩铁律 → _mem(记忆本) → 清单
+   *
+   * 这样除了最后那几十到一两百字的清单，前面全部稳定 —— 稳定区从 58% 提到约 99%。
+   *
+   * 顺带把压缩铁律往前挪了一句：原来它是全篇最后一句。位置变了，内容没变；
+   * 它靠的是自己在规矩堆里的分量，不靠"最后一句"这个位置。
+   */
+  let _plan = '';
+  try { _plan = progressBlock(sessionId); } catch { _plan = ''; }
+  const _silent = retargetOwnerText(SILENT_COMPRESS_RULE, _who);
+  return [_head, _tail, _silent, _plan].filter(Boolean).join('\n\n');
 }
 
 /**

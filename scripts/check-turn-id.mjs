@@ -90,6 +90,12 @@ try {
 
   const s1 = readSession();
   ok(!!s1, '会话落盘了');
+  /**
+   * 【格式版本】1.0 起会话文件带 `v`。1 → 2 就是加了 `_turn` 这个纯新增字段，
+   * 所以老程序读到会忽略、老文件当 v=1 读。这里钉住"确实写进去了"，
+   * 不然以后要写迁移代码时又得靠"有没有某个字段"猜版本。
+   */
+  ok(s1 && s1.v === 2, '落盘文件带格式版本 v=2', '实际 v=' + (s1 && s1.v));
   const msgs1 = (s1 && Array.isArray(s1.messages)) ? s1.messages : [];
   const stamped1 = msgs1.filter((m) => m && typeof m._turn === 'string' && m._turn);
   note('总消息 ' + msgs1.length + ' 条，其中带 _turn 的 ' + stamped1.length + ' 条');

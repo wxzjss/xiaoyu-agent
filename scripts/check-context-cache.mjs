@@ -1,0 +1,168 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+
+/**
+ * 上下文缓存友好度守卫
+ *
+ * 【为什么要专门守这个】
+ *
+ * 提示词每轮都整条发给模型，而**缓存是按前缀匹配的**：
+ * 前缀里只要有一个字变了，从那一位往后的缓存全部作废。
+ *
+ * 2026-11-18 实测过一个真实案例：清单原来塞在规则末尾（8208 字处），
+ * 于是「勾一个勾」会让后面 42% 的字符全部失效（约 5900 字 / 3700 token），
+ * 每勾一次付一次全价。把清单挪到最末尾之后，同样操作只影响 140 字。
+ *
+ * 这条东西最大的风险是**悄悄退化**：谁哪天往中间塞一段带时间戳/进度/计数的内容，
+ * 缓存命中率当场掉一半，而**所有功能检查都是绿的**（功能没坏，只是变贵）。
+ * 所以必须有一个只看「前后两次是不是逐字节相同」的守卫。
+ *
+ * 【判据】
+ *   · 同一状态下连续两轮：必须**逐字节相同**（差一个字都算红）
+ *   · 清单勾一步：只许影响尾部一小段（给出上限，超了报红）
+ *   · 记忆本变化：允许影响，但要**报告影响比例**（不判红，因为那本来就是会变的东西）
+ *
+ * 全部用隔离数据目录，不碰主人真实数据。
+ */
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.join(HERE, '..');
+
+let pass = 0;
+let fail = 0;
+const bad = [];
+function ok(name, cond, detail = '') {
+  if (cond) { pass++; console.log('  ✓ ' + name + (detail ? '  （' + detail + '）' : '')); }
+  else { fail++; bad.push(name + (detail ? ' —— ' + detail : '')); console.log('  ✗ ' + name + (detail ? ' —— ' + detail : '')); }
+}
+function note(s) { console.log('    · ' + s); }
+
+/* 隔离数据目录（必须用真名 MINI_AGENT_DATA，写成 XIAOYU_DATA_DIR 会静默落到真实目录） */
+const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-ctxcache-'));
+process.env.MINI_AGENT_DATA = DIR;
+
+const agent = await import(pathToFileURL(path.join(ROOT, 'src', 'agent.mjs')).href);
+const plan = await import(pathToFileURL(path.join(ROOT, 'src', 'plan.mjs')).href);
+
+/** 两段文本第一个不同的位置；相同返回 -1 */
+function firstDiff(a, b) {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return i;
+  return a.length === b.length ? -1 : n;
+}
+
+console.log('一、同一状态下连续两轮必须逐字节相同');
+{
+  const K = '__cache_stable__';
+  plan.planAction(K, { action: 'clear' });
+  const a = agent.contextMessage(K, {});
+  const b = agent.contextMessage(K, {});
+  ok('空会话：两轮完全相同', a === b, a === b ? '' : '差在 ' + firstDiff(a, b));
+
+  plan.planAction(K, { action: 'create', goal: '稳定测试', steps: ['A', 'B', 'C'] });
+  const c = agent.contextMessage(K, {});
+  const d = agent.contextMessage(K, {});
+  ok('有清单：两轮完全相同', c === d, c === d ? '' : '差在 ' + firstDiff(c, d));
+
+  plan.planAction(K, { action: 'update', stepId: plan.loadPlan(K).steps[0].id, status: 'doing' });
+  const e = agent.contextMessage(K, {});
+  const f = agent.contextMessage(K, {});
+  ok('清单有 doing：两轮完全相同', e === f, e === f ? '' : '差在 ' + firstDiff(e, f));
+
+  plan.planAction(K, { action: 'clear' });
+}
+
+console.log('\n二、清单勾一步，只许影响尾部');
+{
+  const K = '__cache_tick__';
+  plan.planAction(K, { action: 'clear' });
+  plan.planAction(K, { action: 'create', goal: '勾选测试', steps: ['X', 'Y', 'Z'] });
+  const before = agent.contextMessage(K, {});
+  plan.planAction(K, { action: 'update', stepId: plan.loadPlan(K).steps[0].id, status: 'doing' });
+  const after = agent.contextMessage(K, {});
+
+  const at = firstDiff(before, after);
+  const affected = before.length - at;
+  const pct = affected / before.length;
+
+  note('总长 ' + before.length + ' 字符，差异从第 ' + at + ' 字开始');
+  note('受影响 ' + affected + ' 字符（约 ' + Math.round(affected / 1.6) + ' token）= ' + (pct * 100).toFixed(1) + '%');
+
+  ok('清单在文本最末尾（差异起点 ≥ 总长的 95%）', at >= before.length * 0.95,
+    '起点 ' + at + ' / ' + before.length + ' = ' + (at / before.length * 100).toFixed(1) + '%');
+  ok('勾一步的影响不超过总长的 3%', pct <= 0.03,
+    (pct * 100).toFixed(1) + '%');
+
+  /* 回归护栏：如果哪天有人把清单塞回 rules 中间，这条会红 */
+  const inRules = agent.contextMessage(K, {}).indexOf('正在办');
+  ok('清单确实在 context 里（没被弄丢）', inRules >= 0, '位置 ' + inRules);
+  ok('清单位置在记忆本之后（不在规则中间）', (() => {
+    const memAt = after.indexOf('记忆本');
+    if (memAt < 0) return true;              // 没有记忆本就无从比较
+    return inRules > memAt;
+  })(), '清单 ' + inRules + ' / 记忆本 ' + after.indexOf('记忆本'));
+
+  plan.planAction(K, { action: 'clear' });
+}
+
+console.log('\n三、记忆本变化的影响（不判红，只报告 + 设一个上限）');
+{
+  const K = '__cache_mem__';
+  plan.planAction(K, { action: 'clear' });
+  const before = agent.contextMessage(K, {});
+
+  /* 模拟她往记忆本里写东西 */
+  const memFile = path.join(DIR, '.state', 'memory', K + '.md');
+  fs.mkdirSync(path.dirname(memFile), { recursive: true });
+  fs.writeFileSync(memFile, '# 固定记忆\n- 测试用的一条记忆\n\n# 滚动摘要\n- R0001 测试\n', 'utf8');
+
+  const after = agent.contextMessage(K, {});
+  const at = firstDiff(before, after);
+  const pct = at / before.length;
+
+  note('总长 ' + before.length + ' → ' + after.length);
+  note('差异从第 ' + at + ' 字开始，前 ' + (pct * 100).toFixed(0) + '% 仍可命中缓存');
+
+  /**
+   * 这条给的是**下限**而不是精确值：记忆本本来就该在"会变"的那一段里。
+   * 只要它还落在后半段（≥50%），前面一大截稳定前缀就能继续用。
+   * 真正的红线是"记忆本跑到最前面"——那等于每次写记忆都把整条前缀废掉。
+   */
+  ok('记忆本在 context 的后半段（前面的规则还能缓存）', pct >= 0.5,
+    '稳定区 ' + (pct * 100).toFixed(0) + '%');
+  ok('写记忆之后总长增加了（说明真的读到了）', after.length > before.length,
+    '+' + (after.length - before.length) + ' 字符');
+
+  try { fs.rmSync(memFile, { force: true }); } catch {}
+}
+
+console.log('\n四、源码层面的护栏（防以后有人改坏）');
+{
+  const p = fs.readFileSync(path.join(ROOT, 'src', 'persona.mjs'), 'utf8');
+  const a = fs.readFileSync(path.join(ROOT, 'src', 'agent.mjs'), 'utf8');
+
+  ok('buildSystemPrompt 里不再拼清单（清单交给 contextMessage 放在最后）',
+    !/parts\.push\(_pb\)/.test(p),
+    '如果这里又有 progressBlock，清单就回到规则中间了');
+
+  ok('contextMessage 里在末尾拼清单',
+    /_silent[\s\S]{0,200}_plan|_plan[\s\S]{0,200}_silent/.test(a));
+
+  /* 反例：不许往稳定区塞这些会每轮变的东西 */
+  const volatile = [
+    ['时间戳', /Date\.now\(\)[\s\S]{0,40}(push|join)/],
+    ['随机数', /Math\.random\(\)[\s\S]{0,40}(push|join)/],
+    ['进程号', /process\.pid[\s\S]{0,40}(push|join)/],
+  ];
+  for (const [name, re] of volatile) {
+    ok('稳定区里没有塞' + name, !re.test(p) && !re.test(a));
+  }
+}
+
+console.log('\n' + (fail ? '✗ ' + fail + ' 项没过' : '✓ 全部通过') + '（' + pass + ' 过 / ' + fail + ' 挂）');
+if (bad.length) { console.log('\n没过的是：'); bad.forEach((b) => console.log('  · ' + b)); }
+
+try { fs.rmSync(DIR, { recursive: true, force: true }); } catch {}
+process.exit(fail ? 1 : 0);

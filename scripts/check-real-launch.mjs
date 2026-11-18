@@ -23,10 +23,21 @@ import { existsSync, rmSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { connect } from './_cdp-connect.mjs';
+import { pickFreePort, probeCdp } from './_cdp-port.mjs';
 
 const PORT_NUM = Number(process.argv[2] || 8788);
 const BASE = 'http://127.0.0.1:' + PORT_NUM;
-const CDP_PORT = 9231;
+/**
+ * 【2026-11-18 改·调试端口不再写死】
+ *
+ * 原来写死 9231。实测踩到：那个端口被一个**已经死了的进程**占着
+ * （netstat 还显示 LISTENING，但 Get-Process 说"已不存在"，挂了一上午没释放），
+ * Edge 于是退到 IPv6 才起来，而脚本探的是 127.0.0.1（IPv4）→ 报「浏览器没起来」。
+ *
+ * 现在：起浏览器**之前**真 bind 一次挑一个能用的端口（见 _cdp-port.mjs），
+ * 探测也 IPv4/IPv6 都试。这样连跑十轮也不会撞。
+ */
+let CDP_PORT = 9231;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0, skip = 0;
@@ -76,6 +87,7 @@ let child = null, cdp = null, sid = '';
     console.log('临时会话 ' + sid + '（验完会删）');
 
     /* ── 起独立无头浏览器，打开这个会话 ── */
+    CDP_PORT = await pickFreePort(9231);       // 挑一个真的没被占的（幽灵占用会让写死的端口永远起不来）
     const profile = mkdtempSync(join(tmpdir(), 'xy-real-'));
     child = spawn(EDGE, [
       '--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
@@ -86,13 +98,12 @@ let child = null, cdp = null, sid = '';
 
     let up = false;
     for (let i = 0; i < 40; i++) {
-      try {
-        const list = await fetch('http://127.0.0.1:' + CDP_PORT + '/json').then((r) => r.json());
-        if (list.some((t) => t.type === 'page' && String(t.url).includes('127.0.0.1'))) { up = true; break; }
-      } catch {}
+      /* IPv4/IPv6 都试 —— Edge 在 IPv4 被占时会退到 [::1]，只探 127.0.0.1 会误判 */
+      const pr = await probeCdp(CDP_PORT);
+      if (pr.ok && pr.list.some((t) => t.type === 'page' && String(t.url).includes('127.0.0.1'))) { up = true; break; }
       await sleep(300);
     }
-    if (!up) { console.log('✘ 浏览器没起来'); process.exit(1); }
+    if (!up) { console.log('✘ 浏览器没起来（端口 ' + CDP_PORT + '）'); process.exit(1); }
     cdp = await connect({ port: CDP_PORT, match: String(PORT_NUM) });
     await sleep(900);
 

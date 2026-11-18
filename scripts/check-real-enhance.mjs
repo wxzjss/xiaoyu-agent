@@ -17,10 +17,13 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { connect } from './_cdp-connect.mjs';
+import { pickFreePort, probeCdp } from './_cdp-port.mjs';
 
 const PORT_NUM = Number(process.argv[2] || 8788);
 const BASE = 'http://127.0.0.1:' + PORT_NUM;
-const CDP_PORT = 9232;
+const CDP_PORT_START = 9232;
+/** 运行期挑一个真能用的端口（见 _cdp-port.mjs 的说明：写死的端口会被幽灵占用卡死） */
+let CDP_PORT = CDP_PORT_START;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let pass = 0, fail = 0, skip = 0;
@@ -50,6 +53,7 @@ let child = null, cdp = null, sid = '';
     const s = await fetch(BASE + '/api/sessions/new', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then((r) => r.json()).catch(() => null);
     sid = String((s && (s.session || s) && (s.session || s).id) || '');
 
+    CDP_PORT = await pickFreePort(CDP_PORT_START);   // 挑一个真没被占的（幽灵占用会让写死的端口永远起不来）
     const profile = mkdtempSync(join(tmpdir(), 'xy-rstar-'));
     child = spawn(EDGE, ['--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
       '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
@@ -57,7 +61,9 @@ let child = null, cdp = null, sid = '';
       '--user-data-dir=' + profile, BASE + '/?s=' + encodeURIComponent(sid)], { stdio: 'ignore' });
 
     for (let i = 0; i < 40; i++) {
-      try { const l = await fetch('http://127.0.0.1:' + CDP_PORT + '/json').then((r) => r.json()); if (l.some((t) => t.type === 'page' && String(t.url).includes('127.0.0.1'))) break; } catch {}
+      /* IPv4/IPv6 都试 —— Edge 在 IPv4 被占时会退到 [::1] */
+      const pr = await probeCdp(CDP_PORT);
+      if (pr.ok && pr.list.some((t) => t.type === 'page' && String(t.url).includes('127.0.0.1'))) break;
       await sleep(300);
     }
     cdp = await connect({ port: CDP_PORT, match: String(PORT_NUM) });

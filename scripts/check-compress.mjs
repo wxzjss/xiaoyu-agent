@@ -22,6 +22,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { pickFreePort } from './_cdp-port.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
@@ -31,7 +32,19 @@ const argv = process.argv.slice(2);
 const wantAll = argv.includes('--all');
 const wantId = argv.find((a) => /^sm[a-z0-9]+$/i.test(a)) || '';
 
-const PORT = 8799;   // 躲开 .env 里的 8787（那一个被主人的 app 占着）
+/**
+ * 【2026-11-18 改·端口不能写死】
+ *
+ * 原来写死 8799。全量检查里这一项经常报 `✘ 跑挂了：fetch failed` / `服务器起不来`，
+ * 而单独跑就过 —— 根因跟 CDP 端口那类一模一样：
+ * 上一项实机检查超时被杀，它起的 server 留成孤儿进程占着 8799，
+ * 这一项再起 server 就 bind 失败。
+ *
+ * 现在起服务**之前**先挑一个真能用的（复用人手一个的 _cdp-port.mjs，
+ * 它本质就是"真 bind 一次看能不能用"，跟用途无关）。
+ * 起点仍是 8799，只有被占才顺移。
+ */
+let PORT = 8799;   // 躲开 .env 里的 8787（那一个被主人的 app 占着）
 
 const say = (s = '') => console.log(s);
 const head = (s) => { say(); say('─'.repeat(62)); say(s); say('─'.repeat(62)); };
@@ -147,6 +160,9 @@ const statOf = (file) => {
 async function verifyOne(seed) {
   const lines = [];
   const ok = (cond, msg) => { lines.push((cond ? '  ✔ ' : '  ✘ ') + msg); return cond; };
+
+  /* 挑一个真能用的端口（写死的话，上一项检查留下的孤儿 server 会让这里永远起不来） */
+  PORT = await pickFreePort(8799);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-cc-'));
   const stateDir = path.join(tmp, '.state');

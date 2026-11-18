@@ -113,6 +113,30 @@ const readBtn = () => cdp.eval(`return (function(){
     }
 
     console.log('\n── 五、增强中再点 = 取消 ──');
+    /**
+     * 【2026-11-18 修·这节必须先等上一轮落定】
+     *
+     * 原来这里直接设值 → 点第一下 → 点第二下，假定第一下是「启动」、第二下是「取消」。
+     * 但如果**上面那节还挂在 busy**（模型 60 秒没回，上面 SKIP 了），
+     * 第一下点击走的是 `enhanceRestore()`（取消上一轮），
+     * 第二下走的是 `enhanceRun()`（又启动一个）——
+     * 于是读到的就是 busy:true + 输入框是原文，两条一起红。
+     *
+     * 那不是产品 bug，是**这一节没清干净自己的前置状态**。
+     * 现在先等 busy 落回 false（最多 8 秒），等不到就点一下强制取消，再开始。
+     */
+    for (let i = 0; i < 40; i++) {
+      const st = await readBtn();
+      if (st && st.busy === false) break;
+      await sleep(200);
+    }
+    {
+      const st = await readBtn();
+      if (st && st.busy) {
+        await cdp.eval(`document.getElementById('enhanceBtn').click(); return 1;`);  // 强制取消
+        await sleep(600);
+      }
+    }
     await cdp.eval(`(function(){ const i=document.getElementById('input'); i.value='写一段自我介绍'; i.dispatchEvent(new Event('input',{bubbles:true})); return 1; })();`);
     await sleep(200);
     await cdp.eval(`document.getElementById('enhanceBtn').click(); return 1;`);

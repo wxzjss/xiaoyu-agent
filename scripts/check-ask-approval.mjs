@@ -141,7 +141,22 @@ const _myTargetPids = new Set();
  * **每次脚本启动第一件事**就是读这个文件，把上次没清掉的 pid 全杀掉。
  * 强杀留下的孤儿，下一次跑就自动收走了。
  */
-const PID_LEDGER = 'D:\\小鱼Agent\\scripts\\.notepad-pids.json';
+/**
+ * 【2026-11-18 改·不要写死本机绝对路径】
+ *
+ * 原来这里是 `'D:\\小鱼Agent\\scripts\\.notepad-pids.json'` —— 写死的。
+ * 两个问题：
+ *   ① 这个仓库搬过一次家（C:\Users\...\WorkBuddy\  →  D:\），
+ *      再搬一次、或者别人 clone 到别处，这块就直接失效（而且失效是**静默**的：
+ *      扫尸扫不到，记事本孤儿又回来了，但没有任何报错）；
+ *   ② 它是 `scripts/` 下的文件，`scripts/` 是**会进发布包**的目录 ——
+ *      本机用户名/盘符不该出现在发布物里。
+ * 现在按「脚本自己所在的目录」算，跟仓库放哪儿无关。
+ */
+const SCRIPTS_DIR = import.meta.dirname || join(process.cwd(), 'scripts');
+const PID_LEDGER = join(SCRIPTS_DIR, '.notepad-pids.json');
+/** 调试日志（跑一次写一次，收尾自动删） */
+const DIALOG_LOG = join(SCRIPTS_DIR, '_dlglog.txt');
 
 function sweepStaleLedger() {
   try {
@@ -267,7 +282,7 @@ async function cdpWaitDialogAndClick(cdp, wantClickOk) {
           turns: (window.turns||[]).length,
           busy: String(window._curInFlight),
         })`);
-        fsAppend('D:\\小鱼Agent\\scripts\\_dlglog.txt', 'i=' + i + ' ' + st);
+        fsAppend(DIALOG_LOG, 'i=' + i + ' ' + st);
       } catch (e) {}
     }
     const v = await cdpTry(cdp, `return (function(){
@@ -379,7 +394,26 @@ try {
     await sleep(9000);
   } catch {}
   const hasInput = await cdpTry(cdp, `return !!document.getElementById('input')`);
-  if (!hasInput) throw new Error('页面上没有 #input（页面没就绪？）');
+  /**
+   * 【2026-11-18 改·原来只查一次，页面慢一点就抛错】
+   *
+   * 现场：全量检查跑到这一项时，reload 后固定等 9 秒、只查一次 #input，
+   * 没查着就 throw「页面上没有 #input（页面没就绪？）」——
+   * 而单独跑同一条 9/9 全过。
+   *
+   * 原因是全量里前面的实机检查会起停实例，机器负载高、页面加载慢，
+   * 9 秒不够。**这不是产品问题，是等待策略太硬**。
+   * 现在改成轮询（最多再等 15 秒），页面一就绪就往下走，不浪费也不误判。
+   */
+  let ready = hasInput;
+  if (!ready) {
+    for (let i = 0; i < 50; i++) {
+      await sleep(300);
+      ready = await cdpTry(cdp, `return !!document.getElementById('input')`);
+      if (ready) { console.log('  （页面比预期慢，多等了 ' + ((i + 1) * 0.3).toFixed(1) + ' 秒）'); break; }
+    }
+  }
+  if (!ready) throw new Error('页面上没有 #input（等了 24 秒仍没就绪）');
 
   const PROMPT = '请按顺序做这两件事，别做别的，做完用一句话汇报：'
     + '1) 调用 ui_observe 工具，hwnd 参数填 ' + np.hwnd + '；'
@@ -456,4 +490,17 @@ try {
 } finally {
   killTarget(np && np.pid);
   await iso.stop();
+  /**
+   * 【2026-11-18 加·自己造的垃圾自己收】
+   *
+   * 这两个文件以前每跑一次就留在仓库里（.notepad-pids.json 7 字节、_dlglog.txt 6KB），
+   * 而且 `.notepad-pids.json` 还被 git 追着（`_dlglog.txt` 被 .gitignore 挡了）。
+   * 结果每次跑完全量检查，`git status` 里就多一条噪音，
+   * 我之前误把它提交进仓库过一次（后来 `git rm --cached` 才清掉）。
+   *
+   * 注意：pid 账本清掉是安全的 —— 它只在「进程被强杀」时才有用，
+   * 而正常收尾这条路上，killTarget 已经把该杀的都杀了。
+   */
+  try { if (existsSync(PID_LEDGER)) unlinkSync(PID_LEDGER); } catch {}
+  try { if (existsSync(DIALOG_LOG)) unlinkSync(DIALOG_LOG); } catch {}
 }

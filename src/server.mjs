@@ -366,6 +366,8 @@ import {
  * 都是「异步取、同步读」—— contextMessage 只读缓存，这里负责定时刷新。 */
 import { warmEnv } from './sysinfo.mjs';
 import { refreshDevice } from './device-info.mjs';
+/* 【2026-11-18】十句之后按上下文自动起名（主人要求） */
+import { maybeAutoName } from './auto-name.mjs';
 
 /**
  * 界面文件目录。
@@ -14711,13 +14713,38 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       }
       // 正常结束那条路已经接过一次；出错 / 被中止时这里兜底，
       // 不然「半截回答」也跟着丢。commitWireBack 内部用 Set 记账，重复调不会重复接。
-      try {
-        commitWireBack();
-      } catch {}
-      /**
-       * 【收尾存盘：绝不能拿这一轮开工时那份老 session 覆盖】
-       *
-       * 2026-10-26 实测抓到的真凶（插话丢话）：
+        try {
+          commitWireBack();
+        } catch {}
+        /**
+         * 【2026-11-18 加·十句之后按上下文自动起名（主人要求）】
+         *
+         * 放在这个 finally 里，是因为它是这一轮的**唯一必然出口** ——
+         * 正常说完、报错、被主人掐断，三条路都会走到这儿；
+         * 放在 commitWireBack 后面，是因为要先把这一轮的话接回历史，
+         * 起名时看到的上文才是完整的。
+         *
+         * **不 await**：起名要调一次模型（几秒），绝不能让它拖住收尾 ——
+         * 主人那边看到的是「她说完了」，收尾就该立刻结束。
+         *
+         * 内部会自己判断「够不够十句 / 主人有没有手动改过 / 是不是已经起过」，
+         * 不满足就直接返回，不花这个钱。
+         */
+        try {
+          const _sessForName = session;
+          const _sidForName = sessionId;
+          maybeAutoName(_sessForName, _sidForName, (title) => {
+            try {
+              const lv = liveLogs.get(_sidForName);
+              if (lv) appendLiveCache(lv, { type: 'session_title', title, at: Date.now() });
+            } catch {}
+            try { diagLog('auto-name', _sidForName + ' → ' + title); } catch {}
+          }).catch(() => {});
+        } catch {}
+        /**
+         * 【收尾存盘：绝不能拿这一轮开工时那份老 session 覆盖】
+         *
+         * 2026-10-26 实测抓到的真凶（插话丢话）：
        *   · 这一轮在 4212 行 getSession() 拿到 session 对象，一路攥着；
        *   · 主人插话时 /api/interject 也调 getSession()，但那边发现磁盘比内存新，
        *     会从磁盘 loadSession() 读一份**全新的对象**，push 话、存盘；
@@ -15843,10 +15870,12 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
     try {
       const id = String(sid || '');
       if (!isSessionId(id)) return { ok: false, error: 'bad sessionId' };
-      const saved = renameSession(id, title);
-      if (!saved) return { ok: false, error: 'rename failed' };
-      const hot = sessions.get(id);
-      if (hot) hot.title = saved.title;
+        /* 【2026-11-18】这是**她自己**起的名字，标成 'ai' ——
+         * 十句之后如果主人没手动改过，自动改名可以把它换掉（见 auto-name.mjs）。 */
+        const saved = renameSession(id, title, 'ai');
+        if (!saved) return { ok: false, error: 'rename failed' };
+        const hot = sessions.get(id);
+        if (hot) { hot.title = saved.title; hot.titleBy = 'ai'; }
       try {
         const lv = liveLogs.get(id);
         if (lv) appendLiveCache(lv, { type: 'session_title', title: saved.title, at: Date.now() });

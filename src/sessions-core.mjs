@@ -258,6 +258,8 @@ function shapeSession(id, raw) {
     /* 【2026-11-18 加】格式版本：文件里没写 v = 1（1.0 之前的老会话）。
      * 见 SCHEMA_VERSION 上的说明 —— 读出来给上层判断，不参与渲染。 */
     schemaVersion: readSchemaVersion(raw),
+    /* 没这个字段的老会话：当作「主人起的」，自动改名不去碰它 */
+    titleBy: (raw.titleBy === 'ai' || raw.titleBy === 'auto') ? raw.titleBy : 'user',
     title: cleanTitle(raw.title) || '新会话',
     createdAt: Number(raw.createdAt) || 0,
     updatedAt: Number(raw.updatedAt) || 0,
@@ -499,6 +501,9 @@ export function saveSession(session, _attempt = 0) {
      *  edit.mjs 的 undoEdit 拿到空栈，永远回「没有可撤销的修改」。
      *  跟 rewinds 一样跟着会话落盘。 */
     edits: Array.isArray(session.edits) ? session.edits.slice(-200) : [],
+    /* 【2026-11-18】名字是谁起的 —— 见 renameSession 的注释。
+     * 只在有值时写，别给老会话平白多一个字段。 */
+    ...(session.titleBy ? { titleBy: String(session.titleBy) } : {}),
   };
   /**
    * 【删过的指纹跟着落盘】2026-10-29
@@ -747,12 +752,25 @@ export function uniqueSessionTitle(id, wantTitle) {
   return (stem + ' ' + Date.now().toString(36).slice(-3)).slice(0, MAX_TITLE);
 }
 
-export function renameSession(id, title) {
+export function renameSession(id, title, by = 'user') {
   const s = loadSession(id);
   if (!s) return null;
   const next = uniqueSessionTitle(id, title);
   if (!next) return null;
   s.title = next;
+  /**
+   * 【2026-11-18 加·记下「这个名字是谁起的」】
+   *
+   * 主人要求：「用户累计发出十句消息后，如果用户没有手动改过会话名，
+   * 就调当前会话 API 根据上下文给会话改名」。
+   *
+   * 要判断「有没有手动改过」，就得知道每次改名是谁发起的：
+   *   · 'user' —— 主人在界面上改名（**最高优先级，永不被自动改名覆盖**）
+   *   · 'ai'   —— 她自己用 rename_session 起的（第一轮常见，只凭一句话，往往不准）
+   *   · 'auto' —— 十句之后按上下文自动起的
+   * 老会话没这个字段 → 当作 'user'（宁可不改，也不要覆盖人家起好的名字）。
+   */
+  s.titleBy = (by === 'ai' || by === 'auto') ? by : 'user';
   /**
    * 【2026-11-17 主人要求·改完名要清掉之前弹过的起名提示】
    *

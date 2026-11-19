@@ -51,3 +51,22 @@ ok('旧书架 6 条 /api/knowledge/* 路由已删除',
   !/url\.pathname\s*===\s*'\/api\/knowledge/.test(server));
 ok('server 只从 knowledge.mjs 引 initKnowledge（其余函数已无调用方）',
   server.includes("import { initKnowledge } from './knowledge.mjs'"));
+
+/* ── ③ 知识史书·知识卡默认折叠（2026-11-18 主人钦点） ──
+ * 主人原话：「把【知识库】里知识卡改为默认折叠，点击可展开」。
+ * 只钉源码形状：正文默认 display:none + 标题行点击切换 + 按钮不被吞 +
+ * 箭头跟着变。真机渲染由 check-live-render-dom 那层兜。 */
+console.log('\n知识史书·知识卡折叠：\n');
+ok('知识卡正文默认 display:none（一进来是收起的）',
+  html.includes('class="kbKnowBody" style="display:none'));
+ok('点标题行切换展开 / 收起（不绑整张卡，步骤正文能选中复制）',
+  html.includes("querySelectorAll('.kbKnowHead')")
+  && html.includes("body.style.display = open ? 'none' : ''"));
+ok('点标题时忽略「改 / 删」两个按钮，各走各的 onclick',
+  html.includes("if (e.target.closest('button')) return;"));
+ok('折叠箭头 ▸ / ▾ 跟着展开状态变',
+  html.includes('kbKnowArrow') && html.includes("arrow.textContent = open ? '▸' : '▾'"));
+ok('编辑时按 class 找卡（不再靠 style 里有没有 border 猜）',
+  html.includes("btn.closest('.kbKnowCard')"));
+
+if (fail > 0) process.exit(1);

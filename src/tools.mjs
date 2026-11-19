@@ -7,6 +7,8 @@ import { exec, execFile, spawnSync } from 'node:child_process';
 import { resolve, dirname, isAbsolute, relative, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.mjs';
+/* 【2026-11-18】工作区按会话分（主人问「为什么所有工作区都在同一个文件夹下」） */
+import { workspaceFor, sharedWorkspace, runInSession, currentSessionId as wsSessionId } from './workspace.mjs';
 /* 【2026-11-07 harness 重做 · P5】简单命令不进 PowerShell（省约 300ms/次启动）。
  * 直接引子模块，不绕 index —— tools.mjs 和 tools-sendfile 是循环依赖，加载链越短越稳。 */
 import { pickShell } from './harness/exec-shell.mjs';
@@ -70,7 +72,28 @@ import { teamOn, dispatchWorker, stopWorker } from './team.mjs';
  */
 const LIMIT = 200000;
 
-const ROOT = resolve(config.workspace);
+/**
+ * 【2026-11-18 改·工作区按会话分】
+ *
+ * 原来这里是 `const ROOT = resolve(config.workspace)` —— 一个模块级常量，
+ * 所有会话共用一份目录（主人的真实数据目录里堆了 255 个文件，分不清谁是谁的）。
+ *
+ * 现在改成函数：**按当前会话现算**。见 src/workspace.mjs 的说明。
+ *   · 会话自己那份：`<共享区>/sessions/<sid>/`（相对路径默认落这儿）
+ *   · 共享区（老目录）：照样读写放行 —— 旧文件一个都不会「消失」
+ *
+ * 为什么保留 `ROOT` 这个名字：它在这个文件里被引用了十几处，
+ * 全部改名风险大、收益零。改成函数后调用处一律写 `ROOT()`。
+ */
+const ROOT = () => {
+  try {
+    /* 先看异步链路里那个（并发安全），没有再退到 CTX 单例 */
+    const sid = wsSessionId() || ctxNow()?.sessionId || CTX.sessionId;
+    return workspaceFor(sid);
+  } catch {
+    return resolve(config.workspace || process.cwd());
+  }
+};
 /** 程序自己的安装目录（src 的上一级），scripts/ 和 dump/ 都在这下面 */
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 /**
@@ -177,7 +200,10 @@ export function runWithToolContext(ctx, fn) {
    * 补在 usage._ms 上：跟着 usage 一起落盘，重绘历史也还在，不会「切走再回来就没了」。
    */
   const _t0 = Date.now();
-  const p = CTX_STORE.run(merged, fn);
+  /* 【2026-11-18】把「这一轮替哪个会话干活」也塞进异步链路 ——
+   * workspace.mjs / outbox.mjs 靠它算这个会话的工作区目录。 */
+  const _sid = String(merged?.sessionId || '');
+  const p = _sid ? runInSession(_sid, () => CTX_STORE.run(merged, fn)) : CTX_STORE.run(merged, fn);
   if (!p || typeof p.then !== 'function') return p;
   return p.then((r) => {
     try {
@@ -545,8 +571,27 @@ function isSessionMemoryBook(abs) {
 }
 
 export function safePath(p, { tool = '' } = {}) {
-  const abs = isAbsolute(p) ? resolve(p) : resolve(ROOT, p);
+  let abs = isAbsolute(p) ? resolve(p) : resolve(ROOT(), p);
   if (!abs) throw new Error(`路径不对：${p}`);
+  /**
+   * 【2026-11-18 加·相对路径的「老文件」回退】
+   *
+   * 工作区按会话分之后，相对路径默认落在 `sessions/<sid>/`。可主人的旧文件
+   * 全都还在共享区（根目录）—— 老会话里她写 `read_file('dump/logs/x.out')`，
+   * 按新规矩会找 `sessions/<sid>/dump/logs/x.out`，找不到就报「文件不存在」，
+   * 看上去跟「文件被删了」一模一样。
+   *
+   * 所以：**只读**工具用相对路径时，本会话目录下没有、共享区里有的，就用共享区那份。
+   * 写工具绝不回退 —— 否则她改一个同名文件会把共享区的旧件盖掉，
+   * 那才是真的丢东西。新写的一律进自己会话目录。
+   */
+  if (!isAbsolute(p) && READ_ONLY_TOOLS.has(tool)) {
+    try {
+      const shared = resolve(sharedWorkspace(), p);
+      const mine = abs;
+      if (mine !== shared && !existsSync(mine) && existsSync(shared)) abs = shared;
+    } catch { /* 回退失败就按原路径来，别把这一轮卡死 */ }
+  }
   /**
    * 长期记忆关着时，记忆本**只读**：
    *   · 读类工具（read_file / list_dir）照常放行 —— 主人要的就是「还能看」
@@ -609,16 +654,34 @@ export function safePath(p, { tool = '' } = {}) {
    * 只放行**读类工具**：那目录里的东西是我的落盘产物，模型能看，但不该往里写。
    */
   if (READ_ONLY_TOOLS.has(tool) && isToolOutFile(abs)) return abs;
-  const rel = relative(ROOT, abs);
-  if (rel.startsWith('..') || isAbsolute(rel)) {
-    /* 不在主工作区，但落在这台机器的开发仓库里 → 放行（见上面 DEV_REPO 的说明） */
-    if (DEV_REPO) {
-      const r2 = relative(DEV_REPO, abs);
-      if (!r2.startsWith('..') && !isAbsolute(r2)) return abs;
-    }
-    throw new Error(`path outside workspace is not allowed: ${p}`);
+  /**
+   * 【2026-11-18 改·工作区按会话分之后，放行范围是两块】
+   *
+   *   ① 这个会话自己的目录（相对路径默认落这儿）
+   *   ② **共享区**（老的全局 workspace）—— 旧文件全在这儿，不放行就等于「文件没了」
+   *
+   * 为什么不放行「别的会话的目录」：那才是分区的意义。她换会话干活时，
+   * 不该顺手翻到另一个会话的草稿。真要看，主人开管理员权限就行。
+   */
+  const inside = (base) => {
+    const r = relative(base, abs);
+    return !r.startsWith('..') && !isAbsolute(r);
+  };
+  const wsNow = ROOT();
+  const shared = sharedWorkspace();
+  if (inside(wsNow)) return abs;                       // ① 自己的目录
+  if (wsNow !== shared && inside(shared)) {
+    /* ② 共享区 —— 但要挡掉 `sessions/<别人>/` 那一层 */
+    const rel = relative(shared, abs).replace(/\\/g, '/');
+    const other = /^sessions\/[^/]+(\/|$)/.test(rel);
+    if (!other) return abs;
   }
-  return abs;
+  /* 不在工作区，但落在这台机器的开发仓库里 → 放行（见上面 DEV_REPO 的说明） */
+  if (DEV_REPO) {
+    const r2 = relative(DEV_REPO, abs);
+    if (!r2.startsWith('..') && !isAbsolute(r2)) return abs;
+  }
+  throw new Error(`path outside workspace is not allowed: ${p}`);
 }
 
 /**
@@ -804,7 +867,46 @@ export const tools = [
       required: ['path'],
     },
     async run({ path }) {
+      /**
+       * 【2026-11-18 改·「.」要看得见老文件】
+       *
+       * 相对路径默认落进 `sessions/<sid>/`，可主人问「工作区里有什么」时，
+       * 想看的往往是**根目录**（他的素材、旧 dump 都在那儿）。
+       * 只列会话目录会让她回一句「这里是空的」—— 明明有一屋子东西。
+       *
+       * 所以：列「.」时，会话目录里有的照列，另外把共享区根上的东西也带上，
+       * 标一句「（共享区）」分清楚。会话目录里已有同名项就不重复列。
+       * 显式给了子路径（比如 `dump/logs`）就按 safePath 那套走，不做合并。
+       */
+      const NL = String.fromCharCode(10);
+      const isRoot = !path || String(path).trim() === '.' || String(path).trim() === './';
       const abs = safePath(path || '.', { tool: 'list_dir' });
+      const rowsOf = async (dir, mark) => {
+        const entries = await readdir(dir, { withFileTypes: true });
+        return Promise.all(entries.map(async (e) => {
+          if (e.isDirectory()) return `${e.name}/` + mark;
+          try {
+            const s = await stat(resolve(dir, e.name));
+            return `${e.name} (${s.size}B)` + mark;
+          } catch {
+            return e.name + mark;
+          }
+        }));
+      };
+      if (isRoot) {
+        const shared = sharedWorkspace();
+        const mine = abs;
+        const a = await rowsOf(mine, '');
+        if (mine !== shared && existsSync(shared)) {
+          const seen = new Set(a.map((x) => String(x).replace(/\s*\(.*$/, '').replace(/\/$/, '')));
+          const b = (await rowsOf(shared, ' （共享区）'))
+            .filter((x) => !seen.has(String(x).replace(/\s*\(.*$/, '').replace(/\/$/, '')))
+            /* 不把 `sessions/` 列出来：那是所有会话目录的父目录，列出来等于邀请她往里翻 */
+            .filter((x) => !String(x).startsWith('sessions/'));
+          return [...a, ...b].sort().join(NL) || '(empty)';
+        }
+        return a.sort().join(NL) || '(empty)';
+      }
       const entries = await readdir(abs, { withFileTypes: true });
       const rows = await Promise.all(
         entries.map(async (e) => {
@@ -935,6 +1037,61 @@ export const tools = [
         }
       } catch (e) {
         return 'ERROR：搜不动（' + String((e && e.message) || e) + '）';
+      }
+
+      /**
+       * 【2026-11-18 补·会话目录没搜到就去共享区再搜一遍】
+       *
+       * 默认根是这个会话自己的目录，可主人的老文件、老 dump 全在共享区根上。
+       * 只搜会话目录的话，她说「没搜到」—— 其实东西就在隔壁那间屋。
+       * 只在**一条都没搜到**时才补这一趟：有结果就不用翻两遍，省时间。
+       */
+      if (!hits.length) {
+        const shared = sharedWorkspace();
+        if (root !== shared && !isAbsolute(String(path || ''))) {
+          try {
+            const root2 = shared;
+            const files2 = [];
+            const walk2 = (dir, depth) => {
+              if (truncated || depth > 12 || files2.length > MAX_FILES) return;
+              let ents;
+              try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+              for (const e of ents) {
+                const fp = resolve(dir, e.name);
+                if (e.isDirectory()) {
+                  if (SKIP_DIR.has(e.name) || e.name.indexOf('.trash') === 0 || e.name === 'sessions') continue;
+                  walk2(fp, depth + 1);
+                  continue;
+                }
+                if (!e.isFile() || BIN_RE.test(e.name)) continue;
+                if (gRe) {
+                  const relp = relative(root2, fp).split(String.fromCharCode(92)).join('/');
+                  if (!gRe.test(e.name) && !gRe.test(relp)) continue;
+                }
+                files2.push({ fp, depth });
+              }
+            };
+            walk2(root2, 0);
+            files2.sort((x, y) => x.depth - y.depth);
+            for (const f of files2) {
+              if (hits.length >= cap) break;
+              let t;
+              try {
+                const st2 = await stat(f.fp);
+                if (st2.size > MAX_BYTES) continue;
+                t = await readFile(f.fp, 'utf8');
+              } catch { continue; }
+              if (t.indexOf(String.fromCharCode(0)) >= 0) continue;
+              const ls = t.split(String.fromCharCode(10)).map((x) => x.split(String.fromCharCode(13)).join(''));
+              for (let i = 0; i < ls.length && hits.length < cap; i++) {
+                if (re.test(ls[i])) {
+                  const rel = relative(root2, f.fp).split(String.fromCharCode(92)).join('/') || f.fp;
+                  hits.push('（共享区）' + rel + ':' + (i + 1) + ': ' + ls[i].trim().slice(0, 220));
+                }
+              }
+            }
+          } catch { /* 补搜失败就当没搜到，别把这一轮弄挂 */ }
+        }
       }
 
       if (!hits.length) return '没搜到「' + pat + '」。（换个词试试；或者文件在 node_modules / .git 里，那些我默认不搜。）';
@@ -1236,7 +1393,7 @@ export const tools = [
           /* 【P5】简单命令走 cmd，省掉 PowerShell 那 300ms 启动；
            * 出现 $ / 引号 / 管道 / cmdlet 一律回老路，分错只会慢、不会跑歪。 */
           {
-            cwd: ROOT,
+            cwd: ROOT(),
             /* 【2026-11-14 主人钦点·软超时】长任务不设硬超时（0=不限），
              * 改成下面按「有没有输出」判；普通命令还是原来的 2 分钟硬超时。 */
             timeout: _longTask ? 0 : _TO,
@@ -1810,7 +1967,7 @@ export const tools = [
     async run({ urls, file, dir, follow }) {
       let list = Array.isArray(urls) ? urls.slice() : [];
       if (file) {
-        const p = isAbsolute(file) ? file : resolve(ROOT, file);
+        const p = isAbsolute(file) ? file : resolve(ROOT(), file);
         if (!existsSync(p)) throw new Error(`file not found: ${p}`);
         list = list.concat(
           readFileSync(p, 'utf8')
@@ -1916,9 +2073,10 @@ export const tools = [
         const { writeFileSync, copyFileSync: cp, statSync, existsSync } = await import('node:fs');
         // 工作区里找不到，就按程序根目录再找一次（dump/txt 在那儿，抓来的书也顺手）
         const rel = String(path);
+        /* 【2026-11-18 改·按会话分】先找这个会话自己的目录，再找共享区（旧书都放那儿）。 */
         const guesses = isAbsolute(rel)
           ? [rel]
-          : [resolve(config.workspace || process.cwd(), rel), resolve(rel)];
+          : [resolve(ROOT(), rel), resolve(sharedWorkspace(), rel), resolve(rel)];
         const abs = guesses.find((g) => existsSync(g)) || guesses[0];
         statSync(abs);
         const raw = readFileSync(abs, 'utf8');
@@ -3506,7 +3664,7 @@ async function runToolInner(name, rawArgs, sessionId) {
   const _snapNow = (() => { try { return ctxNow()?.snap; } catch { return null; } })();
   if (name === 'write_file' && _snapNow) {
     try {
-      snapshotBeforeWrite(_snapNow, args?.path);
+      snapshotBeforeWrite(_snapNow, args?.path, wsSessionId() || ctxNow()?.sessionId || CTX.sessionId);
     } catch {}
   }
   try {

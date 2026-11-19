@@ -10,24 +10,20 @@
  *   ⑤ 删除：直接没了，不复活
  *   ⑥ 回车不受影响：在跑时按回车仍然是**直接插话**，不进队列
  *
- * 跑法：node scripts/check-presend-e2e.mjs [端口]
- *   应用没起 / 找不到浏览器 → SKIP（不判红：run-all-checks 里通常没起应用）
+ * 跑法：node scripts/qa-run-isolated.mjs scripts/check-presend-e2e.mjs
+ *   （或直接跑全量；必须由隔离实例提供 BASE + 一次性 token，核对不上就拒绝运行）
  *
  * 不碰真模型：busy 是伪造的，fetch 只把 /api/interject 换成假的记账，
  * 其余请求照原样走。所以这个脚本不花钱、不写脏数据。
  */
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { connect } from './_cdp-connect.mjs';
 import { makeTempDir } from './_tmp.mjs';
+import { requireIsolatedTarget, openBrowser } from './_test-instance.mjs';
 
-/* 【端口】run-all-checks 跑的是隔离实例（XY_CHECK_PORT，默认 8950）——
- * 有它就跟着它走，别去操作主人正开着的 8788。手动跑的时候不设变量就是 8788。 */
-const PORT_NUM = Number(process.argv[2] || process.env.XY_CHECK_PORT || 8788);
-const BASE = 'http://127.0.0.1:' + PORT_NUM;
-const CDP_PORT = Number(process.env.XY_CDP_PORT2 || 9247);
+/* 【端口】只认隔离实例自己报的 BASE。测试目标身份由 requireIsolatedTarget 核对
+ * （pid + token + 工作区），核对不上直接抛错 —— 绝不回落到主人正在用的实例。 */
+const BASE = await requireIsolatedTarget();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let pass = 0, fail = 0, skip = 0;
@@ -37,14 +33,7 @@ const ok = (c, m, extra) => {
 };
 const sk = (m, why) => { skip++; console.log('  SKIP ' + m + (why ? '  → ' + why : '')); };
 
-const EDGE = [
-  process.env.XY_EDGE,
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Google/Chrome/Application/chrome.exe',
-].filter(Boolean).find((p) => { try { return existsSync(p); } catch { return false; } });
-
-let child = null, cdp = null, sid = '';
+let browser = null, cdp = null, sid = '';
 
 /* 页面里的一小块「探针」：读状态 + 造状态 */
 const PROBE = `
@@ -76,34 +65,33 @@ async function typeAndSendByButton(text) {
 
 (async () => {
   try {
-    const health = await fetch(BASE + '/api/health', { signal: AbortSignal.timeout(4000) }).then((r) => r.json()).catch(() => null);
-    if (!health) { sk('插话预发送真机验收', BASE + ' 没有应用在跑（先 npm start）'); return done(); }
-    if (!EDGE) { sk('插话预发送真机验收', '找不到 Edge/Chrome'); return done(); }
-
     const s = await fetch(BASE + '/api/sessions/new', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: '预发送验收（可删）' }),
     }).then((r) => r.json()).catch(() => null);
     sid = String((s && (s.session || s) && (s.session || s).id) || '');
-    if (!sid) { sk('插话预发送真机验收', '建会话失败'); return done(); }
+    if (!sid) throw new Error('建会话失败');
 
-    const profile = makeTempDir('xy-presend-');
-    child = spawn(EDGE, ['--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
-      '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
-      '--disable-renderer-backgrounding', '--remote-debugging-port=' + CDP_PORT,
-      '--user-data-dir=' + profile, BASE + '/?s=' + encodeURIComponent(sid)], { stdio: 'ignore' });
-
-    for (let i = 0; i < 40; i++) {
-      try {
-        const l = await fetch('http://127.0.0.1:' + CDP_PORT + '/json').then((r) => r.json());
-        if (l.some((t) => t.type === 'page' && String(t.url).includes('127.0.0.1'))) break;
-      } catch {}
-      await sleep(300);
+    browser = await openBrowser({
+      url: BASE + '/?s=' + encodeURIComponent(sid),
+      profile: makeTempDir('xy-presend-'),
+    });
+    cdp = await connect({ port: browser.cdpPort, match: BASE });
+    /* 页面 load 了不等于前端脚本已经把输入框挂上。
+     * 跑批时机器忙，固定等 1200ms 会撞在空 DOM 上，随后 typeAndSendByButton
+     * 对 null 写 value。等关键节点真正出现，失败才是业务失败。 */
+    let uiReady = false;
+    for (let i = 0; i < 50; i++) {
+      uiReady = await cdp.eval(`
+        if (!document.getElementById('input') || typeof booted === 'undefined') return false;
+        const ready = await Promise.race([booted.then(() => true), new Promise(r => setTimeout(() => r(false), 250))]);
+        return ready && typeof pendingQueue !== 'undefined' && typeof sendBuffered === 'function' && sessionId === ${JSON.stringify(sid)};
+      `).catch(() => false);
+      if (uiReady) break;
+      await sleep(200);
     }
-    cdp = await connect({ port: CDP_PORT, match: String(PORT_NUM) });
-    await sleep(1200);
+    ok(uiReady, '页面里预发送那套还在（sync 到位）');
+    if (!uiReady) throw new Error('页面关键节点未就绪（#input / pendingQueue / sendBuffered）');
 
-    ok(await cdp.eval('return typeof pendingQueue !== "undefined" && typeof sendBuffered === "function";'),
-      '页面里预发送那套还在（sync 到位）');
 
     /* 装探针 + 把 /api/interject 换成记账（不真插话，不花钱） */
     await cdp.eval(PROBE + `
@@ -236,21 +224,25 @@ async function typeAndSendByButton(text) {
     fail++;
     console.log('  [!!] 脚本自身出错：' + (e && e.message ? e.message : e));
   } finally {
-    done();
+    await done();
   }
 })();
 
-function done() {
+async function done() {
   try { if (cdp) cdp.close(); } catch {}
-  try { if (child) child.kill(); } catch {}
+  try { if (browser) await browser.close(); } catch {}
   /* 收掉测试会话（不留在主人侧栏里） */
   if (sid) {
-    fetch(BASE + '/api/sessions/delete', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sid }),
-    }).catch(() => {});
+    try {
+      const response = await fetch(BASE + '/api/sessions/delete', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sid }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok || !(await response.json())?.ok) throw new Error('HTTP ' + response.status);
+    } catch (e) {
+      ok(false, '清理临时会话失败', e.message);
+    }
   }
-  setTimeout(() => {
-    console.log('\n插话预发送·真机：' + pass + ' 过 / ' + fail + ' 挂 / ' + skip + ' 跳过');
-    process.exit(fail ? 1 : 0);
-  }, 300);
+  console.log('\n插话预发送·真机：' + pass + ' 过 / ' + fail + ' 挂 / ' + skip + ' 跳过');
+  process.exitCode = fail ? 1 : 0;
 }

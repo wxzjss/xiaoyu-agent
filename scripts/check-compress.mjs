@@ -131,11 +131,23 @@ async function startUpstream() {
 }
 
 const api = async (method, p, body) => {
-  const r = await fetch(`http://127.0.0.1:${PORT}${p}`, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  /* 【2026-11-18 补·瞬时不可达重试】全量里这一项前面常有实机检查刚被 timeout 杀掉，
+   * 起 server / 开 CDP 那几秒系统负载很高，单次 fetch 偶尔 ECONNRESET / ECONNREFUSED。
+   * 单跑永远过、全量偶尔红 —— 就是这个。给 3 次重试，仍失败才往上传。 */
+  let r = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      r = await fetch(`http://127.0.0.1:${PORT}${p}`, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      break;
+    } catch (e) {
+      if (i === 2) throw e;
+      await new Promise((d) => setTimeout(d, 800));
+    }
+  }
   let data = null;
   try { data = await r.json(); } catch { /* 有的接口回空 */ }
   return { status: r.status, data };
@@ -254,11 +266,24 @@ async function verifyOne(seed) {
 
     // 第一轮：说一句，逼它压缩
     const chatOne = async (text) => {
-      const r = await fetch(`http://127.0.0.1:${PORT}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: sid, message: text }),
-      });
+      /* 【2026-11-18 补·瞬时不可达重试】全量里这一项前面常有实机检查刚被 timeout 杀掉，
+       * 孤儿 server 有时会短暂吃掉端口/连接被 reset —— 单次 fetch 就 ECONNRESET。
+       * 起服务前的 health 探活已经挡了大部分，这里再给 chat 一层 3 次重试兜底，
+       * 仍失败才往上传（那时是真挂，按失败算）。 */
+      let r = null;
+      for (let i = 0; i < 3; i++) {
+        try {
+          r = await fetch(`http://127.0.0.1:${PORT}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: sid, message: text }),
+          });
+          break;
+        } catch (e) {
+          if (i === 2) throw e;
+          await new Promise((d) => setTimeout(d, 1200));
+        }
+      }
       /* 2026-11-15 修：原来 await r.text() 等整条 SSE 流结束才返回。
        * 压缩一旦触发，上游假服务器那边的连接不会自己 end，fetch 就一直挂着，
        * 到 5 分钟被底层掐掉 —— 表现成「跑挂了：terminated」，还误判成压缩没挺住。

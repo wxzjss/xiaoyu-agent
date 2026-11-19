@@ -187,8 +187,17 @@ const INJECT = `
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: INJECT });
 
     /* 带着会话 id 重新打开 —— 等价于「重启后点开这个会话」 */
-    const url = inst.base + '/?s=' + encodeURIComponent(SID);
-    await cdp.eval(`location.href = ${JSON.stringify(url)}; return 1;`);
+    let visit = 0;
+    const open = async (label) => {
+      const url = new URL('/', inst.base);
+      url.searchParams.set('s', SID);
+      url.searchParams.set('qaVisit', String(++visit));
+      let diagnostic = '';
+      if (!(await cdp.nav(url.href, { onFailure: (reason) => { diagnostic = reason; } }))) {
+        throw new Error('配色探针：' + label + '，页面导航未完成：' + diagnostic);
+      }
+    };
+    await open('初次加载');
     await sleep(1500 + AGENTS_DELAY + 1200);
 
     const out = await cdp.eval(READ);
@@ -245,7 +254,7 @@ const INJECT = `
       writeFileSync(agentsFile, JSON.stringify(raw, null, 2), 'utf8');
       console.log('  （把卡色临时改成 #ff6b6b，验「数据回来后会不会自动重渲染」）');
 
-      await cdp.eval(`location.href = ${JSON.stringify(url)}; return 1;`);
+      await open('改色后加载');
       await sleep(1200);
       const mid = await cdp.eval(READ);
       await sleep(AGENTS_DELAY + 1500);
@@ -292,7 +301,7 @@ const INJECT = `
      *      而且**不许闪**。这一档正是「内置表 vs 自定义色」冲突的最终验收。
      */
     const runBlocked = async (label) => {
-      await cdp.eval(`location.href = ${JSON.stringify(url)}; return 1;`);
+      await open(label);
       await sleep(3000);
       const got = await cdp.eval(READ);
       console.log('  ── ' + label + '：__mateColors.size=' + got.mapSize + ' ──');

@@ -2,11 +2,27 @@ import { detectBase } from './_base.mjs';
 const BASE = detectBase();
 import fs from 'node:fs';
 
+/**
+ * 【2026-11-18 修·服务瞬时不可达不许把整个守卫崩掉】
+ * 全量跑到这一条时，隔离实例偶尔会在 90s 模型超时之后短暂不肯连
+ * （实测 ECONNREFUSED 127.0.0.1:8950）。原来 fetch 直接抛，
+ * 顶层 try 接不住 —— 一屏堆栈、断言数 0，看着像代码回归，其实只是抖动。
+ * 这里重试 3 次（每次隔 1s），仍连不上才抛（那时是真故障，该红）。
+ */
 const api = async (p, o) => {
-  const r = await fetch(BASE + p, o);
-  const t = await r.text();
-  let j = null; try { j = JSON.parse(t); } catch {}
-  return { status: r.status, text: t, json: j };
+  let lastErr = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = await fetch(BASE + p, o);
+      const t = await r.text();
+      let j = null; try { j = JSON.parse(t); } catch {}
+      return { status: r.status, text: t, json: j };
+    } catch (e) {
+      lastErr = e;
+      if (i < 2) await new Promise((done) => setTimeout(done, 1000));
+    }
+  }
+  throw lastErr;
 };
 const post = (p, b) => api(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {}) });
 
@@ -81,7 +97,8 @@ const nameOf = (id) => (all.find((a) => a.id === id) || {}).name
 const made = [];
 async function setup(ids) {
   const m = await post('/api/sessions/new', { title: '__ord__' });
-  const sid = m.json.session.id;
+  const sid = m.json && m.json.session && m.json.session.id;
+  if (!sid) throw new Error('建测试会话失败：' + String(m.text || '').slice(0, 200));
   made.push(sid);
   await post('/api/agents/group', { sessionId: sid, agentIds: ids });
   await post('/api/agents/group/order', { sessionId: sid, agentIds: ids });

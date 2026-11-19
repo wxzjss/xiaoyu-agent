@@ -66,7 +66,24 @@ ok('改名后推 session_title 事件',
 ok('前端收得到（更新标题 + 刷会话列表）',
   /ev\.type === 'session_title'/.test(ui) && /paintSessNow\(\)/.test(ui));
 
-/* ── ⑤ 顺带：子Agent 步骤不能是英文工具名 ─────────── */
+/* ── ④ 补·起名时机：主人说满十句才催（2026-11-18 主人追加） ────────────
+ *
+ * 原话：「把插件【会话起名】回滚成一开始的样子，然后仅在一开始的样子上改为
+ *        主人发十条消息后」。
+ *
+ * 「一开始的样子」= 她自己用 rename_session 起（人设在身）——
+ * 所以特别要挡住的是「再挂一个独立小模型自动起名」那版（那版跑出来是
+ * 「聊天列表分页与滚动优化」这种目录名，不是她的名字）。
+ */
+ok('第一轮不再催她起名（门槛挪到十句）',
+  /_userSaidCount\s*>=\s*10/.test(srv),
+  '门槛还在第一轮的话，她只看见一句话就起名，名字跟后面干的事对不上');
+ok('十句 + 还叫「新会话」两个条件同时成立才催',
+  /_nameNow === '新会话' && _userSaidCount >= 10/.test(srv));
+ok('数句数时排除 context / _sysNote',
+  /!m\.context && !m\._sysNote\)\.length/.test(srv));
+ok('没有独立小模型外挂（主人要回滚到「她自己起」）',
+  !/auto-name\.mjs/.test(srv.replace(/\/\*[\s\S]*?\*\//g, '')));
 ok('子Agent 进度用中文功能名（label）而不是 tc.name',
   /onProgress\(`\$\{label\}\\$\{__argHint\}`\)/.test(sub)
   || (sub.includes('onProgress(`${label}${__argHint}`)') && !sub.includes('onProgress(`${tc.name}${__argHint}`)')),

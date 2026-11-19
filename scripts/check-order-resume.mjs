@@ -4,11 +4,23 @@ const DATA = process.env.XY_TEST_DATA || process.env.MINI_AGENT_DATA || 'C:/User
 const BASE = detectBase();
 import fs from 'node:fs';
 
+/* 【2026-11-18 修·服务瞬时不可达重试】同 check-order-speaks：
+ * 全量里隔离实例偶尔在模型超时后短暂连不上，原来一抛就裸崩、日志空一片。
+ * 重试 3 次，还不行才真失败。 */
 const api = async (p, o) => {
-  const r = await fetch(BASE + p, o);
-  const t = await r.text();
-  let j = null; try { j = JSON.parse(t); } catch {}
-  return { status: r.status, text: t, json: j };
+  let lastErr = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = await fetch(BASE + p, o);
+      const t = await r.text();
+      let j = null; try { j = JSON.parse(t); } catch {}
+      return { status: r.status, text: t, json: j };
+    } catch (e) {
+      lastErr = e;
+      if (i < 2) await new Promise((done) => setTimeout(done, 1000));
+    }
+  }
+  throw lastErr;
 };
 const post = (p, b) => api(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {}) });
 
@@ -18,8 +30,8 @@ const chk = (name, cond, extra = '') => {
   else { bad++; console.log('  [FAIL] ' + name + (extra ? '  ' + extra : '')); }
 };
 
-const ag = await (await fetch(BASE + '/api/agents')).json();
-const BX = Object.fromEntries(ag.agents.map((a) => [a.name, a.id]))['小白曦'];
+const ag = await api('/api/agents');
+const BX = Object.fromEntries((ag.json.agents || []).map((a) => [a.name, a.id]))['小白曦'];
 
 async function makeSid(tag) {
   const m = await post('/api/sessions/new', { title: tag });
@@ -36,13 +48,13 @@ function diskMsgs(sid) {
 
 // 发一句，按事件真实到达先后记说话人
 async function chat(sid, text, opt = {}, mainName = '小鱼') {
-  const r = await fetch(BASE + '/api/chat', {
+  const r = await api('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId: sid, message: text, ...opt }),
   });
   if (r.status !== 200) return { err: true, status: r.status, seq: [] };
-  const raw = await r.text();
+  const raw = String(r.text || '');
   const seq = [];
   let fishChars = 0;
   const lines = raw.split('\n').filter((x) => x.startsWith('data: '));

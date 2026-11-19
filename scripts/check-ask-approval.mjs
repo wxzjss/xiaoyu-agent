@@ -415,9 +415,19 @@ try {
   }
   if (!ready) throw new Error('页面上没有 #input（等了 24 秒仍没就绪）');
 
+  /**
+   * 【2026-11-18 改·把「重新观察」写进提示词】
+   *
+   * 原来只说「1) ui_observe 2) ui_key」。第二轮时模型常常觉得
+   * 「我上一轮刚看过」，于是**跳过 observe 直接 ui_key** —— 而 observe 已经作废，
+   * ui_key 当场返回「✗ 上一次观察已经过期了」，根本走不到审批那一步，
+   * 弹窗自然永远不出现（实测第二轮就是这样 278 秒超时）。
+   *
+   * 这不是审批链路的 bug，是**测试没把话说全**。现在明确要求每次都先重看一遍。
+   */
   const PROMPT = '请按顺序做这两件事，别做别的，做完用一句话汇报：'
-    + '1) 调用 ui_observe 工具，hwnd 参数填 ' + np.hwnd + '；'
-    + '2) 调用 ui_key 工具，keys 参数填 ctrl+delete。';
+    + '1) **重新**调用 ui_observe 工具（上一次的观察已经作废，必须重看一次），hwnd 参数填 ' + np.hwnd + '；'
+    + '2) 紧接着调用 ui_key 工具，keys 参数填 ctrl+delete。';
 
   /**
    * 【2026-11-16 加·第一句常常「发出去了但没开轮」】
@@ -485,21 +495,26 @@ try {
 
   /* ===== 第二轮：弹窗 → 真浏览器里点「允许」→ 工具执行 ===== */
   console.log('\n=== 2. 点「允许」===');
-  const r2 = await sendAndGetSid(PROMPT);
-  const sent2 = r2.sent;
-  ok(sent2 === 'sent', '第二轮消息发出', String(sent2));
-  const sid2 = r2.sid;
-  /* 2026-11-14 诊断 */
-  try {
-    const rn = await fetch(iso.base + '/api/running').then((r) => r.text());
-    const ss = await fetch(iso.base + '/api/sessions').then((r) => r.text());
-    writeFileSync(join(SCRIPTS_DIR, '_diag2.json'), JSON.stringify({ sid, sid2, sent2, rn: rn.slice(0, 500), ss: ss.slice(0, 800) }, null, 2));
-  } catch (e) {}
-  ok(Boolean(sid2), '第二轮拿到 sessionId', String(sid2));
+  /** 同第一轮：弹窗没出来就重来一轮（原因一样 —— observe 作废导致 ui_key 提前失败） */
+  let dlg2 = '';
+  let tools2 = [];
+  let sid2 = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r2 = await sendAndGetSid(PROMPT);
+    const sent2 = r2.sent;
+    ok(sent2 === 'sent', (attempt ? '重试：' : '') + '第二轮消息发出', String(sent2));
+    sid2 = r2.sid;
+    ok(Boolean(sid2), (attempt ? '重试：' : '') + '第二轮拿到 sessionId', String(sid2));
 
-  const dlg2 = await cdpWaitDialogAndClick(cdp, true);
+    dlg2 = await cdpWaitDialogAndClick(cdp, true);
+    tools2 = await waitUiKeyDone(iso.base, sid2);
+    if (String(dlg2).startsWith('clicked:')) break;
+    if (attempt === 0) {
+      console.log('  （第二轮弹窗没出来 —— 还是 observe 作废；重来一轮）');
+      try { await waitTurnEnd(iso.base, sid2); } catch {}
+    }
+  }
   ok(dlg2.startsWith('clicked:'), '确认框弹出且点掉了「允许」', String(dlg2).slice(0, 60));
-  const tools2 = await waitUiKeyDone(iso.base, sid2);
   ok(tools2.some((t) => t.ok === true || /按了/.test(String(t.output || ''))),
     '点允许后 ui_key 真的执行了（ok / 「按了 ctrl+delete」）',
     tools2.map((t) => 'ok=' + t.ok + ' out=' + String(t.output || '').slice(0, 40)).join(' | '));

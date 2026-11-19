@@ -21,6 +21,8 @@ import { progressBlock } from './plan.mjs';
 import { fishOn } from './fish-presence.mjs';
 // 会话绑的智能体卡：绑了自定义卡，基线人设就换成那张卡的正文（见 agents.mjs）。
 import { agentForSession, getAgent, groupAgentIds, mainAgentId } from './agents.mjs';
+/* 【2026-11-18】「该联网就联网」那段只在【联网搜索】开着时注入 —— 要查功能开关 */
+import { featureOnFor } from './features.mjs';
 // 管理员权限：这个会话开了那一档就把「整台机器都能动」写进提示词（见 admin-mode.mjs）。
 import { adminPromptBlock } from './admin-mode.mjs';
 
@@ -360,6 +362,32 @@ const WORK_STYLE_BLOCK = [
 ].join(String.fromCharCode(10));
 
 /**
+ * 【2026-11-18 主人钦点·不确定就去联网，不许凭记忆猜】
+ *
+ * 原话：「我希望小鱼Agent在遇到需要联网搜索的问题时不要自己猜，该联网就去联网」。
+ *
+ * 病根：她有 web_search / fetch_url，工具描述里也写了「答案要看最新情况就先用它」，
+ * 但**系统提示里一条规矩都没有** —— 于是默认走「我记得大概是…」这条路，
+ * 报出来的版本号、价格、日期、谁在什么职位，全可能是训练数据里的旧值。
+ * 对主人来说，这比「我不知道」糟糕得多：错的东西看起来跟对的一样可信。
+ *
+ * 为什么单独一段而不是塞进 WORK_STYLE_BLOCK：这段只在【联网搜索】功能开着时才有意义，
+ * 关掉那条功能她就没有这两个工具，还催她"去搜"只会让她编一个动作。
+ * 所以由 buildSystemPrompt 按 featureOnFor 决定加不加。
+ *
+ * 写得很具体（列出哪几类问题必须搜），是因为「需要联网的问题」这种抽象说法
+ * 模型会自己解释成"我觉得不需要"。列成清单它才躲不掉。
+ */
+const WEB_FIRST_BLOCK = [
+  '【拿不准就去搜，别凭记忆答】',
+  '· 下面这些**一律先 web_search 再开口**：版本号/发布情况、价格与资费、谁现在担任什么职位、比赛/榜单/票房/销量、政策法规的现行条文、今天或最近发生的事、某个库/API 现在还流不流行怎么用。',
+  '· 训练数据里记得的东西会过期。**记得不等于现在还对** —— 凡是有可能变过的，先去核一遍。',
+  '· 搜到摘要不够就 fetch_url 打开原文看；两个来源对不上就多看一个，别挑一个顺眼的当结论。',
+  '· 实在搜不到、或者这台机器上【联网搜索】被关掉了 —— **直说「我查不到」**，别用"一般来说""通常"把猜测包成答案。',
+  '· 不联网也能答的（常识、写代码、算数、翻本地文件、聊闲天）不用搜 —— 别为了显得勤快去搜一堆没用的。',
+].join(String.fromCharCode(10));
+
+/**
  * 【2026-11-12 加·干完活的收尾必须有格式】
  *
  * 主人原话：「你看你最后一段话，这是你干完活后的总结，又臭又长」。
@@ -553,6 +581,12 @@ const parts = [
     parts.push(TASTE_BLOCK);
     // 主动并行工作规矩：多件互不依赖的活默认同时派（主人 2026-11-13 钦点，被动就要知道——见 WORK_STYLE_BLOCK 说明）
     parts.push(WORK_STYLE_BLOCK);
+    /* 【2026-11-18 加】该联网就联网，不许凭记忆猜（主人钦点）。
+     * 只在【联网搜索】功能真开着时加 —— 关掉了她手里没有 web_search/fetch_url，
+     * 还催她"去搜"只会让她编一个动作出来。 */
+    try {
+      if (featureOnFor(sessionId, 'web') !== false) parts.push(WEB_FIRST_BLOCK);
+    } catch { parts.push(WEB_FIRST_BLOCK); }
     // 会话知识库·手路索引（主人 2026-11-14 钦点）：trigger 常驻，正文 know_search 现翻；空库不占字
     try { const _kidx = knowIndexBlock(); if (_kidx) parts.push(_kidx); } catch (e) {}
     // 「一次发多个工具」已并进 toolBlock，不再单独占一段（避免两处规矩打架）

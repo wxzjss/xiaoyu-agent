@@ -95,8 +95,11 @@ console.log('\n三、防退化：别把今天这两条改回去');
 {
   const agentSrc = fs.readFileSync(path.join(ROOT, 'src', 'agent.mjs'), 'utf8');
   ok(/progressBlock\(sessionId\)/.test(agentSrc), 'contextMessage 里真的调了 progressBlock');
-  ok(/_plan\b/.test(agentSrc) && /\[_head,\s*_tail,\s*_silent,\s*_plan\]/.test(agentSrc.replace(/\s+/g, ' ')),
-    '拼接顺序是 head → tail → silent → plan（清单最后）');
+  /* 【2026-11-18 判据更新】后来产品在末尾又追加了 `_now`（当前时间那段），
+     清单仍然是靠前于它的稳定块；这里只要求 plan 紧跟 silent 之后、排在任何时间块之前即可。
+     别退回去卡死字面量 [`_head,_tail,_silent,_plan`]。 */
+  ok(/_plan\b/.test(agentSrc) && /\[_head,\s*_tail,\s*_silent,\s*_plan(?:,\s*_now)?\]/.test(agentSrc.replace(/\s+/g, ' ')),
+    '拼接顺序是 head → tail → silent → plan（清单在静默规则之后，时间块可跟在末尾）');
 
   const planSrc = fs.readFileSync(path.join(ROOT, 'src', 'plan.mjs'), 'utf8');
   ok(/同时只能有一个 doing/.test(planSrc), '唯一 doing 的约束还在');

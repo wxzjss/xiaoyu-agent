@@ -32,19 +32,12 @@
  *   · 失败时完整日志留在磁盘上并把路径打出来，要深挖直接打开看。
  */
 import fs from 'node:fs';
-const __racT=(m)=>{try{fs.appendFileSync('D:/小鱼Agent/.build/rac-trace.log',Date.now()+' '+m+String.fromCharCode(10))}catch{}};
-process.on('exit',(c)=>__racT('EXIT '+c));
-process.on('uncaughtException',(e)=>__racT('UNCAUGHT '+(e&&e.stack)));
-process.on('unhandledRejection',(e)=>__racT('UNHANDLED '+(e&&e.stack)));
-__racT('boot');
-
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync, execFileSync } from 'node:child_process';
-import { startIsolated } from './_test-instance.mjs';
-import { reapTestOrphans } from './_reap-test-orphans.mjs';
-import { sweepTmpDirs } from './_sweep-tmp.mjs';
+import { spawn } from 'node:child_process';
+import { startIsolated, requireIsolatedTarget } from './_test-instance.mjs';
+// Only clean up the isolated instance owned by this run.
 
 /* 【2026-11-09 闸】全量回归只在隔离实例上跑。
  * 以前默认连 8788 —— 那正是主人开着的窗口，检查会在他的会话里发消息、
@@ -52,26 +45,14 @@ import { sweepTmpDirs } from './_sweep-tmp.mjs';
  * 起不来直接抛错退出，绝不退回主人实例。 */
 let iso;
 try {
-  /* 清上一趟被强杀留下的孤儿 —— 它们占着 8950~8955，不清这一趟起不来 */
-  try { reapTestOrphans({ verbose: true }); } catch (e) {
-    console.log('  [reap] 清理孤儿进程时出错（不影响本次回归）：' + ((e && e.message) || e));
-  }
-  /* 【2026-11-14 磁盘闸】被掐断的回归会留 xy-check-* 目录，攒到撑满 C 盘
-   * 之后所有回归都 ENOSPC 起不来。起实例前先扫一遍历史残渣。 */
-  try {
-    const sw = sweepTmpDirs({ verbose: true });
-    if (sw.removed > 200) console.log('  [sweep-tmp] 注意：这次清了 ' + sw.removed + ' 个陈旧目录，说明之前有回归被硬掐断过。');
-  } catch (e) {
-    console.log('  [sweep-tmp] 清扫出错（不影响回归）：' + ((e && e.message) || e));
-  }
-  __racT('before startIsolated');
-  iso = await startIsolated({ appPort: Number(process.env.XY_CHECK_PORT)||8950, cdpPort: Number(process.env.XY_CHECK_CDP)||9450 });
-  __racT('after startIsolated ' + (iso && iso.base));
+  iso = await startIsolated({ appPort: Number(process.env.XY_CHECK_PORT) || 8950 });
 } catch (e) {
   console.error('起隔离实例失败（绝不回落到主人实例）：', (e && e.stack) || e);
   process.exit(2);
 }
-console.log('隔离自检实例 ' + iso.base + '（配置副本 ' + iso.copied + ' 份，不含任何会话）');
+try {
+console.log('隔离自检实例 ' + iso.base + '（配置副本 ' + iso.copied + ' 份，不含任何会话与运行状态'
+  + (iso.localModel ? '；模型=本地夹具' : '；模型=机器上已配的那套') + '）');
 
 /* sweep 也只准扫隔离目录。以前这里读 MINI_AGENT_DATA（没设就落回主人 data），
  * 等于每次回归都在主人的会话目录里删文件 —— 光是「会删」这件事就不该发生。 */
@@ -166,9 +147,12 @@ const TAIL_MAX = 200;
 /** 定位用的关键行：命中就**全部**打出来，不受尾巴截断影响 */
 const KEY_LINE_RE = /\[!!\]|FAIL|Error|✘/;
 /** 完整日志留在这儿（不在隔离数据目录里，隔离实例删掉不影响它） */
-const LOG_DIR = path.join(os.tmpdir(), 'xy-runall-logs');
+const LOG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-runall-logs-'));
+process.once('exit', () => {
+  // 只删本轮的空目录，失败或重试日志留给排查。
+  try { fs.rmdirSync(LOG_DIR); } catch {}
+});
 let _logSeq = 0;
-try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch {}
 
 /**
  * 跑一个子脚本，输出**直接写文件**。
@@ -179,19 +163,27 @@ try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch {}
  *     这正是「判红了却只剩第一行」的真凶（stdout 是 pipe 时写是异步的）。
  * 落文件两头都躲开了，而且超时 / 被信号杀掉也能读到已经写出来的那部分。
  */
-function runToFile(label, scriptPath, { timeout, env } = {}) {
+async function runToFile(label, scriptPath, { timeout, env } = {}) {
   const safe = String(label).replace(/[^\w.\-]+/g, '_');
   const file = path.join(LOG_DIR, String(++_logSeq).padStart(2, '0') + '-' + safe + '.log');
   let fd = null;
   let r = null;
   try {
     fd = fs.openSync(file, 'w');
-    __racT('toFile-spawn ' + safe);
-    r = spawnSync(process.execPath, [scriptPath], {
-      cwd: ROOT,          // 【2026-11-15 修】子脚本一律以仓库根为工作目录，别跟着 runner 的 cwd 跑（否则 scripts/src/xxx.mjs 这种相对路径全 ENOENT）
-      stdio: ['ignore', fd, fd],     // 同一条 fd 给 stdout 和 stderr：看到的就是发生顺序
-      timeout,
-      env,
+    r = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [scriptPath], {
+        cwd: ROOT, stdio: ['ignore', fd, fd], env,
+      });
+      let error;
+      const timer = setTimeout(() => {
+        error = Object.assign(new Error('检查超时'), { code: 'ETIMEDOUT' });
+        child.kill('SIGKILL');
+      }, timeout);
+      child.on('error', (cause) => { error ??= cause; });
+      child.once('close', (status, signal) => {
+        clearTimeout(timer);
+        resolve({ status, signal, error });
+      });
     });
   } finally {
     if (fd !== null) { try { fs.closeSync(fd); } catch {} }
@@ -215,7 +207,6 @@ function runToFile(label, scriptPath, { timeout, env } = {}) {
   } catch {}
   const errCode = r && r.error ? (r.error.code || String(r.error.message || r.error)) : '';
   const timedOut = errCode === 'ETIMEDOUT' || (r && r.signal === 'SIGTERM' && errCode !== '');
-  __racT('toFile-done ' + safe);
   return { r, text, file, errCode, timedOut, readCut };
 }
 
@@ -264,25 +255,69 @@ function dropLog(got) {
   if (!got || !got.file) return;
   try { fs.unlinkSync(got.file); } catch {}
 }
+/* 【2026-11-18 加·「浏览器卡了」重跑一次】
+ * 现象：全量跑到后半段，偶发 `CDP eval 超时 30000ms：页面没回话（可能已跳转或崩溃）`；
+ * 单独跑那个脚本又全过（实测 check-log-react / check-real-launch / check-switch-session /
+ * check-resume-hardkill / check-whale-color 五个都是这样）—— 是那个已经跑了半小时的
+ * 无头浏览器偶发卡壳，不是代码回归。
+ *
+ * 处理原则（别把这个当成「失败自动变绿」）：
+ *   · 只有输出里出现下面这条**卡壳特征**才重跑，其它任何失败一律照旧判红；
+ *   · 重跑最多一次，且**只**在同一实例上重跑（不偷偷换环境）；
+ *   · 重跑过了也**照样在汇总里点名**，让人一眼看到「这条是重跑才过的」。
+ */
+const CDP_HANG_RE = /CDP eval 超时|页面没回话|CDP 连不上|DevTools 没开/;
+/**
+ * 【2026-11-19 收紧·「有卡壳」不等于「整条都是卡壳」】
+ *
+ * 老判据只看「输出里有没有出现过卡壳字符串」就整条重跑。可同一轮里完全可能
+ * 「先报一条功能断言失败，尾部又冒一句 CDP 超时」—— 这种重跑一次，卡壳没了、
+ * 功能失败也跟着被「洗」成绿，等于把真 bug 藏了。
+ *
+ * 现在的口径：**除了卡壳本身，不许再有别的失败行**。
+ * 具体做法：把关键行里的卡壳行剔掉，剩下的如果还有 `[!!] / FAIL / ✘` 就不重跑。
+ * 只有「失败行全是卡壳类」才认为它是浏览器抖了一下。
+ */
+const HANG_LINE_RE = /CDP eval 超时|页面没回话|CDP 连不上|DevTools 没开|探针本身没跑通：等不到|探针失败: Error: 隔离实例没起来/;
+function onlyHangFailures(text) {
+  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const bad = lines.filter((l) => /\[!!\]|FAIL|✘/.test(l));
+  if (!bad.length) return false;                 // 一行失败都没有：不是「卡壳」这条路
+  return bad.every((l) => HANG_LINE_RE.test(l));
+}
+const flaked = [];
 for (const f of scripts) {
   process.stdout.write(f.padEnd(36));
   const t0 = Date.now();
-  const got = runToFile(f, path.join(ROOT, 'scripts', f), {
+  let got = await runToFile(f, path.join(ROOT, 'scripts', f), {
     timeout: 15 * 60 * 1000,
     env: iso.env,
   });
-  const ms = Date.now() - t0;
-  const r = got.r || {};
+  let ms = Date.now() - t0;
+  let r = got.r || {};
+  let retried = false;
+  if (r.status !== 0 && CDP_HANG_RE.test(String(got.text || '')) && onlyHangFailures(got.text)) {
+    retried = true;
+    process.stdout.write(' CDP卡壳→重跑 ');
+    const t1 = Date.now();
+    got = await runToFile(f, path.join(ROOT, 'scripts', f), {
+      timeout: 15 * 60 * 1000,
+      env: iso.env,
+    });
+    ms += Date.now() - t1;
+    r = got.r || {};
+  }
   durations.push([f, ms]);
   if (r.status === 0) {
-    console.log(' OK  ' + (ms / 1000).toFixed(1) + 's');
+    if (retried) flaked.push(f);
+    console.log(' OK  ' + (ms / 1000).toFixed(1) + 's' + (retried ? '（浏览器卡了，重跑一次过）' : ''));
     dropLog(got);
   } else {
     fail++;
     failChecks++;
     failed.push(f);
     console.log(' FAIL  ' + (ms / 1000).toFixed(1) + 's'
-      + (got.timedOut ? '（超时）' : '') + '  输出 ' + got.file);
+      + (got.timedOut ? '（超时）' : '') + (retried ? '（重跑仍卡）' : '') + '  输出 ' + got.file);
     tails.push(failureBlock(f, got).text);
   }
 }
@@ -300,7 +335,7 @@ for (const f of scripts) {
 /* 【2026-11-05 加】POST 接口健壮性：自己起一个隔离实例（临时数据目录），
  * 空 body 打一遍，看有没有「没校验就 5xx」的。不碰主人正在用的那份。 */
 if (!fs.existsSync(path.join(ROOT, '_t_post.mjs'))) { console.log('_t_post.mjs（POST）'.padEnd(36) + 'SKIP （文件不存在，以 check-live-render-dom 为替代口径）'); } else { process.stdout.write('_t_post.mjs（POST）'.padEnd(36));
-const _gp = runToFile('_t_post', path.join(ROOT, '_t_post.mjs'), {
+const _gp = await runToFile('_t_post', path.join(ROOT, '_t_post.mjs'), {
   timeout: 6 * 60 * 1000,
   env: iso.env,
 });
@@ -317,9 +352,7 @@ if ((_gp.r || {}).status === 0) {
 if (!process.argv.includes('--no-ui')) {
   let alive = false;
   try {
-    execFileSync(process.execPath, ['-e',
-      "fetch('" + iso.base + "/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"],
-      { timeout: 6000, stdio: 'ignore' });
+    await requireIsolatedTarget(iso.env);
     alive = true;
   } catch { alive = false; }
 
@@ -330,7 +363,7 @@ if (!process.argv.includes('--no-ui')) {
     }
   } else {
     if (!fs.existsSync(path.join(ROOT, '_t_ui.mjs'))) { console.log('_t_ui.mjs（真机）'.padEnd(36) + 'SKIP （文件不存在，以 check-live-render-dom 为替代口径）'); } else { process.stdout.write('_t_ui.mjs（真机）'.padEnd(36));
-    const gui = runToFile('_t_ui', path.join(ROOT, '_t_ui.mjs'), {
+    const gui = await runToFile('_t_ui', path.join(ROOT, '_t_ui.mjs'), {
       timeout: 4 * 60 * 1000,
       env: iso.env,
     });
@@ -347,7 +380,7 @@ if (!process.argv.includes('--no-ui')) {
     /* 【2026-11-05 加】接口全量 + 只读工具：都只读，不会改任何状态 */
     for (const _extra of ['_t_api.mjs', '_t_tools.mjs', '_t_write.mjs', '_t_agents2.mjs', '_t_prompt.mjs'].filter(f => fs.existsSync(path.join(ROOT, f)))) {
       process.stdout.write(_extra.padEnd(36));
-      const gx = runToFile(_extra, path.join(ROOT, _extra), {
+      const gx = await runToFile(_extra, path.join(ROOT, _extra), {
         timeout: 3 * 60 * 1000,
         env: iso.env,
       });
@@ -384,6 +417,11 @@ console.log('耗时合计 ' + (durations.reduce((a, b) => a + b[1], 0) / 1000).t
   + 's，最慢的几个：');
 for (const [f, ms] of slow) console.log('  ' + (ms / 1000).toFixed(1).padStart(7) + 's  ' + f);
 if (fail) console.log('失败：' + failed.join(', '));
-await iso.stop();
-console.log('隔离实例已关闭，临时数据已删除');
-process.exit(fail ? 1 : 0);
+/* 【2026-11-18 加】重跑才过的单独点名 —— 不许让「浏览器卡了」悄悄变成绿。
+ * 看到这行说明代码没问题，但那个跑了半小时的无头浏览器开始不听话了。 */
+if (flaked.length) console.log('浏览器卡壳·重跑一次才过：' + flaked.join(', '));
+process.exitCode = fail ? 1 : 0;
+} finally {
+  await iso.stop();
+  console.log('隔离实例已关闭，临时数据已删除');
+}

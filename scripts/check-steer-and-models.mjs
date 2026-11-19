@@ -97,6 +97,26 @@ console.log('\n四、模型列表：服务端有 discover 接口');
   });
   ok(leaked.length === 0, '日志里不写 key 本身（只写 keyLen / 配置名）',
     leaked.map((l) => l.trim()).join('\n       '));
+  /**
+   * 【2026-11-18 主人报·「拉一下」拉出不属于这个 API key 的模型】
+   *
+   * 上一版为了「出图表单也能看到出图模型」，把同地址上**每把 key** 都问一遍
+   * 再合并成一个列表 —— 于是 A key 的表单里出现只有 B key 才有的模型，
+   * 选一个就调不通。一份列表只能属于一把 key。
+   *
+   * 这三条钉住：① 只取一把；② 没填 key 时按 kind 挑（image 表单问 image key）；
+   * ③ 仍然把「这个地址还有几把」回给界面（说清楚 ≠ 混进去）。
+   */
+  ok(!/_found\.map\(\(x\) => x\.key\)/.test(seg), '不再把同地址所有 key 都问一遍（.map 那套已删）');
+  ok(/_keyList = \[_found\[0\]\.key\]/.test(seg), '没填 key 时只取排在最前的那一把（按 kind 排序的第一把）');
+  ok(/keysForBaseURL\(_base0, \{ kind:/.test(seg), '挑 key 时带上表单类型（出图表单先问出图 key）');
+  ok(/keyCount/.test(seg), '把「同地址还有几把 key」回给界面（提示用，不混进列表）');
+}
+
+console.log('\n四b、「拉一下」的列表只属于一把 key（2026-11-18 主人要求）');
+{
+  ok(/只属于当前这把 Key/.test(html), '界面提示写明「只属于当前这把 Key」');
+  ok(!/把所有 key 的列表合并回来/.test(html), '前端注释里「合并所有 key」那句已删（口径跟着改）');
 }
 
 console.log('\n五、模型列表：前端有「拉一下」且预设表降级为兜底');

@@ -98,4 +98,36 @@ for (const [label, wrap] of [
   t.ok('普通行文不产图', r.images.length === 0);
 }
 
+/* ══════════════════════════════════════════════════════════════════════
+ * 【2026-11-18】整段版：不走流式、直接落历史的那条大图
+ *
+ * 现场：「画图的」会话一条 assistant 有 274 万字符 = 工具参数 JSON +
+ * ![image_1](data:image/png;base64,2MB 图)。流式收集器管不到这条
+ * （模型整段吐、不走 text 事件），落盘前也没人剥 —— 全文当乱码上屏、
+ * 还被算进 96 万 token。修法：commitWireBack 与 publicSession 两道
+ * 整段兜底（都调 gen-image.mjs 的 extractInlineImages）。
+ * ══════════════════════════════════════════════════════════════════════ */
+{
+  const { extractInlineImages } = await import('../src/gen-image.mjs');
+  const full = '{"size":"auto","prompt":"画只猫"}![image_1](data:image/png;base64,' + PNG_B64 + ')';
+  const r = extractInlineImages(full, '__probe_whole');
+  t.ok('[整段] 正文不再含 base64 / data:image',
+    !/data:image\//.test(r.text) && !/[A-Za-z0-9+/]{150,}/.test(r.text), r.text.slice(0, 50));
+  t.ok('[整段] 抽出 1 张图', r.images.length === 1, String(r.images.length));
+  t.ok('[整段] 生图参数 JSON 也清掉（不留一屏看不懂的字）',
+    !/"referenced_image_ids"/.test(r.text) && !/\{"size"/.test(r.text), r.text.slice(0, 60));
+  if (r.images.length === 1) {
+    const buf = fs.readFileSync(r.images[0].path);
+    t.ok('[整段] 落盘的是合法 PNG', buf[0] === 0x89 && buf.length === PNG_SIZE, buf.length + '/' + PNG_SIZE);
+    clean(r.images[0].path);
+  }
+  /* 两道兜底都得在 —— 只改显示侧，新落盘的会话还是会被污染 */
+  t.ok('落盘前（commitWireBack）有整段剥图这道闸',
+    /commitWireBack[\s\S]{0,4000}extractInlineImages/.test(agent));
+  t.ok('显示侧（publicSession）有老会话兜底',
+    /_inlineStripped/.test(agent) && /publicSession[\s\S]{0,4000}_inlineStripped/.test(agent));
+  t.ok('收集器与整段版两条路都在（流式 + 非流式各管一头）',
+    /makeInlineImageSink/.test(fs.readFileSync('src/server.mjs', 'utf8')));
+}
+
 t.done();

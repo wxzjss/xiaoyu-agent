@@ -12,13 +12,16 @@ import os from 'node:os';
  *   发送时间以及当前时间」「要有年月日以及具体时间」
  * 「还要让她知道当前设备的电量（仅她知道，不对用户前端显示）」
  *
- * 这条钉四件事：
+ * 这条钉五件事：
  *   ① 界面显示的是**年月日 + 时分秒**（不是原来的「时:分」）
- *   ② 发给模型的每条 user/assistant 消息前面带 `[年-月-日 时:分]`
- *   ③ 上下文末尾有【现在】：当前时间 + 设备电量
- *   ④ 电量**不进**前端（只在模型上下文里）
+ *   ② 发给模型的 **user** 消息前面带 `[年-月-日 时:分]`
+ *   ③ assistant **不带**（2026-11-19 改：带了会被她学着说，见 llm.mjs stampTime 注释）
+ *   ④ 历史里已经学坏的前缀（正文开头就是方括号）发出去时剥掉，让老会话自己退烧
+ *   ⑤ 上下文末尾有【现在】：当前时间 + 设备电量
  *
- * 为什么④也要守：主人明确说了「仅她知道，不对用户前端显示」。
+ * 另外两条老约定照旧守：电量**不进**前端；tool 消息不加时间。
+ *
+ * 为什么⑤也要守：主人明确说了「仅她知道，不对用户前端显示」。
  * 哪天有人图省事把它塞进 /api/config 给界面读，这条就会红。
  */
 
@@ -86,8 +89,27 @@ console.log('\n二、她看到的每条消息都带时间');
   const a = w.find((x) => x.role === 'assistant' && String(x.content).includes('她的回复'));
   ok(!!u && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} /.test(String(u.content)) || /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(String(u && u.content)),
     'user 消息前面带时间', String(u && u.content).slice(0, 40));
-  ok(!!a && /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(String(a.content)),
-    'assistant 消息前面带时间', String(a && a.content).slice(0, 40));
+  /* 【2026-11-19 改·从「assistant 也要带」翻过来】
+   * 主人报：「【小白曦】会话里，她说的话前面会加上 [2026-11-19 12:53]」。
+   * 病根就是我们自己在历史里给她的每句话都盖了时间戳 —— 模型看到自己一直这么说话，
+   * 就照着学。系统提示里那条禁令压不住这么多示范（小鱼扛住了，换张卡就学过去）。
+   * 现在 assistant 一律不加，这条断言反过来守：谁再给她加前缀，这里就红。 */
+  ok(!!a && !/\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(String(a.content)),
+    'assistant 消息**不带**时间（带了会被她学着说）', String(a && a.content).slice(0, 40));
+  /* 已经学坏的老会话：正文开头就带着方括号，发出去这份要剥掉 */
+  const wDirty = llm.wireMessages([
+    { role: 'user', content: '喂', at: t1 },
+    { role: 'assistant', content: '[2026-11-19 12:53] 主人～我在的喵。', _at: t1 + 60000 },
+  ]);
+  const dirty = wDirty.find((x) => x.role === 'assistant');
+  ok(!!dirty && /^主人～我在的喵。$/.test(String(dirty.content)),
+    '历史里学坏的时间前缀会被剥掉（老会话自己退烧）', String(dirty && dirty.content));
+  const wOnly = llm.wireMessages([
+    { role: 'assistant', content: '[2026-11-19 12:53] ', _at: t1 },
+  ]);
+  const only = wOnly.find((x) => x.role === 'assistant');
+  ok(!!only && /^\[2026-11-19 12:53\] $/.test(String(only.content)),
+    '整条只有时间戳的空壳不剥成空串', JSON.stringify(only && only.content));
   const old = w.find((x) => x.role === 'user' && String(x.content).includes('老消息'));
   ok(!!old && !/\d{4}-\d{2}-\d{2}/.test(String(old.content)),
     '没时间字段的老消息不硬造时间', String(old && old.content));
@@ -114,7 +136,8 @@ console.log('\n三、上下文末尾有【现在】：当前时间 + 电量');
   const at = ctx.indexOf('【现在】');
   ok(at > ctx.length * 0.9, '【现在】在上下文最末尾（≥90%）',
     '位置 ' + at + ' / ' + ctx.length + ' = ' + (at / ctx.length * 100).toFixed(1) + '%');
-  ok(/每条历史消息前面都带着/.test(ctx), '解释了她看到的方括号是什么');
+  ok(/主人每条话前面都带着/.test(ctx), '解释了主人那句话前面的方括号是什么');
+  ok(/你回话时一个字都不许带/.test(ctx), '明确禁止她把方括号带进自己的回复');
 
   const sysinfo = await import(pathToFileURL(path.join(ROOT, 'src', 'sysinfo.mjs')).href);
   const bat = sysinfo.batteryText();

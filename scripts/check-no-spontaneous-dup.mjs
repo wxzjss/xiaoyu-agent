@@ -560,6 +560,35 @@ async function runReal(cdp, pubDir, apiBase) {
     if (baseline.size) console.log('  基线：这次跑之前屏幕上已有 ' + baseline.size + ' 条历史气泡（判重时排除）');
   } catch { /* 抓不到基线就当空的：退化成原来的严格口径，宁可多报也不漏报 */ }
 
+  /**
+   * 【2026-11-19 修·发话之前得问服务端，别只问界面】
+   *
+   * 上面 while 那个 `idle >= 4` 只说明**前端** busy 落下了，服务端那一轮可能还在
+   * 收尾（落盘、算账、清 runningTurns）。这时候发下一句，服务端回 409 →
+   * 前端按设计走 /api/interject 插话 → 本检查末尾 `interjOk` 必红。
+   *
+   * 全量里就是这么红的：三次的**重复断言全过**（"没有重复/没有堆叠 ✔"、
+   * "屏幕上的次数 == 落盘次数 ✔"），只有「不 interject」这一条前置卫生条件掉。
+   * 这不是产品 bug，是这里等得不够。
+   *
+   * 现在每轮开跑前先问 `/api/sessions/select` 的 running，连续 3 次 false 才动手。
+   */
+  const waitServerIdle = async (ms = 20000) => {
+    const sid = await cdp.eval('return window.sessionId || "";').catch(() => '');
+    if (!sid) return false;
+    let calm = 0;
+    const t = Date.now();
+    while (Date.now() - t < ms) {
+      const st = await fetch(apiBase + '/api/sessions/select', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sid }),
+      }).then((r) => r.json()).catch(() => null);
+      if (st && st.running === false) calm++; else calm = 0;
+      if (calm >= 3) return true;
+      await sleep(300);
+    }
+    return false;
+  };
+
   const navBefore = await cdp.eval('return (performance.getEntriesByType("navigation")||[]).length;');
   const samples = [];
   const prompts = [
@@ -567,6 +596,10 @@ async function runReal(cdp, pubDir, apiBase) {
     '再来一次，同样分三段：第一段以 QAT04END 开头，第二段以 QAT05END 开头，第三段以 QAT06END 开头。每段两三句话，不要用代码块。',
   ];
   for (let turn = 0; turn < prompts.length; turn++) {
+    /* 【2026-11-19 修·这行以前是漏的】函数写好了却没人调 —— 等于没修。
+     * 界面 busy 落下 ≠ 服务端那一轮收尾完了；不等就发下一句，服务端回 409、
+     * 前端转插话，最后那条「不 interject」判红，看着像产品毛病。 */
+    await waitServerIdle();
     const tok = 'QAT0' + (turn * 3 + 1) + 'END';
     await cdp.eval('window.__t = window.runTurn({ text: ' + JSON.stringify(prompts[turn]) + ' }); return 1;').catch(() => {});
     const t0 = Date.now();

@@ -198,7 +198,29 @@ function turnToItems(turn, abs, userChars) {
    * 那段注释）：她半路被杀、半截话被接回历史这件事，以前屏幕上一个字都不提，
    * 主人以为是「回答丢了」。这里把它画成一行系统提示 —— 不是谁说的话，不挂气泡。 */
   if (turn.note) {
-    return [{ kind: 'note', key: 't-' + abs + '-note', text: String(turn.text || ''), isLive: false }];
+    /* 【2026-11-18 修·主人报「刚发的图这一轮结束后就消失了」】
+     * 上游网关抖动时，那一轮被服务端存成一条 note（「网关波动了，正在重试」），
+     * 而她那轮**真发出去的图**是挂在这条 note 上的（turn.out / 老字段名 _out）。
+     * 老代码在这里直接 return 一行提示，文件条目整段跳过 —— 于是图只在直播时看得见，
+     * 一轮落地换历史视图就"消失"了，主人以为是丢图。
+     * 现在：提示照画，挂在它身上的文件也照画（跟正常 turn 的 file 条目同一规格）。 */
+    const _items = [{ kind: 'note', key: 't-' + abs + '-note', text: String(turn.text || ''), isLive: false }];
+    const _nouts = Array.isArray(turn.out) ? turn.out.filter((f) => f && (f.path || f.key)) : [];
+    for (let i = 0; i < _nouts.length; i++) {
+      const f = _nouts[i];
+      _items.push({
+        kind: 'file',
+        key: 't-' + abs + '-nf' + i,
+        name: String(f.name || '文件'),
+        size: Number(f.size) || 0,
+        fkind: String(f.kind || 'file'),
+        path: String(f.path || ''),
+        fkey: String(f.key || ''),
+        dir: 'out',
+        isLive: false,
+      });
+    }
+    return _items;
   }
   if (turn.role === 'system' || turn.context || turn.sysNote) return out;
   const key = 't-' + abs;
@@ -895,27 +917,48 @@ export function buildMerged(snap) {
   let lastUserChars = 0;
   /* 用量行是「一轮一行」，挂在那一轮她说的话下面 —— 所以只给每轮第一段打标 */
   let wantUsageRow = false;
+  /**
+   * 【2026-11-18 主人报「她说话断断续续，像被工具调用截断」】
+   *
+   * 现场：同一轮（同一个 turnId）里，服务端把正文按「说一句 → 跑工具 → 再说一句」
+   * 落成了好几条 assistant 消息（搭建鱼会话一条轮次里有 3 段正文、中间夹 4 张工具卡）。
+   * 老合并判据只看「紧挨着的上一条是不是 assistant」—— 中间夹了 tool item 就合不了，
+   * 于是她一句话被画成三个各自带署名的气泡，读起来一顿一顿。
+   *
+   * 新判据：拿**轮次号**认亲。同一个 turnId + 同一个人 + 都非直播 → 后面的正文
+   * 一律并进这一段的第一条气泡（工具卡留在原位，它们本来就该显示）。
+   * lastAsst 记「本轮最近那条 assistant item」，跳过中间的工具/文件卡也能找到。
+   * 没有 turnId 的老消息退回原判据（紧挨着的两条仍合并），行为不变。
+   */
+  let lastAsst = null;
+  let lastAsstTurn = '';
   for (let i = start; i < all.length; i++) {
     const turn = all[i];
     const part = turnToItems(turn, i, lastUserChars);
     if (turn && turn.role === 'user') {
       lastUserChars = String(turn.text || '').length;
       wantUsageRow = true;
+      lastAsst = null;
+      lastAsstTurn = '';
     }
+    const turnId = (turn && typeof turn.turn === 'string' && turn.turn) || '';
     for (const it of part) {
-      /* 同一句话被工具活劈成好几条 assistant turn 时，并回一个气泡（原 sameStem 的口径） */
+      /* 同一个人说的话（可能隔着工具卡）并回一个气泡 */
       const prev = items.length ? items[items.length - 1] : null;
-      if (
-        it.kind === 'assistant' &&
-        prev &&
-        prev.kind === 'assistant' &&
-        prev.who === it.who &&
-        !prev.isLive &&
-        !it.isLive
-      ) {
-        prev.bubbles = prev.bubbles.concat(it.bubbles);
-        if (it.rewindId != null) prev.rewindId = prev.rewindId == null ? it.rewindId : prev.rewindId;
-        continue;
+      let target = null;
+      if (it.kind === 'assistant' && !it.isLive) {
+        if (turnId && lastAsstTurn === turnId && lastAsst && lastAsst.who === it.who) {
+          target = lastAsst;                       // 同一轮、隔着工具也能认回来
+        } else if (prev && prev.kind === 'assistant' && prev.who === it.who && !prev.isLive) {
+          target = prev;                           // 老数据没轮次号：仍只合并紧挨着的
+        }
+      }
+      if (target) {
+        target.bubbles = (target.bubbles || []).concat(it.bubbles || []);
+        if (it.rewindId != null) target.rewindId = target.rewindId == null ? it.rewindId : target.rewindId;
+        if (it.usageRow) target.usageRow = true;
+        if (it.usage && !target.usage) target.usage = it.usage;
+        continue;                                  // 这一条不单独建气泡了
       }
       if (it.kind === 'assistant' && wantUsageRow) {
         /* 【2026-11-12 修·主人问「为什么露了署名但没说话」】
@@ -930,6 +973,10 @@ export function buildMerged(snap) {
         }
       }
       items.push(it);
+      if (it.kind === 'assistant' && !it.isLive) {
+        lastAsst = it;
+        lastAsstTurn = turnId;
+      }
     }
   }
 

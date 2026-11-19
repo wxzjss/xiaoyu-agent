@@ -745,6 +745,20 @@ export async function switchSession(id, opts) {
   window.stopping = false;
   window.syncSendBtn();
 
+  /**
+   * 【2026-11-18 主人要求·空壳会话切走就扔】
+   *
+   * 原话：「新建会话后，除了开场白，该会话里智能体与用户都没发过消息，
+   *        那么当用户切换到其他会话时自动删除那个新建的会话」。
+   *
+   * 真正删的动作在服务端 select 里（那才是唯一的切换口，QQ / 手机端也走它），
+   * 这里只负责一件事：它说刚扔了哪个，就把列表重读一遍 —— 不然左栏里
+   * 那个空壳还在（renderSessList 用的是切会话之前那份 sessionsCache）。
+   */
+  if (r && r.dropped) {
+    try { await window.refreshSessions({ silent: true }); } catch {}
+  }
+
   renderSessList();
   /**
    * 不管上面有没有抛错，输入区都收拾干净（这条是「删会话后点不了输入框」的根治）。

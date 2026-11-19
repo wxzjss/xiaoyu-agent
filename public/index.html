@@ -8674,7 +8674,10 @@ window.__reloadTaskState = loadTaskState;
 
 /** 重新拉一次 /api/health，刷新顶栏那行（换模型/删模型之后调） */
 function syncHealth() {
-  fetch('/api/health')
+  /* 【2026-11-18】带上会话 id：工作区按会话分之后，health 里的 workspace
+   * 要按当前会话算，右上角那句「工作目录」才准。 */
+  const _sid = (typeof sessionId === 'string' && sessionId) ? ('?sid=' + encodeURIComponent(sessionId)) : '';
+  fetch('/api/health' + _sid)
     .then((r) => r.json())
     .then((h) => {
       paintHealth(h);
@@ -9049,7 +9052,9 @@ function openFileView(path) {
   fvShow(p, (body, copyBtn) => {
     if (!body) return;
     fvNote(body, '读取中…');
-    fetch('/api/file?path=' + encodeURIComponent(p))
+    /* 【2026-11-18】带会话 id：工作区按会话分之后，她刚生成的文件在
+     * sessions/<sid>/ 下面，不带 sid 服务端只认共享区，预览会被判「工作区外」。 */
+    fetch('/api/file?path=' + encodeURIComponent(p) + '&sid=' + encodeURIComponent((typeof sessionId === 'string' && sessionId) || ''))
       .then((x) => x.json())
       .then((r) => {
         if (!r || r.error) return fvNote(body, (r && r.error) || '打不开这个文件。');
@@ -16944,21 +16949,37 @@ try {
         return;
       }
       wrap.innerHTML = items.map((it) =>
-        '<div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:8px 0;background:rgba(255,255,255,.02)">'
-        + '<div style="display:flex;gap:8px;align-items:baseline">'
+        '<div class="kbKnowCard" style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:8px 0;background:rgba(255,255,255,.02)">'
+        + '<div class="kbKnowHead" style="display:flex;gap:8px;align-items:baseline;cursor:pointer" title="点一下展开 / 收起">'
+        + '<span class="kbKnowArrow" style="flex:none;opacity:.6;font-size:11px;user-select:none">▸</span>'
         + '<b style="flex:1;min-width:0">' + esc(it.trigger) + '</b>'
         + '<span style="opacity:.55;font-size:11.5px;flex:none">用过 ' + (it.hits || 0) + ' 次' + (fmt(it.lastHit) ? ' · 最近 ' + fmt(it.lastHit) : '') + '</span>'
         + '<button type="button" class="ghost kbKnowEdit" style="flex:none">改</button>'
         + '<button type="button" class="ghost kbKnowDel" data-t="' + esc(it.trigger) + '" style="flex:none">删</button>'
         + '</div>'
-        + '<div class="kbKnowBody" style="white-space:pre-wrap;font-size:12.5px;opacity:.85;margin-top:6px;max-height:200px;overflow-y:auto">' + esc(it.steps) + '</div>'
+        + '<div class="kbKnowBody" style="display:none;white-space:pre-wrap;font-size:12.5px;opacity:.85;margin-top:6px;max-height:200px;overflow-y:auto">' + esc(it.steps) + '</div>'
         + '</div>'
       ).join('');
+      /* 【2026-11-18 主人钦点·知识卡默认折叠，点头那行展开】
+       * 只绑在标题行上、不绑整张卡：步骤正文要能选中复制，点正文不该把它收起来。
+       * 编辑/删除两个按钮在点标题时会被忽略（closest('button')），各走各的 onclick。 */
+      wrap.querySelectorAll('.kbKnowHead').forEach((head) => {
+        head.onclick = (e) => {
+          if (e.target.closest('button')) return;
+          const card = head.closest('.kbKnowCard');
+          const body = card.querySelector('.kbKnowBody');
+          const arrow = card.querySelector('.kbKnowArrow');
+          if (!body) return;
+          const open = body.style.display !== 'none';
+          body.style.display = open ? 'none' : '';
+          if (arrow) arrow.textContent = open ? '▸' : '▾';
+        };
+      });
       /* 【2026-11-14 主人钦点·全会话可增改】每条手路能直接改：trigger / 步骤就地展开编辑，保存走 /api/know/save
        * （knowAdd 同 trigger 覆盖更新，旧版自动进史书留底，翻得回）。 */
       wrap.querySelectorAll('.kbKnowEdit').forEach((btn) => {
         btn.onclick = () => {
-          const row = btn.closest('div[style*="border"]');
+          const row = btn.closest('.kbKnowCard');
           if (!row || row.querySelector('.kbKnowEditBox')) return;
           const body = row.querySelector('.kbKnowBody');
           const oldSteps = body.textContent;
@@ -22260,10 +22281,10 @@ const PROVIDERS = [
     hint: '整合站，一个 key 走很多家。',
   },
   {
-    key: 'lingfeng', name: '凌风中转', base: 'https://ai.windking.shop',
-    match: /windking/i,
+    key: 'a6api', name: 'A6聚合', base: 'https://api.a6api.vip/v1',
+    match: /a6api/i,
     models: ['deepseek-v4.1-flash', 'deepseek-v4.1', 'deepseek-v4-pro'],
-    hint: '这一家地址就填到根，别再往后加 /v1（它自己带了）。',
+    hint: '地址已经带到 /v1，直接填这个就好。',
   },
   {
     key: 'openai', name: 'OpenAI 官方', base: 'https://api.openai.com/v1',
@@ -22655,10 +22676,14 @@ if (mdlDiscoverBtn) {
       const r = await fetch('/api/models/discover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        /* 【2026-11-17】把「出图 / 聊天」也带上：同一家中转上，出图那条 key
-         * 和聊天那条 key 看到的是**不同的模型组**（实测 wanzi：chat key 只有
-         * 3 个 deepseek，image key 才有 4 个 gpt-image）。带上类型，服务端会
-         * 把同类型的 key 排前面、并且把所有 key 的列表合并回来。 */
+        /* 【2026-11-18 改·只问一把 key，绝不合并】
+         *
+         * 11-17 为了让「出图表单也能看到出图模型」，服务端把同地址上**每一把 key**
+         * 都问一遍再合并 —— 结果 A key 的表单里混进只有 B key 才有的模型，
+         * 选中就调不通（主人当场报「拉出不属于这个 API key 的模型」）。
+         *
+         * 现在按类型挑那一把（image 表单问 image key）就问它一个，
+         * 返回的 ids 全部属于当前这把。kind 照旧带上，服务端靠它选 key。 */
         body: JSON.stringify({ base, key, kind: (document.querySelector('input[name="mdlKind"]:checked') || {}).value || '' }),
       }).then((x) => x.json()).catch(() => null);
       if (r && r.ok && Array.isArray(r.ids) && r.ids.length) {
@@ -22668,6 +22693,13 @@ if (mdlDiscoverBtn) {
          * 局部改动：id 排序保持服务商给的顺序（toSorted 不一定有，用 slice）。 */
         saveModelIdCache(base, r.ids);
         paintModelPicker(base);
+        /* 【2026-11-18 补】同地址上还存着别的 key 时，把这件事说清楚 ——
+         * 主人可能以为「只有这几个模型」，其实是另一把 key 能看的组。
+         * 只在多于一把时提示，一把的时候一个字都不加（别没事找话）。 */
+        if (mdlModelHint && !opts.silent && Number(r.keyCount) > 1) {
+          mdlModelHint.className = 'hint';
+          mdlModelHint.textContent = `${r.ids.length} 个模型（只属于当前这把 Key；这个地址还存着 ${r.keyCount - 1} 把，想看那批就把那条 Key 填进来再拉）`;
+        }
         /* 拉到了就顺手填第一个 —— 主人一般就是想要个能用的，省一次点击 */
         if (mdlModel && !(mdlModel.value || '').trim()) {
           mdlModel.value = r.ids[0];
@@ -24344,7 +24376,9 @@ refreshMusic();
         i.textContent = ico;
         const n = document.createElement('span');
         n.className = 'mName';
-        n.textContent = it.name;   // textContent：文件名再怪也只是字
+        /* 【2026-11-18】mark 是「（共享区）」这类出处标记：显示出来，但插入时只插 name
+         * （insertItem 用的是 it.name，不带标记），这样写进输入框的还是干净路径。 */
+        n.textContent = it.name + (it.mark || '');   // textContent：文件名再怪也只是字
         b.appendChild(i);
         b.appendChild(n);
         pop.appendChild(b);
@@ -24370,7 +24404,10 @@ refreshMusic();
     debounceT = setTimeout(async () => {
       let its = [];
       try {
-        const r = await fetch('/api/files/mention?dir=&q=' + encodeURIComponent(q)).then((x) => x.json());
+        /* 【2026-11-18】带上会话 id：工作区按会话分之后，@ 提及要列**这个会话自己的**
+         * 文件（她刚生成的东西就在那儿）；不带 sid 就退回共享区（老文件照样找得到）。 */
+        const _sidForMention = (typeof sessionId === 'string' && sessionId) ? sessionId : '';
+        const r = await fetch('/api/files/mention?dir=&sid=' + encodeURIComponent(_sidForMention) + '&q=' + encodeURIComponent(q)).then((x) => x.json());
         its = Array.isArray(r && r.items) ? r.items : [];
       } catch { /* 拉不到就空着，浮层显示「没有匹配」 */ }
       if (mySeq !== seq || !open) return;

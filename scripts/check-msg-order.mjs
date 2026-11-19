@@ -225,6 +225,14 @@ async function caseOne() {
     turnsAfter: [{ role: 'user', text: U }, { role: 'assistant', text: A }],
   });
 
+  /* 【2026-11-19 修·先记开工前的基线】
+   * 会话一开场她就可能先说一句（实测是「（尾巴一下子竖起来，眼睛亮了）在的在的！」）。
+   * 原来的断言把这条**开场白**当成「她这一轮的第一行」，于是只要开场白排在我的气泡前面
+   * 就判红 —— 可那正是正常的渲染顺序，跟「我的气泡跑到轮末」一点关系都没有。
+   * 现在先记下开工前的行数，这一轮只在**新增的行**里找她的第一行。 */
+  const pre0 = await snap();
+  const preN = pre0.kinds.length;
+
   /* 发 + 60ms 内取第一帧（乐观气泡该在） */
   cdp.eval('window.__qaTurnP = window.runTurn({ text: ' + JSON.stringify(U) + ' }); return 1;').catch(() => {});
   await sleep(60);
@@ -235,10 +243,14 @@ async function caseOne() {
    * 拿「我是最后一行」去判会随机红。真正要守的是：我这句话**在屏幕上**，
    * 且**在她的第一行之前**（不许堆到轮末）—— 这两条任何一帧都必须成立。 */
   const _u = first.kinds.indexOf('user');
-  const _her = first.kinds.findIndex((k) => k === 'assistant' || k === 'hub' || k === 'tool');
+  let _her = -1;
+  for (let k = preN; k < first.kinds.length; k++) {
+    const kind = first.kinds[k];
+    if (kind === 'assistant' || kind === 'hub' || kind === 'tool') { _her = k; break; }
+  }
   c.ok('刚发出去那一刻，我这句话已经上屏、且排在她的第一行之前',
     _u >= 0 && (_her < 0 || _u < _her),
-    '我@' + _u + ' 她第一行@' + _her + ' 顺序 ' + JSON.stringify(first.rows));
+    '我@' + _u + ' 她这一轮第一行@' + _her + '（开工前已有 ' + preN + ' 行，不计） 顺序 ' + JSON.stringify(first.rows));
 
   const series = await watch(40, 100);
 

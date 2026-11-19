@@ -10,6 +10,7 @@ import { writeFileSync, mkdirSync, existsSync, statSync, unlinkSync } from 'node
 import { resolve, isAbsolute, join, dirname } from 'node:path';
 import { execFile } from 'node:child_process';
 import { config } from './config.mjs';
+import { workspaceFor, sharedWorkspace, currentSessionId } from './workspace.mjs';
 
 /** 脚本所在的 scripts 目录：仓库版和打包版位置不同，按运行时目录往上找。 */
 function scriptsDir() {
@@ -64,7 +65,12 @@ function officeTool({ name, ext, script, key, describe }) {
       if (!spec || typeof spec !== 'object') return `ERROR：${key} 要是对象，不能空。`;
 
       const title = String(spec.title || '未命名');
-      const base = (config.workspace || process.cwd());
+      /* 【2026-11-18 改·按会话分】相对路径落到**这个会话自己的目录**，
+       * 不再全塞进全局 workspace。见 src/workspace.mjs。 */
+      const base = (() => {
+        try { return workspaceFor(currentSessionId()) || sharedWorkspace(); }
+        catch { return (config.workspace || process.cwd()); }
+      })();
       const tmpDir = join(base, 'dump', '.tmp');
       mkdirSync(tmpDir, { recursive: true });
       const tmpJson = join(tmpDir, `office-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);

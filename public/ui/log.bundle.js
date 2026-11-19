@@ -7799,7 +7799,23 @@
     const out = [];
     if (!turn || typeof turn !== "object") return out;
     if (turn.note) {
-      return [{ kind: "note", key: "t-" + abs + "-note", text: String(turn.text || ""), isLive: false }];
+      const _items = [{ kind: "note", key: "t-" + abs + "-note", text: String(turn.text || ""), isLive: false }];
+      const _nouts = Array.isArray(turn.out) ? turn.out.filter((f) => f && (f.path || f.key)) : [];
+      for (let i = 0; i < _nouts.length; i++) {
+        const f = _nouts[i];
+        _items.push({
+          kind: "file",
+          key: "t-" + abs + "-nf" + i,
+          name: String(f.name || "\u6587\u4EF6"),
+          size: Number(f.size) || 0,
+          fkind: String(f.kind || "file"),
+          path: String(f.path || ""),
+          fkey: String(f.key || ""),
+          dir: "out",
+          isLive: false
+        });
+      }
+      return _items;
     }
     if (turn.role === "system" || turn.context || turn.sysNote) return out;
     const key = "t-" + abs;
@@ -8212,18 +8228,33 @@
     const items = [];
     let lastUserChars = 0;
     let wantUsageRow = false;
+    let lastAsst = null;
+    let lastAsstTurn = "";
     for (let i = start; i < all.length; i++) {
       const turn = all[i];
       const part = turnToItems(turn, i, lastUserChars);
       if (turn && turn.role === "user") {
         lastUserChars = String(turn.text || "").length;
         wantUsageRow = true;
+        lastAsst = null;
+        lastAsstTurn = "";
       }
+      const turnId = turn && typeof turn.turn === "string" && turn.turn || "";
       for (const it of part) {
         const prev = items.length ? items[items.length - 1] : null;
-        if (it.kind === "assistant" && prev && prev.kind === "assistant" && prev.who === it.who && !prev.isLive && !it.isLive) {
-          prev.bubbles = prev.bubbles.concat(it.bubbles);
-          if (it.rewindId != null) prev.rewindId = prev.rewindId == null ? it.rewindId : prev.rewindId;
+        let target = null;
+        if (it.kind === "assistant" && !it.isLive) {
+          if (turnId && lastAsstTurn === turnId && lastAsst && lastAsst.who === it.who) {
+            target = lastAsst;
+          } else if (prev && prev.kind === "assistant" && prev.who === it.who && !prev.isLive) {
+            target = prev;
+          }
+        }
+        if (target) {
+          target.bubbles = (target.bubbles || []).concat(it.bubbles || []);
+          if (it.rewindId != null) target.rewindId = target.rewindId == null ? it.rewindId : target.rewindId;
+          if (it.usageRow) target.usageRow = true;
+          if (it.usage && !target.usage) target.usage = it.usage;
           continue;
         }
         if (it.kind === "assistant" && wantUsageRow) {
@@ -8234,6 +8265,10 @@
           }
         }
         items.push(it);
+        if (it.kind === "assistant" && !it.isLive) {
+          lastAsst = it;
+          lastAsstTurn = turnId;
+        }
       }
     }
     const _liveEnded = !!(snap.live && snap.live.running === false);

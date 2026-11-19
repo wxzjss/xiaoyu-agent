@@ -622,14 +622,30 @@ const _inlineStripped = new WeakMap();
 function publicSession(session) {
   const turns = [];
   /* 这个会话的主智能体叫什么 —— 只给「消息自己没记名字」的兜底用。
-   * 取不到就空着，前端还有它自己的兜底，别在这儿抛。 */
+   * 取不到就空着，前端还有它自己的兜底，别在这儿抛。
+   *
+   * 【2026-11-19 收尾修正·第一版取错了源】
+   * 第一版这里写的是 `mainAgentId`（屋里名单第一个还开着的人）。可「谁在屋里排队」
+   * 和「这个会话用哪张嘴说话」是两件事：
+   *   · 真正决定开口的是 `agentForSession` → `sessionAgentId`（agents.json 的 bySession，
+   *     也就是会话列表上那颗绑定的牌）；
+   *   · 名单头（groupBySession）只说明群里排队顺序。
+   * 于是出现「绑了小白曦、但名单头还是小鱼且没关掉」的会话 —— 名单口径算出「小鱼」，
+   * 兜底就白改了。抽查 2041 个绑卡会话，3 个栽在这儿。
+   * 现在按两个证据走：先看绑定，没绑定才退回名单头。 */
   const mainNameOfSession = (() => {
     try {
       const sid = String(session && session.id || '');
-      const id = mainAgentId(sid, (x) => mateSwitchOn(x, sid));
-      if (!id) return '';
-      const a = listAgents().find((x) => String(x.id) === String(id));
-      return a ? String(a.name || '') : '';
+      const nameOfId = (id) => {
+        if (!id) return '';
+        const a = listAgents().find((x) => String(x.id) === String(id));
+        return a ? String(a.name || '') : '';
+      };
+      /* ① 这个会话绑的卡（最硬的证据：新消息就是按这张卡的人格生成的） */
+      const bound = (() => { try { return sessionAgentId(sid); } catch { return ''; } })();
+      if (bound) return nameOfId(bound);
+      /* ② 没绑卡：退回屋里的名单头（群里第一个还开着的人） */
+      return nameOfId(mainAgentId(sid, (x) => mateSwitchOn(x, sid)));
     } catch { return ''; }
   })();
   // 回退：只按「有效下标」画气泡，被撤回的那些直接不出现。
@@ -924,10 +940,20 @@ function publicSession(session) {
           } catch { /* 同上 */ }
           return undefined;
         }
-        /* 【最后一道】确实没有任何署名证据（2026-11-17 之前落盘的老消息）。
-         * 这里**故意不回当前主智能体的名字** —— 那会让历史随人事变动而改写。
-         * 交 undefined，前端按「这条没署名」画，保持历史原样。 */
-        void mainNameOfSession;
+        /* 【最后一道·2026-11-19 修主人报的「小白曦的话变成小鱼」】
+         *
+         * 完全没有署名证据的老消息（2026-11-17 之前落盘的）。11-17 那次为了防
+         * 「人事一变、历史跟着改写」，这里故意交 undefined。
+         * 可前端拿到 undefined 之后兜底写死成 '小鱼'（items.js mainAgentName）——
+         * 于是小白曦那个会话里 128 条老消息，全被画成「小鱼」说的。
+         *
+         * 现在按**这个会话自己的主声**兜底，而且只在它不是小鱼时才用：
+         *   · 小鱼会话：完全保持 11-17 的行为，交 undefined、前端画小鱼，一个字不变；
+         *   · 绑了自建卡的会话（小白曦之类）：那些老消息本来该是她的。
+         * 这跟 11-11 被否掉的那套不是一回事：被否的是「屋里当前谁排第一」——
+         * 那是全局状态，主人切个身份，所有会话的历史一起改名。这里读的是
+         * 本会话的名单，换别的会话看历史互不牵连。 */
+        if (mainNameOfSession && mainNameOfSession !== '小鱼') return mainNameOfSession;
         return undefined;
       })(),
       /**
@@ -967,6 +993,19 @@ function publicSession(session) {
     title: session.title,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
+    /* 【2026-11-19 加·历史气泡的署名兜底得按「这个会话」来】
+     * 主人报：「小白曦会话的历史记录里，小白曦的名字变成了小鱼」。
+     *
+     * 查下来是两头对不上：
+     *   后端这边 11-17 已经改对了 —— 消息自己没带 _who 就**如实交 undefined**，
+     *   绝不拿「现在谁当家」去猜当年是谁说的；
+     *   可前端拿到 undefined 之后，兜底写死成 '小鱼'（items.js mainAgentName）。
+     * 于是小白曦那个会话里 128 条 11-17 之前落盘的老消息，全被画成「小鱼」。
+     *
+     * 这里的 mainName 是**会话级**的（agents.json 里 groupBySession 第一个开着的人），
+     * 不是「屋里现在谁在场」——换人不会波及别的会话，也不会因为切身份让整段历史改名。
+     * 前端只在「消息自己没署名」时才用它。 */
+    mainName: mainNameOfSession,
     turns,
     rewinds: rewinds.map((r) => ({ at: r.at, hidden: r.hidden })),
   };

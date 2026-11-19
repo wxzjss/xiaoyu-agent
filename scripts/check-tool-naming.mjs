@@ -170,11 +170,20 @@ if (cdp) {
       { k: 'tool', id: 'd', name: 'run_command', args: JSON.stringify({ command: 'node scripts/_t_inbox_stale.mjs 2>&1 | tail -5' }), status: 'ok', output: 'ok' },
       { k: 'tool', id: 'e', name: 'run_command', args: JSON.stringify({ command: "Set-Content -Path x.txt -Value hi" }), status: 'ok', output: 'ok' },
     ]});
-    /* 等它真的画出来（页面刚起时 React 可能还没订阅完），最多 3 秒 */
+    /* 等它真的画出来（页面刚起时 React 可能还没订阅完），最多 3 秒。
+     *
+     * 【2026-11-19 修·等错了东西】以前等的是「#log 里有任何文字」——
+     * 可隔离实例的会话里本来就有一段开场白，textContent 一上来就非空，
+     * 于是循环立刻 break，工具卡还没渲染就开始断言 → 8 条真机格全红，
+     * 日志里印出来的正是那句开场白（「小鱼（尾巴一下子竖起来…）」）。
+     * 现在等的是「工具卡真的有 5 张」（夹具就喂了 5 条 tool 项）。 */
+    const want = 5;
+    out.waited = true;
     while (out.tries++ < 20) {
-      if (String(lg.textContent || '').trim().length) break;
+      if (lg.querySelectorAll('details.tool').length >= want) { out.waited = false; break; }
       await new Promise(function(r){ setTimeout(r, 150); });
     }
+    out.cards = lg.querySelectorAll('details.tool').length;
     out.text = String(lg.textContent || '');
     out.hubTitle = [].slice.call(lg.querySelectorAll('.toolhub .hubname')).map(function(e){ return String(e.textContent||''); });
     out.cardNames = [].slice.call(lg.querySelectorAll('details.tool .name')).map(function(e){ return String(e.textContent||''); });
@@ -184,7 +193,8 @@ if (cdp) {
   `);
   /* 注意：run_command 带 cmd 时会被换成更贴切的叫法（如 ls → 看文件），
    * 所以这里用「没有参数」的那张卡验兜底名「跑命令」。 */
-  t.ok('真机：run_command 显示成「跑命令」', /跑命令/.test(r.text), String(r.text).slice(0, 80));
+  t.ok('真机：run_command 显示成「跑命令」', /跑命令/.test(r.text),
+    '卡数=' + r.cards + (r.waited ? '（3 秒内没等齐 5 张卡）' : '') + '｜' + String(r.text).slice(0, 80));
   t.ok('真机：read_file 显示成「读文件」', /读文件/.test(r.text), String(r.text).slice(0, 80));
   /* 不认识的工具名：niceTool 会把下划线变空格（weird_tool_name → weird tool name），
    * 只要它还在屏幕上、没变成 undefined / 空白就算对。 */

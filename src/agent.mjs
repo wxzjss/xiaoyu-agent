@@ -18,6 +18,8 @@ import { drainSteps, drainTurns } from './inbox.mjs';
 import { inflateHistory, readImageDataUrl, composeUserContent, isImagePath } from './attach.mjs';
 import { slimRoundMessages, measureMessages } from './turn-slim.mjs';
 import { toolSchemas, enabledToolSchemas, runTool, setToolContext, beginOutbox, ctxNow } from './tools.mjs';
+/* 【2026-11-19 加】工具「正在跑」的账 —— 中途被杀时，续跑得知道自己调过什么 */
+import { beginTool, endTool } from './tool-journal.mjs';
 import { config } from './config.mjs';
 /* 瘦身暴涨时要把那一条落到 .state/slim-spike.log（打包版没有控制台） */
 import { appendFileSync } from 'node:fs';
@@ -487,9 +489,10 @@ export function contextMessage(sessionId = 'default', opts = {}) {
       + ' ' + _p2(_d.getHours()) + ':' + _p2(_d.getMinutes()) + ':' + _p2(_d.getSeconds());
     const _lines = ['【现在】'];
     _lines.push('· 现在时间：' + _stamp + '（星期' + _wd + '）');
-    _lines.push('· 每条历史消息前面都带着 [年-月-日 时:分]，那是它被说出来的时刻。'
+    _lines.push('· 主人每条话前面都带着 [年-月-日 时:分]，那是它被说出来的时刻。'
       + '说「刚才 / 昨天 / 上周 / 隔了多久」之前，先跟上面的时间比一下再开口，别凭感觉；'
-      + '那个方括号也不许模仿到你自己的回复里。');
+      + '那个方括号是系统标的，**你回话时一个字都不许带**，也不许自己给回复加时间戳。'
+      + '你自己那句话是什么时候说的，看紧挨在它前面的那条主人消息就够了。');
     /* 位置 / 天气（异步预热，这里只读上一次的结果；没预热到就不写） */
     try {
       const env = envText();
@@ -779,7 +782,13 @@ export async function runAgent({
         const sys = messages[0]?.role === 'system' ? [{ role: 'system', content: text }] : [];
         // 只摘掉「旧的那条 context 副本」（每轮重算，留着就是重复）；
         // 摘要不在此列 —— 它是旧对话压出来的账，摘掉就真丢了。
-        const withoutCtx = rest.filter((m) => !m.context || isSummary(m));
+        /* 【2026-11-19 修·续跑警告从来没送到模型过（实测挖出来的）】
+         * runAgent 一进来就重建 system + context，用的是 `!m.context` 这条判据 ——
+         * 而「上一轮被打断 / 有个工具没等到结果」那段警告也是 role:'user' + context:true，
+         * 于是被当成「旧副本」整条踢掉。实测：账本明明记着 run_command 在跑，
+         * 提示也拼进了 wire，模型收到的 messages 里就是没有它 → 她又把命令跑了一遍。
+         * 现在给这类「这一轮才生成的临时说明」一个专属标记，重建时放过。 */
+        const withoutCtx = rest.filter((m) => !m.context || isSummary(m) || (m && m.resumeNote === true));
         messages.length = 0;
         messages.push(...sys, { role: 'user', content: ctx, context: true }, ...withoutCtx);
       }
@@ -1665,6 +1674,7 @@ for (let round = 0; round < config.maxRounds; round++) {
          */
         const slimmed = slimRoundMessages(messages, { from: turnStart });
         const sendMessages = slimmed.changed ? slimmed.messages : messages;
+
         /**
          * 【2026-11-07 加·暴涨时无条件留痕】
          *
@@ -2470,28 +2480,43 @@ for (let round = 0; round < config.maxRounds; round++) {
       if (_pre) {
         try { if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', _onTurnAbort); } catch (e) {}
       }
-      const { ok, output } = _pre ? _pre : await withTimeout(
-        runTool(call.function.name, call.function.arguments, sessionId, _toolSignal),
-        TOOL_MAX_MS,
-        {
-        what: '工具「' + toolCn(call.function.name) + '」',
-        ac: _toolAc,   // 这里必须给 controller：deadline 到点会调它的 abort()
-        /* 【2026-11-11 删·主人要求】
-         * 原来跑到 10 分钟会往正文里插一句
-         *   「（「跑命令」还在跑，已经 10 分钟，再等等我。）」
-         * 主人明确要求删掉：这句话会**混进她的正文里**，看着像她说了半句废话；
-         * 而且主人本来就知道工具在跑（界面转着圈），不需要中间报平安。
-         * 工具该跑多久还是跑多久，只是不再插话 —— TOOL_MAX_MS 那道 30 分钟的闸没动。
-         */
-        },
-        ).catch((e) => ({
-        ok: false,
-        output: e?.isTimeout
-          ? '「' + toolCn(call.function.name) + '」超过 ' + (TOOL_MAX_MS >= 60000 ? Math.round(TOOL_MAX_MS / 60000) + ' 分钟' : Math.round(TOOL_MAX_MS / 1000) + ' 秒') + '还是没返回，先跳过它，接着往下走。'
-          : String(e?.message ?? e),
-      })).finally(() => {
-        try { if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', _onTurnAbort); } catch {}
-      });
+      const { ok, output } = _pre ? _pre : await (async () => {
+        /* 【2026-11-19 加·动手之前先记账】
+         * 只有在真的要跑（不是并行缓存命中）时才记。
+         * 不记这一步，进程在「跑完了、结果还没进历史」那一刻被杀，重启后
+         * 历史里连这次调用都没有 —— 模型会把已经生效的操作原样再做一遍。 */
+        try { beginTool(sessionId, call); } catch {}
+        try {
+          return await withTimeout(
+            runTool(call.function.name, call.function.arguments, sessionId, _toolSignal),
+            TOOL_MAX_MS,
+            {
+            what: '工具「' + toolCn(call.function.name) + '」',
+            ac: _toolAc,   // 这里必须给 controller：deadline 到点会调它的 abort()
+            /* 【2026-11-11 删·主人要求】
+             * 原来跑到 10 分钟会往正文里插一句
+             *   「（「跑命令」还在跑，已经 10 分钟，再等等我。）」
+             * 主人明确要求删掉：这句话会**混进她的正文里**，看着像她说了半句废话；
+             * 而且主人本来就知道工具在跑（界面转着圈），不需要中间报平安。
+             * 工具该跑多久还是跑多久，只是不再插话 —— TOOL_MAX_MS 那道 30 分钟的闸没动。
+             */
+            },
+          ).catch((e) => ({
+            ok: false,
+            output: e?.isTimeout
+              ? '「' + toolCn(call.function.name) + '」超过 ' + (TOOL_MAX_MS >= 60000 ? Math.round(TOOL_MAX_MS / 60000) + ' 分钟' : Math.round(TOOL_MAX_MS / 1000) + ' 秒') + '还是没返回，先跳过它，接着往下走。'
+              : String(e?.message ?? e),
+          })).finally(() => {
+            try { if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', _onTurnAbort); } catch {}
+            /* 结果已经拿到（或明确失败）—— 从账上划掉。划掉之后就算紧接着被杀，
+             * 历史里也已经/即将有这条结果，不需要再提醒。 */
+            try { endTool(sessionId, call.id); } catch {}
+          });
+        } catch (e) {
+          try { endTool(sessionId, call.id); } catch {}
+          throw e;
+        }
+      })();
       /**
        * 【工具结果里带图】
        *
@@ -2743,7 +2768,42 @@ for (let round = 0; round < config.maxRounds; round++) {
  * 现在只处理真正不齐的情况：tool 结果缺失、或 assistant 带着悬空的 tool_calls。
  * 普通 assistant 一律留着 —— 它是正常内容，不是残渣。
  */
-export function repairHistory(messages) {
+/**
+ * 「这次调用没等到结果」的占位正文。
+ *
+ * 为什么会需要它：进程在工具跑完、结果还没写回历史时被杀，历史里就留下
+ * 「有调用、没结果」。协议不许留没有前驱的 tool，也不许留没有结果的 tool_calls，
+ * 两条路都堵死了 —— 除非补一条结果。
+ *
+ * 措辞必须让模型**不敢当成成功**：它可能已经生效（发出去的消息、删掉的文件），
+ * 也可能什么都没做。所以写清「不确定」，并让上层再点名一遍具体是哪个工具。
+ */
+const MISSING_TOOL_RESULT = '（这次调用没等到结果 —— 进程在结果回来之前退出了。'
+  + '它可能已经生效，也可能没做完，别假设它没发生；需要的话先查清楚实际效果，再决定要不要重做。）';
+
+export function repairHistory(messages, out) {
+  /* 【2026-11-19 加·被砍掉的工具调用得留个名】
+   *
+   * 这里会把「有调用、没结果」的工具组整条 pop 掉 —— 历史是干净了，但模型
+   * 下一轮**完全不知道自己刚才调过什么**。实测后果：一个「追加一行」的命令
+   * 副作用已经落地、结果还没回来时被强杀，重启后模型又原样调了一遍
+   * （计数 1 → 2）。发消息、删文件、提交代码这类工具重做一次就是真事故。
+   *
+   * 现在把砍掉的那些调用名/参数收集到 out.dropped 里，让续跑提示能明确说
+   * 「你刚才调过 run_command 做 X，结果没回来」—— 模型才能先确认副作用
+   * 有没有发生，再决定要不要重试。out 是可选的，老调用点行为一个字不变。 */
+  const _drop = (tcs) => {
+    if (!out || !Array.isArray(tcs)) return;
+    for (const tc of tcs) {
+      try {
+        out.dropped.push({
+          id: String(tc.id || ''),
+          name: String(tc.function?.name || tc.name || ''),
+          args: String(tc.function?.arguments ?? tc.arguments ?? '').replace(/\s+/g, ' ').slice(0, 180),
+        });
+      } catch { /* 收不上就跳过，绝不因为记账拖累修复 */ }
+    }
+  };
   // 头部的第二种情况也要排除摘要：摘要虽然带 context:true，但它是可再折叠的旧对话，
   // 当成框架会让 floor 抬高，后面那些该清的重复 system / 悬空 tool_calls 就清不到。
   const headIsFraming = messages[1]?.context && !messages[1]?.summary;
@@ -2760,7 +2820,18 @@ export function repairHistory(messages) {
     const m = messages[i];
     if (m && m.role === 'system') messages.splice(i, 1);
   }
-  dedupeToolCalls(messages, floor);
+  /* 【2026-11-19 补·上一版把 _drop 挂错地方了】
+   *
+   * 上一版只在下面 while 的两处调 _drop，以为清理都发生在那里。实测（自测
+   * check-resume-tool-journal）才发现：**最常见的清理根本走不到 while** ——
+   * dedupeToolCalls 第二趟会把「带着 tool_calls、可结果没回来」的 assistant
+   * 就地换成一条普通 assistant（tool_calls 被剥掉、人话留着）。
+   * 于是 while 看到的尾巴已经是干净的，直接 return，一声不吭。
+   *
+   * 而且这个形状比整条 pop 更糟：模型看到自己说过「我先写个文件」，
+   * 却完全看不到那次调用 —— 比彻底没提过更容易原样重来一遍。
+   * 所以把 _drop 也传进 dedupe。 */
+  dedupeToolCalls(messages, floor, _drop);
   while (messages.length > floor) {
     const last = messages[messages.length - 1];
     if (last.role === 'tool') {
@@ -2774,11 +2845,26 @@ export function repairHistory(messages) {
       const need = new Set(owner.tool_calls.map((tc) => tc.id));
       for (let k = i + 1; k < messages.length; k++) need.delete(messages[k].tool_call_id);
       if (!need.size) return messages;
-      messages.length = Math.max(floor, i);
+      /* 【2026-11-19 改·别把整组连结果一起扔】
+       * 原来这里直接 `messages.length = i`，把 assistant 和**已经拿到的结果**一锅端。
+       * 那些结果是真的，扔掉等于让模型白干一遍（工具还得重跑一次）。
+       * 可协议也不许留下没有前驱的 tool，所以不能只删 assistant 留着 tool。
+       * 折中：给没回来的那几颗补一条明确的占位结果 —— 历史合法、已有结果保住、
+       * 缺的那颗也说得明明白白。 */
+      const missing = owner.tool_calls.filter((tc) => need.has(tc.id));
+      _drop(missing);
+      if (!missing.length) {           // 兜底：理论上走不到，防止万一死循环
+        messages.length = Math.max(floor, i);
+        continue;
+      }
+      for (const tc of missing) {
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: MISSING_TOOL_RESULT });
+      }
       continue;
     }
     // assistant 带着 tool_calls 但后面一条 tool 结果都没有 —— 这组是不齐的，砍掉
     if (last.role === 'assistant' && last.tool_calls?.length) {
+      _drop(last.tool_calls);
       messages.pop();
       continue;
     }
@@ -2805,7 +2891,7 @@ export function repairHistory(messages) {
  *   · 重复的 tool 结果 → 删（第一组的才有效）。
  * 只动重复的，正常的对话一条都不碰。
  */
-function dedupeToolCalls(messages, floor = 0) {
+function dedupeToolCalls(messages, floor = 0, onDrop = null) {
   if (!Array.isArray(messages) || messages.length <= floor) return messages;
 
   /**
@@ -2849,6 +2935,7 @@ function dedupeToolCalls(messages, floor = 0) {
         replacedOk.add(i);
       } else {
         // 一句话都没有的空壳 —— 落盘只会让历史更脏（实测一条会话里 928 条这种），删
+        if (onDrop) onDrop(m.tool_calls);
         drop.add(i);
       }
     }
@@ -2942,6 +3029,11 @@ function dedupeToolCalls(messages, floor = 0) {
       if (owned && okTool.has(owned)) { hasFollowing = true; break; }
     }
     if (hasFollowing) continue;   // 还有结果在，交给下一轮判断，不在这儿拆
+    /* 【2026-11-19 加·这一句最容易把模型骗一遍】
+     * 到这里 = 这些调用一个结果都没回来，接下来要把 tool_calls 剥掉。
+     * 人话还留着（它要说「我先写个文件」，模型就真以为自己只是说了一句），
+     * 所以必须把被剥掉的调用名报上去，让续跑提示点名。 */
+    if (onDrop) onDrop(m.tool_calls.filter((tc) => tc && tc.id && !okTool.has(String(tc.id))));
     const said = typeof m.content === 'string' ? m.content.trim() : '';
     if (said) {
       messages[i] = { role: 'assistant', content: m.content, ...(m._at ? { _at: m._at } : {}) };
@@ -2978,6 +3070,10 @@ function sumUsage(acc, u) {
     prompt_tokens: next.prompt_tokens + (u.prompt_tokens ?? 0),
     completion_tokens: next.completion_tokens + (u.completion_tokens ?? 0),
     total_tokens: next.total_tokens + (u.total_tokens ?? 0),
+    /* 【2026-11-18 修·calls 恒为 0】server 两处读 usage.last_calls 存进 _usage.calls，
+     * 可 sumUsage 从来没记过这个字段 → 界面那份数据永远是 0。
+     * 一圈 = 一次模型请求，累加次数就是这一轮调了几次模型。 */
+    last_calls: Number(next.last_calls ?? 0) + 1,
     // 只要有一圈报了缓存就记着（没报的那些圈当 0，不影响别的圈的贡献）
     prompt_cache_hit_tokens: Number(next.prompt_cache_hit_tokens ?? 0) + hit,
     prompt_cache_miss_tokens: Number(next.prompt_cache_miss_tokens ?? 0) + miss,

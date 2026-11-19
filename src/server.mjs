@@ -16,6 +16,9 @@ import { spectatorsOf, isSpectator, setSpectators } from './spectator.mjs';
 // 顶栏那个「小鱼」按钮：默认在场，禁用后这个会话后面的话她一个字都不发。
 import { fishOn, setFishOn } from './fish-presence.mjs';
 import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
+/* 【2026-11-19 加】工具「正在跑」的落盘账。历史不是唯一证据 —— 整轮没落盘时
+ * 只有这本账知道「她刚才调过什么」。见 src/tool-journal.mjs 顶部注释。 */
+import { liveTools, markTold, clearTools } from './tool-journal.mjs';
 import { startSelfwake, stopSelfwake, noteReplied, noteSpoke, shouldFire, getState as selfwakeState } from './selfwake.mjs';
 import { startCron, listTasks, addTask, removeTask, setEnabled as cronSetEnabled, markRan as cronMarkRan, dueTasks } from './cron.mjs';
 // 启动自检用：查每个工具是不是都有中文 description / 参数说明。
@@ -366,8 +369,10 @@ import {
  * 都是「异步取、同步读」—— contextMessage 只读缓存，这里负责定时刷新。 */
 import { warmEnv } from './sysinfo.mjs';
 import { refreshDevice } from './device-info.mjs';
-/* 【2026-11-18】十句之后按上下文自动起名（主人要求） */
-import { maybeAutoName } from './auto-name.mjs';
+/* 【2026-11-18】工作区按会话分：文件预览 / 附件目录 / health 都要认会话目录 */
+import { workspaceFor, sharedWorkspace, currentSessionId, runInSession } from './workspace.mjs';
+/* 【2026-11-18】切走时把「只开场过、谁都没说过话」的空壳会话扔掉（主人要求） */
+import { judgeEmptyShell } from './empty-shell.mjs';
 
 /**
  * 界面文件目录。
@@ -606,6 +611,13 @@ function toolListOf(m, toolResults) {
   return out;
 }
 
+/**
+ * 老会话内联大图的「剥过一次」缓存：key 是消息对象，value 是 {text, images}。
+ * 用 WeakMap —— 消息对象被换掉/会话卸载后自动回收，不会攒内存。
+ * 见 publicSession 里 data:image/ 那段（2026-11-18）。
+ */
+const _inlineStripped = new WeakMap();
+
 /** What the UI needs to redraw a session: bubbles + the tool calls that went with them. */
 function publicSession(session) {
   const turns = [];
@@ -735,7 +747,28 @@ function publicSession(session) {
 
     // content 可能是多模态数组（只在内存里出现过），取文字段
     const raw = m.content;
-    const text = (Array.isArray(raw) ? raw.filter((p) => p && p.type === 'text').map((p) => p.text).join('\n') : String(raw ?? '')).trim();
+    let text = (Array.isArray(raw) ? raw.filter((p) => p && p.type === 'text').map((p) => p.text).join('\n') : String(raw ?? '')).trim();
+    /**
+     * 【2026-11-18·老会话里的内联大图兜底（显示侧）】
+     * commitWireBack 那道是给新落盘的；已经躺在盘上的「画图的」会话那条
+     * 270 万字符消息得在这里救：把 base64 剥成文件、正文只留人话，图照样画出来。
+     * 按消息对象缓存 —— 同一条消息每次 publicSession 都会被重算，
+     * 不缓存的话每次切会话都跑一遍百万字正则 + 重写同一张 png。
+     */
+    if (m.role === 'assistant' && text.includes('data:image/')) {
+      let ex = _inlineStripped.get(m);
+      if (!ex) {
+        try { ex = extractInlineImages(text, 'inline'); } catch { ex = { text, images: [] }; }
+        _inlineStripped.set(m, ex);
+      }
+      if (ex.images.length) {
+        text = ex.text.trim();
+        for (const im of ex.images) {
+          if (!Array.isArray(m._images)) m._images = [];
+          if (!m._images.includes(im.path)) m._images.push(im.path);
+        }
+      }
+    }
     const atts = [
       ...(Array.isArray(m._files) ? m._files.map((p) => ({ path: p, kind: 'file' })) : []),
       ...(Array.isArray(m._images) ? m._images.map((p) => ({ path: p, kind: 'image' })) : []),
@@ -775,7 +808,21 @@ function publicSession(session) {
     }
     if (m.note === true) {
       /* 【2026-11-12】持久化的系统提示（note:true）：不冒充谁说话，给前端画 SysNote */
-      turns.push({ role: 'assistant', note: true, text: String(m.content || ''), ts: typeof m.at === 'number' ? m.at : 0 });
+      /* 【2026-11-18 修·主人报「刚发的图这一轮结束后就消失了」的后半段】
+       *
+       * items.js 那边已经把「note 上挂的文件也照画」补好了，但**这条 note 到前端时
+       * 根本没带 out** —— 于是那边拿到的永远是空数组，图照样消失。
+       *
+       * 具体是哪几轮：上游网关抖动时这一轮被落成 note（「抖了，程序正在自动重试」），
+       * 而她那一轮**真发出去的图/文件**就挂在这条消息的 _out 上（见 14654/14675/15522 那几处）。
+       * 不带出去 = 主人只在那几分钟的直播里见过那张图，一刷新就没了。 */
+      turns.push({
+        role: 'assistant',
+        note: true,
+        text: String(m.content || ''),
+        ts: typeof m.at === 'number' ? m.at : 0,
+        out: Array.isArray(m._out) ? m._out : [],
+      });
       continue;
     }
     else if (m.role === 'assistant') turns.push({
@@ -3566,6 +3613,53 @@ function refuseDeleteReason(id) {
   return '';
 }
 
+/**
+ * 【2026-11-18 主人要求·空壳会话切走就扔】
+ *
+ * 原话：「新建会话后，除了开场白，该会话里智能体与用户都没发过消息，
+ *        那么当用户切换到其他会话时自动删除那个新建的会话」。
+ *
+ * 干的就是：点「新会话」→ 屏幕上只有她那句开场白 → 主人转头去了别的会话 →
+ * 这个会话已经没用了，别在左栏赖着（主人每次试一下都会留一个空壳，攒几十个）。
+ *
+ * 【为什么放在服务端 select 里】
+ * 谁切走、前端怎么切、有没有别的客户端（QQ / 手机端）—— 全都走这一个口。
+ * 放前端只有一个入口能生效，换个壳就漏。
+ *
+ * 判据本身在 `empty-shell.mjs` 的 judgeEmptyShell（纯函数，单独可测）；
+ * 这里只负责把运行态（在跑 / 置顶 / 草稿）喂进去，然后真删。
+ *
+ * @param {string} keepId 马上要切过去的那个 —— 绝不删它
+ * @returns {string|null} 真删掉的 id
+ */
+function dropIfEmptyShell(keepId) {
+  const id = String(getLastSessionId() || '');
+  if (!id || id === String(keepId || '')) return null;
+  let sess = null;
+  try { sess = getSession(id); } catch { return null; }
+  if (!sess) return null;
+  const ctx = {
+    running: runningTurns.has(id),
+    pinned: (() => { try { return Boolean(loadPins()[id]); } catch { return true; } })(),
+    hasDraft: (() => { try { return Boolean(readDraft(id)); } catch { return true; } })(),
+    isOpening: isOpeningMessage,
+  };
+  let verdict = { drop: false, why: '判不出来' };
+  try { verdict = judgeEmptyShell(sess, ctx); } catch { return null; }
+  if (!verdict.drop) return null;
+  const why = refuseDeleteReason(id);
+  if (why) return null;
+  try {
+    if (!deleteSession(id)) return null;
+    try { trashMemory(id); } catch {}
+    try { forgetTaskSession(id); } catch {}
+    try { clearSessionPersona(id); } catch {}
+    sessions.delete(id);
+    try { diagLog('drop-empty-shell', id + ' → 切到 ' + String(keepId || '') + '（' + verdict.why + '）'); } catch {}
+    return id;
+  } catch { return null; }
+}
+
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -5029,7 +5123,34 @@ async function resumeInterruptedTurn(onlySessionId) {
   };
   try {
     const history = session.messages;
-    repairHistory(history);
+    /* 【2026-11-19 加】把「砍掉的工具调用」收下来 —— 见 agent.mjs repairHistory 的注释。
+     * 不说这一句，模型会以为自己刚才什么都没干，把已经生效的操作再执行一遍。 */
+    const _repair = { dropped: [] };
+    repairHistory(history, _repair);
+    /* 【2026-11-19 加·历史之外的第二个证据源】
+     * repairHistory 只能从**历史**里捞「有调用没结果」的；可历史是整轮结束才落盘的，
+     * 进程死在写盘之前，那一轮的 assistant(tool_calls) 根本不存在 —— 捞不到任何东西。
+     * 实测就是这么翻车的：追加命令的副作用已经落地，重启后她以为自己没做过，又跑一遍。
+     *
+     * 账本（tool-journal）是「动手之前先写一条、跑完划掉」的硬记录，
+     * 正好补上这个盲区。两边合起来按「名字+参数」去重，同一次调用别念两遍。 */
+    const _live = (() => { try { return liveTools(sessionId); } catch { return []; } })();
+    const _toldIds = [];
+    const _pending = [];
+    {
+      const seenKey = new Set();
+      const push = (it, id) => {
+        if (!it || !it.name) return;
+        const k = String(it.name) + '\u0000' + String(it.args || '');
+        if (seenKey.has(k)) return;
+        seenKey.add(k);
+        _pending.push(it);
+        if (id) _toldIds.push(id);
+      };
+      for (const d of (Array.isArray(_repair.dropped) ? _repair.dropped : [])) push({ name: d && d.name, args: d && d.args }, null);
+      for (const d of (Array.isArray(_live) ? _live : [])) push({ name: d && d.name, args: d && d.args }, d && d.id);
+    }
+    try { diagLog('resume-tools:' + _pending.length + '（账本 ' + _live.length + ' / 历史 ' + (Array.isArray(_repair.dropped) ? _repair.dropped.length : 0) + '）', sessionId); } catch {}
     // 这句是给模型的临时提示，不是主人说的 —— 打 context 标记，
     // 这样它不进 turns、不参与压缩、跑完摘掉。
     const _liveOpen = liveOpenSteps(sessionId, info && info.openSteps);
@@ -5039,6 +5160,21 @@ async function resumeInterruptedTurn(onlySessionId) {
         '（上一轮跑到一半被打断了（程序重启 / 崩溃 / 被关掉都算）。你现在是在**接着**那一轮做，' +
         '不是重新开始；已经说过的话主人已经看到了，别从头复述。）' +
         (info.text ? `\n你当时正说到：「${info.text.slice(-600)}」` : '') +
+        /* 【2026-11-19 加·被打断的工具调用必须点名】
+         * 主人在工作途中遇到重启，最危险的不是「话没说完」，而是
+         * 「工具已经做完、结果还没记上，她却以为自己没做」—— 重启后原样再跑一遍。
+         * 实测：一个追加命令的副作用已落地，强杀重启后计数从 1 变 2。
+         *
+         * 这里不替她判断「做没做」（我们确实不知道），只把事实摊开：
+         * 调了什么、参数是什么、结果没回来。让她**先确认**再决定重试。 */
+        (Array.isArray(_pending) && _pending.length
+          ? '\n\n⚠ 重启那一刻，下面这些工具**已经开始跑了，但结果没等到**。'
+            + '它们可能已经生效，也可能没做完 —— 我不确定，别假设没发生：'
+            + _pending.map((d) => `\n  · ${d.name}${d.args ? '（' + d.args + '）' : ''}`).join('')
+            + '\n先确认它们的实际效果（该看文件就看文件、该查状态就查状态），'
+            + '确认已经做成了就直接往下走，**别原样再执行一遍**；'
+            + '确实没做成，再补一次。'
+          : '') +
         /* 【2026-10-30】清单上没打勾的步骤一并告诉它 —— 否则它只知道「断在半句话」，
          * 不知道自己还有哪几步没做完，还是得等主人发「继续」。 */
         (Array.isArray(_liveOpen) && _liveOpen.length
@@ -5065,7 +5201,14 @@ async function resumeInterruptedTurn(onlySessionId) {
           ? ('\n清单还剩 ' + _liveOpen.length + ' 步没打勾，照上面那几步往下做。')
           : '\n清单已经全部做完，没有剩余步骤 —— 别回头重做、别重新验证已经成立的事，做完手上这一下就收工。'),
       context: true,
+      /* 【2026-11-19 加·不标这个就白写了】runAgent 进来会重建 system + context，
+       * 判据是 `!m.context` —— 这条警告也是 user+context，会被当成「旧副本」踢掉。
+       * 之前「点名被打断的工具」一直没生效，根子就在这儿。 */
+      resumeNote: true,
     });
+    /* 这几条已经跟她讲过了，打个记号 —— 否则每次续跑都重念一遍，
+     * 她会以为「又有一批工具没做完」，反复去查已经成立的事。 */
+    try { if (_toldIds.length) markTold(sessionId, _toldIds); } catch {}
     const wire = history.slice();
     // 【2026-10-31 主人要求】老的、已经收起来的工具结果不进上下文，只留一句摘要；
     // 正在干的最近几条保持完整。只改 wire 里的副本，history 原样不动。
@@ -5270,6 +5413,10 @@ async function resumeInterruptedTurn(onlySessionId) {
      * 不删的话下次重启 restoreDraftHalfTurn 会把这段当成「半截话」再补一条，
      * 屏幕上就是同一段话出现两遍（补草稿那条路自己也是幂等的，但没必要留着）。 */
     try { dropDraft(sessionId); } catch {}
+    /* 【2026-11-19 加】这一轮正常跑完了，工具账本也该清了。
+     * 不清的话，下次再崩时会把「上一轮早就做完的工具」当成「这次没等到结果」报给她，
+     * 她会白跑一趟去确认一堆早就成立的事。 */
+    try { clearTools(sessionId); } catch {}
     /* 【2026-11-05 修·续跑那一轮没有用量】
      *
      * 主人报「自动重启后没显示这一轮时长」。查下来是：续跑这条路跑完只打了日志、
@@ -5680,10 +5827,52 @@ const PV_IMAGE_MIME = {
 const PV_TEXT_CAP = 200 * 1024;      // 文本预览最多给前 200KB（对齐 read_file 的 20 万字符量级）
 const PV_STREAM_OVER = 4 * 1024 * 1024; // 超过 4MB 不整份拉进内存，只读头一段
 
-function pvInsideWorkspace(p) {
-  const root = resolve(config.workspace);
-  const abs = isAbsolutePath(p) ? resolve(p) : resolve(root, p);
-  const rel = relative(root, abs);
+/**
+ * 【2026-11-18 改·工作区按会话分】
+ *
+ * 预览接口原来只认全局 `config.workspace`。分会话之后，她给自己的会话目录
+ * 写了文件、界面上点「预览」就会被判「工作区外」—— 所以这里也认两块：
+ *   ① 会话自己的目录（`<共享区>/sessions/<sid>/`）
+ *   ② 共享区（老文件都在这儿）
+ */
+function pvInsideWorkspace(p, sidIn = '') {
+  const shared = resolve(config.workspace);
+  /* 【2026-11-18 注意】HTTP 请求不在 AsyncLocalStorage 的上下文里，
+   * currentSessionId() 在这里**恒为空** —— 所以必须允许调用方显式传 sid，
+   * 否则她写进会话目录的文件，界面上点「预览」永远被判「工作区外」。 */
+  const sid = String(sidIn || currentSessionId() || '').trim();
+  const mine = sid && /^[A-Za-z0-9_-]{1,64}$/.test(sid) ? join(shared, 'sessions', sid) : '';
+  const abs = isAbsolutePath(p) ? resolve(p) : resolve(mine || shared, p);
+  const ok = (base) => {
+    if (!base) return false;
+    const rel = relative(base, abs);
+    return !rel.startsWith('..') && !isAbsolutePath(rel);
+  };
+  if (ok(mine) || ok(shared)) return abs;
+  return null;
+}
+
+/**
+ * 【2026-11-18 加·快照 key 也可能是三种前缀】
+ *
+ * 「查看改动」里那份快照的 key 现在可能带 `sess:<sid>:` 或 `root:` 前缀
+ * （见 rewind.mjs 的 snapRoots）。原来这里直接把它当相对路径拼，
+ * 结果 `sess:abc:out.txt` 被当成一个文件名，永远 stat 不到 —— 改动列表全空。
+ * 这里跟 restoreWorkspace 用同一套解析，读写对称。
+ *
+ * @returns {string|null} 门外的返回 null
+ */
+function pvResolveKey(key, sidIn = '') {
+  const k = String(key || '');
+  const mSess = /^sess:([A-Za-z0-9_-]{1,64}):(.*)$/.exec(k);
+  const mRoot = mSess ? null : /^root:(.*)$/.exec(k);
+  const base = mSess
+    ? join(resolve(config.workspace), 'sessions', mSess[1])
+    : mRoot ? resolve(config.root || process.cwd()) : '';
+  if (!base) return pvInsideWorkspace(k, sidIn);
+  const rel0 = mSess ? mSess[2] : mRoot[1];
+  const abs = resolve(base, rel0);
+  const rel = relative(base, abs);
   if (rel.startsWith('..') || isAbsolutePath(rel)) return null;
   return abs;
 }
@@ -5887,7 +6076,7 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/file') {
     const p = String(url.searchParams.get('path') || '').trim();
     if (!p) return json(res, 400, { error: '没给 path 参数' });
-    const abs = pvInsideWorkspace(p);
+    const abs = pvInsideWorkspace(p, String(url.searchParams.get('sid') || '').trim());
     if (!abs) return json(res, 403, { error: '这个路径不在工作区里，不给预览' });
     let st = null;
     try { st = statSync(abs); } catch {
@@ -6036,7 +6225,7 @@ const server = createServer(async (req, res) => {
     if (!keys.length) return json(res, 200, { ok: true, at: anchor, files: [] });
     const files = [];
     for (const key of keys) {
-      const abs = pvInsideWorkspace(key);
+      const abs = pvResolveKey(key, id);
       if (!abs) continue; // 快照键本来就在工作区内产生，这里再验一道，双保险
       const before = ws[key];
       let nowText = null;
@@ -6048,7 +6237,11 @@ const server = createServer(async (req, res) => {
           if (st2.size <= 1024 * 1024) nowText = pvReadFileSync(abs, 'utf8'); // 现文件超 1MB 就不比了
         }
       } catch {}
-      const f = { path: key };
+      /* 【2026-11-18】key 可能带 `sess:<sid>:` / `root:` 前缀（快照按会话存）。
+       * 那个前缀是**内部约定**，别端到界面上给人看 —— 剥掉，只留相对路径。
+       * 原始 key 留在 f.key 里，排查时还能对上盘上的快照。 */
+      const _disp = String(key).replace(/^sess:[A-Za-z0-9_-]{1,64}:/, '').replace(/^root:/, '');
+      const f = { path: _disp, key };
       if (before === '__TOO_BIG__') { f.status = 'tooBig'; files.push(f); continue; }
       if (!exists) {
         if (before === null) { f.status = 'absent'; files.push(f); continue; } // 那一轮建的、后来又被删了
@@ -6085,8 +6278,11 @@ const server = createServer(async (req, res) => {
      * 现在两个都带出去，由前端把话说清楚。
      */
     const pendingVersion = localVersion();
+    const testToken = process.env.XY_TEST_INSTANCE === '1' && process.env.XY_TEST_INSTANCE_TOKEN;
     return json(res, 200, {
       ok: true,
+      ...(/^[a-f0-9]{64}$/.test(testToken || '') && req.headers['x-xy-test-instance'] === testToken
+        ? { testInstancePid: process.pid } : {}),
       version: config.version,
       running: config.version,
       target: pendingVersion || null,
@@ -6096,7 +6292,11 @@ const server = createServer(async (req, res) => {
       baseURL: ep.baseURL,
       hasKey: Boolean(ep.apiKey),
       source: ep.source,
-      workspace: config.workspace,
+      /* 【2026-11-18】工作区按会话分：带上「当前会话自己的目录」，
+       * 界面右上角那句「工作目录: …」才是她真在用的那个。sharedWorkspace 另给一份，
+       * 老文件在那边（设置里想找旧东西时用得上）。 */
+      workspace: (() => { try { return workspaceFor(String(url.searchParams.get('sid') || '')); } catch { return config.workspace; } })(),
+      workspaceShared: (() => { try { return sharedWorkspace(); } catch { return config.workspace; } })(),
       /**
        * 模型地址到底通不通。界面上拿这个画提示条。
        *
@@ -6216,12 +6416,25 @@ const server = createServer(async (req, res) => {
     const _base0 = String((payload && payload.base) || '').trim();
     let _key0 = String((payload && payload.key) || '').trim();
     /**
-     * 【2026-11-17】这次要试的 key 列表。
+     * 【2026-11-18 主人报·「拉一下」拉出不属于这个 API key 的模型】
      *
-     * 主人没填 key 时，同一个地址上存的**每一把**都试一遍（各能看到不同模型组，
-     * 详见 models.mjs 的 keysForBaseURL 注释）；填了 key 就只问那一把。
+     * 原话：「为什么模型页的【拉一下】会拉出不属于这个 API key 的模型？改」。
+     *
+     * 病根是我 11-17 为「拉不到出图模型」做的那个合并：主人没填 key 时，
+     * 把这个地址上**存着的每一把 key 都问一遍，然后把模型 id 全部并进一个列表**。
+     * 中转站一把 key 一个模型组，于是：
+     *   · 生图表单（image key 已保存）点「拉一下」→ 列表里混进 chat key 才有的 deepseek；
+     *   · 选一个 → 用 image key 去调 → 502/401，主人当然觉得「拉出来的是假的」。
+     *
+     * 一份列表只能属于**一把 key**。所以现在：
+     *   · 填了 key → 只问这一把（本来就是这样）；
+     *   · 没填 key → 只问**这个地址上跟当前表单类型对得上的那一把**（image 表单问 image key，
+     *     chat 表单问 chat key），拿不到才退到同地址的第一把。**绝不合并多把。**
+     *   · 同地址还有别的 key 能看别的模型组时，回一个 keyCount 让界面说清楚
+     *     「这里还有 N 把 key」，主人想拉那批就在对应位置填那条 key —— 而不是把它们混进来。
      */
     let _keyList = [];
+    let _keyCount = 0;
     if (!_base0) return json(res, 400, { ok: false, error: '先填接口地址' });
     if (!/^https?:\/\//i.test(_base0)) return json(res, 400, { ok: false, error: '接口地址要以 http:// 或 https:// 开头' });
 
@@ -6243,11 +6456,14 @@ const server = createServer(async (req, res) => {
         /* 注意：不能用 listModels() 的返回去找 key（它只回 hasKey，从来不带 apiKey）。
          * 必须走 keysForBaseURL —— 它是专门为这件事开的口子。 */
         const _found = keysForBaseURL(_base0, { kind: String((payload && payload.kind) || '') });
+        _keyCount = _found.length;
         if (_found.length) {
-          _keyList = _found.map((x) => x.key);
+          /* 【只取第一把】排序已经把「跟表单类型一致的那把」排在前面（keysForBaseURL 的 ranked）。
+           * 一把一份列表 —— 合并多把就是 11-18 主人报的那个「拉出不属于这个 key 的模型」。 */
+          _keyList = [_found[0].key];
           try {
-            diagLog('models-discover-keyfallback', '按地址找到 ' + _keyList.length + ' 把 key：'
-              + _found.map((x) => x.kind + '(尾' + x.key.slice(-4) + ')').join(','));
+            diagLog('models-discover-keypick', '按地址选了 ' + _found[0].kind + '(尾' + _found[0].key.slice(-4) + ')'
+              + '，同地址共 ' + _found.length + ' 把 key');
           } catch {}
         } else {
           try { diagLog('models-discover-nokey', 'base=' + _base0 + ' 没有已保存的 key，按无 key 请求'); } catch {}
@@ -6267,7 +6483,7 @@ const server = createServer(async (req, res) => {
       : [`${_b}/v1/models`, `${_b}/models`];
 
     let _lastErr = '';
-    /** 所有 key 拉到的 id 都并进这里 —— 中转站一把 key 一个模型组，合并才看得全 */
+    /** 这一次只问一把 key，所以拿到的就是「这把 key 真能用的模型」 */
     const _allIds = [];
     let _okUrl = '';
     for (const _k of _keyList) {
@@ -6319,7 +6535,9 @@ const server = createServer(async (req, res) => {
     if (_allIds.length) {
       _allIds.sort((a, b) => a.localeCompare(b));
       try { diagLog('models-discover', `ok base=${_b} keys=${_keyList.length} count=${_allIds.length}`); } catch {}
-      return json(res, 200, { ok: true, ids: _allIds, url: _okUrl, keys: _keyList.length });
+      /* keyCount = 这个地址上还存着几把 key。界面据此提示「还有 N 把 key」，
+       * 但列表本身只属于刚问的那一把 —— 不再混在一起。 */
+      return json(res, 200, { ok: true, ids: _allIds, url: _okUrl, keys: _keyList.length, keyCount: _keyCount || _keyList.length });
     }
     if (!_allIds.length) {
       /* 日志里只记地址和失败原因 —— key 一个字都不写 */
@@ -9090,7 +9308,13 @@ const server = createServer(async (req, res) => {
             : mime.includes('webp') ? 'webp'
               : mime.includes('bmp') ? 'bmp'
                 : 'png';
-      const dir = join(config.workspace || config.dataDir, 'attachments');
+      /* 【2026-11-18】粘贴的图落在**这个会话自己的工作区**里，
+       * 不然所有会话的粘贴图都堆在同一个 attachments 目录里（跟工作区一个毛病）。
+       * 前端不一定传 sessionId（老版本不传），所以拿不到就退共享区。 */
+      const _wsForPaste = (() => {
+        try { return workspaceFor(String(payload?.sessionId || '')); } catch { return config.workspace || config.dataDir; }
+      })();
+      const dir = join(_wsForPaste || config.dataDir, 'attachments');
       __mkPaste(dir, { recursive: true });
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const name = 'paste-' + ts + '-' + Math.random().toString(36).slice(2, 7) + '.' + ext;
@@ -9130,7 +9354,27 @@ const server = createServer(async (req, res) => {
    * （resolve 后 relative 出 .. 或绝对路径就拒），一寸都不多给。
    */
   if (req.method === 'GET' && url.pathname === '/api/files/mention') {
-    const root = resolve(config.workspace || '.');
+    /**
+     * 【2026-11-18 改·@ 提及按会话】
+     *
+     * 分会话之后，她自己的活都写在会话目录里；@ 提及要是还只列共享区，
+     * 主人打 @ 就永远看不到她刚生成的那个文件。
+     *
+     * 现在：带 sid 且该会话目录存在 → 先列**会话目录**（她自己的活），
+     * 再补上共享区的（主人的旧素材、旧 dump 全在根上；只列会话目录的话
+     * 主人打 @ 一个老文件都找不到）。
+     *
+     * 为什么不干脆混成一锅：同名项会出现两次，选哪个都不知道。
+     * 所以会话目录里已经有的名字不再从共享区补；补进来的标「（共享区）」，
+     * 一眼能看出那不是她这一轮生成的。
+     */
+    const _sidM = String(url.searchParams.get('sid') || '').trim();
+    const sharedRoot = resolve(config.workspace || '.');
+    let root = sharedRoot;
+    if (_sidM && /^[A-Za-z0-9_-]{1,64}$/.test(_sidM)) {
+      const mine = join(sharedRoot, 'sessions', _sidM);
+      try { if (statSync(mine).isDirectory()) root = mine; } catch { /* 还没建就用共享区 */ }
+    }
     const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
     const dirParam = String(url.searchParams.get('dir') || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     const startAbs = dirParam ? resolve(root, dirParam) : root;
@@ -9139,7 +9383,7 @@ const server = createServer(async (req, res) => {
       return json(res, 400, { error: 'path outside workspace is not allowed' });
     }
     /* 跟 search_files 一个规矩：重目录不进去翻 */
-    const SKIP = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.cache', 'playground', '.state', 'sandbox', 'attachments', 'logs', 'dump', 'backup', 'voice']);
+    const SKIP = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.cache', 'playground', '.state', 'sandbox', 'attachments', 'logs', 'dump', 'backup', 'voice', 'sessions']);
     const LIMIT = 20;
     const hits = [];
     let scanned = 0;
@@ -9148,13 +9392,14 @@ const server = createServer(async (req, res) => {
     /* 广度优先：浅的永远排前面 —— 深度优先的话，a-test-data 里几千个文件
        能把扫描预算吃光，主人根目录下那个真想要的文件永远轮不上。 */
     const queue = [[startAbs, dirParam, 0]];
-    while (queue.length && hits.length < LIMIT && scanned <= 3000) {
-      const [abs, rel, depth] = queue.shift();
+    const scanInto = (q0, limit) => {
+    while (q0.length && hits.length < limit && scanned <= 3000) {
+      const [abs, rel, depth] = q0.shift();
       if (depth > 6) continue;
       let ents;
       try { ents = readdirSync(abs, { withFileTypes: true }); } catch { continue; }
       for (const e of ents) {
-        if (hits.length >= LIMIT || scanned > 3000) break;
+        if (hits.length >= limit || scanned > 3000) break;
         scanned++;
         const name = e.name;
         if (name.startsWith('.trash')) continue;
@@ -9164,7 +9409,7 @@ const server = createServer(async (req, res) => {
           if (!q || name.toLowerCase().includes(q) || r.toLowerCase().includes(q)) {
             hits.push({ name: r, dir: true });
           }
-          if (!shallow) queue.push([join(abs, name), r, depth + 1]);
+          if (!shallow) q0.push([join(abs, name), r, depth + 1]);
         } else {
           if (name.startsWith('.')) continue;
           if (!q || name.toLowerCase().includes(q) || r.toLowerCase().includes(q)) {
@@ -9172,6 +9417,25 @@ const server = createServer(async (req, res) => {
           }
         }
       }
+    }
+    };
+    scanInto(queue, LIMIT);
+    /* 【2026-11-18 补】会话目录列完还不够：主人的旧素材全在共享区根上，
+     * 只列会话目录的话，打 @ 一个老文件都找不到。这里补一遍共享区，
+     * 同名的不重复列，补进来的标一句「（共享区）」。
+     * 只补根这一层：老根上有 255 个文件，翻深了会把扫描预算吃光。 */
+    if (root !== sharedRoot && !dirParam && hits.length < LIMIT) {
+      const seen = new Set(hits.map((h) => String(h.name)));
+      const before = hits.length;
+      scanInto([[sharedRoot, '', 0]], LIMIT);
+      const kept = hits.slice(0, before);
+      for (let i = before; i < hits.length; i++) {
+        const h = hits[i];
+        if (!h || seen.has(String(h.name))) continue;
+        kept.push({ name: h.name, dir: h.dir, mark: '（共享区）' });
+      }
+      hits.length = 0;
+      hits.push(...kept);
     }
     /* 目录排前面，同类按名字排 */
     hits.sort((a, b) => (a.dir !== b.dir) ? (a.dir ? -1 : 1) : a.name.localeCompare(b.name, 'zh'));
@@ -9849,6 +10113,9 @@ const server = createServer(async (req, res) => {
     } catch (err) {
       console.warn('[memory] 新会话本子没建起来：', String(err?.message ?? err));
     }
+    /* 【2026-11-18】新建会话本身就是「切走」—— 上一个只剩开场白的空壳顺手扔掉。
+       必须在 setLastSessionId(id) **之前**：那一步会把「上一个会话是谁」这条线索覆盖掉。 */
+    try { dropIfEmptyShell(id); } catch {}
     setLastSessionId(id);
     // 建完就立刻去跑开场（后台跑，不等它）。主人要的是「新建那一瞬间就已经历过第一轮」，
     // 所以不能等主人先开口 —— 但也不能让新建接口卡十几秒，所以 fire-and-forget。
@@ -10213,6 +10480,11 @@ const server = createServer(async (req, res) => {
     if (!isSessionId(id)) return json(res, 400, { error: 'bad session id' });
     const session = getSession(id);
     if (!session) return json(res, 404, { error: 'session not found' });
+    /* 【2026-11-18 主人要求】切走时把上一个「只开场过、谁都没说过话」的空壳会话扔掉。
+       顺序是命门：**必须赶在记下「当前是哪个会话」之前**——那一步会把「上一个是谁」
+       这条线索覆盖掉，之后就再也认不出该扔哪个了。判据见 judgeEmptyShell。 */
+    let dropped = null;
+    try { dropped = dropIfEmptyShell(id); } catch {}
     setLastSessionId(id);
     // 上次这一轮没跑完（进程被杀 / 断电 / 点了退出）留下的草稿：
     // 把已经说出来的话补成一条正式的助手消息，别让主人以为「记忆丢了」。
@@ -10227,7 +10499,7 @@ const server = createServer(async (req, res) => {
       recovered = restoreDraftHalfTurn(id);
     }
     // 顺带把本子的状态带回去，界面不用再单发一次请求就知道有没有记忆
-    return json(res, 200, { session: publicSession(session), memory: memoryInfo(id), recovered, interrupted: peekInterruptedInfo(id), running: runningTurns.has(id) });
+    return json(res, 200, { session: publicSession(session), memory: memoryInfo(id), recovered, interrupted: peekInterruptedInfo(id), running: runningTurns.has(id), dropped });
   }
 
   // ---- 对话回退 ----
@@ -12807,6 +13079,29 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
          * 对象身份靠不住（数组会被换掉），内容靠得住。
          */
         if (alreadyCollected(history, m)) continue;
+        /**
+         * 【2026-11-18·画图会话吐出 270 万字符乱码的兜底】
+         *
+         * 现场：gpt-image 这类模型不走流式正文，而是把「工具参数 JSON + 一整张
+         * ![image_x](data:image/png;base64,……)」**整段**塞进一条 assistant content。
+         * 直播那条路有 makeInlineImageSink 跨块拦着，可这条是整段绕过它直接进
+         * wireMessages → commitWireBack → 历史，两道闸都没过 —— 落盘 270 万字符、
+         * 界面上全是英文字母、上下文还被算进 96 万 token。
+         *
+         * 这里在落盘前补最后一道：整段剥一次。图存成 png，路径记到 _images
+         * （前端按 FileCard 画），正文里只留一句人话。幂等 —— 剥过一次就没有
+         * data:image/ 了，下次自然跳过；流式那边处理过的正文也不会再有这个标记。
+         */
+        if (m.role === 'assistant' && typeof m.content === 'string' && m.content.includes('data:image/')) {
+          try {
+            const _ex = extractInlineImages(m.content, 'inline');
+            if (_ex.images.length) {
+              m._images = [...(Array.isArray(m._images) ? m._images : []), ..._ex.images.map((x) => x.path)];
+              m.content = _ex.text;
+              try { diagLog('inline-img', '落盘前剥出 ' + _ex.images.length + ' 张图'); } catch {}
+            }
+          } catch { /* 剥不出来就按原文走，别把这一轮搞崩 */ }
+        }
         if (m.role === 'assistant' && !m._at) m._at = Date.now();
         /* 【2026-11-03 修·主讲人不是小鱼时，她说的话没署名】
          * 主人 2026-10-28 定过：身份名跟着消息一起存，画的时候直接用这份，
@@ -13181,11 +13476,31 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
            * 她在这一轮里改了名，下一轮这条就是新名字 —— 不用重启、不用刷新。
            *
            * 名字还是「新会话」时把起名规矩一并给她：按「正在干的活 + 自己是谁」起
-           * 【xx鱼】【xx猫】【xx人】，用 rename_session 落下去。 */
+           * 【xx鱼】【xx猫】【xx人】，用 rename_session 落下去。
+           *
+           * 【2026-11-18 主人改时机：十句之后才催她起名】
+           *
+           * 原话：「把插件【会话起名】回滚成一开始的样子，然后仅在一开始的样子上改为
+           *        主人发十条消息后」。
+           *
+           * 「一开始的样子」= 这一段：**她自己**按人设、按正在干的活用 rename_session 起，
+           * 没有第二个模型插一脚（所以 auto-name.mjs 那套外挂已经拆掉，见 git 记录）。
+           * 改的只有**时机**：以前第一轮只要名字还叫「新会话」就催 —— 可她那时只看见一句话，
+           * 起出来的名字经常跟后面真正干的事对不上（主人早抱怨过）。
+           * 现在攒够十句才催：上下文够了，名字才真的像这个会话在干什么。
+           */
           const _nameNow = String(session.title || '').trim() || '新会话';
-          const _nameAsk = (_nameNow === '新会话')
-            ? ('\n这个会话还没有名字 —— 先给自己起一个（rename_session）：'
-              + '按你现在干的活 + 你自己的身份，短一点，鱼就叫「xx鱼」、猫娘类叫「xx猫」、人类或别的身份叫「xx人」，2~6 个字。起完再干活。')
+          const _userSaidCount = (() => {
+            try {
+              return (Array.isArray(session.messages) ? session.messages : [])
+                .filter((m) => m && m.role === 'user' && !m.context && !m._sysNote).length;
+            } catch { return 0; }
+          })();
+          const _nameAsk = (_nameNow === '新会话' && _userSaidCount >= 10)
+            ? ('\n主人已经跟你说了 ' + _userSaidCount + ' 句，这个会话还叫「新会话」—— '
+              + '现在给它起个名字（rename_session）：按你们一路在干的活 + 你自己的身份，'
+              + '鱼就叫「xx鱼」、猫娘类叫「xx猫」、人类或别的身份叫「xx人」，2~6 个字。'
+              + '起完接着干。')
             : '';
           /* 【2026-11-16 根治·清单全勾完还逼我找「未完成的内容」】
            * 原来这句是无条件的：不管清单什么状态，都叫我「根据清单上未完成的内容」决定干什么。
@@ -14717,31 +15032,6 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           commitWireBack();
         } catch {}
         /**
-         * 【2026-11-18 加·十句之后按上下文自动起名（主人要求）】
-         *
-         * 放在这个 finally 里，是因为它是这一轮的**唯一必然出口** ——
-         * 正常说完、报错、被主人掐断，三条路都会走到这儿；
-         * 放在 commitWireBack 后面，是因为要先把这一轮的话接回历史，
-         * 起名时看到的上文才是完整的。
-         *
-         * **不 await**：起名要调一次模型（几秒），绝不能让它拖住收尾 ——
-         * 主人那边看到的是「她说完了」，收尾就该立刻结束。
-         *
-         * 内部会自己判断「够不够十句 / 主人有没有手动改过 / 是不是已经起过」，
-         * 不满足就直接返回，不花这个钱。
-         */
-        try {
-          const _sessForName = session;
-          const _sidForName = sessionId;
-          maybeAutoName(_sessForName, _sidForName, (title) => {
-            try {
-              const lv = liveLogs.get(_sidForName);
-              if (lv) appendLiveCache(lv, { type: 'session_title', title, at: Date.now() });
-            } catch {}
-            try { diagLog('auto-name', _sidForName + ' → ' + title); } catch {}
-          }).catch(() => {});
-        } catch {}
-        /**
          * 【收尾存盘：绝不能拿这一轮开工时那份老 session 覆盖】
          *
          * 2026-10-26 实测抓到的真凶（插话丢话）：
@@ -15871,7 +16161,7 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       const id = String(sid || '');
       if (!isSessionId(id)) return { ok: false, error: 'bad sessionId' };
         /* 【2026-11-18】这是**她自己**起的名字，标成 'ai' ——
-         * 十句之后如果主人没手动改过，自动改名可以把它换掉（见 auto-name.mjs）。 */
+         * 主人手动改过的（'user'）永远不覆盖；她自己起的下次还能再改。 */
         const saved = renameSession(id, title, 'ai');
         if (!saved) return { ok: false, error: 'rename failed' };
         const hot = sessions.get(id);
@@ -16222,7 +16512,7 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
      * 开了手机配对（.state/mobile.json 里 enabled=true）之后才监听 0.0.0.0，
      * 局域网里的手机连得上；此时所有请求都要过 checkAccess 的 token 校验。
      */
-    const lanOn = publicMobileState().enabled;
+    const lanOn = process.env.XY_TEST_INSTANCE !== '1' && publicMobileState().enabled;
     const bindHost = lanOn ? '0.0.0.0' : '127.0.0.1';
     server.listen(port, bindHost, () => {
       /* 【2026-11-14】启动第一件事：清掉上一个进程留下的命令子进程（孤儿）。
@@ -16775,7 +17065,7 @@ mountQq({
   },
 });
 
-if (isDirectRun) startServer().catch((err) => {
+if (isDirectRun) startServer({ selfCheck: process.env.XY_TEST_INSTANCE !== '1' }).catch((err) => {
   console.error('failed to start:', err?.message ?? err);
   process.exit(1);
 });

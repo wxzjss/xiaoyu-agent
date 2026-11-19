@@ -9408,7 +9408,7 @@ function attachRetry(wrap, askQueue) {
   rb.type = "button";
   rb.className = "retryBtn";
   rb.textContent = "↻ 重发";
-  rb.title = "把这一轮退掉，用你当时那句话重新问一遍";
+  rb.title = "删掉这条回答，按当前上下文重新说一遍（你的原话不动）";
   rb.onclick = () => retryHere(Number(ask.at), String(ask.text || ""), rb);
   actionsOf(wrap).appendChild(rb);
   /* 【2026-11-11 加·查看改动】这一轮她用写文件工具改过东西的话，给个入口看 diff。
@@ -9468,11 +9468,26 @@ async function retryHere(at, askText, btn) {
     const nFiles = (f.restored || []).length + (f.deleted || []).length;
     if (nFiles) addSysNote("已跟着退回 " + nFiles + " 个文件");
     if (r.memory) addSysNote("记忆也退回到这一轮之前");
-    // 退完了，把原话放回输入框，走正常那一轮 ——
-    // 这样流式、思考块、插话那套全都跟平时一样，不用另铺一条路
-    input.value = askText;
-    input.focus();
-    runTurn({ text: askText });
+    /**
+     * 【2026-11-19 修·主人报「重发＝删掉这条再把我上一句重发一遍」】
+     *
+     * 以前这里是：把原话塞回输入框，再 runTurn({text: askText}) 重新发一遍。
+     *
+     * 可 11-12 之后 /api/sessions/rewind 的语义已经改了 ——
+     *   「该条本身保留，只删它**之后**的所有消息」。
+     * 上面那句 rewind 传的是 ask.at（主人那一问的下标），也就是说
+     * **主人那句话一直留在历史里**，本来就没被删。
+     * 再 runTurn 一次，等于又把同一句话 push 进历史 ——
+     * 屏幕上是「我的话出现两遍」，行为上就是主人说的
+     * 「删除该消息，再把我上一句说的话发一遍」，而不是「按上下文重新回答」。
+     *
+     * 现在：退完之后**不重发那句话**，直接以「接着答」的方式起一轮
+     * （runTurn 的 resume 档：POST /api/chat 只带 { sessionId, resume: true }，
+     *  服务端不追加 user 消息，拿现有历史去请求模型）。
+     * 输入框里主人正在打的东西也一个字都不动 —— 以前那句 input.value = askText
+     * 会覆盖掉他没发出去的草稿。
+     */
+    runTurn({ resume: true });
   } finally {
     if (btn) btn.disabled = false;
   }

@@ -554,6 +554,60 @@ const line = ... + NL;   // ← NL 在文件里根本没定义
 守门：新增 `scripts/check-history-name.mjs` 六条断言，其中第 ⑤ 条专门守
 「绑定必须在名单头之前」，防这次的第一版复发。
 
+### 十五、递话不是「慢」，是**根本没叫起来**（主人报）
+
+主人问：「为什么信箱不是即时性的？为什么递话给其他会话，那个会话不能立即收到并被唤醒？」
+
+跑探针打出来的原话是 `叫醒失败：send is not defined` —— 不是慢，是那一轮**当场就死了**。
+
+| # | 真 bug | 后果 |
+| --- | --- | --- |
+| ① | `startPeerTurn` 里写了 `askApproval: makeAskApproval({ send, … })`、`pushEvent: (ev) => send(ev)`，但 `send` 在这函数里**从来没定义过** | `{ send }` 是立即求值 → 一进那行就 `ReferenceError` → 唤醒 **100% 失败**，只是错误被 `wakePeer` 接住、只留一句日志 |
+| ② | 叫醒轮没开直播缓存 | 就算起来了，事件也到不了 `/api/chat/live` —— 屏幕一声不响，得切过去重拉历史才看见。「不即时」体感的一半来自这里 |
+| ③ | `/api/peer/send` 撞上「她正在跑」只回一句「收尾时自然会看到」就撒手 | 长任务里一句话要等十几分钟。工具 `ask_peer` 那条路早就会即时插队（`deliverMailNow`），接口这条漏了没接 |
+
+**改法：** 这一轮自己开 `live`、自己定义 `send`（写完事件顺手进直播缓存，`finally` 里
+标 `done`）；接口的 busy 分支改走 `deliverMailNow`，把信做成「仅 AI 可见的系统提示」
+插进她**下一步**（不打断、不掐她手上的活）。
+
+**配套堵住「同一句话读两遍」：** 即时插进去时，信本体还在信箱文件里，
+这一轮收尾 `takeMail` 会再投一遍。新增 `claimMail(sessionId, id)`，
+插进去的同时按 **id** 把这一封标成「已交给某一轮」（只标这一封，同时进来的别的信照常投）。
+进程死掉 / 这一轮被掐断 → `releaseClaimedMail` 放回来重投，不会丢。
+顺手补了 `ackSessionMail`：签收掉的那几封也从占用表里划掉（原来签完了还记着，纯残留）。
+
+实测（`scripts/_probe-peer-instant.mjs`，10 过 / 0 挂）：
+不唤醒 → 对方不动（设计如此）；唤醒 → **3118ms 落盘、759ms 直播可见**；
+正在跑 → 插进下一步且信箱被取空。
+
+守门：新增 `scripts/check-peer-instant.mjs`（21 条）。除了读代码，还**真跑一遍**
+`peer.mjs`：塞两封 → 认领一封 → `takeMail` 只能取到另一封 → 签收后信箱清空、
+占用表无残留。反向验过：把 `send` 删掉，① 那几条立刻红。
+
+### 十六、「重发」应该是「重答」，不是「再问一遍」（主人报）
+
+主人报：「点小鱼Agent发的消息上的【重发】，效果是删除该消息、再发一遍我上一句说的话，
+而不是删除这个消息、并重新根据上下文回话。」
+
+**病根是前端没跟上服务端的语义变更：**
+
+- 11-12 起 `/api/sessions/rewind` 的语义是「**该条本身保留**，只删它之后的所有消息」。
+  所以回退到「主人那一问」时，那句话**本来就在历史里**；
+- 前端 `retryHere` 退完之后又 `input.value = askText` + `runTurn({ text: askText })`，
+  把同一句话再 push 一遍 → 历史里两句、屏幕上两个气泡，
+  还顺手**覆盖掉主人正在打的草稿**。
+
+**改法：** 退完直接 `runTurn({ resume: true })` —— POST `/api/chat` 只带
+`{ sessionId, resume: true }`，服务端不追加 user 消息，拿现有历史请求模型。
+按钮提示也改成「删掉这条回答，按当前上下文重新说一遍（你的原话不动）」。
+
+实测（`scripts/_probe-retry.mjs`，9 过 / 0 挂）：回退后 user 条数不变、assistant −1；
+重发后 user 仍不变、assistant +1。
+
+守门：新增 `scripts/check-retry-regen.mjs`（7 条，含「不许 `input.value = askText`」、
+「必须 `runTurn({ resume: true })`」、以及 rewind 语义不许被翻回去）。
+反向验过：把老代码注回去，立刻三条红。
+
 ---
 
 ## 0.9.50（2026-11-17）

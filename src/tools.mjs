@@ -1786,7 +1786,9 @@ export const tools = [
       const deliver = ctxNow().peerDeliver;
       if (typeof deliver === 'function') {
         try {
-          const d = await deliver(String(to), title, text);
+          /* 【2026-11-19】把信的 id 一起递过去：她正在跑的时候，那边插进下一步的同时
+           * 会把**这一封**在信箱里标成已交付，免得这一轮收尾又投一遍。 */
+          const d = await deliver(String(to), title, text, { mailId: r.id });
           if (d && d.ok) return head + '（已即时递到：' + (d.note || '她这就看到') + '）';
           return head + '（即时递送没成：' + ((d && d.note) || '未知原因') + '。信留在信箱里，她下次说话时会看到）';
         } catch (e) {

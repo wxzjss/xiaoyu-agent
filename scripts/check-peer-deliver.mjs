@@ -38,8 +38,11 @@ ok('递送成功/失败都有人话回执（信不丢）',
   /已即时递到/.test(tools) && /信留在信箱里，她下次说话时会看到/.test(tools));
 
 /* ── ② server.mjs：deliverMailNow ── */
+/* 【2026-11-19 放宽签名】原来写死 `(to, fromTitle, text)`，加了第三个可选包
+ * （{ allowWake, mailId }）就假红。这里要守的是「这个函数还在、还被注入」，
+ * 签名多几个可选参数不算倒退。 */
 ok('deliverMailNow 存在且被注入（setPeerDeliver）',
-  /async function deliverMailNow\(to, fromTitle, text\)/.test(server) && /setPeerDeliver\(deliverMailNow\);/.test(server));
+  /async function deliverMailNow\(to, fromTitle, text[^)]*\)/.test(server) && /setPeerDeliver\(deliverMailNow\);/.test(server));
 ok('判据只看 ac（在跑 = 有没被 abort 的 ac，跟 interject 同判据）',
   /deliverMailNow[\s\S]{0,300}turn\.ac && !turn\.ac\.signal\.aborted/.test(server));
 ok('在跑：steer 进 steps 槽带 _sysNote（仅AI可见，不打主人署名）',

@@ -249,7 +249,7 @@ import {
 } from './plugins.mjs';
 import { getTTSState, writeTTS, speak } from './tts.mjs';
 import { runtimeInfo, installRuntime, removeRuntime, readyPythons, readyFfmpeg, ensureVoiceRuntimeInBackground } from './voice-runtime.mjs';
-import { postMail, peekMail, takeMail, ackSessionMail, formatMail, peerInfo, mailCount } from './peer.mjs';
+import { postMail, peekMail, takeMail, claimMail, ackSessionMail, formatMail, peerInfo, mailCount } from './peer.mjs';
 import { getThinking, setThinking, LEVELS, levelFor } from './thinking.mjs';
 import { getChatStyle, setChatStyle } from './chatstyle.mjs';
 import {
@@ -4130,7 +4130,7 @@ async function wakePeer(sessionId) {
  *     同时直播清单立刻推一条 notice（前端马上看见「递了话」，跟压缩提醒同款）。
  *   · 她没在跑 → 信本来就在信箱里（postMail 落盘的），直接走 wakePeer 叫醒。
  */
-async function deliverMailNow(to, fromTitle, text) {
+async function deliverMailNow(to, fromTitle, text, { allowWake = true, mailId = '' } = {}) {
   const turn = runningTurns.get(to);
   const alive = Boolean(turn && turn.ac && !turn.ac.signal.aborted);
   const sysText = '（同机伙伴「' + (fromTitle || '另一个会话') + '」给你递了话：「' + String(text || '').slice(0, 2000)
@@ -4138,6 +4138,11 @@ async function deliverMailNow(to, fromTitle, text) {
   if (alive) {
     try {
       steer(to, sysText, { _sysNote: true });
+      /* 【2026-11-19 加】插进去的同时，把**这一封**在信箱里标成「已交给某一轮」。
+       * 不标的话，她这一轮收尾 takeMail 又会把同一封信投一遍 —— 同一句话读两遍。
+       * 只标这一封（按 id），同时间进来的别的信照旧正常投递；
+       * 这一轮要是被掐断，releaseClaimedMail 会把它放回来重投，不会丢。 */
+      try { if (mailId) claimMail(to, mailId); } catch {}
       diagLog('peer-deliver-live', 'to=' + to + '（在跑，系统提示已插进下一步）');
     } catch (e) {
       return { ok: false, note: '插进当前轮失败：' + String(e?.message ?? e) };
@@ -4148,7 +4153,11 @@ async function deliverMailNow(to, fromTitle, text) {
      * 留着这段注释，免得以后有人以为是漏了又给加回去。 */
     return { ok: true, note: '已即时插进她当前这轮（仅AI可见的系统提示）' };
   }
-  /* 没在跑：信在信箱里，叫醒她 */
+  /* 没在跑：信在信箱里，叫醒她。
+   * 【2026-11-19 加 allowWake】调用方明确表示「只送不叫」时（比如 /api/peer/send 的
+   * 不唤醒档，或者它判断她刚跑完、不该再花一次钱），这里就老实说没叫，
+   * 别偷偷起一轮 —— 起一轮是要花钱的。 */
+  if (!allowWake) return { ok: false, note: '她这会儿没在跑，信留在信箱里（这次没要求唤醒）' };
   try {
     const r = await wakePeer(to);
     return { ok: Boolean(r && r.ok), note: r && r.ok ? '已叫醒她，她这就去看信箱' : (r && r.note) || '叫醒没成' };
@@ -4204,6 +4213,28 @@ async function startPeerTurn(sessionId) {
   const turn = { ac, done: null, peerTurn: true, startedAt: Date.now() }; /* 【2026-11-15 修·幽灵轮】不带 startedAt，自愈清理器会判成「纯幽灵」立刻删，
    *  表现成「叫醒她了却一声不响就停」。peerTurn 是真轮，必须带。 */
   runningTurns.set(sessionId, turn);
+  /**
+   * 【2026-11-19 修·叫醒 100% 失败：`send is not defined`】
+   *
+   * 主人问：「为什么递话给其他会话，那个会话不能立即收到并被唤醒？」
+   * 实测（scripts/_probe-peer-instant.mjs）打出来的原话就是
+   * 「叫醒失败：send is not defined」—— 不是慢，是**根本没起来**。
+   *
+   * 病根：下面 4200 多行那个 runWithToolContext 里写了
+   *     askApproval: makeAskApproval({ send, ... }) 和 pushEvent: (ev) => { send(ev) }
+   * 可 `send` 在这函数里**从来没定义过**（它只存在于 /api/chat 那几个处理器里）。
+   * `{ send }` 是立即求值的 —— 一进到那一行就抛 ReferenceError，整轮当场死掉；
+   * wakePeer 接住这条错，如实回「叫醒失败：send is not defined」。
+   *
+   * 顺带把直播缓存开出来（跟排队轮一模一样）。以前就算叫醒了，那一轮的事件也
+   * 一条都到不了 /api/chat/live —— 屏幕上看不到她在说，要切过去重新拉历史才看得见。
+   * 「不即时」的体感一半来自这里。
+   */
+  const live = openLiveForQueuedTurn(sessionId);
+  const send = (ev) => {
+    if (!live) return;
+    try { appendLiveCache(live, { ...ev, at: Date.now() }); } catch {}
+  };
   try {
     const history = session.messages;
     repairHistory(history);
@@ -4290,6 +4321,9 @@ async function startPeerTurn(sessionId) {
       safeWord: session.mode?.word || '',
       onEvent: (ev) => {
         if (ev.type === 'peer_mail') console.log('[peer] ' + sessionId + ' 收到 ' + ev.count + ' 封');
+        /* 【2026-11-19】顺手写进直播缓存：主人切到这个会话（或它就在屏幕上）时
+         * 能立刻看见她在说，而不是等落盘 + 重新拉历史。 */
+        send(ev);
       },
     }));
     // runAgent 已经把这一轮的话 push 进 wire 了；wire 是 history 的浅拷贝数组，
@@ -4322,6 +4356,8 @@ async function startPeerTurn(sessionId) {
     console.warn('[peer] 这一轮没跑成：', String(e?.message ?? e), 'sessionId =', sessionId);
     throw e;
   } finally {
+    /* 【2026-11-19】直播缓存收尾：不收这一下，前端那条轮询会一直以为她还在跑 */
+    if (live) { live.done = true; live.endedAt = Date.now(); }
     if (runningTurns.get(sessionId) === turn) runningTurns.delete(sessionId);
   }
 }
@@ -15630,12 +15666,33 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
     } catch {}
     const r = postMail({ from, to, text, fromTitle: title });
     if (!r.ok) return json(res, 400, { error: r.error });
-    if (!wake) return json(res, 200, { ok: true, id: r.id, woke: false });
-    // 叫醒 = 替她开一轮。她正在跑就绝不双开，等她这轮收尾自然会看到。
+    /**
+     * 【2026-11-19 修·「她正在跑」就等于「看不到」】
+     *
+     * 主人问：「为什么递话给其他会话，那个会话不能立即收到并被唤醒？」
+     * 以前这条分支只回一句「她正在跑，收尾时自然会看到」—— 然后就没有然后了：
+     * 信只是在信箱里躺着，她那一轮**跑完收尾时**才取一次。长任务一跑十几分钟，
+     * 主人早以为「递了也没人理」。
+     *
+     * 其实同一条链子在工具（ask_peer）那边早就修好了：走 deliverMailNow，
+     * 她正在跑就 steer 成一条「仅AI可见的系统提示」插进**下一步**，不打断、不花钱。
+     * 这里漏了没接。现在接上，而且只接「不唤醒」那一半 ——
+     * 她在跑就不用叫醒，绝不多花一分钱。
+     *
+     * wake=false（不唤醒）时也照样插：插一句话不花钱，
+     * 「不打扰」指的是不叫醒、不中断，不是「把话扣着不放」。
+     */
     const busy = runningTurns.get(to);
-    if (busy && !busy.ac.signal.aborted) {
-      return json(res, 200, { ok: true, id: r.id, woke: false, note: '她正在跑，收尾时自然会看到' });
+    const busyAlive = Boolean(busy && busy.ac && !busy.ac.signal.aborted);
+    if (busyAlive) {
+      const d = await deliverMailNow(to, title, text, { allowWake: false, mailId: r.id });
+      return json(res, 200, {
+        ok: true, id: r.id, woke: false,
+        note: (d && d.ok ? '已即时插进她当前这轮（仅AI可见的系统提示）' : '她正在跑，收尾时自然会看到')
+          + (d && !d.ok && d.note ? '（' + d.note + '）' : ''),
+      });
     }
+    if (!wake) return json(res, 200, { ok: true, id: r.id, woke: false, note: '信已经放进她信箱，她下次说话时会看到' });
     // wakePeer 现在是 async（要接住「起不来」的错，别谎报成功），这里得等它
     const ws = await wakePeer(to);
     return json(res, 200, { ok: true, id: r.id, woke: Boolean(ws && ws.ok), note: ws && ws.note });

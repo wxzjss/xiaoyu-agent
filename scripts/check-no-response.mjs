@@ -76,11 +76,13 @@ if (process.env.XY_REQUIRE_ISOLATED !== '1') {
   try {
     const mk = await post('/api/sessions/new', { title: '__noresp__' });
     sid = String((mk && mk.session && mk.session.id) || (mk && mk.id) || '');
-    const ids = ['xiaoyu', 'ag_mvs72e9v3cfc', 'xiaojing', 'ag_mvtn23b55dqv'];
+    const added = await post('/api/agents/add', { name: '__noresp_fixture__' });
+    const agentId = added?.agent?.id || added?.id;
+    if (!sid || !agentId) throw new Error('无法创建测试会话或智能体');
+    const ids = ['xiaoyu', agentId];
     await post('/api/agents/group', { sessionId: sid, agentIds: ids });
     await post('/api/agents/group/order', { sessionId: sid, agentIds: ids });
-    for (const [id, on] of [['xiaoyu', false], ['ag_mvs72e9v3cfc', true],
-      ['xiaojing', false], ['ag_mvtn23b55dqv', false]]) {
+    for (const [id, on] of [['xiaoyu', false], [agentId, true]]) {
       await post('/api/agents/group/toggle', { sessionId: sid, id, enabled: on });
     }
     const ac = new AbortController();

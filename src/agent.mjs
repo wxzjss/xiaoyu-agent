@@ -15,11 +15,11 @@ import { drainSteps, drainTurns } from './inbox.mjs';
 // readImageDataUrl：工具（尤其 video_read / video_sheet）的结果里带着图片路径时，
 // 得当场把图变成多模态 content 递给模型。只给路径她看不见图 —— 会去 read_file 读 PNG
 // 读成乱码，然后如实说「一片糊」。她没撒谎，是真的没看见。
-import { inflateHistory, readImageDataUrl, composeUserContent, isImagePath } from './attach.mjs';
+import { inflateHistory, readImageDataUrl, composeUserMessage } from './attach.mjs';
 import { slimRoundMessages, measureMessages } from './turn-slim.mjs';
 import { toolSchemas, enabledToolSchemas, runTool, setToolContext, beginOutbox, ctxNow } from './tools.mjs';
 /* 【2026-11-19 加】工具「正在跑」的账 —— 中途被杀时，续跑得知道自己调过什么 */
-import { beginTool, endTool } from './tool-journal.mjs';
+import { beginTool } from './tool-journal.mjs';
 import { config } from './config.mjs';
 /* 瘦身暴涨时要把那一条落到 .state/slim-spike.log（打包版没有控制台） */
 import { appendFileSync } from 'node:fs';
@@ -49,6 +49,12 @@ import { currentIdentity, retargetOwnerText, retargetOwnerWords } from './identi
 import { adminPromptBlock } from './admin-mode.mjs';
 // 办事模式：主智能体不自己动手，只派活/检查/验收/压上下文。
 import { taskOn, KEEP_TOOLS as TASK_KEEP_TOOLS } from './task-mode.mjs';
+import { plan as planToolLayers } from './harness/scheduler.mjs';
+/* 【2026-11-21 加·工具 schema 渐进加载】见 src/tool-deferral.mjs 文件头。
+ * 只有**真正发给上游那一处**走收口，enabledToolSchemas 原样保留给
+ * subagent / persona 用（它们要的是完整工具表，不是存根）。 */
+import { applyDeferral } from './tool-deferral.mjs';
+import { expandedOf } from './tool-expand-book.mjs';
 /* 【2026-11-07 harness 重做 · P2】
  * 只读判定、工具调用累积这两件「能不能并行 / 会不会丢批」的事，收进 src/harness/。
  * 这里保留同名导出，是为了不改动任何已有调用点（以及构建副本里的老引用）。 */
@@ -211,7 +217,21 @@ function toolsForTurn(sessionId) {
     const keep = new Set(TASK_KEEP_TOOLS);
     all = all.filter((t) => keep.has(t?.function?.name));
   }
-  return all;
+  /**
+   * 【2026-11-21 加·长尾工具的 schema 收起来】
+   *
+   * 89 个工具整套 schema 每轮约 1.7 万 token，其中二十几个
+   * （转语音、做 PPT、视频分镜、界面点按……）一轮根本用不上。
+   * 这里把它们收成「名字 + 一句话 + 空参数」的存根，参数等 expand_tools 展开。
+   *
+   * 只在这一处收：这是唯一真正拼进 API 请求的地方。subagent / persona 那边
+   * 继续拿完整表（它们要数工具、要生成清单，存根会让它们误判）。
+   *
+   * 办事模式下已经被上面白名单收过一轮了，这里再收一次也没副作用 ——
+   * 留下的那几样全在 CORE_TOOLS 里，applyDeferral 会原样放过。
+   */
+  const { schemas } = applyDeferral(all, expandedOf(sessionId));
+  return schemas;
 }
 
 /**
@@ -1521,78 +1541,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       let steered = [];
       try { steered = drainSteps(sessionId); } catch { steered = []; }
       if (steered.length) {
-        /* 【2026-11-01 插话要能画在「我说到哪儿」】把前端算好的字数一起带进消息，前端重绘时拿它劈气泡。 */
-        /* 【2026-11-05 修·插话带附件】
-         * 原来只 push content: it.text —— 主人插话时拖进来的图全丢了。
-         * 现在照 /api/chat 那条路的规矩来：正文用 composeUserContent 拼附件说明，
-         * 图片路径单记在 _images，发请求前由 inflateHistory 现读现编码。 */        for (const it of steered) {
-          /* 【2026-11-11 修·插话在历史里出现两遍（数据层双写）】
-           *
-           * 首字延迟那个窗口里，/api/interject 会判「这一轮没在跑」，把主人的话
-           * **带 _steer 标记直推进历史**；前端随后又重发一遍，撞 409 后改走 steer
-           * 通道 → 这句又被塞进信箱 → 走到这里再 push 一次 = 历史里两份。
-           * 判据只看「带 _steer 的同文消息是不是就紧挨队尾」，
-           * 所以主人真想说两遍同一句（中间她答过一次）不会被吞。 */
-          /* 【2026-11-17】把 inbox 里这条的时间一起传进去 ——
-           * 重启续跑时靠它认出「这条其实已经落过盘了」，不再重发。 */
-          if (isSteerAlreadyLanded(messages, it.text, it.at)) continue;
-          const att = Array.isArray(it.attachments) ? it.attachments.filter((x) => x && x.path) : [];
-          const imgs = att.map((x) => String(x.path)).filter((p) => isImagePath(p));
-          const fls = att.map((x) => String(x.path)).filter((p) => !isImagePath(p));
-          /* 【2026-11-15 修·工作到一半切小鲸身份插话，她还是喊「主人」】
-           *
-           * 主人问：「切换小鲸身份发插话消息其实就是把【主人】的名字文本改成【小鲸】？
-           * 还是说不能在工作过程中切换身份？」
-           *
-           * 实情：**只有这一种情况是「只改了署名」**。
-           *   · 一轮开跑时身份就是小鲸 → server 在拼 wire 时给 user 消息加 `[小鲸]` 前缀，
-           *     人设/规矩里的「主人」也整段换成「小鲸」（retargetOwnerText）—— 是真换了人；
-           *   · 可这一轮**已经跑起来了**才切身份插话 → 系统提示和重定向在开跑那一刻
-           *     就定好了（那一份是「主人」），这里 push 进去的只是光秃秃一句话，
-           *     模型看历史时没有任何「换人了」的信号 → 她继续喊主人（截图实锤）。
-           *
-           * 修法：在这条消息本身带上前缀 —— 跟 server 拼 wire 的规矩一模一样
-           * （`[名字] 正文`），模型下一步读历史就看得见「这句是小鲸说的」。
-           * 正文用 _text 存原件：气泡只认 _text，屏幕上不会冒出 `[小鲸]` 三个字；
-           * 落盘后也是原件 + 前缀只存在于发给模型的那份，跟正常路径一致。 */
-          const _whoName = String(it.who || '').trim();
-          const _needTag = Boolean(_whoName) && _whoName !== '主人' && _whoName !== '小鱼'
-            && String(it.text || '').trim() && !String(it.text || '').trimStart().startsWith('[' + _whoName + ']');
-          const _body = composeUserContent(it.text, att);
-          /**
-           * 【2026-11-15 修·程序代递的消息又被画成「主人插话」（主人第二次报）】
-           *
-           * 主人截图：一行「主人 插话」气泡，正文是
-           * 「【后台任务跑完了 —— 这是程序递的，不是主人说的话】…」。
-           *
-           * 真凶就是这里：`/api/interject` 走 steer 之外，**程序自己**也会往
-           * steps 槽塞带 `_sysNote: true` 的条目（后台任务跑完的报告 / 进度催促 /
-           * 递话…）。这个循环原来不分青红皂白一律 push 成 `_steer` ——
-           * 那是「主人插话」的标记，前端当然画成主人气泡、还挂个「插话」小标。
-           * （上一轮我在 /api/stop 那条路上补了同一课，漏的是这条主路。）
-           *
-           * 规矩跟收尾 drainTurns 那条完全一致：带 `_sysNote` 的落成
-           * context+_sysNote（她读得到、界面不画成谁说的话）；真插话才留 _steer。
-           */
-          if (it._sysNote === true) {
-            messages.push({ role: 'user', content: String(it.text || ''), context: true, _sysNote: true });
-            continue;
-          }
-          messages.push({
-            role: 'user',
-            content: _needTag ? ('[' + _whoName + '] ' + _body) : _body,
-            ...(_needTag ? { _text: String(it.text || '') } : {}),
-            _steer: true,
-            /* 【2026-11-15 晚·插话署名】信箱条目里带着「插话那一刻是谁在说话」
-             * （/api/interject 用 currentIdentity 取好放进去的）。这里必须原样落到消息上，
-             * 否则重画时前端只能兜底「主人」—— 主人用小鲸身份插话就会变回主人。 */
-            ...(it.who ? { _who: String(it.who) } : {}),
-            ...(it.whoId ? { _whoId: String(it.whoId) } : {}),
-            ...(imgs.length ? { _images: imgs } : {}),
-            ...(fls.length ? { _files: fls } : {}),
-            ...(Number.isFinite(Number(it.atChars)) ? { _atChars: Number(it.atChars) } : {}),
-          });
-        }
+        for (const it of steered) appendInboxMessage(messages, it);
         try { onEvent({ type: 'steer', count: steered.length }); } catch { /* 画不画得出不影响这一轮 */ }
       }
     }
@@ -2144,30 +2093,15 @@ for (let round = 0; round < config.maxRounds; round++) {
       if (sessionId) {
         let late = [];
         try { late = drainSteps(sessionId).concat(drainTurns(sessionId)); } catch { late = []; }
-        if (late.length) {
-          /* 【2026-11-08 修「嗯，我在」自我强化】
-           * 原来这里无条件把她这句话落进历史 —— 后来发现模型只说一句「嗯，我在」时，
-           * 这句也照样落进去了。攒到二十来条之后，模型看着前面清一色「嗯，我在」，
-           * 就跟着学，越回越短、越回越敷衍，拦都拦不住。
-           * 所以：敷衍话一律不落历史，交给下面那道闸去重答。 */
-          if (String(text || '').trim() && !isFillerReply(text)) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId) });
-          for (const it of late) {
-            /* 【2026-11-11 团队模式】turns 槽里带 _sysNote 的条目（worker 干完的汇报）
-             * 是程序递的背景，不是主人说话 —— 落成 context + _sysNote，
-             * 前端画成系统提示；不能打 _steer（那会冒充主人插话，还永久占历史）。
-             * 真正的主人插话（steps 槽 / 没带标记的）照旧走 _steer。 */
-            const _isSys = it && it._sysNote === true;
-            messages.push({
-              role: 'user',
-              content: it.text,
-              ...(_isSys ? { _sysNote: true, context: true } : { _steer: true }),
-              /* 【2026-11-15 晚】同上：插话的署名必须跟着消息走，别让它退回「主人」 */
-              ...(!_isSys && it.who ? { _who: String(it.who) } : {}),
-              ...(!_isSys && it.whoId ? { _whoId: String(it.whoId) } : {}),
-              ...(Number.isFinite(Number(it.atChars)) ? { _atChars: Number(it.atChars) } : {}),
-            });
+        const insertAt = messages.length;
+        for (const it of late) appendInboxMessage(messages, it);
+        const count = messages.length - insertAt;
+        if (count) {
+          // 用收流前的历史判重，再把当前回复放回新插话之前；全是副本则正常收尾。
+          if (String(text || '').trim() && !isFillerReply(text)) {
+            messages.splice(insertAt, 0, { role: 'assistant', content: _narratorize(scrubNarration(text), sessionId) });
           }
-          try { onEvent({ type: 'steer', count: late.length }); } catch { /* 同上 */ }
+          try { onEvent({ type: 'steer', count }); } catch { /* 同上 */ }
           continue;
         }
       }
@@ -2361,43 +2295,45 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 现在 plan() 按依赖元数据切层：层内真并行、有副作用的分层串行，
      * [读,读,写,读,读] 这种「中间夹一个写」也能把前后两批读都并起来。
      *
-     * 只把「层内 ≥2 个」的层交给调度器预跑 —— 单个工具和写操作仍走
-     * 下面那个 for，它那边的独立 AbortController / 超时提醒 / 图片编码 /
-     * 逐条落盘一个字都没动，**事件序列与改前完全一致**。
+     * 主循环到达对应层时才启动并行读，避免写操作后的读取提前执行。
+     * 单个工具和写操作仍走逐条执行路径，保留超时、取消和结果处理。
      */
     const _poMap = new Map();
-    let _parallelStats = null;
-    try {
-      const _batched = await executeBatch(assistantMsg.tool_calls, {
-        runTool: (name, args, sid, sig) => runTool(name, args, sid, sig),
-        emitEvents: false,           // tool_end 仍由下面主循环一条条发，契约不变
-        /* 并行批必须在开跑之前先报 tool_start，否则前端柜门不会显示「正在跑命令…」；
-         * 下面主循环命中 _poMap 时会跳过重复发，正好一人一次。 */
-        onStart: (c) => onEvent({
-          type: 'tool_start',
-          id: c.id,
-          name: c.function.name,
-          args: c.function.arguments,
-          /* 【2026-11-11 加】开跑时刻：前端工具卡用它算「已耗时秒数」。
-           * 从事件上读、不许前端就地取钟（buildLiveItems 与 appendLiveItem 两份
-           * 实现要算出逐字相等的清单，就地取钟会让重算路径对不上）。 */
-          ts: Date.now(),
-        }),
-        onlyParallelLayers: true,   // 单个 / 写操作留给主循环
-        sessionId,
-        round: _harnessRunKey + ':' + round,   // 幂等键带 run nonce，跨消息不串账
-        signal,
-        timeoutMs: Math.min(TOOL_MAX_MS, 120000),
-      });
-      for (const [id, r] of _batched.results) _poMap.set(id, r);
-      _parallelStats = _batched.stats;
-    } catch (e) {
-      /* 调度这条路挂了不影响正常执行 —— 下面那个 for 会一条条自己跑 */
-      try { console.warn('[harness] 并行批没跑起来，退回逐条执行：' + String((e && e.message) || e)); } catch {}
-    }
-    if (_parallelStats) _meter.noteParallel(_parallelStats);
+    const journalTokens = new Map();
+    const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
+      .filter((layer) => layer.length > 1)
+      .map((layer) => [layer[0], layer]));
 
     for (const call of assistantMsg.tool_calls) {
+      // Start each batch only after all preceding calls have settled.
+      const layer = parallelLayers.get(call);
+      if (layer && !signal?.aborted) {
+        try {
+          const _batched = await executeBatch(layer, {
+            runTool: (name, args, sid, sig) => runTool(name, args, sid, sig),
+            emitEvents: false, // tool_end 仍在结果处理时逐条发出
+            onStart: (c) => {
+              journalTokens.set(c.id, beginTool(sessionId, c));
+              onEvent({
+                type: 'tool_start',
+                id: c.id,
+                name: c.function.name,
+                args: c.function.arguments,
+                ts: Date.now(),
+              });
+            },
+            onResult: (c, result) => { _poMap.set(c.id, result); },
+            sessionId,
+            round: _harnessRunKey + ':' + round,
+            signal,
+            timeoutMs: Math.min(TOOL_MAX_MS, 120000),
+          });
+          for (const [id, result] of _batched.results) _poMap.set(id, result);
+          _meter.noteParallel(_batched.stats);
+        } catch (e) {
+          try { console.warn('[harness] 并行批没跑起来，退回逐条执行：' + String((e && e.message) || e)); } catch {}
+        }
+      }
       /* 【2026-11-15 晚·删】这里原来给「这一步用了 N 次工具调用」记账，
        * 主人不要这个显示了，记账一并去掉（见 plan.mjs 顶部说明）。 */
       /**
@@ -2481,11 +2417,8 @@ for (let round = 0; round < config.maxRounds; round++) {
         try { if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', _onTurnAbort); } catch (e) {}
       }
       const { ok, output } = _pre ? _pre : await (async () => {
-        /* 【2026-11-19 加·动手之前先记账】
-         * 只有在真的要跑（不是并行缓存命中）时才记。
-         * 不记这一步，进程在「跑完了、结果还没进历史」那一刻被杀，重启后
-         * 历史里连这次调用都没有 —— 模型会把已经生效的操作原样再做一遍。 */
-        try { beginTool(sessionId, call); } catch {}
+        // 只在实际执行前记账，清账由会话保存负责。
+        journalTokens.set(call.id, beginTool(sessionId, call));
         try {
           return await withTimeout(
             runTool(call.function.name, call.function.arguments, sessionId, _toolSignal),
@@ -2508,12 +2441,9 @@ for (let round = 0; round < config.maxRounds; round++) {
               : String(e?.message ?? e),
           })).finally(() => {
             try { if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', _onTurnAbort); } catch {}
-            /* 结果已经拿到（或明确失败）—— 从账上划掉。划掉之后就算紧接着被杀，
-             * 历史里也已经/即将有这条结果，不需要再提醒。 */
-            try { endTool(sessionId, call.id); } catch {}
           });
         } catch (e) {
-          try { endTool(sessionId, call.id); } catch {}
+          try { if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', _onTurnAbort); } catch {}
           throw e;
         }
       })();
@@ -2545,7 +2475,6 @@ for (let round = 0; round < config.maxRounds; round++) {
         // 兜底：万一哪个工具返回了对象却没 images，别把 [object Object] 喂给模型
         toolContent = String(output.text ?? JSON.stringify(output));
       }
-      onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot });
       /**
        * 【2026-11-08 根治·干完活不列清单】
        *
@@ -2582,11 +2511,14 @@ for (let round = 0; round < config.maxRounds; round++) {
           } catch { /* 压不动就用原样，别因为预算闸把这一轮搞挂 */ }
         }
       }
+      const journalToken = journalTokens.get(call.id);
       messages.push({
         role: 'tool',
         tool_call_id: call.id,
         content: toolContent,
+        ...(journalToken ? { _journalToken: journalToken } : {}),
       });
+      onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot });
       /**
        * 一个工具跑完就检查一次「是不是被叫停了」。
        *
@@ -3080,6 +3012,39 @@ function sumUsage(acc, u) {
   };
 }
 
+function appendInboxMessage(messages, it) {
+  if (it._sysNote === true) {
+    messages.push({ role: 'user', content: String(it.text ?? ''), context: true, _sysNote: true });
+    return;
+  }
+  const message = composeUserMessage(it.text, it.attachments);
+  if (!message.content) return;
+  const who = String(it.who ?? '').trim();
+  const tag = '[' + who + ']';
+  if (who && who !== '主人' && who !== '小鱼' && !message.content.startsWith(tag)) {
+    message.content = tag + ' ' + message.content;
+  }
+  if (it._inboxId) {
+    if (messages.some((m) => m?.role === 'user' && m._inboxId === it._inboxId)) return;
+  } else if (message._files || message._images) {
+    // 兼容没有投递标识的旧附件队列。
+    if (messages.some((m) => m?._steer === true && !m._inboxId && m.at === it.at
+      && m.content === message.content && m._who === it.who)) return;
+  } else if (isSteerAlreadyLanded(messages, it.text, it.at, it.who, it.whoId)) {
+    return;
+  }
+  const atChars = Number(it.atChars);
+  messages.push({
+    ...message,
+    _steer: true,
+    ...(it.who ? { _who: String(it.who) } : {}),
+    ...(it.whoId ? { _whoId: String(it.whoId) } : {}),
+    ...(Number.isFinite(atChars) && atChars >= 0 ? { _atChars: atChars } : {}),
+    ...(Number.isFinite(it.at) ? { at: it.at } : {}),
+    ...(it._inboxId ? { _inboxId: it._inboxId } : {}),
+  });
+}
+
 /**
  * 【这句插话是不是已经落进历史了？】—— 2026-11-11
  *
@@ -3090,70 +3055,39 @@ function sumUsage(acc, u) {
  *（主人看到的就是「我发的那句话重复了」，办事鱼会话里 [246][247][248] 就是这形态。）
  *
  * 判据刻意收得很窄，只认「同文 + 带 _steer + 就在队尾附近」：
- *   · 主人真想把同一句说两遍（中间她答过一次）→ 中间那条不带 tool_calls 的
- *     assistant 会让扫描停下，不会被吞；
- *   · 上一轮早先的插话即便文字相同，也离队尾很远，同样不受影响。
+ *   · 没有正文回复隔开时，允许 5 秒内的同文匹配，识别前端的兜底重投。
+ *   · 跨正文回复只认相同的入队时间戳，既拦重启续跑的副本，也保留用户有意重发的同文。
  *
  * @param {Array} messages 当前要发给模型的消息数组（历史 + 本轮已落的）
  * @param {string} text 信箱里这条插话的正文
+ * @param {number} [at] 插话的入队时间戳
  * @returns {boolean} true = 已经有了，别再 push
  */
-/**
- * 这条插话是不是已经落进历史了？
- *
- * 【2026-11-17 主人报·「运行过程中重启，把我插话的消息再发一遍给她」】
- *
- * 原来这里有一条 `break`：
- *   if (m.role === 'assistant') { if (!m.tool_calls) break; continue; }
- * 意思是「她答过话了 → 后面再插同样的算新话，停」。
- *
- * 这条在**正常运行中**是对的，但在**重启续跑**时就成了病根：
- *   ① 主人插话 → /api/interject 当场把它落进历史（带 _steer）；
- *   ② 她接着干活、说了几句正文（产生不带 tool_calls 的 assistant）；
- *   ③ 进程重启，inbox 里那条插话还在（信箱是落盘的）；
- *   ④ 续跑时走到这里 → 扫到最近的 assistant 有正文 → **直接 break** → 返回 false；
- *   ⑤ 于是同一条插话又被当成新消息 push 一遍，她就再答一遍。
- *
- * 修法：多认一条「按时间对上」的证据 —— 传进来的 `at` 是 inbox 里这条的时间，
- * 历史里如果有一条 _steer 的消息，内容一样**且时间对得上**（相差 5 秒内），
- * 那它就是同一条，不管中间隔了多少轮 assistant。
- *
- * 为什么不用「内容一样就吞」：主人真可能过一会儿再插同一句
- * （「继续」「快点」），那种时间对不上，必须照常落。
- *
- * @param {Array} messages 历史
- * @param {string} text 插话正文
- * @param {number} [at] inbox 里这条的时间戳（不传就退回老判据）
- */
-function isSteerAlreadyLanded(messages, text, at = 0) {
+function isSteerAlreadyLanded(messages, text, at = 0, who = '', whoId = '') {
   const arr = Array.isArray(messages) ? messages : [];
   const nz = (s) => String(s == null ? '' : s).replace(/\s+/g, '');
   const want = nz(text);
   if (!want) return false;
   const wantAt = Number(at) || 0;
-  const AT_TOL = 5000;   // 5 秒内算同一条（落盘那一刻的时间跟 inbox 的 at 是同一次点击）
+  const AT_TOL = 5000;
+  let answered = false;
   for (let i = arr.length - 1, seen = 0; i >= 0 && seen < 4; i--) {
     const m = arr[i];
     if (!m || typeof m !== 'object') continue;
     if (m.role === 'assistant') {
-      /* 【2026-11-17 分两条路】
-       *
-       * 有 at（正常调用点）：不能因为「她答过话」就停 —— 重启续跑时她答的
-       * 正是这条插话引出来的话，停了就等于没认出来，会重发。
-       * 靠时间窗认「是不是同一条」才准。
-       *
-       * 没 at（老调用点 / 探针）：保持老语义 —— 她答过话就算新话，停。
-       * 这样老行为一个字都不变，不会误吞主人后来真又说的同一句。 */
-      if (!wantAt && !m.tool_calls) break;
+      if (!m.tool_calls?.length && !m._sysNote && String(m.content ?? '').trim()) answered = true;
+      if (answered && !wantAt) break;
       continue;
     }
     if (m.role !== 'user') continue;
     seen += 1;
     if (m._steer !== true) continue;
-    if (nz(m.content) !== want) continue;
-    if (!wantAt) return true;                       // 老调用点：内容一样就算（保持原行为）
+    if (nz(m._text ?? m.content) !== want) continue;
+    const sameIdentity = whoId && m._whoId ? whoId === m._whoId : String(who || '') === String(m._who || '');
+    if (!sameIdentity) continue;
+    if (!wantAt) return true;
     const mAt = Number(m.at) || 0;
-    if (mAt && Math.abs(mAt - wantAt) <= AT_TOL) return true;   // 时间对上 = 同一条
+    if (mAt && (mAt === wantAt || (!answered && Math.abs(mAt - wantAt) <= AT_TOL))) return true;
   }
   return false;
 }

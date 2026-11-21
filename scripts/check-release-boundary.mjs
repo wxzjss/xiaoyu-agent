@@ -14,8 +14,9 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTempDir } from './_tmp.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 /**
@@ -23,8 +24,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  * （2026-11-10：回归并行时两边同时写 dist/release，谁后写谁把对方踩了，
  *   这个检查因此被冤枉红过一次。publish.mjs 已支持 XY_PUBLISH_DIST 覆盖。）
  */
-const DIST_ROOT = path.join(ROOT, '_tmp', 'release-boundary');
-const DIST = DIST_ROOT;
+const DIST_ROOT = makeTempDir('xy-release-boundary-');
+const DIST = path.join(DIST_ROOT, 'snapshot');
 
 let pass = 0, fail = 0;
 const ok = (cond, name, detail) => {
@@ -39,7 +40,7 @@ let dryWhy = '';
 try {
   const out = execFileSync(process.execPath, ['scripts/publish.mjs', '--dry'], {
     cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000,
-    env: { ...process.env, XY_PUBLISH_DIST: DIST_ROOT },
+    env: { ...process.env, XY_PUBLISH_DIST: DIST },
   });
   dryOk = true;
   const m = out.match(/打包到 .*?（(\d+) 个文件/);
@@ -59,14 +60,11 @@ try {
  *      根本没用这次的内容验过，是假绿。
  *   ② 回归里它和别的检查并行跑，dist/release 被抢时必然踩到这一发（实测 101/102 就是这么红的）。
  *
- * 现在：打包失败就**整体 SKIP 退出 0**（不是 fail —— 环境竞争不是代码问题），
- * 并明确写出原因。这样回归不会冤枉它，也不会给出假绿。
+ * 打包失败时整体失败，不拿旧包做后续检查。
  */
 if (!dryOk) {
-  console.log('\n结果: SKIP（发布包没打出来，无法验证；这不是代码问题）');
-  if (dryWhy) console.log('原因：' + dryWhy.split('\n').filter(Boolean).slice(-3).join(' | '));
-  console.log('');
-  process.exit(0);
+  console.error('\n结果: FAIL（发布包没打出来，无法验证）');
+  process.exit(1);
 }
 
 const rel = (p) => path.join(DIST, p);
@@ -88,7 +86,7 @@ console.log('\n一、隐私：非出厂的人设 / 提示词 / 私人数据不�
   ok(dryOk, '发布包打出来了（后续断言才有对象）');
 
   /* 私人数据目录整个不该出现 */
-  for (const bad of ['.state', '.env', 'sandbox', 'node_modules', 'backup', 'dump', 'logs', 'notes', 'scratch', 'shots', 'docs', 'mobile', 'playground', 'runtime']) {
+  for (const bad of ['.state', '.env', 'sandbox', 'node_modules', 'backup', 'dump', 'logs', 'notes', 'scratch', 'shots', 'docs', 'mobile/app/keystore', 'mobile/app/build', 'mobile/.gradle', 'mobile/CheckImportedText.java', 'playground', 'runtime']) {
     const hit = all.filter((f) => f === bad || f.startsWith(bad + '/'));
     ok(hit.length === 0, '不带 ' + bad + '/（' + (hit.length ? hit.length + ' 个文件漏了' : '干净') + '）',
       hit.slice(0, 5).join(', '));
@@ -133,7 +131,9 @@ console.log('\n二、完整性：该发布的都在（别人下下来能跑）')
   for (const d of ['src', 'public', 'electron', 'persona', 'assets', 'scripts']) {
     ok(exists(d), '带 ' + d + '/');
   }
-  for (const f of ['package.json', 'package-lock.json', 'README.md', 'LICENSE', 'start.bat', 'start.sh']) {
+  for (const f of ['package.json', 'package-lock.json', 'README.md', 'LICENSE', 'start.bat', 'start.sh',
+    'esbuild.config.mjs', 'src-ui/items.js', 'mobile/app/build.gradle', 'mobile/app/src/main/AndroidManifest.xml',
+    'mobile/app/src/main/java/com/xiaoyu/agent/mobile/LocalChatActivity.java']) {
     ok(exists(f), '带 ' + f);
   }
 
@@ -216,6 +216,15 @@ console.log('\n三、跨机：别人电脑上不会因为「本机路径 / 本�
   /* 凭据必须是空的 */
   ok(!/WANZI_API_KEY=\S/.test(envEx), '.env.example 里没有真实 key');
 }
+
+const marker = rel('.env.example');
+const original = fs.readFileSync(marker);
+const repeat = spawnSync(process.execPath, ['scripts/publish.mjs', '--dry'], {
+  cwd: ROOT, encoding: 'utf8', timeout: 180_000,
+  env: { ...process.env, XY_PUBLISH_DIST: DIST },
+});
+ok(repeat.status === 1 && /must name a new directory/.test(repeat.stderr || ''), '拒绝复用已有输出目录');
+ok(fs.readFileSync(marker).equals(original), '目录内现有文件未被覆盖');
 
 console.log('\n结果: ' + pass + ' 过 / ' + fail + ' 挂\n');
 process.exit(fail ? 1 : 0);

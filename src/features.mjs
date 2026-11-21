@@ -1162,15 +1162,31 @@ export function setFeatureNumber(key, value) {
   return v;
 }
 
+/**
+ * 【2026-11-21 加·元工具不受功能开关管】
+ *
+ * expand_tools 不是「某个功能的手」，它是「把长尾工具的参数展开」这扇门
+ * （见 tool-deferral.mjs）。它没有归属功能，所以 TOOL_FEATURE 里查不到 ——
+ * 如果就这样让它过 isToolEnabled，会被判成「不认识的工具」直接禁用，
+ * 结果所有长尾工具在一档下永久不可用。
+ *
+ * 只放这一个。以后再加元工具，往这里加名字，别去 FEATURES 里虚挂一个功能。
+ */
+const META_TOOLS = new Set(['expand_tools']);
+
 /** 现在能用的工具名。给了 sessionId 就按会话算，没给退回全局。 */
 export function enabledToolNames(sessionId = '') {
-  return getFeatures(sessionId).enabledTools;
+  const list = getFeatures(sessionId).enabledTools;
+  const miss = [...META_TOOLS].filter((n) => !list.includes(n));
+  return miss.length ? [...list, ...miss] : list;
 }
 
 /** 这个工具现在能不能用；不认识的工具一律当不能用。 */
 export function isToolEnabled(name, sessionId = '') {
   const key = String(name ?? '');
   const sid = String(sessionId || '');
+  /* 【2026-11-21】元工具永远可用，理由见上面 META_TOOLS 那段。 */
+  if (META_TOOLS.has(key)) return true;
   /* 【2026-11-03】一个工具可能被好几个功能声明（spawn_worker 同时属于办事模式和智能体）。
    * 只要**任意一个**声明它的功能开着，这个工具就该能用 —— 不然关掉一个功能会把
    * 另一个功能悄悄弄死。没有 TOOL_OWNERS 记录的（老工具）退回单功能判断。

@@ -13,9 +13,7 @@
  */
 import { makeChecker } from './_harness_util.mjs';
 import fs from 'node:fs';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { makeTempDir } from './_tmp.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,6 +24,8 @@ const t = makeChecker('task / 办事模式');
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const src = fs.readFileSync(join(ROOT, 'src/task-mode.mjs'), 'utf8');
 
+process.env.MINI_AGENT_DATA = makeTempDir('xy-check-task-mode-');
+const { setAdminOn } = await import('../src/admin-mode.mjs');
 const tm = await import('../src/task-mode.mjs');
 const tl = await import('../src/tools.mjs');
 
@@ -61,8 +61,12 @@ t.ok('功能表里没有 taskmode 这个键', !__F.allFeatures().some((f) => f.i
 /* 【2026-11-11 适配】团队模式 defaultOn 后来改成了 true（工作区改动，意图是「她全程自己说了算」），
  * 这个检查不能再靠「默认关」碰巧闸住 —— 显式给 probe-a 关掉 team，再测闸门。
  * 闸门本身要守的东西没变：关着就必须拦、必须说人话、不许提已删的按钮。 */
-__F.setFeatureFor('probe-a', 'team', false);
-const __refuse = await tl.runTool('spawn_worker', { task: '随便什么活' }, 'probe-a');
+const sid = 'probe-a';
+const teamSetting = __F.setFeatureFor(sid, 'team', false);
+const adminSetting = setAdminOn(sid, false);
+if (teamSetting?.ok === false || !adminSetting.ok) throw new Error('无法初始化隔离的团队权限');
+const __refuse = await tl.runWithToolContext({ sessionId: sid },
+  () => tl.runTool('spawn_worker', { task: '' }, sid));
 /* 口径更新（2026-11-11）：团队模式（854ed10）上线后，闸门文案从「派活功能正在重做」
  * 改成「团队模式现在是关着的」。断言跟着改，但守的东西没变：
  *   ① 必须闸死（ok === false），不能悄悄放行；

@@ -55,7 +55,11 @@ console.log('一、不许「建了不删」（要么走 makeTempDir，要么自�
     if (!/mkdtempSync\s*\(/.test(src)) continue;
     const usesHelper = /makeTempDir\s*\(/.test(src);
     const cleansItself = /rmSync\s*\(|rmdirSync\s*\(/.test(src);
-    if (!usesHelper && !cleansItself) offenders.push(f);
+    /* 【2026-11-20】产物目录豁免：publish.mjs 用 mkdtempSync 造的是
+     * dist/release-* 发布包，本来就该留着，不是「临时目录漏删」。
+     * 要豁免必须自己写一行 `keep-tmp:` 注释说明理由，不许偷偷加白名单。 */
+    const keepByDesign = /keep-tmp:/.test(src);
+    if (!usesHelper && !cleansItself && !keepByDesign) offenders.push(f);
   }
   ok(offenders.length === 0,
     '没有「建了临时目录却不删」的脚本',

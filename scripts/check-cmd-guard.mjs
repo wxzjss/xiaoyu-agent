@@ -15,8 +15,8 @@
  * 主人问烦了就会把整个功能关掉 —— 那比不拦更危险。
  */
 import { judgeCommand, needAsk } from '../src/cmd-guard.mjs';
-import { runWithToolContext, runTool } from '../src/tools.mjs';
 import { readFileSync } from 'node:fs';
+import { makeTempDir } from './_tmp.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -97,6 +97,7 @@ console.log('\n二、命令分级：正常的开发命令一条都不许误伤')
     /* 提到危险词但只是「说出来 / 搜它」，不该拦 */
     'echo "rm -rf /"',
     'git log --grep="rm -rf"',
+    'echo "${HOME}"',
   ];
   for (const cmd of SAFE) {
     const r = judgeCommand(cmd);
@@ -121,6 +122,11 @@ console.log('\n二·五、绕过场景：藏起来的危险命令也得抓出来
     ['powershell -c "Remove-Item -Recurse -Force C:\\Windows"', 'high', '套一层 powershell'],
     ['cmd /c rd /s /q C:\\Windows', 'high', '套一层 cmd'],
     ['for i in 1 2; do rm -rf /; done', 'high', '循环里藏'],
+    ['echo $(rm -rf /)', 'mid', '命令替换不得被安全前缀放行'],
+    ['echo `rm -rf /`', 'mid', '反引号替换不得被安全前缀放行'],
+    ['echo ${HOME}', 'low', '普通变量展开'],
+    ['echo ${x:-safe}', 'low', 'Shell默认值展开'],
+
   ];
   for (const [cmd, want, why] of TRICKY) {
     const r = judgeCommand(cmd);
@@ -136,6 +142,17 @@ console.log('\n二·五、绕过场景：藏起来的危险命令也得抓出来
 /* ─────────────── 三、接线（真跑） ─────────────── */
 console.log('\n三、接线：真的调 runTool 看行为');
 const SID = '__probe_cmdguard_check_' + process.pid;
+const ADMIN_SID = SID + '_admin';
+process.env.MINI_AGENT_DATA = makeTempDir('xy-check-cmd-guard-');
+const { setAdminOn } = await import('../src/admin-mode.mjs');
+const { runWithToolContext, runTool } = await import('../src/tools.mjs');
+if (!setAdminOn(SID, false).ok || !setAdminOn(ADMIN_SID, true).ok) {
+  throw new Error('无法初始化隔离的审批权限表');
+}
+// 命令替换触发审批，获批也只输出一个测试标记。
+const APPROVAL_MARKER = 'xy-cg-' + 'approved';
+const APPROVAL_PROBE = 'echo "$(echo ' + APPROVAL_MARKER + ')"';
+const probeArgs = { command: APPROVAL_PROBE, shell_hint: 'powershell' };
 
 /* ① 安全命令不许打扰主人 */
 {
@@ -150,7 +167,7 @@ const SID = '__probe_cmdguard_check_' + process.pid;
 {
   let asked = 0;
   const r = await runWithToolContext({ sessionId: SID, askApproval: async () => { asked++; return false; } },
-    () => runTool('run_command', { command: 'rm -rf /' }, SID));
+    () => runTool('run_command', probeArgs, SID));
   const out = String(r?.output || '');
   ok(asked === 1, '危险命令问了主人', '问了 ' + asked + ' 次');
   ok(out.startsWith('✗'), '被拦下带 ✗ 前缀（否则界面显示绿勾）', out.slice(0, 40));
@@ -164,32 +181,33 @@ const SID = '__probe_cmdguard_check_' + process.pid;
 {
   let captured = null;
   await runWithToolContext({ sessionId: SID, askApproval: async (a) => { captured = a; return false; } },
-    () => runTool('run_command', { command: 'rm -rf /' }, SID));
+    () => runTool('run_command', probeArgs, SID));
   ok(captured !== null, '审批回调真的收到了参数');
   const tn = String(captured?.toolName || '');
   ok(!/^run_command$/.test(tn),
     '弹窗标题不是裸工具名（否则主人看不懂 run_command 是什么）', 'toolName=' + tn);
   ok(/命令/.test(tn), '标题说的是人话（含「命令」）', 'toolName=' + tn);
-  ok(/rm -rf \//.test(String(captured?.reason || '')),
+  ok(String(captured?.reason || '').includes(APPROVAL_PROBE),
     '正文里带着命令原文（主人靠它判断要不要点头）', String(captured?.reason || '').slice(0, 60));
   /* 模拟前端渲染一遍，肉眼看一眼通不通顺 */
   console.log('     弹窗预览：她要动：' + tn);
   console.log('             她要【' + tn + '】来' + String(captured?.reason || '') + '。允许吗？');
 }
 
-/* ③ 批准后放行（用一定不存在的目标，无害） */
+/* ③ 批准后放行，实际输出测试标记 */
 {
   let asked = 0;
   const r = await runWithToolContext({ sessionId: SID, askApproval: async () => { asked++; return true; } },
-    () => runTool('run_command', { command: 'rm -rf ./__xy_never_exists_cg__' }, SID));
+    () => runTool('run_command', probeArgs, SID));
   ok(asked === 1, '批准流程走通（问了 1 次）', '问了 ' + asked + ' 次');
-  ok(!String(r?.output || '').startsWith('✗ 没动'), '批准之后没被「没动」拦下');
+  ok(String(r?.output || '').split(/\r?\n/).some((line) => line.trim() === APPROVAL_MARKER),
+    '批准后实际执行并输出标记', String(r?.output || '').slice(0, 120));
 }
 
 /* ④ 没有审批通道 → 失败关闭，绝不自作主张 */
 {
   const r = await runWithToolContext({ sessionId: SID },
-    () => runTool('run_command', { command: 'rm -rf /' }, SID));
+    () => runTool('run_command', probeArgs, SID));
   const out = String(r?.output || '');
   ok(out.startsWith('✗') && /没动/.test(out), '没注入审批通道时失败关闭（问不到就不动）', out.slice(0, 50));
 }
@@ -197,9 +215,11 @@ const SID = '__probe_cmdguard_check_' + process.pid;
 /* ⑤ 管理员档免问 */
 {
   let asked = 0;
-  await runWithToolContext({ sessionId: SID, adminMode: true, askApproval: async () => { asked++; return true; } },
-    () => runTool('run_command', { command: 'rm -rf ./__xy_never_exists_cg__' }, SID));
+  const r = await runWithToolContext({ sessionId: ADMIN_SID, askApproval: async () => { asked++; return false; } },
+    () => runTool('run_command', probeArgs, ADMIN_SID));
   ok(asked === 0, '管理员档免问（已授权全权，不再打扰）', '问了 ' + asked + ' 次');
+  ok(String(r?.output || '').split(/\r?\n/).some((line) => line.trim() === APPROVAL_MARKER),
+    '管理员档免问后实际执行并输出标记', String(r?.output || '').slice(0, 120));
 }
 
 /* ─────────────── 四、防退化（源码层面） ─────────────── */

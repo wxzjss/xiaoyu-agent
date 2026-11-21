@@ -233,7 +233,10 @@ export function judgeCommand(raw) {
   const trimmed = s.trim();
   const isSingleLine = !/\r|\n/.test(trimmed);
   const noChain = !/&&|;|\|\|/.test(trimmed);
-  const safeWhole = isSingleLine && noChain && SAFE_PREFIXES.some((re) => re.test(trimmed));
+  /* 安全前缀只能放行纯命令。Shell substitution 即使包在 echo/cat 里也会执行，
+   * 不能因为外层以安全读命令开头就绕过审批。 */
+  const noShellSubstitution = !/(?:\$\(|`)/.test(trimmed);
+  const safeWhole = isSingleLine && noChain && noShellSubstitution && SAFE_PREFIXES.some((re) => re.test(trimmed));
   if (safeWhole) return { level: 'low', why: '', id: '' };
 
   for (const r of HIGH_RULES) {
@@ -242,6 +245,8 @@ export function judgeCommand(raw) {
   for (const r of MID_RULES) {
     if (r.re.test(expanded)) return { level: 'mid', why: r.why, id: r.id };
   }
+  /* substitution 不能靠外层命令判断其实际效果；无安全分类时按中危审批。 */
+  if (!noShellSubstitution) return { level: 'mid', why: 'Shell 命令替换/展开需要确认', id: 'shell-substitution' };
   return { level: 'low', why: '', id: '' };
 }
 

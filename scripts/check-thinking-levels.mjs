@@ -37,6 +37,16 @@ t.ok('就是 自动/关/低/中/高/超高/最高', ids.join(',') === 'auto,off,
 t.ok('自动排第一个', ids[0] === 'auto', ids[0]);
 t.ok('默认档位就是自动', mod.DEFAULT_LEVEL === 'auto', mod.DEFAULT_LEVEL);
 
+const sessionIds = (endpoint) => mod.sessionLevelsFor(endpoint).map(({ id }) => id).join(',');
+const deepSeek = { baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-flash' };
+t.ok('官方实测的 DeepSeek 接入点只提供自动和关', sessionIds(deepSeek) === 'auto,off');
+t.ok('中转站同名模型的能力未知，只提供自动', sessionIds({ ...deepSeek, baseURL: 'https://example.invalid/v1' }) === 'auto');
+t.ok('明确声明可以覆盖已知能力，即使声明没有手动档', sessionIds({ ...deepSeek, thinkingLevels: [] }) === 'auto');
+t.ok('仅显示声明过的有效档，按界面顺序去重',
+  sessionIds({ baseURL: 'https://example.invalid/v1', thinkingLevels: ['xhigh', 'medium', 'medium', 'bogus'] }) === 'auto,medium,xhigh');
+t.ok('只支持开关的传输不展示重复强度',
+  sessionIds({ ...deepSeek, thinkingLevels: ['off', 'low', 'high'] }) === 'auto,off');
+
 // ── ② 老值都能落到七档里，不会卡住 ────────────────────────────
 /* 【2026-11-17 改】默认从 high 变成 auto（主人钦点）。
  * 认不出的、空的一律落 auto —— 它比写死 high 更贴合实际（每轮现算）。 */

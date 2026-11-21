@@ -11,13 +11,13 @@
  *
  * 草稿（turn-draft）只存正文，没有工具。
  *
- * 所以这里单独记一本小账：**工具开始执行前写一条，跑完删一条**。
- * 重启时还留在账上的，就是「已经开始跑、但结果没等到」的那些 —— 这比从
- * 历史里猜准得多，也是唯一能覆盖「整轮没落盘」这种情形的证据。
+ * 工具开始执行前记账，会话文件成功保存对应结果后才清账。
+ * 每次执行使用独立凭据，避免模型重复使用调用 ID 时误清另一笔记录。
  *
  * 只记名字和参数摘要，不记结果（结果可能很大）。
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { config } from './config.mjs';
 
@@ -48,72 +48,63 @@ function readRaw(sessionId) {
 function writeRaw(sessionId, data) {
   try {
     ensureDir();
-    writeFileSync(pathOf(sessionId), JSON.stringify(data), 'utf8');
-  } catch { /* 记不上绝不能拖累干活 */ }
+    const target = pathOf(sessionId);
+    const tmp = `${target}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(data), 'utf8');
+      renameSync(tmp, target);
+    } finally {
+      try { unlinkSync(tmp); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+    }
+    return true;
+  } catch { return false; }
 }
 
-/** 工具开始执行。幂等：同一个 id 重复调用只留一条。 */
+/** 在实际执行前写入一笔账，返回本次执行的凭据。 */
 export function beginTool(sessionId, call) {
   try {
     if (!call || !call.id) return;
     const name = String(call.function?.name || call.name || '');
     if (!name) return;
     const raw = readRaw(sessionId);
-    if (raw.running.some((x) => x && x.id === call.id)) return;
+    const token = randomUUID();
     raw.running.push({
+      token,
       id: String(call.id),
       name,
       args: String(call.function?.arguments ?? call.arguments ?? '').replace(/\s+/g, ' ').slice(0, ARG_CAP),
       at: Date.now(),
     });
     if (raw.running.length > MAX_KEEP) raw.running = raw.running.slice(-MAX_KEEP);
-    writeRaw(sessionId, raw);
-  } catch { /* 同上 */ }
+    if (writeRaw(sessionId, raw)) return token;
+  } catch { /* 日志不可用时保留工具原有行为 */ }
 }
 
-/** 工具跑完了（不管成功失败）—— 从账上划掉。 */
-export function endTool(sessionId, id) {
+function committedTokens(messages) {
+  const tokens = new Set();
+  for (const message of messages ?? []) {
+    if (message?.role === 'tool' && typeof message._journalToken === 'string') tokens.add(message._journalToken);
+  }
+  return tokens;
+}
+
+/** 仅在会话文件成功保存之后确认这份快照里的工具结果。 */
+export function acknowledgeSavedTools(sessionId, messages) {
   try {
     const raw = readRaw(sessionId);
-    const before = raw.running.length;
-    raw.running = raw.running.filter((x) => x && x.id !== id);
-    if (raw.running.length !== before) writeRaw(sessionId, raw);
+    if (!raw.running.length) return;
+    const tokens = committedTokens(messages);
+    const remaining = raw.running.filter((x) => !tokens.has(x?.token));
+    if (remaining.length !== raw.running.length) writeRaw(sessionId, { ...raw, running: remaining });
   } catch {}
 }
 
-/** 还挂在账上、且还没跟模型说过的（= 开始了、没等到结果）。 */
-export function liveTools(sessionId) {
+/** 已保存的结果即使还没来得及清账，恢复时也不重复提示。 */
+export function liveTools(sessionId, messages) {
   try {
-    return readRaw(sessionId).running.filter((x) => x && x.name && !x.told);
+    const tokens = committedTokens(messages);
+    return readRaw(sessionId).running.filter((x) => x?.name && !tokens.has(x.token));
   } catch {
     return [];
   }
-}
-
-/**
- * 这几条已经在续跑提示里跟她讲过了，别再重复。
- *
- * 为什么不是直接删：删了就等于「当没发生过」。万一这一轮又崩，
- * 她其实已经在上一条上下文里被告知过 —— 留着标记语义更准；
- * 而没标记过的（= 从没提过）下次仍然会报。
- */
-export function markTold(sessionId, ids) {
-  try {
-    const set = new Set((ids || []).map((x) => String(x)));
-    if (!set.size) return;
-    const raw = readRaw(sessionId);
-    let hit = false;
-    for (const x of raw.running) {
-      if (x && set.has(String(x.id)) && !x.told) { x.told = true; hit = true; }
-    }
-    if (hit) writeRaw(sessionId, raw);
-  } catch {}
-}
-
-/** 整轮正常收尾 / 主人主动清空时，把账抹掉。 */
-export function clearTools(sessionId) {
-  try {
-    const p = pathOf(sessionId);
-    if (existsSync(p)) unlinkSync(p);
-  } catch {}
 }

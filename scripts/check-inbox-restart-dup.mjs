@@ -17,11 +17,13 @@
  *
  * 这个哨兵钉四件事：
  *   ① 启动时有 dropAlreadyLanded（跟历史比对的清理），不是只按时间清；
- *   ② isSteerAlreadyLanded 收 at 参数、用时间窗认「同一条」；
- *   ③ 不再有「一见到 assistant 就 break」；
- *   ④ 三组判据真跑：已落盘的删、没落盘的留、同文但时间差大的留。
+ *   ② agent 步骤边界仍检查插话是否已落盘；
+ *   ③ 真跑启动清理：已落盘的删，未落盘及相近时间的独立插话保留；
+ *   ④ 同一个 worker 的待发通知只留最新一条。
  */
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { makeChecker } from './_harness_util.mjs';
 
 const t = makeChecker('inbox / 重启不重发');
@@ -36,49 +38,70 @@ t.ok('inbox.mjs 导出 dropAlreadyLanded', /export function dropAlreadyLanded/.t
 t.ok('server 从 inbox.mjs 引进来了', /dropAlreadyLanded[^;]*from '\.\/inbox\.mjs'/.test(srv));
 t.ok('按时间清的 purgeStale 仍然保留（两道一起）', /purgeStaleInbox\(30 \* 60 \* 1000\)/.test(srv));
 
-/* ── ② agent 侧的判据 ── */
-t.ok('isSteerAlreadyLanded 收了 at 参数', /function isSteerAlreadyLanded\(messages, text, at = 0\)/.test(agent));
-t.ok('调用处把 it.at 传进去了', /isSteerAlreadyLanded\(messages, it\.text, it\.at\)/.test(agent));
-t.ok('有 5 秒时间窗（AT_TOL）', /AT_TOL = 5000/.test(agent));
+/* ── ② agent 步骤边界检查 ── */
+t.ok('agent 在投递前检查插话是否已落盘', /if \(isSteerAlreadyLanded\(messages, it\b/.test(agent));
 
-/* ── ③ 不许退回「见 assistant 就 break」 ── */
+/* ── ③ 真跑启动清理 ── */
 {
-  const at = agent.indexOf('function isSteerAlreadyLanded');
-  const end = agent.indexOf('\n}', at);
-  const body = at >= 0 ? agent.slice(at, end) : '';
-  t.ok('能找到 isSteerAlreadyLanded', body.length > 200);
-  t.ok('不再有「不带 tool_calls 就 break」的老写法', !/if \(!m\.tool_calls\) break;/.test(body));
+  const dataDir = fs.mkdtempSync(join(tmpdir(), 'xy-inbox-restart-'));
+  process.env.MINI_AGENT_DATA = dataDir;
+  try {
+    const { dropAlreadyLanded, peekInbox } = await import('../src/inbox.mjs');
+    const sid = 'restart-dedup';
+    const at = Date.now() - 30000;
+    const owner = { who: '身份甲', whoId: 'a' };
+    const text = '插一句：用红色';
+    const landed = { text, at, ...owner };
+    const newer = { text, at: at + 2000, ...owner };
+    const otherIdentity = { text, at, who: '身份乙', whoId: 'b' };
+    const farApart = { text, at: at + 15000, ...owner };
+    const anotherText = { text: '插一句：用白色', at, ...owner };
+    const msgs = [
+      { role: 'user', content: text, at, _steer: true, _who: owner.who, _whoId: owner.whoId },
+      { role: 'assistant', content: '好，改成红色', at: at + 1000 },
+    ];
+    const inboxDir = join(dataDir, '.state', 'inbox');
+    fs.mkdirSync(inboxDir, { recursive: true });
+    const inboxFile = join(inboxDir, sid + '.json');
+    fs.writeFileSync(inboxFile, JSON.stringify({ sessionId: sid, steps: [landed, newer, otherIdentity, farApart, anotherText], turns: [] }));
+
+    const stats = dropAlreadyLanded((id) => id === sid ? msgs : []);
+    const retained = JSON.parse(fs.readFileSync(inboxFile, 'utf8')).steps;
+    t.ok('已落盘副本跨过 assistant 回复后仍被清理', !retained.some((item) => item.at === at && item.whoId === 'a' && item.text === text));
+    t.ok('两秒内同身份同文的新插话保留', retained.some((item) => item.at === newer.at && item.whoId === newer.whoId && item.text === text));
+    t.ok('同毫秒不同身份的同文插话保留', retained.some((item) => item.at === at && item.whoId === 'b' && item.text === text));
+    t.ok('时间相差较远的同文插话与未落盘新文本保留', retained.some((item) => item.at === farApart.at && item.text === text)
+      && retained.some((item) => item.text === anotherText.text));
+    t.ok('只清掉一个副本，并同步磁盘和内存', stats.dropped === 1 && stats.kept === 4
+      && JSON.stringify(peekInbox(sid).steps) === JSON.stringify(retained));
+
+    const identitySid = 'restart-dedup-identities';
+    const identityFile = join(inboxDir, identitySid + '.json');
+    const nextIdentity = { ...otherIdentity, at: at + 1 };
+    fs.writeFileSync(identityFile, JSON.stringify({ sessionId: identitySid, steps: [landed, nextIdentity], turns: [] }));
+    const identityStats = dropAlreadyLanded((id) => id === identitySid ? msgs : []);
+    const identityRetained = JSON.parse(fs.readFileSync(identityFile, 'utf8')).steps;
+    t.ok('甲乙相差一毫秒发出同文时只清理已落盘的甲，乙保留', identityStats.dropped === 1 && identityStats.kept === 1
+      && JSON.stringify(identityRetained) === JSON.stringify([nextIdentity]));
+
+    const idSid = 'restart-dedup-ids';
+    const idFile = join(inboxDir, idSid + '.json');
+    const landedWithId = { ...landed, _inboxId: '9681ec4e-6972-4332-a4f5-d17be307a324' };
+    const nextWithId = { ...landed, _inboxId: '58558b89-ee53-4003-b2f2-79435b00dd55' };
+    fs.writeFileSync(idFile, JSON.stringify({ sessionId: idSid, steps: [landedWithId, nextWithId], turns: [] }));
+    const idHistory = [{ ...msgs[0], _inboxId: landedWithId._inboxId }, msgs[1]];
+    const idStats = dropAlreadyLanded((id) => id === idSid ? idHistory : []);
+    const idRetained = fs.existsSync(idFile) ? JSON.parse(fs.readFileSync(idFile, 'utf8')).steps : [];
+    t.ok('同 ID 的残留副本被清理', idStats.dropped === 1
+      && !idRetained.some((item) => item._inboxId === landedWithId._inboxId));
+    t.ok('同身份同毫秒同文的新 ID 保留', idStats.kept === 1
+      && JSON.stringify(idRetained) === JSON.stringify([nextWithId]));
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
 }
 
-/* ── ④ 判据真跑 ── */
-{
-  const nz = (s) => String(s == null ? '' : s).replace(/\s+/g, '');
-  const AT_TOL = 5000;
-  const now = Date.now();
-  const msgs = [
-    { role: 'user', content: '插一句：用红色', at: now - 30000, _steer: true },
-    { role: 'assistant', content: '好，改成红色', at: now - 28000 },
-  ];
-  const landed = (item) => {
-    const want = nz(item && item.text);
-    if (!want) return false;
-    const wantAt = Number(item && item.at) || 0;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i];
-      if (!m || m.role !== 'user' || m._steer !== true) continue;
-      if (nz(m.content) !== want) continue;
-      if (!wantAt) return true;
-      const mAt = Number(m.at) || 0;
-      if (mAt && Math.abs(mAt - wantAt) <= AT_TOL) return true;
-    }
-    return false;
-  };
-  t.ok('已落盘那条 → 该清掉（不重发）', landed({ text: '插一句：用红色', at: now - 30000 }));
-  t.ok('没落盘的新插话 → 该留着（不能丢）', !landed({ text: '另一句', at: now - 1000 }));
-  t.ok('同文但时间差很大 → 该留着（主人真又说了一遍）', !landed({ text: '插一句：用红色', at: now - 200000 }));
-}
-
-/* ── ⑤ 同一个 worker 只报一次（真凶：worker 汇报刷屏） ──
+/* ── ④ 同一个 worker 只报一次（真凶：worker 汇报刷屏） ──
  *
  * 实盘：一个会话的信箱里 6 条，两两成对 ——
  *   #1「美术角色」被手动停下了 / #1「美术角色」程序重启过

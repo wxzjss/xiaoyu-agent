@@ -20,9 +20,8 @@
  *    /api/health 只有带着匹配的 header 才回自己的 pid；requireIsolatedTarget()
  *    用它核对 pid、工作区、地址，核对不上就拒绝写入。手动跑检查同样走这道闸。
  *
- * 默认沿用机器上已有的模型配置（跟以前一样，检查语义不变）。
- * 需要完全离线、可重复的 UI 回归时设 XY_TEST_LOCAL_MODEL=1：
- * 生成的 models.json 指向本地回环模型，并写一份空 .env 挡住仓库 .env 的回落。
+ * 默认用本地回环模型，不复制机器上的配置。生成隔离的 models.json 和 .env。
+ * 只有显式设置 XY_TEST_LOCAL_MODEL=0，才使用机器上已有的模型配置。
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -168,7 +167,12 @@ function startMockModel() {
         if (raw.length > 4 * 1024 * 1024) { res.writeHead(413).end(); return; }
       }
       const body = JSON.parse(raw);
-      const parts = ['这是本地回归模型的第一段回复。', '这是后续流式内容。', '回归回复结束。'];
+      const isEnhancement = body.messages?.some((message) => message.role === 'system'
+        && typeof message.content === 'string'
+        && message.content.startsWith('你的任务只有一句话：润色这段话，或增强这段提示词。'));
+      const parts = isEnhancement
+        ? ['请梳理原需求，明确目标、约束和预期结果。']
+        : ['这是本地回归模型的第一段回复。', '这是后续流式内容。', '回归回复结束。'];
       if (!body.stream) {
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: parts.join('') }, finish_reason: 'stop' }] }));
@@ -254,7 +258,31 @@ async function waitFor(child, timeoutMs, probe, message) {
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
     if (child?.spawnError) throw new Error(message + '：' + child.spawnError.message);
-    if (child && hasExited(child)) throw new Error(message + '：进程已退出（' + (child.signalCode || child.exitCode) + '）');
+    if (child && hasExited(child)) {
+      /**
+       * 【2026-11-21 修·Edge 157 起得来却「被判定没起来」】
+       *
+       * 现场：check-log-react / check-reasoning-toggle 的行为层一律挂在
+       * 「调试浏览器没打开隔离页面：进程已退出（0）」，可同一时刻
+       * `--user-data-dir` 里 DevToolsActivePort 已经写好、调试端口 200 能读。
+       *
+       * 原因：新版 Edge 的**启动器进程**把活儿交给真正的浏览器进程后就自己退了（0），
+       * 而这里把「启动器退出」当成「浏览器失败」，直接抛错 —— 功能其实好好的。
+       *
+       * 所以退出后给一段宽限（真浏览器写端口文件、开页面都要一点时间）：
+       * 期间探测成功就照常返回；宽限结束还探不到才是真失败，抛原来的错。
+       * 服务进程那条路不受影响 —— 它退了就真的探不到。
+       */
+      const graceUntil = Date.now() + 6000;
+      while (Date.now() < graceUntil) {
+        try {
+          const got = await probe();
+          if (got) return got;
+        } catch { /* 端口文件还没落地，继续等 */ }
+        await sleep(150);
+      }
+      throw new Error(message + '：进程已退出（' + (child.signalCode || child.exitCode) + '）');
+    }
     try {
       const got = await probe();
       if (got) return got;
@@ -262,6 +290,48 @@ async function waitFor(child, timeoutMs, probe, message) {
     await sleep(150);
   }
   throw new Error(message + '：等待超时');
+}
+
+/**
+ * 按端口找出真正在监听的进程并杀掉它那棵树。
+ *
+ * 【2026-11-21 加·清理启动器留下的浏览器】
+ * Edge 的启动器退出之后，`edge.pid` 已经是个死进程，killTree(edge) 什么也杀不到，
+ * 真正占着 profile 的浏览器进程变成孤儿 —— 于是临时目录删不掉（EBUSY:
+ * '...edge-profile/Default/Affiliation Database'）。这里按调试端口反查 PID 再杀。
+ */
+function pidOnPort(port) {
+  if (!WINDOWS || !Number.isInteger(Number(port)) || Number(port) <= 0) return [];
+  let out = '';
+  try {
+    const r = spawnSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
+    out = String(r.stdout || '');
+  } catch { return []; }
+  const pids = new Set();
+  for (const line of out.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 5) continue;
+    if (!/LISTENING/i.test(cols[3])) continue;
+    if (!new RegExp(':' + port + '$').test(cols[1])) continue;
+    const pid = Number(cols[4]);
+    if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+  }
+  return [...pids];
+}
+
+function killByPort(port) {
+  for (const pid of pidOnPort(port)) {
+    try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 8000 }); } catch {}
+  }
+}
+
+/** 端口上还有没有人在听（清理后用它确认浏览器真走了） */
+function portAlive(port) {
+  if (!WINDOWS || !Number.isInteger(Number(port)) || Number(port) <= 0) return false;
+  try {
+    const r = spawnSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
+    return new RegExp(':' + port + '\\s', 'm').test(String(r.stdout || ''));
+  } catch { return false; }
 }
 
 function bindOnce(port) {
@@ -287,9 +357,9 @@ async function pickFreePort(start) {
  * @returns {Promise<{base:string, dataDir:string, cdpPort:number, serverPid:number,
  *   browserPid:number, env:object, stop:()=>Promise<void>, killServer:()=>void}>}
  */
-export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, browserExecutable = BROWSER } = {}) {
-  if (!browserExecutable) throw new Error('找不到测试用 Edge/Chrome（可用 XY_EDGE 指定路径）');
-  const localModel = process.env.XY_TEST_LOCAL_MODEL === '1';
+export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, browserExecutable = BROWSER, browser = true } = {}) {
+  if (browser && !browserExecutable) throw new Error('找不到测试用 Edge/Chrome（可用 XY_EDGE 指定路径）');
+  const localModel = process.env.XY_TEST_LOCAL_MODEL !== '0';
   appPort = await pickFreePort(appPort);
   const base = 'http://127.0.0.1:' + appPort;
   const dataDir = mkdtempSync(join(tmpdir(), 'xy-check-'));
@@ -300,6 +370,9 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
   let server = null;
   let edge = null;
   let mock = null;
+  /* 【2026-11-21 加】调试端口要留到 stop 里用：Edge 启动器退出后，
+   * 只能靠「谁还听着这个端口」找到真正的浏览器进程并杀掉。 */
+  let browserPort = null;
   let stopping = null;
 
   const onExit = () => {
@@ -313,14 +386,19 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
 
   const stop = () => stopping ??= (async () => {
     killTree(edge);
+    killByPort(browserPort);
     killTree(server);
     try { mock?.closeAllConnections?.(); mock?.close(); } catch {}
     const deadline = Date.now() + 6000;
-    while ((!hasExited(edge) || !hasExited(server)) && Date.now() < deadline) await sleep(50);
+    while ((!hasExited(edge) || !hasExited(server) || portAlive(browserPort)) && Date.now() < deadline) await sleep(50);
     process.removeListener('exit', onExit);
     for (const [sig, fn] of signalHandlers) process.removeListener(sig, fn);
-    if (!hasExited(edge) || !hasExited(server)) {
-      throw new Error('测试进程没退干净（server=' + server?.pid + ' browser=' + edge?.pid + '），临时目录保留：' + dataDir);
+    if (!hasExited(server)) {
+      throw new Error('测试进程没退干净（server=' + server?.pid + '），临时目录保留：' + dataDir);
+    }
+    /* 浏览器那条只按端口判：启动器进程早就退了，portAlive 才是「浏览器真的走了」。 */
+    if (portAlive(browserPort)) {
+      throw new Error('调试浏览器没退干净（端口 ' + browserPort + ' 还在听），临时目录保留：' + dataDir);
     }
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   })();
@@ -328,7 +406,11 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
   try {
     mkdirSync(profile, { recursive: true });
     mkdirSync(workspace, { recursive: true });
-    const seeded = seedConfig(dataDir);
+    const seeded = localModel ? { count: 0, names: [] } : seedConfig(dataDir);
+    if (localModel) {
+      mkdirSync(join(dataDir, '.state', 'sessions'), { recursive: true });
+      copyTree(join(ROOT, 'public'), join(dataDir, 'public'));
+    }
     const env = {
       ...process.env,
       PORT: String(appPort),
@@ -373,32 +455,35 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
       throw new Error(e.message + '\n' + boot.split('\n').slice(-8).join('\n'), { cause: e });
     });
 
-    edge = launch(browserExecutable, [
-      '--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
-      '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
-      '--disable-renderer-backgrounding',
-      '--remote-debugging-port=0',
-      '--user-data-dir=' + profile,
-      base,
-    ], { stdio: 'ignore' });
+    let cdpPort = null;
+    if (browser) {
+      edge = launch(browserExecutable, [
+        '--headless=new', '--disable-gpu', '--no-first-run', '--mute-audio',
+        '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--remote-debugging-port=0',
+        '--user-data-dir=' + profile,
+        base,
+      ], { stdio: 'ignore' });
 
-    const cdpPort = await waitFor(edge, 20000, async () => {
-      /* 端口是浏览器自己领的：从 profile 里读回来，顺便核对浏览器 websocket 路径，
-       * 确保这个号没被别人的调试端口顶替。 */
-      const [port, wsPath] = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
-      if (!/^\d+$/.test(port || '') || !String(wsPath || '').startsWith('/devtools/browser/')) return false;
-      const cdpBase = 'http://127.0.0.1:' + port;
-      const opts = { redirect: 'error', signal: AbortSignal.timeout(1200) };
-      const version = await fetch(cdpBase + '/json/version', opts).then((r) => r.json());
-      if (new URL(version.webSocketDebuggerUrl).pathname !== wsPath) return false;
-      const targets = await fetch(cdpBase + '/json/list', opts).then((r) => r.json());
-      return targets.some((t) => t.type === 'page' && String(t.url || '').startsWith(base)) ? Number(port) : false;
-    }, '调试浏览器没打开隔离页面');
-
-    env.XY_CDP_PORT = String(cdpPort);
+      cdpPort = await waitFor(edge, 20000, async () => {
+        /* 端口是浏览器自己领的：从 profile 里读回来，顺便核对浏览器 websocket 路径，
+         * 确保这个号没被别人的调试端口顶替。 */
+        const [port, wsPath] = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
+        if (!/^\d+$/.test(port || '') || !String(wsPath || '').startsWith('/devtools/browser/')) return false;
+        const cdpBase = 'http://127.0.0.1:' + port;
+        const opts = { redirect: 'error', signal: AbortSignal.timeout(1200) };
+        const version = await fetch(cdpBase + '/json/version', opts).then((r) => r.json());
+        if (new URL(version.webSocketDebuggerUrl).pathname !== wsPath) return false;
+        const targets = await fetch(cdpBase + '/json/list', opts).then((r) => r.json());
+        return targets.some((t) => t.type === 'page' && String(t.url || '').startsWith(base)) ? Number(port) : false;
+      }, '调试浏览器没打开隔离页面');
+      env.XY_CDP_PORT = String(cdpPort);
+      browserPort = Number(cdpPort) || null;
+    }
     return {
       base, dataDir, cdpPort, copied: seeded.count, copiedNames: seeded.names, env,
-      serverPid: server.pid, browserPid: edge.pid,
+      serverPid: server.pid, browserPid: (edge && !hasExited(edge) ? edge.pid : (pidOnPort(browserPort)[0] ?? null)),
       localModel,
       stop,
       /** 给「硬杀服务」类检查用：直接拿权威 pid，不用再去 netstat 猜 */

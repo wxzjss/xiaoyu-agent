@@ -6,6 +6,7 @@ import { writeFileSync, createReadStream, statSync, readFileSync as pvReadFileSy
 import { createHash } from 'node:crypto';
 import { join, resolve, relative, extname, isAbsolute as isAbsolutePath } from 'node:path';
 import { config } from './config.mjs';
+import { createArchiveWork } from './archive-work.mjs';
 /* 【2026-11-08 加·整轮空闲看门狗】以前只有「等模型」那层有超时，卡在别处没人管 */
 import { createTurnWatchdog } from './harness/turn-watchdog.mjs';
 import { TURN_IDLE_MAX_MS, TOOL_MAX_MS, LLM_IDLE_MS } from './deadline.mjs';
@@ -18,13 +19,13 @@ import { fishOn, setFishOn } from './fish-presence.mjs';
 import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
 /* 【2026-11-19 加】工具「正在跑」的落盘账。历史不是唯一证据 —— 整轮没落盘时
  * 只有这本账知道「她刚才调过什么」。见 src/tool-journal.mjs 顶部注释。 */
-import { liveTools, markTold, clearTools } from './tool-journal.mjs';
+import { liveTools } from './tool-journal.mjs';
 import { startSelfwake, stopSelfwake, noteReplied, noteSpoke, shouldFire, getState as selfwakeState } from './selfwake.mjs';
 import { startCron, listTasks, addTask, removeTask, setEnabled as cronSetEnabled, markRan as cronMarkRan, dueTasks } from './cron.mjs';
 // 启动自检用：查每个工具是不是都有中文 description / 参数说明。
 import { checkToolDocs, setPeerWake, setPeerDeliver, setRunningProbe, setSessionRenamer, runWithToolContext, tools as allTools, killOrphanChildren } from './tools.mjs';
 import { checkSkills } from './skills.mjs';
-import { browse, readImageDataUrl, readImageBytes, composeUserContent, isImagePath } from './attach.mjs';
+import { browse, readImageDataUrl, readImageBytes, composeUserContent, composeUserMessage, isImagePath } from './attach.mjs';
 import { mimeOf, fileKindOf, fmtSize, outboxPath, sendCheck } from './outbox.mjs';
 import { getOverride, setOverride } from './session-overrides.mjs';
 // 任务清单（界面面板用）：跟小鱼自己的 plan 工具是同一份数据，别另存一套
@@ -250,7 +251,7 @@ import {
 import { getTTSState, writeTTS, speak } from './tts.mjs';
 import { runtimeInfo, installRuntime, removeRuntime, readyPythons, readyFfmpeg, ensureVoiceRuntimeInBackground } from './voice-runtime.mjs';
 import { postMail, peekMail, takeMail, claimMail, ackSessionMail, formatMail, peerInfo, mailCount } from './peer.mjs';
-import { getThinking, setThinking, LEVELS, levelFor } from './thinking.mjs';
+import { getThinking, setThinking, LEVELS, levelFor, detectSessionLevels } from './thinking.mjs';
 import { getChatStyle, setChatStyle } from './chatstyle.mjs';
 import {
   getRetry429,
@@ -409,6 +410,8 @@ import { judgeEmptyShell } from './empty-shell.mjs';
  */
 const msgFingerprint = (m) => {
   if (!m) return '';
+  // Persisted inbox identity survives copies and changes to the model-facing content.
+  if (m.role === 'user' && m._inboxId) return JSON.stringify(['inbox', m._inboxId]);
   const body = typeof m.content === 'string'
     ? m.content
     : Array.isArray(m.content)
@@ -417,7 +420,10 @@ const msgFingerprint = (m) => {
   const ids = Array.isArray(m.tool_calls) ? m.tool_calls.map((t) => String((t && t.id) || '')).join(',') : '';
   // _at 是服务端给每条 assistant 盖的时间戳：同一次生成只有这一个值。
   // 带上它，才能分清「同一句话被重复接入」（同 _at，该挡）和「我过一会儿又说了一遍」（不同 _at，该留）。
-  return String(m.role || '') + '|' + String(m._at || '') + '|' + String(m.tool_call_id || '') + '|' + ids + '|' + body;
+  const delivery = m.role === 'user' && m._steer === true
+    ? JSON.stringify([m.at ?? m._at ?? '', m._whoId || m._who || '', m._atChars ?? null, m._images || [], m._files || []])
+    : String(m._at || '');
+  return String(m.role || '') + '|' + delivery + '|' + String(m.tool_call_id || '') + '|' + ids + '|' + body;
 };
 /** 这段正文最近收过没有（只看尾部，够用且便宜） */
 const alreadyCollected = (ms, m) => {
@@ -1689,7 +1695,6 @@ async function whaleMaybeReply({ session, userText, send, sessionId, live = null
     return;
   }
 
-  const { setFullAccess } = await import('./tools.mjs');
   const { logWhaleAction } = await import('./whale-presence.mjs');
   // 【上锁】她这一趟还没跑完，就不许再起第二趟（见 __whaleRunning 的注释）
   if (__whaleRunning.has(sessionId)) {
@@ -1716,9 +1721,8 @@ async function whaleMaybeReply({ session, userText, send, sessionId, live = null
   try { send({ type: 'whale_stream_start', who: WHO, spectator: isSpectator(sessionId, WHO) }); } catch {}
 
   let r;
-  setFullAccess(true);
   try {
-    r = await runSubagent({
+    r = await runWithToolContext({ sessionId, fullAccess: true }, () => runSubagent({
       task,
       name: WHO,
       /* 【2026-11-10 按会话】她干活也要听这个会话的功能开关 */
@@ -1738,7 +1742,7 @@ async function whaleMaybeReply({ session, userText, send, sessionId, live = null
        */
       onDelta: (chunk) => {
         try {
-          send({ type: 'whale_delta', text: String(chunk || '') });
+          send({ type: 'whale_delta', who: WHO, spectator: isSpectator(sessionId, WHO), text: String(chunk || '') });
         } catch {}
       },
       /**
@@ -1777,13 +1781,12 @@ async function whaleMaybeReply({ session, userText, send, sessionId, live = null
        */
       /* 渠道化：小鲸那条路也不再塞身份解释块（回退：改回 identityBlock({speaker:'whale',sessionId})） */
       identityNote: '',
-    });
+    }));
   } catch (e) {
     // 【外层抛了也留下】不然日志里又是只剩一个「败」
     try { logWhaleAction('这一趟抛了：' + String(e?.message ?? e).slice(0, 400)); } catch {}
     dropWhaleSay(send);
   } finally {
-    setFullAccess(false);
     __whaleUnlock();  // 【放锁】她这一趟跑完/抛了都放开，下一轮才能再进
   }
 
@@ -2827,38 +2830,12 @@ function sessionsFingerprint() {
  *
  * 顺序就是事件原本的顺序（tool 与文字交错也照实排）。
  */
-/**
- * 【为什么还要一个「增量版」】
- *
- *  上面那个是从事件数组一次性算出来的（打开一个已经跑完的旧轮次时用）。
- *  可事件数组有上限（LIVE_SOFT_MAX），长回复会被压薄 —— 老的那些正文事件被丢掉，
- *  于是「照事件算出来的清单」就短了一截（屏幕上是短一版，刷新前后不一样）。
- *
- *  所以正在跑的轮次里，清单不从这里算，而是一条事件一条事件地接着长（appendLiveItem）。
- *  它只增不减、不受压薄影响 —— 服务端手里那份才是「这一轮现在到底长什么样」的真身，
- *  前端照着它画。压薄只影响「增量游标」（events），不影响画面。
- */
-/* 【2026-11-09 主人报·多段消息堆一块】
- *
- * 病根：排队轮（插话 / 定时任务 / 续跑）**复用同一份 live**（openLiveForQueuedTurn
- * 直接把上一轮的缓存接过来续写，见上面那段注释），可 `done` 不是分段线 ——
- * appendLiveItem 只看「最后一条是不是 text」，于是下一轮的第一段正文会接着
- * 上一轮最后那段往下拼，屏幕上就是「好几轮的话堆在一个气泡里」。
- * 这跟「正在发送消息」消失是同一个根：都发生在流断了、服务端自己接着跑下一轮时。
- *
- * 修法：`done` / `aborted` / `error` 三个轮末事件算**硬分段**。
- * 用 Symbol 打标记（JSON 序列化看不见、不会漏给前端，也不污染 items 的形状），
- * 下一段 text 就一定会新起一个 item。
- * `rate_limited` 不算 —— 那是同一轮里的重试，断开反而会把一句话劈成两个气泡。
- */
+/* 直播直接将每个原始事件投影到 items，不受 events 压薄影响。
+ * 没有现成清单时才从 events 重放；两条入口共用此处的分段与条目更新规则。 */
 function appendLiveItem(items, ev) {
   if (!items || !ev || !ev.type) return;
-  /* 轮末：把最后那段正文「封口」，下一轮的话不许再拼上去。
-   *
-   * 标记用**不可枚举属性**，不是 Symbol 常量 —— 因为 _t_live_cursor.mjs 和
-   * check-segment-split.mjs 会把这两个函数抽出来单独跑（new Function），
-   * 引用模块级常量会直接 ReferenceError。不可枚举 → JSON.stringify 看不见，
-   * 发给前端的 items 仍是干净的原样。 */
+  /* 排队轮会复用现有清单。轮末用不可枚举属性封口，避免跨轮拼接正文；
+   * rate_limited 属于同一轮的重试，照常接着写。 */
   if (ev.type === 'done' || ev.type === 'aborted' || ev.type === 'error') {
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i];
@@ -3069,13 +3046,7 @@ function appendLiveItem(items, ev) {
       });
     }
   } else if (ev.type === 'worker') {
-    /* 【2026-11-03 · 子任务卡（办事模式看不见干活的过程）】
-     *  ★ 同一套规则有三份，改一份必须改全三份：
-     *    ① 这里 appendLiveItem（增量攒清单，界面一直在读的是它）
-     *    ② 下面的 buildLiveItems（从头重算，since=0 那趟、以及 items 空时兜底）
-     *    ③ public/index.html 的 itemsFromEvents（前端镜像）
-     *  漏了 ① 的真实现象：事件流里明明有 worker 的每一步，快照里却一张卡都没有
-     *  —— 屏幕上永远只有那张「派活 · 运行中…」。 */
+    /* 子任务卡按 wid 更新。只有首次加入清单才切断正在拼接的正文。 */
     const wid = String(ev.wid || '0');
     let it = null;
     for (let i = items.length - 1; i >= 0; i--) if (items[i].k === 'worker' && items[i].id === wid) { it = items[i]; break; }
@@ -3107,247 +3078,9 @@ function appendLiveItem(items, ev) {
 
 function buildLiveItems(events) {
   const items = [];
-  let cur = null;
-  const flush = () => { if (cur && cur.t) items.push(cur); cur = null; };
-  const lastOf = (k) => { for (let i = items.length - 1; i >= 0; i--) if (items[i].k === k) return items[i]; return null; };
-  /**
-   * 【2026-11-09 QA 复核抓到的真缺陷·两份实现对「分段线」判据不同】
-   *
-   *  `appendLiveItem`（增量，/api/chat/live 有 items 时走它）只看「最后一条 item 是不是 text」；
-   *  这里原来**见到任何非 text 事件都 flush()**，包括那些**只更新已有条目、不新增条目**的
-   *  （`tool_end` 改已有工具卡、`worker` 更新已有卡、`whale_delta` 补已有 say）。
-   *  于是同一条事件流：
-   *    appendLiveItem → [text 'B', worker, text 'CD']
-   *    buildLiveItems → [text 'B', worker, text 'C', text 'D']
-   *  `/api/chat/live` 在不同时刻（items 有 / items 空）给出**段数不同**的清单 ——
-   *  屏幕上就是「跑着的时候 3 个气泡，对个账 / 刷新一下变 2 个」。
-   *
-   *  口径（一边定死，四份实现都照这个来）：
-   *    **只有「新增一条条目」的事件才是分段线**；只更新已有条目的不算。
-   *  理由：那两种事件在屏幕上没有多出任何东西（只改状态 / 只给已有的卡补一句），
-   *  把一段话在这里劈开，主人看到的就是「一句话莫名断成两个气泡」。
-   *
-   *  所以下面 `flush()` 一律挪进「真要 push 一条新条目」的那一支：
-   *   `tool_end` / `whale_delta` / `worker` 命中已有条目时**不 flush**，正文接着长。
-   *  （`whale_stream_finish` 本来就只补字、不 push，所以它一直是对的。）
-   */
-  for (const e of (Array.isArray(events) ? events : [])) {
-    if (!e || !e.type) continue;
-    /* 轮末就是分段线：排队的下一轮是「另一段话」，不能跟上一轮拼一个气泡。 */
-    if (e.type === 'done' || e.type === 'aborted' || e.type === 'error') {
-      flush();
-      /* 【2026-11-14 修·真 bug·重算版没给轮末封口】
-       * 增量版 appendLiveItem 在轮末会给最后那段正文打一个**不可枚举**的 __segEnd
-       * 标记（下一段话不许再拼上去）。重算版原来只 flush() 就走了 —— 没封口。
-       * 于是：text ' ' → aborted（轮末）→ reasoning → text '的'
-       *   增量版：'的' 不并回 ' '（' ' 已封口）→ 两段
-       *   重算版：'的' 并回 ' ' → 一段
-       * 同一串事件，两份清单结构不同 → check-live-items-parity 随机串直接抓出不一致。
-       * 现在重算版也封口，两边同款。 */
-      for (let i = items.length - 1; i >= 0; i--) {
-        const it = items[i];
-        if (!it) continue;
-        if (it.k !== 'text') break;
-        try { Object.defineProperty(it, '__segEnd', { value: true, enumerable: false, configurable: true }); } catch { it.__segEnd = true; }
-        break;
-      }
-      continue;
-    }
-    if (e.type === 'text') {
-      if (e.notice) { flush(); const _nt = String(e.text || ''); if (_nt) items.push({ k: 'note', t: _nt }); continue; }
-      /* 【2026-11-14 修·正文被思考切成两段】与增量版同款：
-       * 上一条是 think 时，这段话是被思考隔开的 → 并回前面那条 text。
-       * （原来这里 flush() 之后新起一条 → 同一句话在重算路径里也断成两个。） */
-      if (!cur && items.length && items[items.length - 1] && items[items.length - 1].k === 'think') {
-        let _merged = false;
-        for (let i = items.length - 2; i >= 0; i--) {
-          const x = items[i];
-          if (!x) break;
-          if (x.k === 'think') continue;             // 思考是透明的，继续往前
-          if (x.k === 'text') {
-            if (!x.__segEnd) { x.t += String(e.text || ''); _merged = true; }
-            break;
-          }
-          break;                                    // 别的 = 真分段线，不跨
-        }
-        if (_merged) continue;
-      }
-      if (!cur) cur = { k: 'text', t: '' };
-      cur.t += String(e.text || '');
-    } else if (e.type === 'reasoning') {
-      flush();
-      const last = items[items.length - 1];
-      if (last && last.k === 'think') last.t += String(e.text || '');
-      else items.push({ k: 'think', t: String(e.text || '') });
-    } else if (e.type === 'tool_start') {
-      /* 新卡 = 新条目 → 分段线 */
-      /**
-       * 【2026-11-16 修·重算这条路以前几乎标不上 process】
-       *
-       * 原来顺序是「先 flush()、再判 `!items[末尾].__segEnd`」—— 可 flush() 会顺手
-       * 把这段**封口**（打上不可枚举的 `__segEnd`），判据于是永远为假：
-       * 重算出来的清单里，工具前那段过程话几乎没有 process 标记。
-       *
-       * 后果正是主人看到的那句「她回我的内容又出现在屏幕上」：
-       * 直播时那段被当过程话藏着，一刷新走重算这条路，标记没了、它冒充成正文冒出来。
-       *
-       * 现在跟增量那条（appendLiveItem）完全同一判据：flush 之后，末尾那段正文
-       * 只要是 text 就标 process，不再看 __segEnd。
-       */
-      flush();
-      {
-        const _pv = items.length ? items[items.length - 1] : null;
-        if (_pv && _pv.k === 'text') _pv.process = true;
-      }
-      items.push({ k: 'tool', id: String(e.id || ''), name: String(e.name || ''), args: String(e.args || ''), status: 'run', output: '', startedAt: Number(e.ts) || 0 });
-    } else if (e.type === 'tool_end') {
-      const id = String(e.id || '');
-      /**
-       * 【2026-11-11 修·与 appendLiveItem 同一口径：按 id 往回找那张还在跑的卡】
-       *
-       * 只认「最后一张工具卡」的话，一步里并行发起两个工具（两个 read_file）就会
-       * 配错对：A 的结束事件把 B 当对象、对不上 id → 另起一条 A(完成)，
-       * 最后清单里 4 条（两张永远「正在跑」+ 两张「完成」）。
-       * 增量那份（appendLiveItem）已经改了，这条必须同款 —— 否则
-       * check-live-items-parity 会立刻报「从头重算」和「增量攒」两份对不上。
-       */
-      let it = null;
-      if (id) {
-        for (let i = items.length - 1; i >= 0; i--) {
-          const x = items[i];
-          if (x && x.k === 'tool' && String(x.id || '') === id) { it = x; break; }
-        }
-      }
-      if (!it) {
-        const lb = lastOf('tool');
-        if (lb && String(lb.id || '') === id) it = lb;
-      }
-      /* 改已有那张卡：屏幕上没多出东西，**不算分段线**（不 flush） */
-      if (it) { it.status = e.ok ? 'ok' : 'err'; it.output = String(e.output || ''); }
-      else { flush(); items.push({ k: 'tool', id, name: String(e.name || ''), args: '', status: e.ok ? 'ok' : 'err', output: String(e.output || ''), startedAt: 0 }); }
-    } else if (e.type === 'whale' || e.type === 'agent') {
-      const t = String(e.text || '');
-      const who = String(e.who || '');
-      /* 【2026-11-10 修·空气泡（A6）】空 say 不落清单（与 appendLiveItem 同口径） */
-      if (t) {
-        /* 【2026-11-10 修·小鲸的话说两遍】与 appendLiveItem 同一个口径：
-         * 整句事件到达时，若最后一条就是同一人的 say，同句/占位/前缀补全 → 收口不新增。
-         * 两份实现必须算出逐字相等的清单（check-live-items-parity 钉的就是这个）。 */
-        const lastSay = lastOf('say');
-        const norm = (s) => String(s || '').replace(/\s+/g, '');
-        if (lastSay && lastSay.who === who) {
-          if (!String(lastSay.t || '').trim()) lastSay.t = t;
-          else if (norm(lastSay.t) === norm(t)) lastSay.t = t;
-          else if (norm(t).startsWith(norm(lastSay.t))) lastSay.t = t;
-          else { flush(); items.push({ k: 'say', who, t, spectator: e && e.spectator === true }); }
-        } else {
-          flush();
-          items.push({ k: 'say', who, t, spectator: e && e.spectator === true });
-        }
-      }
-    } else if (e.type === 'whale_stream_start') {
-      /* 【2026-11-10 A6 复核后保留】空 say 占位是分段记号（见 appendLiveItem 同支）；
-       * 两份实现都带着它，清单逐字相等；屏幕半边由 items.js 对称滤空。 */
-      flush();
-      items.push({ k: 'say', who: String(e.who || ''), t: '', spectator: e && e.spectator === true });
-    } else if (e.type === 'whale_delta') {
-      const it = lastOf('say');
-      /* 她那一句已经在屏幕上长着：只是接着长，**不算分段线** */
-      if (it && it.who === String(e.who || '')) it.t += String(e.text || '');
-      else { flush(); items.push({ k: 'say', who: String(e.who || ''), t: String(e.text || ''), spectator: e && e.spectator === true }); }
-    } else if (e.type === 'steer') {
-      /* 【2026-11-10 主人钦点·插话进对话流中间】与 appendLiveItem 同一口径：
-       * 插话是独立条目 = 分段线（flush 前置，不并进她正在说的正文）。
-       * 这是「从头重算」那条路，两份实现必须算出逐字相等的清单。 */
-      const _t = String(e.text || '');
-      if (_t || (Array.isArray(e.atts) && e.atts.length)) {
-        flush();
-        items.push({
-          k: 'user',
-          t: _t,
-          steer: true,
-          ts: Number(e.ts) || 0,
-          who: String(e.who || ''),
-          ...(Array.isArray(e.atts) && e.atts.length ? { atts: e.atts } : {}),
-          ...(e.rewindId != null ? { rewindId: e.rewindId } : {}),
-        });
-      }
-    } else if (e.type === 'sentfile' || e.type === 'files') {
-      /* 【2026-11-10 收编（A2）】她发的文件进清单（与 appendLiveItem 同一口径：
-       * 同一份文件只留一条；新文件 = 新条目 = 分段线）。 */
-      /* 【2026-11-15 修·重算版漏了 flush：文件卡前后的正文被粘成一段】
-       * 增量版（appendLiveItem）把文件卡当**分段线**：卡之后来的 text 另起一条。
-       * 重算版这里不 flush()，正在攒的 cur 就一直开着 —— 文件卡被 push 到 cur
-       * **前面**，后面那段 text 又并回 cur，于是：
-       *   增量：[text '我看一下。'] [file] [text '\n']
-       *   重算：[file] [text '我看一下。\n']   ← 屏幕上一段话跨着文件卡被粘起来
-       * check-live-items-parity 的 seed=13/15/31 直接抓出这条（三个 seed 全是它）。
-       * 规矩：**真要 push 新条目就 flush**，跟 tool_start / steer 同款。 */
-      const list = e.type === 'sentfile' ? [e.file] : (Array.isArray(e.items) ? e.items : []);
-      const _files = list.filter((f) => f && (String(f.path || '') || String(f.key || '')));
-      if (_files.length) flush();
-      for (const f of list) {
-        if (!f || (!String(f.path || '') && !String(f.key || ''))) continue;
-        const fk = String(f.key || f.path || '');
-        let dup = null;
-        for (let i = items.length - 1; i >= 0; i--) {
-          if (items[i].k === 'file' && items[i].fkey === fk) { dup = items[i]; break; }
-        }
-        if (dup) { items.splice(items.indexOf(dup), 1); }  /* 【2026-11-15 主人定】重复发同一文件 → 移走旧卡，只留最新一张 */
-        items.push({
-          k: 'file',
-          fkey: fk,
-          name: String(f.name || '文件'),
-          size: Number(f.size) || 0,
-          kind: String(f.kind || 'file'),
-          path: String(f.path || ''),
-          dir: 'out',
-        });
-      }
-    } else if (e.type === 'worker') {
-      /* 【2026-11-03 主人：办事模式下看不见干活的过程】
-       * 原来 worker 干什么只有主智能体（watch_worker）和文件里的进度知道，
-       * 主人屏幕上只有一张「派活 · 运行中…」的卡，它跑多久都只有那一行。
-       * 现在 worker 的每一步都当成一个事件推给界面，画成一棵可以展开的子任务卡。 */
-      const wid = String(e.wid || '0');
-      let it = null;
-      for (let i = items.length - 1; i >= 0; i--) {
-        if (items[i].k === 'worker' && items[i].id === wid) { it = items[i]; break; }
-      }
-      if (!it) {
-        /* 第一张卡 = 新条目 → 分段线；后面只是往这张卡上补一步，屏幕没多东西，不算 */
-        flush();
-        /* 【2026-11-11 parity 修·字段形状必须与 appendLiveItem 一致】
-         * 增量那边建卡时带 startedAt/endedAt 两个字段（团队模式的耗时），
-         * 这里漏了 → 同一张卡两条路径 JSON 不同（少两个键），parity 三条全红。
-         * 形状是清单契约的一部分：键不许一边有一边没有。 */
-        it = { k: 'worker', id: wid, name: String(e.name || ''), status: 'run', steps: [], note: '', startedAt: 0, endedAt: 0 };
-        items.push(it);
-      }
-      if (e.name) it.name = String(e.name);
-      if (e.status) it.status = String(e.status);
-      if (e.note) it.note = String(e.note);
-      /* 与 appendLiveItem 同一口径：耗时两个字段都从事件上读（不许就地取钟，
-       * 否则重算路径拿不到同一刻，清单对不上、刷新还会丢时长）。 */
-      if (e.startedAt && !it.startedAt) it.startedAt = Number(e.startedAt) || 0;
-      if (e.kind === 'end') it.endedAt = Number(e.endedAt) || 0;
-      const stepText = String(e.text || '').trim();
-      if (stepText && (e.kind === 'step' || e.kind === 'start' || e.kind === 'mail')) {
-        it.steps.push({ kind: String(e.kind || 'step'), t: stepText });
-        /* 只留最近 40 步 —— 一个 worker 跑几十轮，全留着会把整轮事件撑爆 */
-        if (it.steps.length > 40) it.steps.splice(0, it.steps.length - 40);
-      }
-    } else if (e.type === 'whale_stream_finish') {
-      // 定稿：把最后那条还没字的 say 补上正文（有字就不动）
-      const it = lastOf('say');
-      const t = String(e.text || '');
-      if (it && !it.t && t) it.t = t;
-    }
-    /* 【2026-11-10 D7·file/sentfile 合成】由上面「收编（A2）」的分支承担
-     * （sentfile / files → k:'file'，fkey/name/size/kind/path/dir，与
-     * src-ui/FileCard.jsx、src-ui/items.js 同一口径），此处不再重复落第二个分支。 */
+  if (Array.isArray(events)) {
+    for (const event of events) appendLiveItem(items, event);
   }
-  flush();
   return items;
 }
 
@@ -5201,29 +4934,20 @@ async function resumeInterruptedTurn(onlySessionId) {
     /* 【2026-11-19 加】把「砍掉的工具调用」收下来 —— 见 agent.mjs repairHistory 的注释。
      * 不说这一句，模型会以为自己刚才什么都没干，把已经生效的操作再执行一遍。 */
     const _repair = { dropped: [] };
+    // 仅读已落盘的快照。内存结果可能还没提交，不能据此忽略待恢复记录。
+    const _savedHistory = loadSession(sessionId)?.messages;
+    const _live = liveTools(sessionId, _savedHistory);
     repairHistory(history, _repair);
-    /* 【2026-11-19 加·历史之外的第二个证据源】
-     * repairHistory 只能从**历史**里捞「有调用没结果」的；可历史是整轮结束才落盘的，
-     * 进程死在写盘之前，那一轮的 assistant(tool_calls) 根本不存在 —— 捞不到任何东西。
-     * 实测就是这么翻车的：追加命令的副作用已经落地，重启后她以为自己没做过，又跑一遍。
-     *
-     * 账本（tool-journal）是「动手之前先写一条、跑完划掉」的硬记录，
-     * 正好补上这个盲区。两边合起来按「名字+参数」去重，同一次调用别念两遍。 */
-    const _live = (() => { try { return liveTools(sessionId); } catch { return []; } })();
-    const _toldIds = [];
     const _pending = [];
     {
       const seenKey = new Set();
-      const push = (it, id) => {
-        if (!it || !it.name) return;
-        const k = String(it.name) + '\u0000' + String(it.args || '');
-        if (seenKey.has(k)) return;
-        seenKey.add(k);
-        _pending.push(it);
-        if (id) _toldIds.push(id);
-      };
-      for (const d of (Array.isArray(_repair.dropped) ? _repair.dropped : [])) push({ name: d && d.name, args: d && d.args }, null);
-      for (const d of (Array.isArray(_live) ? _live : [])) push({ name: d && d.name, args: d && d.args }, d && d.id);
+      for (const item of [..._repair.dropped, ..._live]) {
+        if (!item?.name) continue;
+        const key = item.name + '\u0000' + item.args;
+        if (seenKey.has(key)) continue;
+        seenKey.add(key);
+        _pending.push(item);
+      }
     }
     try { diagLog('resume-tools:' + _pending.length + '（账本 ' + _live.length + ' / 历史 ' + (Array.isArray(_repair.dropped) ? _repair.dropped.length : 0) + '）', sessionId); } catch {}
     // 这句是给模型的临时提示，不是主人说的 —— 打 context 标记，
@@ -5281,9 +5005,6 @@ async function resumeInterruptedTurn(onlySessionId) {
        * 之前「点名被打断的工具」一直没生效，根子就在这儿。 */
       resumeNote: true,
     });
-    /* 这几条已经跟她讲过了，打个记号 —— 否则每次续跑都重念一遍，
-     * 她会以为「又有一批工具没做完」，反复去查已经成立的事。 */
-    try { if (_toldIds.length) markTold(sessionId, _toldIds); } catch {}
     const wire = history.slice();
     // 【2026-10-31 主人要求】老的、已经收起来的工具结果不进上下文，只留一句摘要；
     // 正在干的最近几条保持完整。只改 wire 里的副本，history 原样不动。
@@ -5488,10 +5209,6 @@ async function resumeInterruptedTurn(onlySessionId) {
      * 不删的话下次重启 restoreDraftHalfTurn 会把这段当成「半截话」再补一条，
      * 屏幕上就是同一段话出现两遍（补草稿那条路自己也是幂等的，但没必要留着）。 */
     try { dropDraft(sessionId); } catch {}
-    /* 【2026-11-19 加】这一轮正常跑完了，工具账本也该清了。
-     * 不清的话，下次再崩时会把「上一轮早就做完的工具」当成「这次没等到结果」报给她，
-     * 她会白跑一趟去确认一堆早就成立的事。 */
-    try { clearTools(sessionId); } catch {}
     /* 【2026-11-05 修·续跑那一轮没有用量】
      *
      * 主人报「自动重启后没显示这一轮时长」。查下来是：续跑这条路跑完只打了日志、
@@ -5841,6 +5558,7 @@ function isLoopbackReq(req) {
 
 /** 现在监听的实际端口（listen 之前是 0，配对页拿到也没用，所以用它兜底） */
 let listeningPort = 0;
+let archiveWork;
 
 /**
  * 最近一次「模型地址通不通」的体检结果，给界面上的提示条用。
@@ -6070,6 +5788,55 @@ const server = createServer(async (req, res) => {
       });
     }
     if (gate.ok && !isLocalReq) touchDevice(req);
+  }
+
+  // 归档只允许本机同源页面操作。手机配对凭据不扩展这项权限。
+  if (url.pathname === '/api/archive-work' || url.pathname.startsWith('/api/archive-work/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    const host = req.headers.host || '';
+    const origin = req.headers.origin;
+    if (!isLocalReq || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host)
+        || (origin && origin !== `http://${host}`)
+        || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) {
+      return json(res, 403, { error: '只能在电脑本机操作文本归档' });
+    }
+
+    const base = '/api/archive-work';
+    const id = url.pathname === base ? null : url.pathname.slice(base.length + 1);
+    try {
+      const archive = archiveWork ??= createArchiveWork(config.dataDir);
+      if (req.method === 'GET' && id === null) {
+        return json(res, 200, { items: await archive.list() });
+      }
+      if (req.method === 'GET' && id) {
+        const item = await archive.read(id);
+        return item ? json(res, 200, item) : json(res, 404, { error: '找不到这条归档' });
+      }
+      if (req.method === 'POST' && id === null) {
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+          return json(res, 415, { error: '请提交 JSON 格式的归档内容' });
+        }
+        // JSON 转义一个字符最多占六字节，传输限制与正文存储限制分开。
+        const limit = 6 * 1024 * 1024 + 2048;
+        if (Number(req.headers['content-length']) > limit) {
+          req.resume();
+          return json(res, 413, { error: '归档请求太大' });
+        }
+        const raw = await bodyBuffer(req, limit);
+        let input;
+        try { input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); }
+        catch { return json(res, 400, { error: '归档请求不是有效的 UTF-8 JSON' }); }
+        return json(res, 200, await archive.create(input));
+      }
+      res.setHeader('Allow', id === null ? 'GET, POST' : 'GET');
+      return json(res, 405, { error: '归档接口不支持这项操作' });
+    } catch (e) {
+      if (e.status === 413) return json(res, 413, { error: '归档请求太大' });
+      if (e.code === 'INVALID_ARCHIVE_INPUT') return json(res, 400, { error: e.message, code: e.code });
+      if (e.code === 'ARCHIVE_CONFLICT') return json(res, 409, { error: '同一归档编号已有不同内容', code: e.code });
+      if (e.code === 'ARCHIVE_CORRUPT') return json(res, 500, { error: '归档或收件文件校验失败', code: e.code });
+      return json(res, 500, { error: '归档操作失败，请稍后重试', code: 'ARCHIVE_IO' });
+    }
   }
 
   // ---- 手机配对 ----
@@ -7973,9 +7740,7 @@ const server = createServer(async (req, res) => {
     try {
       return json(res, 200, { ok: true, sessionId: sid, on: adminOn(sid) });
     } catch (e) {
-      /* 【2026-11-14 修】管理员档 11-13 起「没显式关过 = 开」，读盘失败也按默认开，
-       * 跟 admin-mode.mjs 的 adminOn() 一个口径；原来这里回 on:false，界面会把默认开画成已关。 */
-      return json(res, 200, { ok: true, sessionId: sid, on: true, note: String(e?.message ?? e) });
+      return json(res, 200, { ok: true, sessionId: sid, on: false });
     }
   }
   if (req.method === 'POST' && url.pathname === '/api/admin-mode') {
@@ -9693,49 +9458,31 @@ const server = createServer(async (req, res) => {
   // ---------------- 会话级：这个会话用哪个模型 / 哪个思考强度 ----------------
   // 左上角那两个框改的就是这里。只影响当前会话，不碰右上角面板的设置。
 
+  async function sessionConfigView(sid, ov) {
+    const picked = ov.modelId ? endpointFor(ov.modelId) : null;
+    const ep = picked ?? activeEndpoint();
+    const level = ov.level || '';
+    const defaultLevel = levelFor(ep);
+    const effectiveLevel = level || defaultLevel;
+    return {
+      sessionId: sid,
+      modelId: picked?.id || '',
+      modelName: ep.name || ep.model || '没配模型',
+      hasKey: Boolean(ep.apiKey),
+      level,
+      effectiveLevel,
+      levelName: LEVELS.find((l) => l.id === effectiveLevel)?.name || effectiveLevel,
+      isModelCustom: Boolean(picked),
+      isLevelCustom: Boolean(level) && String(level) !== NEW_SESSION_DEFAULT_LEVEL,
+      models: listModels().models.map((m) => ({ id: m.id, name: m.name || m.model, active: m.id === ep.id })),
+      levels: await detectSessionLevels(ep),
+      defaultLevelName: LEVELS.find((l) => l.id === defaultLevel)?.name || '默认',
+    };
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/session-config') {
     const sid = url.searchParams.get('sessionId') || '';
-    const ov = getOverride(sid);
-    const epNow = activeEndpoint();
-    const th = getThinking();
-
-    // 模型名：会话临时切过就显示那个，否则显示右上角当前那个
-    let modelId = ov.modelId || '';
-    let modelName = epNow.name || epNow.model;
-    if (ov.modelId) {
-      const picked = endpointFor(ov.modelId);
-      if (picked) modelName = picked.name || picked.model;
-      else modelId = ''; // 那个模型被删了，回落
-    }
-
-    const level = ov.level || '';
-    /* 【2026-11-15 主人报·新建会话左上角写「高」、展开却勾着「关」】
-     * 原来这里没会话级设置时把文案写死「高」，而勾选读的是 defaultLevelName
-     * （= levelFor(当前模型)，此前那批老值全是 off）—— 两处各说各话。
-     * 现在一律取「实际生效的那一档」：显示和勾选同一个来源，再不可能打架。 */
-    const _effLevel = level || levelFor(epNow);
-    const levelName = LEVELS.find((l) => l.id === _effLevel)?.name || String(_effLevel || '');
-
-    return json(res, 200, {
-      sessionId: sid,
-      modelId,
-      modelName: modelName || '没配模型',
-      hasKey: Boolean(epNow.apiKey),
-      level,
-      levelName,
-      isModelCustom: Boolean(modelId),
-      /* 【2026-11-15 补·新建会话默认「低」之后，框别一直染成「自定义」】
-       * 新会话现在都显式记一条 level:'low'。若还按「有值就算自定义」，
-       * 每个新会话的思考框一开就变蓝、悬停写「临时用了低」—— 那不是主人改的，
-       * 是出厂默认。所以「低」不算自定义（它已经是标准档），其余照旧。 */
-      isLevelCustom: Boolean(level) && String(level) !== NEW_SESSION_DEFAULT_LEVEL,
-      // 给下拉用
-      models: listModels().models.map((m) => ({ id: m.id, name: m.name || m.model, active: m.active })),
-      levels: LEVELS.map((l) => ({ id: l.id, name: l.name, desc: l.desc })),
-      /* 【2026-11-09 改】perModel 的键现在优先是「地址/模型名」的稳定键，
-       * 直接拿 epNow.id 去查会漏。统一走 levelFor（它内部两个键都认）。 */
-      defaultLevelName: LEVELS.find((l) => l.id === levelFor(epNow))?.name || '默认',
-    });
+    return json(res, 200, await sessionConfigView(sid, getOverride(sid)));
   }
 
   if (req.method === 'POST' && url.pathname === '/api/session-config/set') {
@@ -9751,29 +9498,16 @@ const server = createServer(async (req, res) => {
     try {
       const patch = {};
       if (payload.modelId !== undefined) patch.modelId = payload.modelId;
-      if (payload.level !== undefined) patch.level = payload.level;
-      setOverride(sid, patch);
-
-      const ov = getOverride(sid);
-      const epNow = activeEndpoint();
-      let modelName = epNow.name || epNow.model;
-      if (ov.modelId) {
-        const picked = endpointFor(ov.modelId);
-        if (picked) modelName = picked.name || picked.model;
+      if (payload.level !== undefined) {
+        const modelId = patch.modelId === undefined ? getOverride(sid).modelId : patch.modelId;
+        const ep = endpointFor(modelId) ?? activeEndpoint();
+        if (payload.level !== '' && payload.level !== null
+          && !(await detectSessionLevels(ep)).some((l) => l.id === payload.level)) {
+          return json(res, 400, { error: '当前会话的模型不支持这个思考强度选项' });
+        }
+        patch.level = payload.level;
       }
-      return json(res, 200, {
-        sessionId: sid,
-        modelId: ov.modelId || '',
-        modelName,
-        level: ov.level || '',
-        /* 【2026-11-15】同上：没有会话级设置时报「实际生效的那一档」，别写死。 */
-        levelName: (() => {
-          const lv = ov.level || levelFor(epNow);
-          return LEVELS.find((l) => l.id === lv)?.name || String(lv || '');
-        })(),
-        isModelCustom: Boolean(ov.modelId),
-        isLevelCustom: Boolean(ov.level),
-      });
+      return json(res, 200, await sessionConfigView(sid, setOverride(sid, patch)));
     } catch (err) {
       return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
     }
@@ -15314,37 +15048,23 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           _s.messages = Array.isArray(_s.messages) ? _s.messages : [];
           let _added = 0;
           for (const it of _queued) {
-            const _t = String((it && it.text) || '').trim();
-            if (!_t) continue;
-            /* 已经在这一轮里被取走、落过盘的，别再来一条 */
-            let _dup = false;
-            for (let k = _s.messages.length - 1; k >= 0 && k >= _s.messages.length - 6; k -= 1) {
-              const _m = _s.messages[k];
-              if (_m && _m.role === 'user' && String(_m.content || '').trim() === _t) { _dup = true; break; }
+            const text = String(it.text ?? '').trim();
+            const message = it._sysNote === true
+              ? { role: 'user', content: text, context: true, _sysNote: true }
+              : { ...composeUserMessage(text, it.attachments), _keptOnStop: true };
+            if (!message.content) continue;
+            message.at = Number(it.at) || Date.now();
+            if (it._inboxId) message._inboxId = it._inboxId;
+            if (it.who && it._sysNote !== true) message._who = String(it.who);
+            if (it.whoId && it._sysNote !== true) message._whoId = String(it.whoId);
+            if (it._sysNote !== true) {
+              message._steer = true;
+              if (Number.isFinite(Number(it.atChars))) message._atChars = Number(it.atChars);
             }
-            if (_dup) continue;
-            /**
-             * 【2026-11-15 修·「子Agent 汇报 / 递话变成主人说的话」的最后一条漏口】
-             *
-             * 主人 20:10 报：「不要显示【你派出去的 xxx 回来了】…甚至这些消息都不是
-             * 系统提示，而是以我的署名发的」。
-             *
-             * 数据实锤（会话 smwg61ggmhd4a，12:06:15）：一条 worker 汇报落成
-             * role:'user'、context=false、_sysNote=false —— 前端只能当主人说的话画。
-             * 来源就在这一行：点「停止」时把信箱里压着的**所有**条目（steps+turns）
-             * 原样倒进历史，而 turns 槽里的 worker 汇报是带 `_sysNote: true` 的。
-             * 这里只抄了 text，标记全丢了。
-             *
-             * 规矩跟 agent.mjs 里 drain 那两处一致：带 _sysNote 的落成
-             * context+_sysNote（程序递的背景，不冒充主人）；真插话才留 _steer。
-             */
-            const _isSys = it && it._sysNote === true;
-            _s.messages.push({
-              role: 'user',
-              content: _t,
-              at: Date.now(),
-              ...(_isSys ? { context: true, _sysNote: true } : { _keptOnStop: true }),
-            });
+            const turnId = liveLogs.get(sessionId)?.turnId;
+            if (turnId && it._sysNote !== true) message._turn = turnId;
+            if (alreadyCollected(_s.messages, message)) continue;
+            _s.messages.push(message);
             _added += 1;
           }
           if (_added) {
@@ -15602,9 +15322,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       const __me = currentIdentity(sessionId);
       if (__me) { _whoName = String(__me.name || ''); _whoId = String(__me.id || ''); }
     } catch {}
-    history.push({
-      role: 'user',
-      content: message,
+    const userMessage = {
+      ...composeUserMessage(message, _att),
       /* 【2026-11-11 补 at·原来这条没有时间戳】
        * 没有 at 有两个后果：①界面上这句的时间是空的（publicSession 的 ts 兜底读 m.at）；
        * ②findDupUserRef 认不出「这是刚刚直推进来的同一句」（它靠 at 判新鲜度），
@@ -15614,7 +15333,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       ...(_whoName ? { _who: _whoName } : {}),
       ...(_whoId ? { _whoId } : {}),
       ...(Number.isFinite(_atC) && _atC >= 0 ? { _atChars: _atC } : {}),
-    });
+    };
+    history.push(userMessage);
     /**
      * 【这句话必须真的进磁盘】
      *
@@ -15631,8 +15351,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
     setLastSessionId(sessionId);
     try {
       const back = getSession(sessionId);
-      const okInMem = Boolean(back && Array.isArray(back.messages)
-        && back.messages.some((m) => m && m.role === 'user' && String(m.content ?? '').slice(-40) === String(message).slice(-40)));
+      const okInMem = Boolean(back?.messages?.some((m) => m?.role === 'user' && m.at === userMessage.at && m.content === userMessage.content));
       const { logWhaleAction } = await import('./whale-presence.mjs');
       logWhaleAction('插话落盘：在内存里=' + okInMem + ' 长度=' + history.length);
     } catch {}

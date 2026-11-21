@@ -113,6 +113,9 @@ console.log('\n场景 D：一条 assistant 里多段正文（bubbles 合并）�
   ok(asstItems.map((x) => x.bubbles.join('')).join('') === 'AAAABBBB', '总正文守恒（AAAA + BBBB）',
     asstItems.map((x) => x.bubbles.join('')).join('') || '(空)');
   /* steerAt=6 超过最后一段（4 字）→ 夹到段末：按「最后一段」口径算，等于排在 BBBB 之后 */
+  const atZero = screen([ass('AAAA'), ass('BBBB'), usr('插一句', { steer: true, steerAt: 0 })]);
+  ok(atZero.seq.join(' ≤ ') === 'A:AAAA ≤ U:插一句 ≤ A:BBBB',
+    '零字插话仅排在当前段前面，更早正文位置不动', JSON.stringify(atZero.seq));
   const s2 = screen([ass('AAAA'), ass('BBBB'), usr('插一句', { steer: true, steerAt: 6 })]);
   ok(s2.seq.join(' ≤ ') === 'A:AAAA|BBBB ≤ U:插一句',
     'steerAt 超过最后一段 → 夹到段末（不劈），插话排在整段之后',

@@ -98,4 +98,29 @@ await executeBatch([C('m1', 'read_file'), C('m2', 'list_dir')], {
 });
 t.ok('emitEvents:false + onlyParallelLayers 时事件归零', ev8 === 0);
 
+// Verify six independent reads reach the runner before any one finishes.
+const sixCalls = Array.from({ length: 6 }, (_, i) => C('six-' + i, 'read_file'));
+const sixEvents = [];
+let active = 0;
+let peak = 0;
+let releaseReads;
+const readGate = new Promise((resolve) => { releaseReads = resolve; });
+const pendingReads = executeBatch(sixCalls, {
+  sessionId: 'chk', round: 9,
+  onEvent: (event) => sixEvents.push(event),
+  runTool: async () => {
+    peak = Math.max(peak, ++active);
+    await readGate;
+    active--;
+    return { ok: true, output: 'ok' };
+  },
+});
+await Promise.resolve();
+releaseReads();
+const sixResults = await pendingReads;
+t.ok('六个只读调用实际同时进入执行器', peak === 6, String(peak));
+t.ok('六个只读调用各有唯一结果及成对事件', sixResults.results.size === 6
+  && sixCalls.every(({ id }) => sixEvents.filter((event) => event.id === id && event.type === 'tool_start').length === 1
+    && sixEvents.filter((event) => event.id === id && event.type === 'tool_end').length === 1));
+
 t.done();

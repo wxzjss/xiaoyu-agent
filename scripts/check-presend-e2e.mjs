@@ -13,10 +13,8 @@
  * 跑法：node scripts/qa-run-isolated.mjs scripts/check-presend-e2e.mjs
  *   （或直接跑全量；必须由隔离实例提供 BASE + 一次性 token，核对不上就拒绝运行）
  *
- * 不碰真模型：busy 是伪造的，fetch 只把 /api/interject 换成假的记账，
- * 其余请求照原样走。所以这个脚本不花钱、不写脏数据。
+ * 浏览器设置 busy，记录 /api/interject 和交给 runTurn 的消息，验证队列的真实操作与放行。
  */
-import { join } from 'node:path';
 import { connect } from './_cdp-connect.mjs';
 import { makeTempDir } from './_tmp.mjs';
 import { requireIsolatedTarget, openBrowser } from './_test-instance.mjs';
@@ -121,7 +119,7 @@ async function typeAndSendByButton(text) {
     ok(st.n === 1, '入队 1 条', JSON.stringify(st));
     ok(st.hidden === false, '输入框上方那排「待发送」出来了');
     ok(st.input === '', '输入框被清空（话已经收进队列）');
-    ok(/她这轮说完自动发/.test(st.head), '状态写清了「她这轮说完自动发」', st.head);
+    ok(st.head === '', '忙碌时的常规队列没有说明行', st.head);
     ok((await cdp.eval('return window.__ij;')) === 0, '这一刻**没有**走插话（没打断她）');
 
     await typeAndSendByButton('预发送-第二条');
@@ -188,35 +186,36 @@ async function typeAndSendByButton(text) {
 
     /* ── ② 轮次结束后自动发送 ─────────────────────────────────────── */
     console.log('\n② 她不忙了 → 队列自己放行（2 秒那一拍）');
-    await cdp.eval('try { clearInterval(window.__holdBusy); } catch (e) {} return 1;');
-    /* 只记账、不调原函数：原函数会真起一轮（花 token），这里要验的是「会不会被触发」，
-     * 触发之后的实际发送由静态那几条（flushPendingQueue 的实现）+ 主人日常使用来保证。 */
     await cdp.eval(`
-      window.__flushHit = 0;
-      window.__origFlush = flushPendingQueue;
-      flushPendingQueue = function () { window.__flushHit += 1; return undefined; };
-      return 1;`).catch(() => {});
-    await cdp.eval('busy = true; return 1;');
+      window.__sent = [];
+      window.__origRunTurn = runTurn;
+      runTurn = async ({ text }) => { window.__sent.push(text); };
+    `);
     await typeAndSendByButton('预发送-等她说完');
-    ok((await cdp.eval('return window.__pq().n;')) === 1, '入队一条等她说完');
-    /* 把 busy 按住 3 秒（有别的定时器会把它拨回 true，压住才验得准） */
-    await cdp.eval(`(function(){
-      window.__busySamples = [];
-      window.__busyHold = setInterval(function(){ window.__busySamples.push(!!busy); busy = false; }, 200);
+    st = await cdp.eval('return window.__pq();');
+    ok(st.n === 1 && st.texts[0] === '预发送-等她说完', '入队一条等她说完', JSON.stringify(st));
+    const idle = await cdp.eval(`
+      clearInterval(window.__holdBusy);
       busy = false;
-      return 1;
-    })();`);
-    await sleep(2800);
-    await cdp.eval('clearInterval(window.__busyHold); return 1;');
-    const hits = await cdp.eval('return window.__flushHit || 0;');
-    ok(hits >= 1, 'busy 变 false 后 2 秒内自动触发了 flush（轮末自动发）', 'hits=' + hits + ' 采样=' + JSON.stringify(await cdp.eval('return window.__busySamples.slice(0,8);')));
-    ok(/马上发出/.test((await cdp.eval('return window.__pq();')).head),
-      '空闲时文案变成「马上发出…」（不会让人以为还要再点一次）');
+      renderPendingQueue();
+      return window.__pq();
+    `);
+    ok(idle.n === 1 && idle.head === '', '变为空闲时仍不显示常规说明行', JSON.stringify(idle));
+    const flushed = await cdp.eval(`
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && window.__sent.length === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return { sent: window.__sent, state: window.__pq() };
+    `);
+    ok(flushed.sent.length === 1 && flushed.sent[0] === '预发送-等她说完',
+      '变为空闲后，队首消息自动交给 runTurn 一次', JSON.stringify(flushed.sent));
+    ok(flushed.state.n === 0 && flushed.state.hidden, '自动放行后队列清空并收起', JSON.stringify(flushed.state));
 
     /* 收尾：队列清掉，免得留在 localStorage 里下次进会话冒出来 */
     await cdp.eval(`try {
       pendingQueue.length = 0; savePendingQueue(); renderPendingQueue();
-      flushPendingQueue = window.__origFlush;
+      runTurn = window.__origRunTurn;
       window.fetch = window.__origFetch;
       busy = false;
     } catch (e) {} return 1;`);

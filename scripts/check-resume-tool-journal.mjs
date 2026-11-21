@@ -14,7 +14,9 @@
  *   ① repairHistory 会把砍掉的调用**收集起来**（原来一声不吭）；
  *   ② 续跑提示里出现这些调用的名字，且明说「别原样再执行一遍」。
  */
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -25,6 +27,10 @@ const ok = (name, cond, detail = '') => {
   else { fail++; console.log('  [!!]', name, detail); }
 };
 
+const dataDir = mkdtempSync(join(tmpdir(), 'resume-tool-journal-'));
+writeFileSync(join(dataDir, '.env'), '');
+process.env.MINI_AGENT_DATA = dataDir;
+process.on('exit', () => rmSync(dataDir, { recursive: true, force: true }));
 const { repairHistory } = await import(pathToFileURL(join(ROOT, 'src', 'agent.mjs')).href);
 
 /* ══ ① 有调用、没结果 → 收集进 out.dropped ══ */
@@ -111,6 +117,68 @@ const { repairHistory } = await import(pathToFileURL(join(ROOT, 'src', 'agent.mj
     /别原样再执行一遍/.test(src));
   ok('④ 要求先确认实际效果（该看文件就看文件）',
     /该看文件就看文件/.test(src));
+}
+
+/* ⑤ 真实进程在工具返回后退出，下一进程用正式 saveSession 提交。 */
+{
+  const dataDir = mkdtempSync(join(tmpdir(), 'resume-tool-journal-'));
+  const envFile = join(dataDir, '.env');
+  writeFileSync(envFile, '');
+  const env = { ...process.env, MINI_AGENT_DATA: dataDir, MINI_AGENT_ENV: envFile };
+  const journalUrl = pathToFileURL(join(ROOT, 'src', 'tool-journal.mjs')).href;
+  const sessionsUrl = pathToFileURL(join(ROOT, 'src', 'sessions-core.mjs')).href;
+  const sid = 's-journal-regression';
+  const run = (code) => spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    cwd: dataDir, env, encoding: 'utf8', timeout: 15000,
+  });
+  try {
+    const worker = run(`
+      import * as journal from ${JSON.stringify(journalUrl)};
+      const sid = ${JSON.stringify(sid)};
+      const call = { id: 'first', function: { name: 'synthetic', arguments: '{}' } };
+      const token = journal.beginTool(sid, call);
+      await Promise.resolve('tool returned');
+      if (typeof journal.endTool === 'function') journal.endTool(sid, call.id);
+      process.stdout.write(String(token));
+      process.exit(73);
+    `);
+    ok('⑤ 合成进程在工具返回后、会话提交前退出', worker.status === 73, worker.stderr);
+    const reader = run(`
+      import assert from 'node:assert/strict';
+      import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+      import { join } from 'node:path';
+      import { beginTool, liveTools } from ${JSON.stringify(journalUrl)};
+      import { saveSession, sessionPath } from ${JSON.stringify(sessionsUrl)};
+      const sid = ${JSON.stringify(sid)};
+      const token = ${JSON.stringify(worker.stdout)};
+      assert.equal(liveTools(sid)[0]?.token, token, '未提交的调用应跨进程保留');
+      const other = beginTool(sid, { id: 'first', name: 'synthetic' });
+      assert.notEqual(other, token, '相同调用 ID 的新执行使用独立记录');
+      const messages = [
+        { role: 'user', content: 'fixture' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'first' }] },
+        { role: 'tool', tool_call_id: 'first', content: 'result', _journalToken: token },
+      ];
+      const session = { id: sid, messages };
+      assert.deepEqual(liveTools(sid, messages).map(record => record.token), [other],
+        '若存盘成功但清账前中断，恢复入口应按已保存的标记排除该记录');
+      assert.equal(liveTools(sid).length, 2, '仅生成恢复提示不会改账');
+      assert.throws(() => {
+        mkdirSync(sessionPath(sid), { recursive: true });
+        saveSession(session);
+      });
+      assert.equal(liveTools(sid).length, 2, '保存失败不能清账');
+      rmSync(sessionPath(sid), { recursive: true });
+      saveSession(session);
+      assert.equal(JSON.parse(readFileSync(sessionPath(sid), 'utf8')).messages.at(-1).content, 'result');
+      assert.deepEqual(liveTools(sid).map(record => record.token), [other], '只清掉已保存结果对应的账');
+      saveSession({ id: sid, messages: [...messages, { role: 'tool', tool_call_id: 'stale', content: 'old' }] });
+      assert.deepEqual(liveTools(sid).map(record => record.token), [other], '无标记的旧结果不能误清账');
+    `);
+    ok('⑤ 新进程保留未提交记录，保存失败也保留，成功后只清对应记录', reader.status === 0, reader.stderr);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 }
 
 console.log(`\n被打断的工具调用点名：${pass} 过 / ${fail} 挂`);

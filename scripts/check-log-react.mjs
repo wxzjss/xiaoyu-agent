@@ -570,73 +570,40 @@ async function caseHubStaysOpen() {
     '离底 ' + (after.scrollHeight - after.scrollTop - after.clientHeight) + 'px');
 }
 
-/* ── d 思考灰字不抖 ─────────────────────────────────────────── */
-async function caseGrayNoJitter() {
-  console.log('\n二·d 鼠标移到思考灰字上：位置不抖（两次 getBoundingClientRect 位移 < 1px）');
+/* ── d 助手正文 / 思考内容切换 ────────────────────────────────── */
+async function caseReasoningToggle() {
+  console.log('\n二·d 助手气泡点击切换思考，再点切回；发送消息复位');
   const think = 'QA思考：先想一想这件事要不要拆成三步来做，拆完再动手会比较稳。';
+  const answer = 'QA最终答复：按三步处理。';
   const live = {
     running: true,
     startedAt: Date.now(),
-    items: [
-      { k: 'think', t: think },
-      { k: 'text', t: 'QA想完了开始说' },
-    ],
+    items: [{ k: 'think', t: think }, { k: 'text', t: answer }],
   };
   await arm({ events: [], steps: [], i: 0, turns: await seedTallHistory(4), liveOverride: live });
   await cdp.eval('window.logSetLive(window.sessionId, ' + JSON.stringify(live) + '); window.renderLog({force:true}); return 1;');
   await sleep(500);
 
-  const probe = await cdp.eval(`return (function(){
-    var ea = document.querySelector('#log details.think .thinkMeta');
-    var eb = document.querySelector('#log details.toolhub .hubpeek, #log details.think .thinkMeta');
-    var r = function(e){ if(!e) return null; var b=e.getBoundingClientRect(); return {x:+b.x.toFixed(2), y:+b.y.toFixed(2), w:+b.width.toFixed(2), h:+b.height.toFixed(2)}; };
-    return { meta: r(ea), peek: r(eb), hasMeta: !!ea };
+  const initial = await cdp.eval(`return (function(){
+    var b = document.querySelector('#log .assistant .bubble.reasoningToggle');
+    return { found: !!b, text: b ? b.innerText : '', role: b && b.getAttribute('role') };
   })();`);
-  ok(probe && probe.hasMeta, '思考块右侧的灰字（.thinkMeta）画出来了', JSON.stringify(probe && probe.meta));
+  ok(initial && initial.found && initial.text.includes(answer) && !initial.text.includes(think), '默认只显示最终回复，正文可点击');
 
-  /* ① 鼠标移上去：只该变色，不该改布局 */
-  const d1 = await cdp.eval(`return (function(){
-    var s = document.querySelector('#log details.think > summary');
-    if (!s) return null;
-    var b0 = s.getBoundingClientRect();
-    s.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    s.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-    return new Promise(function(res){ requestAnimationFrame(function(){
-      var b1 = s.getBoundingClientRect();
-      res({ dx: +(Math.abs(b1.x-b0.x)).toFixed(3), dy: +(Math.abs(b1.y-b0.y)).toFixed(3),
-            dw: +(Math.abs(b1.width-b0.width)).toFixed(3), dh: +(Math.abs(b1.height-b0.height)).toFixed(3) });
-    }); });
-  })();`);
-  ok(d1 && d1.dx < 1 && d1.dy < 1 && d1.dw < 1, '鼠标移上去那一行**一点都没动**（位移 < 1px）',
-    d1 ? JSON.stringify(d1) : '取不到 summary');
+  await cdp.eval(`var b=document.querySelector('#log .assistant .bubble.reasoningToggle'); if(b) b.click(); return 1;`);
+  await sleep(120);
+  const shownThink = await cdp.eval(`return (function(){ var b=document.querySelector('#log .assistant .bubble.reasoningShown'); return {found:!!b,text:b?b.innerText:''}; })();`);
+  ok(shownThink && shownThink.found && shownThink.text.includes(think), '点击回复后切换显示完整思考内容');
 
-  /* ② 再触发一次重渲染（数据没变）：灰字位置还得一样 */
-  const d2 = await cdp.eval(`return (function(){
-    var e0 = document.querySelector('#log details.think .thinkMeta');
-    var r0 = e0 ? e0.getBoundingClientRect() : null;
-    /* 同样的数据再画一遍（模拟轮询/广播导致的重复渲染） */
-    window.renderLog();
-    return new Promise(function(res){ requestAnimationFrame(function(){
-      var e1 = document.querySelector('#log details.think .thinkMeta');
-      var r1 = e1 ? e1.getBoundingClientRect() : null;
-      if (!r0 || !r1) return res({ ok:false });
-      res({ ok:true, dx:+(Math.abs(r1.x-r0.x)).toFixed(3), dy:+(Math.abs(r1.y-r0.y)).toFixed(3), dw:+(Math.abs(r1.width-r0.width)).toFixed(3) });
-    }); });
-  })();`);
-  ok(d2 && d2.ok && d2.dx < 1 && d2.dy < 1 && d2.dw < 1, '重渲染之后灰字也不动（节点身份稳定）',
-    d2 ? JSON.stringify(d2) : '取不到灰字');
+  await cdp.eval(`var b=document.querySelector('#log .assistant .bubble.reasoningShown'); if(b) b.click(); return 1;`);
+  await sleep(120);
+  const back = await cdp.eval(`return (function(){ var b=document.querySelector('#log .assistant .bubble.reasoningToggle'); return {found:!!b,text:b?b.innerText:''}; })();`);
+  ok(back && back.found && back.text.includes(answer) && !back.text.includes(think), '再次点击切回最终回复正文');
 
-  /* ③ CSS 层面的根治：截断类元素不许再用 ellipsis（那正是「为了截断点重新测量」的来源）
-   *    【2026-11-10 A7】探针换成 .thinkTitle 本体 —— 那是 flex:1、真会截断的那个；
-   *    .thinkMeta（「N 字」）是短词，测它测不出问题。 */
-  const css = await cdp.eval(`return (function(){
-    var e = document.querySelector('#log details.think .thinkTitle');
-    if (!e) return null;
-    var cs = getComputedStyle(e);
-    return { textOverflow: cs.textOverflow, whiteSpace: cs.whiteSpace, overflow: cs.overflowX };
-  })();`);
-  ok(css && css.textOverflow === 'clip', '标题不用 ellipsis（text-overflow: clip）', JSON.stringify(css));
-  ok(css && css.whiteSpace === 'nowrap', '标题 nowrap（文字变长不会重排换行）', JSON.stringify(css));
+  await cdp.eval(`var b=document.querySelector('#log .assistant .bubble.reasoningToggle'); if(b) b.click(); window.dispatchEvent(new Event('xiaoyu:user-message')); return 1;`);
+  await sleep(120);
+  const reset = await cdp.eval(`return !!document.querySelector('#log .assistant .bubble.reasoningToggle');`);
+  ok(reset, '用户发送新消息事件会自动恢复最终回复');
 }
 
 /* ══════════════════════════════════════════════════════════════════ */
@@ -652,7 +619,7 @@ async function main() {
     await casePendingUser();
     await caseReload();
     await caseHubStaysOpen();
-    await caseGrayNoJitter();
+    await caseReasoningToggle();
   } catch (e) {
     fail++;
     console.log('  [!!] 行为层跑挂了：' + ((e && e.message) || e));

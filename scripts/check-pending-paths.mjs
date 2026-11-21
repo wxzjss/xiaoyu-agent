@@ -178,7 +178,32 @@ console.log('\n三、setLive 的 250ms 收尾缓冲：不出空帧，也不许�
   ok(s5.sid === 'B' && s5.live === null, '⑤ 切到 B 之后 320ms：B 的屏上没有被写上 A 的直播', 'sid=' + s5.sid + ' live=' + JSON.stringify(s5.live));
 }
 
-console.log('\n四、窗口裁剪（WINDOW=40 + getWindowStart）不许裁掉/重复「刚发的那句」');
+console.log('\n四、直播快照按轮次区分缺字段、空清单和已结束');
+{
+  const st = { sid: 'A', turns: [], live: null };
+  const { m } = await freshStore(st);
+  const first = { running: true, turnId: 'first', startedAt: 10, nextSince: 5 };
+  const items = [{ k: 'text', t: '正在逐字回复' }, { k: 'tool', id: 'test' }];
+  m.setLive('A', { ...first, items });
+  m.setLive('A', { ...first, nextSince: 6 });
+  ok(m.getSnapshot().live.items === items && m.getSnapshot().live.nextSince === 6, '同轮缺 items 只更新元数据');
+  m.setLive('A', { ...first, items: [{ k: 'text', t: '正在' }], nextSince: 7 });
+  ok(m.getSnapshot().live.items === items, '同轮截短前缀保留已显示文本');
+  ok(m.setLive('A', { ...first, items: [], nextSince: 4 }) === false, '拒绝旧版本快照');
+  m.setLive('A', { ...first, items: [], nextSince: 8 });
+  ok(m.getSnapshot().live.running && m.getSnapshot().live.items.length === 0, '明确空清单有效且仍在运行');
+  m.setLive('A', { ...first, items, nextSince: 9 });
+  const next = { running: true, turnId: 'next', startedAt: 20, nextSince: 1 };
+  m.setLive('A', next);
+  ok(m.getSnapshot().live === next && !('items' in next), '新轮缺 items 不沿用旧轮清单');
+  ok(m.setLive('A', { ...first, items, nextSince: 10 }) === false, '新轮接管后拒绝迟到的旧轮正文');
+  ok(m.setLive('A', { ...first, running: false }) === false, '新轮接管后拒绝迟到的旧轮结束');
+  m.setLive('A', { ...next, running: false });
+  await sleep(320);
+  ok(m.getSnapshot().live?.running === false, '不带 items 的结束也完成状态交接');
+}
+
+console.log('\n五、窗口裁剪（WINDOW=40 + getWindowStart）不许裁掉/重复「刚发的那句」');
 {
   /* 30 轮（60 条 turn）的老会话 */
   const turns = [];

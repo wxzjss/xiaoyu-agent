@@ -67,7 +67,7 @@ const ui = readUISource();
 const sched = fs.readFileSync('src/harness/scheduler.mjs', 'utf8');
 const server = fs.readFileSync('src/server.mjs', 'utf8');
 t.ok('调度器在 runTool 之前调 onStart', /try \{ onStart\(c\); \} catch \{\}/.test(sched));
-t.ok('agent 把 onStart 接成 tool_start', /onStart: \(c\) => onEvent\(\{[\s\S]*?type: 'tool_start'/.test(agent));
+t.ok('agent 把 onStart 接成 tool_start', /onStart: \(c\) =>\s*\{\s*(?:journalTokens\.set\([^\n]*\);\s*)?onEvent\(\{\s*type: 'tool_start'/.test(agent));
 t.ok('主循环命中缓存时跳过重复 start', /if \(!_hit\) \{[\s\S]*?onEvent\(\{ type: 'tool_start'/.test(agent));
 t.ok('服务端转发 tool_start', /if \(ev\.type === 'tool_start'\) send\(\{ type: 'tool_start'/.test(server));
 /* 【2026-11-09 换框架】原来这三条断言的是手写 DOM 的实现细节

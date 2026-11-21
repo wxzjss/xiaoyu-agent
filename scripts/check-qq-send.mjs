@@ -15,12 +15,12 @@
  *
  * 跑：npm run check:qq:send
  */
-import { rmSync, readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { makeTempDir } from './_tmp.mjs';
 
-const DIR = join('/tmp', 'xy-check-qq-send');
+const DIR = makeTempDir('xy-check-qq-send-');
 process.env.MINI_AGENT_DATA = DIR;
-rmSync(DIR, { recursive: true, force: true });
 
 const qq = await import('../src/qq.mjs');
 const bridge = await import('../src/qq-bridge.mjs');
@@ -218,7 +218,11 @@ try {
   ok('两条带的是同一个 msgId', calls.every((c) => c.msgId === MSG_ID), JSON.stringify(calls.map((c) => c.msgId)));
   ok('没有一条退化成主动推送', calls.every((c) => c.via !== 'proactive'));
 } catch (e) {
-  console.log(`  – 跳过（这台机器没装 ${'@tencent-connect/qqbot-nodejs'}）：${e?.message ?? e}`);
+  if (e?.code === 'ERR_MODULE_NOT_FOUND' && String(e.message).includes("Cannot find package '@tencent-connect/qqbot-nodejs'")) {
+    console.log('  – 跳过：这台机器没装可选的 @tencent-connect/qqbot-nodejs');
+  } else {
+    ok('真实 SDK 的本地发送契约可运行', false, String(e?.message ?? e));
+  }
 }
 
 console.log('');
@@ -228,4 +232,3 @@ if (fail.length) {
 } else {
   console.log(`✔ 全部通过（${pass} 项）`);
 }
-rmSync(DIR, { recursive: true, force: true });

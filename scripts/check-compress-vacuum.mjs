@@ -1,57 +1,76 @@
-/**
- * 压缩真空档验证：80%~93% 该压必须真压
- */
-const fs = await import('node:fs');
-const base = 'C:\\Users\\35453\\AppData\\Roaming\\小鱼Agent\\data\\code\\src\\';
-const src = fs.readFileSync(base + 'agent.mjs', 'utf8');
+/** 回归压缩真空档：抵达 HARD 后，缺少自写摘要也要实际折叠。 */
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-let pass = 0, total = 0;
-function chk(label, re, want = true) {
-  total++;
-  const got = re.test(src);
-  const ok = got === want;
-  if (ok) pass++;
-  console.log((ok ? '  [ok] ' : '  [FAIL] ') + label);
+const source = readFileSync(new URL('../src/agent.mjs', import.meta.url), 'utf8');
+assert.match(source, /const _needFold = _gate\.shouldFold && !selfNote && !compressedThisTurn;/, '兜底由折叠闸门决定');
+assert.doesNotMatch(source, /if \(!selfNote && _gate\.ratio >= CRITICAL_RATIO\) \{/, '兜底不能只在紧急线开启');
+assert.match(source, /if \(_needFold\) \{\s*try \{\s*_rescueNote = buildRescueNote\(messages, \{ planText \}\);/, '达到折叠闸门后应生成兜底摘要');
+assert.match(source, /if \(_rescueNote && _gate\.ratio >= CRITICAL_RATIO\) \{/, '保留紧急线分支');
+assert.match(source, /const _noteToUse = selfNote \|\| _rescueNote;/, '自写摘要优先，缺少时使用兜底摘要');
+assert.match(source, /if \(!compressedThisTurn && _noteToUse && _gate\.shouldFold && !_breakerOpen\) \{\s*try \{\s*compressed = await compressHistory\(\{[\s\S]*?selfNote: _noteToUse \|\| undefined,/, '折叠时必须把摘要传给压缩内核');
+assert.match(source, /if \(compressed\.compressed\) \{\s*compressedThisTurn = true;[\s\S]{0,400}?warnedRec\.tier = 0;/, '压缩成功后复位量线');
+
+const dataDir = mkdtempSync(join(tmpdir(), 'compress-vacuum-'));
+const previousDataDir = process.env.MINI_AGENT_DATA;
+const originalFetch = globalThis.fetch;
+let networkCalls = 0;
+try {
+  // 空白配置挡住资源目录 .env 回退。必须在导入应用模块前设置数据目录。
+  writeFileSync(join(dataDir, '.env'), '');
+  process.env.MINI_AGENT_DATA = dataDir;
+  globalThis.fetch = () => {
+    networkCalls++;
+    throw new Error('压缩回归禁止网络请求');
+  };
+
+  const { config } = await import('../src/config.mjs');
+  assert.equal(config.dataDir, dataDir, '应用必须使用临时数据目录');
+  const { CRITICAL_RATIO, buildRescueNote, estTokens, planTurnCompact } = await import('../src/compact-core.mjs');
+  const { compressHistory, currentCalibration } = await import('../src/compress.mjs');
+  const { autoLimitFor, contextWindowOf } = await import('../src/rates.mjs');
+  const { listSegments, readSegment } = await import('../src/folded.mjs');
+  const window = contextWindowOf('');
+  assert.equal(CRITICAL_RATIO, 0.93, '紧急线应保持在 93%');
+
+  // HARD 现为 70%。分别覆盖边界、历史真空档和紧急线。
+  for (const [percent, expectedFold] of [[55, false], [69, false], [70, true], [79, true], [80, true], [85, true], [92, true], [93, true], [98, true]]) {
+    const sessionId = `synthetic-vacuum-${percent}`;
+    const count = 64;
+    const overhead = estTokens([{ role: 'user', content: '' }], sessionId);
+    const charsPerToken = 1.5 / currentCalibration(sessionId);
+    const chars = Math.ceil((window * percent / 100 / count - overhead) * charsPerToken);
+    const messages = Array.from({ length: count }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      content: `合成对话第 ${i + 1} 条，验证折叠时保留原始内容。`.padEnd(chars, '测'),
+      at: i + 1,
+    }));
+    const gate = planTurnCompact(messages, window, sessionId);
+    assert.ok(gate.ratio >= percent / 100 && gate.ratio < percent / 100 + 0.002, `${percent}% 合成历史水位`);
+    assert.equal(gate.shouldFold, expectedFold, `${percent}% 折叠闸门`);
+    if (expectedFold) {
+      const original = structuredClone(messages);
+      const selfNote = buildRescueNote(messages);
+      // 使用默认模型的自动水位，与正常调用使用相同的窗口和折叠判断。
+      const result = await compressHistory({ messages, sessionId, selfNote, limit: autoLimitFor('') });
+      assert.ok(result.compressed, `${percent}% 应实际折叠，结果 ${result.reason ?? '未知'}`);
+      assert.ok(result.after < result.before && messages.length < original.length, `${percent}% 折叠后历史应缩小`);
+      assert.ok(messages.some((m) => m.summary && m.context && m.content.includes('合成对话')), `${percent}% 应留下取自原话的摘要`);
+      assert.deepEqual(messages.at(-1), original.at(-1), `${percent}% 应保留最近一条原文`);
+      const segments = listSegments(sessionId);
+      assert.equal(segments.length, 1, `${percent}% 应有一份折叠归档`);
+      const archive = readSegment(sessionId, segments[0].id);
+      assert.ok(archive.ok && archive.text.includes(original[segments[0].from].content), `${percent}% 折叠原文应可从归档读回`);
+    }
+    console.log(`  [ok] ${percent}% ${expectedFold ? '已折叠并验证归档' : '未到硬线'}`);
+  }
+  assert.equal(networkCalls, 0, '压缩回归不应尝试网络请求');
+  console.log('PASS 压缩真空档回归通过');
+} finally {
+  globalThis.fetch = originalFetch;
+  if (previousDataDir === undefined) delete process.env.MINI_AGENT_DATA;
+  else process.env.MINI_AGENT_DATA = previousDataDir;
+  rmSync(dataDir, { recursive: true, force: true });
 }
-
-console.log('=== 压缩真空档 ===');
-chk('兜底不再死绑 93%', /const _needFold = _gate\.shouldFold && !selfNote && !compressedThisTurn;/);
-chk('旧的 CRITICAL 独占判断已消失', /if \(!selfNote && _gate\.ratio >= CRITICAL_RATIO\) \{/, false);
-chk('93% 紧急线仍然保留', /_gate\.ratio >= CRITICAL_RATIO\) \{[\s\S]{0,200}?兜底折一次/);
-chk('80% 也兜底', /该折了、我还没写摘要/);
-chk('压缩成功仍复位量线', /compressedThisTurn = true;[\s\S]{0,400}?warnedRec\.tier = 0;/);
-
-// ── 复刻判定：不同 ratio 下会不会真压
-const HARD = 0.8, CRITICAL = 0.93;
-console.log('\n=== 各比例下「该不该真压」===');
-const cases = [
-  [0.55, 'SOFT：只瘦身，不折'],
-  [0.70, '还不到 HARD，不折'],
-  [0.79, '差一点，不折'],
-  [0.80, 'HARD 线，必须折'],
-  [0.85, '原来这里不压！现在必须折'],
-  [0.92, '原来这里不压！现在必须折'],
-  [0.93, '紧急线，必须折'],
-  [0.98, '主人卡住的 98%，必须折'],
-];
-let ok2 = 0, n2 = 0;
-for (const [ratio, note] of cases) {
-  const shouldFold = ratio >= HARD;
-  // 旧逻辑：只有在 CRITICAL 以上才造摘要，否则 note=''
-  const oldNote = ratio >= CRITICAL ? 'RESCUE' : '';
-  const oldCompressed = shouldFold && !!oldNote;
-  // 新逻辑：只要 shouldFold 就造摘要
-  const newNote = shouldFold ? 'RESCUE' : '';
-  const newCompressed = shouldFold && !!newNote;
-
-  const wantCompress = ratio >= HARD;
-  const good = newCompressed === wantCompress;
-  n2++;
-  if (good) ok2++;
-  const flag = (oldCompressed !== newCompressed) ? ' ← 修好了' : '';
-  console.log(`  ${good ? '[ok]' : '[FAIL]'} ${(ratio * 100).toFixed(0).padStart(3)}%  旧=${oldCompressed ? '压' : '不压'}  新=${newCompressed ? '压' : '不压'}  ${note}${flag}`);
-}
-
-console.log('\n────────────');
-console.log(`代码检查：${pass}/${total}    行为断言：${ok2}/${n2}`);
-console.log((pass === total && ok2 === n2) ? 'PASS 全部通过' : 'FAIL 有未通过项');

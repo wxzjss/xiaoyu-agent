@@ -24,7 +24,10 @@ t.ok('主路径不再调 takeFreshToolCalls（会冲掉第一批）', !/toolCall
 t.ok('每圈开头 reset 累积器', /_callAcc\.reset\(\)/.test(agent));
 t.ok('harness 模块真的被 import', /from '\.\/harness\/index\.mjs'/.test(agent));
 t.ok('createCallAccumulator 已接入', /createCallAccumulator/.test(agent));
-t.ok('executeBatch 已接入主循环', /await executeBatch\(assistantMsg\.tool_calls/.test(agent));
+t.ok('主循环按调度层启动 executeBatch',
+  /parallelLayers = new Map\(planToolLayers\(assistantMsg\.tool_calls\)/.test(agent)
+  && /for \(const call of assistantMsg\.tool_calls\) \{\s*(?:\/\/[^\n]*\n\s*)?const layer = parallelLayers\.get\(call\)/.test(agent)
+  && /if \(layer && !signal\?\.aborted\) \{\s*try \{\s*const _batched = await executeBatch\(layer,/.test(agent));
 /* 外层 round 每条用户消息都从 0 重新数，网关又爱复用 call_0 ——
  * 幂等键必须带 run 级 nonce，否则第二条消息会命中上一条的缓存、工具不跑。 */
 t.ok('幂等键带 run 级 nonce（跨消息不串账）', /_harnessRunKey/.test(agent)

@@ -204,6 +204,12 @@ try {
       sessText.includes(MARK_TOOL) ? '找到 ' + MARK_TOOL : '会话里没有 ' + MARK_TOOL);
     ok('续跑后的正文真的落盘了', sessText.includes(MARK_DONE),
       sessText.includes(MARK_DONE) ? '找到 ' + MARK_DONE : '会话里没有 ' + MARK_DONE + '（共 ' + sessText.length + ' 字节）');
+    const result = JSON.parse(sessText || '{}').messages?.find((m) =>
+      m.role === 'tool' && m.tool_call_id === 'call_resume_probe');
+    const journalPath = join(iso.dataDir, '.state', 'tool-journal', sid + '.json');
+    const journal = existsSync(journalPath) ? JSON.parse(readFileSync(journalPath, 'utf8')) : null;
+    ok('真实工具结果携带执行凭据，落盘后账本只剩空表',
+      Boolean(result?._journalToken) && journal?.running?.length === 0);
 
     /* 续跑账该清掉了（这轮真的收尾了） */
     let cleared = false;

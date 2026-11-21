@@ -1,134 +1,225 @@
 #!/usr/bin/env node
-/**
- * 【2026-11-10 主人钦点的两项改造】：静态守卫
- *
- * 主人原话：
- *   ① 「插话…在插话预发送阶段【直接发送】后并将插话显示在这个位置，
- *       收到插话内容然后消息2，调用工具」
- *      → 插话必须显示在「消息1 之后、消息2 之前」，不能再堆到屏幕最底。
- *   ② 「添加模型的『选一个』不要写死的」
- *      → 下拉必须能问服务商要真实模型列表，不能再只有写死的预设表。
- *
- * 这个脚本只做**静态断言**（不连 CDP、不起浏览器 —— 历史教训：检查里连 CDP
- * 会把全量回归拖到十几分钟）。行为层由 check-live-items-parity 的「七、插话位置」
- * 那一节钉住（它在 node 里直接跑两份实现比对）。
- */
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { connect } from './_cdp-connect.mjs';
+import { openBrowser } from './_test-instance.mjs';
+import { makeTempDir } from './_tmp.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+const data = makeTempDir('xy-steer-and-models-');
+const workspace = join(data, 'workspace');
+mkdirSync(workspace);
+writeFileSync(join(data, '.env'), '');
 
-let pass = 0, fail = 0;
-const ok = (cond, name, detail) => {
-  if (cond) { pass++; console.log('  OK   ' + name); }
-  else { fail++; console.log('  FAIL ' + name + (detail ? '\n       ' + detail : '')); }
-};
-
-const server = read('src/server.mjs');
-const items = read('src-ui/items.js');
-const html = read('public/index.html');
-const parity = read('scripts/check-live-items-parity.mjs');
-
-console.log('\n一、插话：服务端把 steer 合成进直播清单（两份实现同口径）');
-{
-  /* appendLiveItem 与 buildLiveItems 都必须有 steer 分支 */
-  const branches = (server.match(/ev\.type === 'steer'|e\.type === 'steer'/g) || []).length;
-  ok(branches >= 2, 'appendLiveItem + buildLiveItems 都有 steer 分支（' + branches + ' 处）',
-    '少了一处 → 增量与从头重算会算出不同清单，屏幕会跳');
-
-  ok(/k: 'user'[\s\S]{0,200}?steer: true/.test(server), 'steer → k:\'user\' 且带 steer 标记');
-
-  /* /api/interject 的 steered 分支必须真的往 live 里推，不能只落 inbox */
-  const ijIdx = server.indexOf("url.pathname === '/api/interject'");
-  const ijSeg = ijIdx >= 0 ? server.slice(ijIdx, ijIdx + 9000) : '';
-  ok(ijSeg.includes("type: 'steer'"), '/api/interject 在 steer 成功时推 live 事件',
-    '没推的话前端只能等轮末，插话又会堆到屏幕最底');
-}
-
-console.log('\n二、插话：前端直出成主人气泡（不再走乐观 pend）');
-{
-  ok(/it\.k === 'user'/.test(items), 'src-ui/items.js 有 k:\'user\' 分支');
-  ok(/kind: 'user'[\s\S]{0,240}?steer: true/.test(items), 'items.js 直出 kind:\'user\' + steer 标记');
-
-  /* interject() 里不许再有 addUser 乐观气泡 —— 有就是双画 */
-  const fnIdx = html.search(/async function interject[^{]*\{/);
-  ok(fnIdx >= 0, 'public/index.html 里 interject() 还在');
-  if (fnIdx >= 0) {
-    const seg = html.slice(fnIdx, fnIdx + 6000);
-    const bodyEnd = seg.indexOf('/api/interject');
-    const head = bodyEnd >= 0 ? seg.slice(0, bodyEnd) : seg;
-    /* 只看真实调用：注释里提到 addUser（说明「以前这么画」）不算。
-     * 判据：行首去掉空白后不是 * 或 // 的，才算真代码。 */
-    const codeLines = head.split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('*') && !l.startsWith('//') && !l.startsWith('/*'));
-    const addUserCalls = codeLines.filter((l) => /\baddUser\s*\(/.test(l)).length;
-    ok(addUserCalls === 0, 'interject() 发请求前不再画乐观气泡（真实 addUser 调用 ' + addUserCalls + ' 处）',
-      '画了就是双画：live 里已经有一条真的\n       ' + codeLines.filter((l) => /\baddUser\s*\(/.test(l)).join('\n       '));
+const before = '插话前的回复';
+const after = '插话后的回复';
+const turnText = '开始插话回归';
+const turnModel = 'qa-steer';
+const ownerText = '主人中途补充';
+const mateText = '小鲸中途补充';
+const credentials = { chat: 'qa-private-chat-key', image: 'qa-private-image-key', explicit: 'qa-private-manual-key' };
+const ids = { chat: ['qa-chat-only'], image: ['qa-image-a', 'qa-image-z'], explicit: ['qa-explicit-only'] };
+const discovery = [];
+let testStreamStarted = false;
+const continueReply = Promise.withResolvers();
+const finishReply = Promise.withResolvers();
+const upstream = createServer(async (req, res) => {
+  if (req.method === 'GET' && req.url?.endsWith('/models')) {
+    if (req.url === '/slow/v1/models') return;
+    if (req.url === '/missing/v1/models' || req.url === '/fallback/v1/models') return res.writeHead(404).end();
+    if (req.url === '/missing/models') return res.writeHead(401).end('测试凭据被拒绝');
+    const auth = req.headers.authorization;
+    const kind = Object.keys(credentials).find((k) => auth === `Bearer ${credentials[k]}`);
+    if (kind) discovery.push({ path: req.url, kind });
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ data: (ids[kind] ?? []).map((id) => ({ id })) }));
   }
+  if (req.method !== 'POST' || req.url !== '/steer/v1/chat/completions') return res.writeHead(404).end();
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  const body = JSON.parse(raw);
+  if (!body.stream) return res.end(JSON.stringify({ choices: [{ message: { content: '本地测试回复' }, finish_reason: 'stop' }] }));
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  const emit = (delta, finish_reason = null) => res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+  const hasUserText = (text) => body.messages.some((msg) => msg.role === 'user' && typeof msg.content === 'string' && msg.content.includes(text));
+  if (body.model === turnModel && hasUserText(turnText) && !hasUserText(ownerText)) {
+    testStreamStarted = true;
+    // 使用完整段落，确保流式解析器暂存段尾时，可见标记已经到达界面。
+    emit({ content: before + '。这是分段发送的第一段正文，现在还在等主人补充信息。收到补充之前，本地模型会保持这次连接，供测试读取直播快照和屏幕。' });
+    await continueReply.promise;
+    emit({ content: after + '。这是分段发送的第二段正文，写完后才会结束这一轮。结束前，本地模型保持连接，供测试读取两段回复和中间的插话。' });
+    await finishReply.promise;
+  } else if (!hasUserText(ownerText)) {
+    emit({ content: '本地测试回复' });
+  }
+  emit({}, 'stop');
+  res.end('data: [DONE]\n\n');
+});
+upstream.listen(0, '127.0.0.1');
+await once(upstream, 'listening');
+const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+const turnBase = upstreamBase + '/steer/v1';
+
+async function until(probe, label) {
+  const deadline = Date.now() + 10_000;
+  do {
+    const result = await probe();
+    if (result) return result;
+    await delay(50);
+  } while (Date.now() < deadline);
+  throw new Error('等待超时：' + label);
 }
 
-console.log('\n三、插话：parity 检查钉住「消息1 → 插话 → 消息2」');
-{
-  ok(/type: 'steer'/.test(parity), 'parity 训练集里有 steer 事件');
-  ok(/插话位置/.test(parity), 'parity 有插话位置专章');
-  ok(/消息1[\s\S]{0,400}?消息2/.test(parity), 'parity 断言里含「消息1 → 插话 → 消息2」的形状');
-}
-
-console.log('\n四、模型列表：服务端有 discover 接口');
-{
-  ok(/url\.pathname === '\/api\/models\/discover'/.test(server), '/api/models/discover 路由存在');
-  const dIdx = server.indexOf("url.pathname === '/api/models/discover'");
-  const seg = dIdx >= 0 ? server.slice(dIdx, dIdx + 4000) : '';
-  ok(/\/v1\/models/.test(seg), '会拼 /v1/models');
-  ok(/AbortSignal\.timeout\(/.test(seg), '有超时（不能干等）');
-  ok(/Authorization/.test(seg) && /Bearer/.test(seg), '带 Bearer 鉴权');
-  /* key 绝不能进日志：日志里只许出现 keyLen（长度），不许出现 key 值本身。
-   * 判据：某行 diagLog 里提到 _key0 或 key，但**不是** keyLen 那种写法，才算泄漏。
-   * 注意别把「用已保存的 key（名字）」这种只写模型名的行算成泄漏 ——
-   * 它写的是这条配置叫什么，不是 key 的值。 */
-  const logLines = seg.split('\n').filter((l) => /diagLog\s*\(/.test(l));
-  const leaked = logLines.filter((l) => {
-    if (/keyLen/.test(l)) return false;                 // 只写长度，安全
-    if (/用已保存的\s*key/.test(l)) return false;        // 只写配置名，安全
-    return /\$\{?\s*(_key0|_key|key)\s*\}?/.test(l);     // 真的把 key 插进去了
+let server, browser, cdp;
+let failed = false;
+try {
+  Object.assign(process.env, {
+    MINI_AGENT_DATA: data, MINI_AGENT_QUIET: '1', XY_TEST_INSTANCE: '1', WORKSPACE: workspace,
+    BASE_URL: turnBase, MODEL: turnModel, API_KEY: 'qa-steer',
   });
-  ok(leaked.length === 0, '日志里不写 key 本身（只写 keyLen / 配置名）',
-    leaked.map((l) => l.trim()).join('\n       '));
-  /**
-   * 【2026-11-18 主人报·「拉一下」拉出不属于这个 API key 的模型】
-   *
-   * 上一版为了「出图表单也能看到出图模型」，把同地址上**每把 key** 都问一遍
-   * 再合并成一个列表 —— 于是 A key 的表单里出现只有 B key 才有的模型，
-   * 选一个就调不通。一份列表只能属于一把 key。
-   *
-   * 这三条钉住：① 只取一把；② 没填 key 时按 kind 挑（image 表单问 image key）；
-   * ③ 仍然把「这个地址还有几把」回给界面（说清楚 ≠ 混进去）。
-   */
-  ok(!/_found\.map\(\(x\) => x\.key\)/.test(seg), '不再把同地址所有 key 都问一遍（.map 那套已删）');
-  ok(/_keyList = \[_found\[0\]\.key\]/.test(seg), '没填 key 时只取排在最前的那一把（按 kind 排序的第一把）');
-  ok(/keysForBaseURL\(_base0, \{ kind:/.test(seg), '挑 key 时带上表单类型（出图表单先问出图 key）');
-  ok(/keyCount/.test(seg), '把「同地址还有几把 key」回给界面（提示用，不混进列表）');
-}
+  const { startServer } = await import('../src/server.mjs');
+  globalThis.window = {};
+  const { buildMerged } = await import('../src-ui/items.js');
+  server = await startServer({ port: 0, quiet: true, selfCheck: false });
+  async function api(route, payload) {
+    const res = await fetch(server.url + route, {
+      signal: AbortSignal.timeout(15_000),
+      ...(payload ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : {}),
+    });
+    assert.ok(res.ok, `${route} 返回 ${res.status}`);
+    return res.json();
+  }
+  // 测试只验证现场插话。开机续跑定时器可能读到当前轮刚写入的断点账。
+  const restart = await api('/api/features/set', { id: 'selfRestart', enabled: false });
+  assert.equal(restart.on, false);
+  const { session: { id } } = await api('/api/sessions/new', { title: '插话行为回归', opening: false, agentIds: ['xiaoyu'] });
+  const { model: savedTurnModel } = await api('/api/models/save', { baseURL: turnBase, model: turnModel, kind: 'chat', apiKey: 'qa-steer' });
+  const bound = await api('/api/session-config/set', { sessionId: id, modelId: savedTurnModel.id });
+  assert.equal(bound.modelId, savedTurnModel.id, '测试会话使用显式绑定的回环模型');
+  const live = () => api('/api/chat/live?sessionId=' + encodeURIComponent(id));
+  browser = await openBrowser({ url: server.url, profile: makeTempDir('xy-steer-browser-') });
+  cdp = await connect({ port: browser.cdpPort, match: server.url });
+  await until(() => cdp.eval(`if (typeof booted === 'undefined') return false; await booted; return sessionId === ${JSON.stringify(id)} && !!window.__logStore;`), '会话页面就绪');
+  await cdp.eval(`window.__qaTurn = runTurn({ text: ${JSON.stringify(turnText)} });`);
+  await until(() => testStreamStarted, '测试轮到达已绑定的假模型');
+  const liveHasText = async (text) => {
+    const snapshot = await live();
+    return snapshot.items?.some((item) => item.k === 'text' && item.t.includes(text)) ? snapshot : null;
+  };
+  await until(() => liveHasText(before), '首段直播正文');
+  const rowSelector = '#log .msg';
+  const screen = () => cdp.eval(`return [...document.querySelectorAll(${JSON.stringify(rowSelector)})].map((row) => row.textContent);`);
+  await until(async () => (await screen()).some((row) => row.includes(before)), '屏幕出现首段正文');
+  await cdp.eval(`await interject({ text: ${JSON.stringify(ownerText)} });`);
+  await until(async () => (await screen()).some((row) => row.includes(ownerText)), '没有后续模型事件时主人插话仍立即显示');
+  await api('/api/identity/set', { id: 'whale', sessionId: id });
+  const queued = await api('/api/interject', { sessionId: id, message: mateText, atChars: before.length });
+  assert.equal(queued.steered, true);
+  assert.equal(queued.running, true);
+  continueReply.resolve();
 
-console.log('\n四b、「拉一下」的列表只属于一把 key（2026-11-18 主人要求）');
-{
-  ok(/只属于当前这把 Key/.test(html), '界面提示写明「只属于当前这把 Key」');
-  ok(!/把所有 key 的列表合并回来/.test(html), '前端注释里「合并所有 key」那句已删（口径跟着改）');
-}
+  const snapshot = await until(() => liveHasText(after), '第二段直播正文');
+  assert.equal(snapshot.running, true);
+  assert.deepEqual(snapshot.events.filter((ev) => ev.type === 'steer').map(({ text, who }) => [text, who]), [
+    [ownerText, '主人'], [mateText, '小鲸'],
+  ], '每次发送只产生一条带实际身份的插话事件');
+  const projected = buildMerged({ sid: id, turns: [], live: snapshot }).items.flatMap((row) => {
+    if (row.steer) return [[row.kind, row.text, row.who, row.tag]];
+    if (row.kind !== 'assistant') return [];
+    return row.bubbles.flatMap((bubble) => [before, after].filter((text) => bubble.includes(text)).map((text) => ['assistant', text]));
+  });
+  assert.deepEqual(projected, [
+    ['assistant', before], ['user', ownerText, '主人', '插话'], ['mate', mateText, '小鲸', '插话'], ['assistant', after],
+  ], '两个身份的插话在直播投影中只出现一次并夹在两段回复之间');
+  const displayed = await until(async () => {
+    const rows = await screen();
+    return rows.some((row) => row.includes(after)) && rows.some((row) => row.includes(mateText)) ? rows : null;
+  }, '屏幕出现第二段正文和小鲸插话');
+  assert.deepEqual(displayed.flatMap((row) => [before, ownerText, mateText, after].filter((text) => row.includes(text))),
+    [before, ownerText, mateText, after], '浏览器没有重复或错位的插话气泡');
+  finishReply.resolve();
+  await cdp.eval('await window.__qaTurn;');
+  console.log('通过：插话立即显示、按身份署名、夹在回复中间且不双画');
 
-console.log('\n五、模型列表：前端有「拉一下」且预设表降级为兜底');
-{
-  ok(/id="mdlDiscoverBtn"/.test(html), '模型名那行有「拉一下」按钮');
-  ok(/miniPick/.test(html), '按钮样式 .miniPick 已定义');
-  ok(/api\/models\/discover/.test(html), '前端会调 discover 接口');
-  ok(/mdlDiscovered/.test(html), '有「拉回来的列表」状态（地址一变作废）');
-  /* 预设表必须还留着当兜底 —— 主人说的是不要「只有写死的」，不是把兜底删了 */
-  ok(/const PROVIDERS = \[/.test(html), 'PROVIDERS 预设表保留（拉不到时兜底）');
-  ok(/providerOf\(base\)/.test(html), '认厂商的兜底逻辑还在');
-}
+  const modelBase = upstreamBase + '/v1';
+  for (const kind of ['chat', 'image']) {
+    const saved = await api('/api/models/save', { baseURL: modelBase, model: `qa-${kind}`, kind, apiKey: credentials[kind] });
+    assert.ok(saved.model?.id, `已保存 ${kind} 夹具模型`);
+  }
+  for (const [kind, key, count] of [['chat', '', 2], ['image', '', 2], ['explicit', credentials.explicit, 1]]) {
+    const start = discovery.length;
+    const result = await api('/api/models/discover', { base: upstreamBase + '/', kind: kind === 'chat' ? 'chat' : 'image', key });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.ids, ids[kind]);
+    assert.equal(result.keyCount, count);
+    assert.deepEqual(discovery.slice(start), [{ path: '/v1/models', kind }], '规范化地址并使用正确的单个 Bearer 凭据');
+  }
+  const fallback = await api('/api/models/discover', { base: upstreamBase + '/fallback', key: credentials.explicit });
+  assert.equal(fallback.url, upstreamBase + '/fallback/models');
+  assert.deepEqual(fallback.ids, ids.explicit);
+  const denied = await api('/api/models/discover', { base: upstreamBase + '/missing', key: credentials.explicit });
+  assert.equal(denied.ok, false);
+  assert.match(denied.error, /401/);
+  const timedOut = await api('/api/models/discover', { base: upstreamBase + '/slow/v1', key: credentials.explicit });
+  assert.equal(timedOut.ok, false);
+  assert.match(timedOut.error, /太久|超时/);
+  const log = readFileSync(join(data, '.state', 'diag.log'), 'utf8');
+  for (const key of Object.values(credentials)) assert.ok(!log.includes(key), '诊断日志未写入完整凭据');
+  console.log('通过：模型发现使用单个 Key，支持类型优先、显式覆盖、地址回退及超时');
 
-console.log('\n结果: ' + pass + ' 过 / ' + fail + ' 挂\n');
-process.exit(fail ? 1 : 0);
+  const form = await cdp.eval(`
+    const base = document.getElementById('mdlBase');
+    const key = document.getElementById('mdlKey');
+    const model = document.getElementById('mdlModel');
+    const picker = document.getElementById('mdlModelPreset');
+    const hint = document.getElementById('mdlModelHint');
+    const button = document.getElementById('mdlDiscoverBtn');
+    const options = () => [...picker.options].map((option) => option.value).filter(Boolean);
+    const fillBase = (value) => {
+      base.value = value;
+      base.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const pull = async () => {
+      button.click();
+      const deadline = Date.now() + 5000;
+      while (button.disabled && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+      if (button.disabled) throw new Error('模型发现按钮没有恢复');
+      return { ids: options(), hint: hint.textContent, model: model.value };
+    };
+    document.getElementById('mdlKindImage').click();
+    if (key.value) key.value = '';
+    model.value = '';
+    fillBase(${JSON.stringify(modelBase)});
+    const presets = options();
+    const discovered = await pull();
+    key.value = ${JSON.stringify(credentials.explicit)};
+    const explicit = await pull();
+    fillBase(${JSON.stringify(upstreamBase + '/missing')});
+    const otherPresets = options();
+    const missing = await pull();
+    return { presets, discovered, explicit, otherPresets, missing };
+  `);
+  assert.ok(form.presets.length > 0 && form.otherPresets.length > 0, '模型下拉有厂商预设兜底');
+  assert.deepEqual(form.discovered.ids, ids.image, '出图表单下拉只显示所选 Key 的真实模型');
+  assert.equal(form.discovered.model, ids.image[0]);
+  assert.match(form.discovered.hint, /当前.+Key.*1\s*把/i);
+  assert.deepEqual(form.explicit.ids, ids.explicit, '同地址改填显式 Key 后，下拉换成该 Key 的真实列表');
+  assert.deepEqual(form.missing.ids, form.otherPresets, '切换地址后，拉取失败仍显示该地址的预设');
+  assert.match(form.missing.hint, /没拉到/);
+  console.log('通过：浏览器模型下拉、同地址 Key 提示和失败回退');
+} catch (error) {
+  failed = true;
+  console.error(error);
+} finally {
+  continueReply.resolve();
+  finishReply.resolve();
+  cdp?.close();
+  await browser?.close();
+  await server?.close();
+  upstream.closeAllConnections();
+  await new Promise((resolve) => upstream.close(resolve));
+}
+process.exit(failed ? 1 : 0);

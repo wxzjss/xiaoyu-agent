@@ -6,10 +6,11 @@
  */
 import assert from 'node:assert';
 import fs from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
-const DIR = 'D:/小鱼Agent/src/';
-const U = (f) => pathToFileURL(DIR + f).href;
+const U = (f) => new URL('../src/' + f, import.meta.url).href;
+const sourcePath = (f) => fileURLToPath(U(f));
 let pass = 0, fail = 0;
 const ok = (n) => { pass++; console.log('  ✔ ' + n); };
 const bad = (n, e) => { fail++; console.log('  ✘ ' + n + ' → ' + e); };
@@ -35,7 +36,7 @@ for (const [inp, keep, want] of cases) {
 }
 
 console.log('\n=== 2. 三个入口都接上规矩 ===');
-const toolsSrc = fs.readFileSync(DIR + 'tools.mjs', 'utf8');
+const toolsSrc = fs.readFileSync(sourcePath('tools.mjs'), 'utf8');
 const checks = [
   ['spawn_worker 用 enforceZhWorkerName', /name:\s*'spawn_worker'[\s\S]{0,6000}?enforceZhWorkerName\(name/],
   ['spawn_workers 用 enforceZhWorkerName', /name:\s*'spawn_workers'[\s\S]{0,8000}?enforceZhWorkerName\(t\.name/],
@@ -62,28 +63,23 @@ try {
   ok('subagent.mjs 导入通过');
 } catch (e) { bad('subagent.mjs 导入', e.message); }
 
-console.log('\n=== 5. 生效份和仓库一致 ===');
-const LIVE = process.env.APPDATA + '/小鱼Agent/data/code/src/';
-/**
- * 【2026-11-18 修·比对要归一化换行符】
- *
- * 原来这里是 `assert.strictEqual(a, b)` —— 逐字节比。
- * 可 git 在 Windows 上会把工作区文件写成 CRLF（`core.autocrlf` 默认行为），
- * 而同步到 `data/code/` 的那份是 LF。两边**内容一模一样**，只差 3687 个 \r，
- * 于是这一项天天报红 —— 而 `sync-live.mjs` 那边说的是「161 个本来就一致」
- * （它比对前先 `replace(/\r\n/g,'\n')` 归一化）。
- *
- * 两个脚本对「一致」的定义不同，就会一个说红一个说绿，谁也说不清。
- * 现在统一成 sync-live 的口径：**忽略换行符差异**。
- */
-const norm = (s) => String(s).replace(/\r\n/g, '\n');
-for (const f of ['tools.mjs', 'team.mjs', 'task-mode.mjs', 'name-zh.mjs']) {
-  try {
-    const a = fs.readFileSync(DIR + f, 'utf8');
-    const b = fs.readFileSync(LIVE + f, 'utf8');
-    assert.strictEqual(norm(a), norm(b), '两边不一致');
-    ok(f + ' 一致');
-  } catch (e) { bad(f, e.message); }
+// 源码冒烟不读取当前安装。部署验收可显式传入候选运行时的 src 目录。
+const liveArg = process.argv.find((arg) => arg.startsWith('--live-src='));
+if (liveArg !== undefined) {
+  const live = liveArg.slice('--live-src='.length);
+  if (!path.isAbsolute(live)) throw new Error('--live-src= 需要候选运行时 src 的绝对路径');
+  console.log('\n=== 5. 候选运行时与仓库一致 ===');
+  const norm = (s) => s.replace(/\r\n/g, '\n');
+  for (const f of ['tools.mjs', 'team.mjs', 'task-mode.mjs', 'name-zh.mjs']) {
+    try {
+      const a = fs.readFileSync(sourcePath(f), 'utf8');
+      const b = fs.readFileSync(path.join(live, f), 'utf8');
+      assert.ok(norm(a) === norm(b), '两边内容不一致');
+      ok(f + ' 一致');
+    } catch (e) { bad(f, e.message); }
+  }
+} else {
+  console.log('\nSKIP：未指定候选运行时目录（--live-src=绝对路径）');
 }
 
 console.log(`\n结果：${pass} 过 / ${fail} 没过`);

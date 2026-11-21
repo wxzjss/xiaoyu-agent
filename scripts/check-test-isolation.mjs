@@ -124,6 +124,9 @@ if (!isolated) {
     t.skip('复制清单里没有运行状态与凭据',
       '没拿到 XY_TEST_SEEDED —— 不是 startIsolated 起的实例，这条无从验证');
   } else {
+    if (process.env.XY_TEST_LOCAL_MODEL !== '0') {
+      t.ok('默认隔离模式不复制任何本机配置', seeded.length === 0, '复制数=' + seeded.length);
+    }
     t.ok('复制清单里没有运行状态与凭据（child-pids / mobile / qq / resume / .env）',
       seededLeak.length === 0, seededLeak.length ? '混进来了：' + seededLeak.join(', ') : '本次复制 ' + seeded.length + ' 个：' + (seeded.join(', ') || '(空)'));
   }

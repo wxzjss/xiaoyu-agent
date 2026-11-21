@@ -652,6 +652,47 @@ async function caseSteerMidTools() {
   }
 }
 
+async function caseSteerAttachments() {
+  console.log('\n八、纯附件和带文字的身份插话，直播与历史均保留署名和附件');
+  const ts = Date.now();
+  const first = { kind: 'file', path: 'qa-only.txt', name: 'qa-only.txt' };
+  const second = { kind: 'file', path: 'qa-with-text.txt', name: 'qa-with-text.txt' };
+  const events = [
+    { type: 'steer', who: 'QA访客', text: '', atts: [first], ts },
+    { type: 'steer', who: 'QA访客', text: 'QA附言', atts: [second], ts: ts + 1 },
+  ];
+  const turns = events.map((e) => ({ ...e, role: 'user', steer: true }));
+  const readAttachments = () => cdp.eval(`return Array.from(document.querySelectorAll('#log [data-who-name="QA访客"]'), (el) => ({
+    who: el.querySelector('.role').firstChild.textContent.trim(),
+    tag: el.querySelector('.interjectTag')?.textContent,
+    body: el.querySelector('.bubble')?.textContent.trim() || '',
+    files: Array.from(el.querySelectorAll('.msgAttach .aname'), (el) => el.textContent),
+  }));`);
+  const expected = [
+    { who: 'QA访客', tag: '插话', body: '', files: [first.name] },
+    { who: 'QA访客', tag: '插话', body: 'QA附言', files: [second.name] },
+  ];
+  const items = serverLiveItems(events);
+  await cdp.eval(`window.__logStore.setHistory(window.sessionId, []);
+    window.__logStore.setLive(window.sessionId, ${JSON.stringify({ running: true, items })}); return 1;`);
+  const live = await readAttachments();
+  ok(JSON.stringify(live) === JSON.stringify(expected), '直播中两条身份插话各出现一次，附件和文字完整', JSON.stringify(live));
+  await cdp.eval(`window.__logStore.setHistory(window.sessionId, ${JSON.stringify(turns)});
+    window.__logStore.setLive(window.sessionId, null); return 1;`);
+  const history = await readAttachments();
+  ok(JSON.stringify(history) === JSON.stringify(expected), '历史重画后署名、文字、附件和顺序一致', JSON.stringify(history));
+
+  const missing = { kind: 'image', path: 'qa-missing.png', name: 'qa-missing.png' };
+  const brokenTurn = { role: 'user', who: 'QA访客', steer: true, text: 'QA坏图旁的正文', atts: [missing] };
+  await cdp.eval(`window.__logStore.setHistory(window.sessionId, ${JSON.stringify([brokenTurn])}); return 1;`);
+  await cdp.eval(`document.querySelector('#log [data-who-name="QA访客"] img')?.dispatchEvent(new Event('error')); return 1;`);
+  const broken = await readAttachments();
+  ok(broken.length === 1 && broken[0].files[0] === missing.name && broken[0].body === brokenTurn.text,
+    '图片加载失败后保留文件名和同条正文', JSON.stringify(broken));
+  await cdp.eval('window.__logStore.setHistory(window.sessionId, []); return 1;');
+  ok((await readAttachments()).length === 0, '坏图消息移除后仍能正常更新 DOM');
+}
+
 /* ══════════════════════════════════════════════════════════════════
  * 主线
  * ══════════════════════════════════════════════════════════════════ */
@@ -664,6 +705,7 @@ try {
   await caseReload();
   await caseThreeToThree();
   await caseSteerMidTools();
+  await caseSteerAttachments();
 } catch (e) {
   fail++;
   console.log('  [!!] 跑挂了：' + (e && e.stack ? e.stack : e));

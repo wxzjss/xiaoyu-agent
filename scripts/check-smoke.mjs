@@ -51,8 +51,10 @@ for (const f of light) {
   /* 【2026-11-16 修】不传 cwd 时子进程继承父进程 cwd —— 从 scripts/ 里跑冒烟，
    * 子进程 cwd 就是 scripts/，那些写 readFileSync('src/server.mjs') 的检查
    * 全变成 scripts/src/server.mjs 直接 ENOENT（假红）。这里钉死仓库根。 */
+  // 语法门禁逐个启动 Node，耗时随文件数增长。其他轻量检查维持原上限。
+  const timeout = f === 'check-syntax.mjs' ? 120_000 : 60_000;
   const r = spawnSync(process.execPath, [path.join(DIR, f)], {
-    encoding: 'utf8', timeout: 60 * 1000, cwd: __ROOT,
+    encoding: 'utf8', timeout, cwd: __ROOT,
   });
   const ms = Date.now() - one;
   slow.push([f, ms]);

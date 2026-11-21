@@ -19,20 +19,20 @@
  *     （全局初值就是 null，继承不到）
  *   · 兜到且正确 —— `pushEvent` / `wakePeer`（进程级单例，本来就不按会话分）
  *
- * 【为什么这个脚本现在是红的】
+ * 【历史背景】
  *
- * **这是故意的。** 它钉的是「应该是什么样」，不是「现在是什么样」。
- * 修好之前它会一直红 —— 红着比悄悄错着好：这条 bug 的表现是
- * 「另一个会话点停止，这边的命令莫名其妙被杀了」，不写脚本根本没人能复现。
+ * 2026-11-10 曾发现子智能体只改全局 CTX、未隔离 AsyncLocalStorage，导致并发会话
+ * 可能串用 snap / signal。当前实现由 runWithToolContext() 继承外层 ALS 并为子任务
+ * 合并上下文；本脚本用于防回归，不再是「故意失败」的测试。
  *
- * 修完之后它应该转绿；转绿之前**不许**把它从 run-all-checks 里摘掉。
+ * 若未来此测试失败，应视为当前隔离行为被破坏，优先修复，不要把它从检查链路移除。
  *
  * 【跑法】
  *   node scripts/check-signal-isolation.mjs
  *
  * 纯内存 + 临时数据目录，不起服务、不联网、不碰主人真实的 .state。
  */
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -54,6 +54,8 @@ const check = (name, cond, extra = '') => {
 const TMP = join(tmpdir(), 'xy-signal-iso-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6));
 mkdirSync(join(TMP, '.state'), { recursive: true });
 process.env.MINI_AGENT_DATA = TMP;
+process.env.WORKSPACE = join(TMP, 'workspace');
+writeFileSync(join(TMP, '.env'), '');
 
 const T = await import(pathToFileURL(join(ROOT, 'src', 'tools.mjs')).href);
 
@@ -96,17 +98,17 @@ try {
          * 应该跟着走」。所以断言的是「拿得到且是父层那一份」。
          * 现在会红 —— 因为嵌套只从全局 CTX 兜，兜不到就说 null。 */
         check(
-          '期望：内层 snap 继承父层（现在会红）',
+          '期望：内层 snap 继承父层',
           s.snap && s.snap.owner === 'A',
           got(s.snap) ? 'snap=' + JSON.stringify(s.snap) : 'snap=null（继承不到）',
         );
         check(
-          '期望：内层 signal 是父层那一个（现在会红）',
+          '期望：内层 signal 是父层那一个',
           s.signal && s.signal._ownerTag === 'A',
           got(s.signal) ? 'signal 有值但不是父层的' : 'signal=null（继承不到）',
         );
         check(
-          '期望：内层 stashFile 继承父层（现在会红）',
+          '期望：内层 stashFile 继承父层',
           typeof s.stashFile === 'function',
           got(s.stashFile) ? '' : 'stashFile=null（继承不到）',
         );
@@ -157,7 +159,7 @@ try {
         seen.A.hasSig ? 'A 拿到的是 ' + seen.A.sigTag + ' 的 signal' : 'A 拿不到 signal（另一种错，见下一条）',
       );
       check(
-        'P0：A 的 worker 必须拿到 A 自己的 signal（现在会红）',
+        'P0：A 的 worker 必须拿到 A 自己的 signal',
         seen.A.hasSig && seen.A.sigTag === 'A',
         'got=' + (seen.A.hasSig ? seen.A.sigTag : 'null'),
       );
@@ -231,6 +233,45 @@ try {
     '实测最大 ' + Math.max(...depths.map((x) => x.d)),
   );
   check('全部结束后深度归零', T.subagentDepth() === 0, 'got=' + T.subagentDepth());
+
+  const { adminOn, setAdminOn } = await import('../src/admin-mode.mjs');
+  check('新权限表仍按默认开启', adminOn('admin-on') === true);
+  check('权限表能记录显式关闭', setAdminOn('admin-off', false).ok);
+  await Promise.all([
+    T.runWithToolContext({ sessionId: 'admin-on', fullAccess: true }, async () => {
+      await Promise.resolve();
+      check('A 会话持有自己的管理员和临时权限', T.ctxNow().adminMode && T.ctxNow().fullAccess);
+    }),
+    T.runWithToolContext({ sessionId: 'admin-off' }, async () => {
+      T.setToolContext('admin-off');
+      const outside = join(TMP, 'outside-workspace.txt');
+      writeFileSync(outside, 'isolated test fixture');
+      await T.runWithToolContext({ sessionId: 'worker-default' }, async () => {
+        T.setToolContext('worker-default');
+        check('关闭权限的会话不会借默认档提升子任务权限', T.ctxNow().adminMode === false);
+        check('B 会话未继承 A 的临时全盘权限', T.ctxNow().fullAccess === false);
+        const result = await T.runTool('read_file', { path: outside }, 'worker-default');
+        check('子任务不能读取工作区之外的测试文件', result.ok === false);
+      });
+    }),
+  ]);
+  const revokeProbe = join(TMP, 'revocation-probe.txt');
+  writeFileSync(revokeProbe, 'isolated test fixture');
+  await T.runWithToolContext({ sessionId: 'admin-on' }, async () => {
+    await T.runWithToolContext({ sessionId: 'worker-default' }, async () => {
+      const before = await T.runTool('read_file', { path: revokeProbe }, 'worker-default');
+      check('父会话有权限时，子任务可读取测试文件', before.ok === true);
+      check('运行期间可关闭父会话权限', setAdminOn('admin-on', false).ok);
+      const after = await T.runTool('read_file', { path: revokeProbe }, 'worker-default');
+      check('关闭父会话权限后，现有子任务无法继续读取', after.ok === false);
+    });
+  });
+  const table = join(TMP, '.state', 'admin-mode.json');
+  for (const malformed of ['{broken', '{"version":2,"off":{"admin-off":"true"}}']) {
+    writeFileSync(table, malformed);
+    check('权限表损坏时关闭权限', adminOn('admin-on') === false);
+    check('拒绝覆盖损坏的权限表', !setAdminOn('admin-on', true).ok && readFileSync(table, 'utf8') === malformed);
+  }
 } catch (e) {
   fail++;
   console.log('  [FAIL] 脚本自身抛错：' + (e && e.message ? e.message : e));
@@ -243,12 +284,7 @@ console.log('断言：' + pass + '/' + (pass + fail));
 if (fail) {
   console.log('★ 失败 ' + fail + ' 条');
   console.log('');
-  console.log('【这些红是预期的】子智能体的上下文串会话还没修：');
-  console.log('   · signal 串了 → B 会话点停止会 taskkill 掉 A 会话的命令');
-  console.log('   · snap 串了 → 回退点写进别人的会话');
-  console.log('   · 深度计数是全局的 → 并发兄弟被算成嵌套，派 3 件拒第 3 件');
-  console.log('修法：subagent 改成自己开 ALS（runWithToolContext），六处字段显式传。');
-  console.log('修完之后这个脚本应该转绿；转绿之前不许把它从 run-all-checks 里摘掉。');
+  console.log('上下文隔离回归失败。按上面的断言定位信号、权限或子任务深度问题。');
   process.exit(1);
 }
 console.log('PASS 子智能体的上下文彼此隔离（signal / snap / outbox / stashFile / depth 都不串）');

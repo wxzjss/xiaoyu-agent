@@ -39,10 +39,40 @@ import { spawn } from 'node:child_process';
 import { startIsolated, requireIsolatedTarget } from './_test-instance.mjs';
 // Only clean up the isolated instance owned by this run.
 
-/* 【2026-11-09 闸】全量回归只在隔离实例上跑。
- * 以前默认连 8788 —— 那正是主人开着的窗口，检查会在他的会话里发消息、
- * 造会话、开关智能体。现在临时目录 + 独立端口 + 独立浏览器，用完就删。
- * 起不来直接抛错退出，绝不退回主人实例。 */
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TIER_ENTRY = new Set(['check-smoke.mjs', 'check-changed.mjs', 'check-core.mjs']);
+// The meta check deliberately edits a fixture in the working tree.
+const META_ONLY = new Set(['check-gates-self.mjs']);
+let scripts = fs.readdirSync(path.join(ROOT, 'scripts'))
+  .filter((f) => /^check-.*\.mjs$/.test(f) && !TIER_ENTRY.has(f) && !META_ONLY.has(f))
+  .sort();
+
+const onlyArg = process.argv.find((arg) => arg.startsWith('--only='));
+if (onlyArg !== undefined) {
+  const keys = onlyArg.slice('--only='.length).split(',').map((key) => key.trim().toLowerCase()).filter(Boolean);
+  const unmatched = keys.filter((key) => !scripts.some((file) => file.toLowerCase().includes(key)));
+  if (keys.length === 0 || unmatched.length > 0) {
+    console.error(unmatched.length ? '未匹配任何检查的分片：' + unmatched.join(', ') : '--only= 需要至少一个分片名称');
+    process.exit(2);
+  }
+  scripts = scripts.filter((file) => keys.some((key) => file.toLowerCase().includes(key)));
+  console.log('分片跑：--only=' + keys.join(',') + ' → ' + scripts.length + ' 个脚本');
+}
+
+// This live desktop probe expects the model to select native tools. The
+// offline fixture replies with text only, so report the untested probe explicitly.
+const liveModelChecks = new Set(['check-ask-approval.mjs']);
+if (process.env.XY_TEST_LOCAL_MODEL !== '0') {
+  const skipped = scripts.filter((file) => liveModelChecks.has(file));
+  if (onlyArg !== undefined && skipped.length === scripts.length) {
+    console.error('所选检查需要真实模型：' + skipped.join(', ') + '（显式设置 XY_TEST_LOCAL_MODEL=0）');
+    process.exit(2);
+  }
+  for (const file of skipped) console.log(file + ' SKIP（需要真实模型，显式设置 XY_TEST_LOCAL_MODEL=0）');
+  scripts = scripts.filter((file) => !liveModelChecks.has(file));
+}
+
+/* 全量回归只在隔离实例上跑，不回落到正式实例。 */
 let iso;
 try {
   iso = await startIsolated({ appPort: Number(process.env.XY_CHECK_PORT) || 8950 });
@@ -92,35 +122,6 @@ function sweep(tag) {
  */
 /* 【2026-11-14 修】原来全用 process.cwd()，从 scripts/ 里跑时全变成 scripts/scripts、scripts/_t_ui.mjs
  * 这种不存在的路径 -> ENOENT / 静默失败。统一按模块位置推仓库根。 */
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TIER_ENTRY = new Set(['check-smoke.mjs', 'check-changed.mjs', 'check-core.mjs']);
-/* 【2026-11-08 加】check-gates-self 不进全量回归。
- * 它会把 public/index.html 改坏再还原（验证检查器抓得住），
- * 跑的那几秒里别的脚本读到的是坏文件 —— 全量回归里反复因此爆假红。
- * 它验的是「检查器本身」，属于元测试，单独跑：node scripts/check-gates-self.mjs */
-const META_ONLY = new Set(["check-gates-self.mjs"]);
-
-let scripts = fs
-  .readdirSync(path.join(ROOT, 'scripts'))
-  .filter((f) => /^check-.*\.mjs$/.test(f) && !TIER_ENTRY.has(f) && !META_ONLY.has(f))
-  .sort();
-
-/* ══════════════════════════════════════════════════════════════════
-   【2026-11-14 主人问「回归容易被超时掐」· 分片跑】
-   用法：node scripts/run-all-checks.mjs --only=ui,msg
-   按文件名子串过滤（逗号分隔，命中任一就跑）。单次跑短，不容易撞超时；
-   全量还是不带参数一次跑。
-   ══════════════════════════════════════════════════════════════════ */
-{
-  const _onlyArg = process.argv.find((a) => a.startsWith('--only='));
-  if (_onlyArg) {
-    const _keys = _onlyArg.slice('--only='.length).split(',').map((x) => x.trim()).filter(Boolean);
-    if (_keys.length) {
-      scripts = scripts.filter((f) => _keys.some((k) => String(f).toLowerCase().includes(k.toLowerCase())));
-      console.log('分片跑：--only=' + _keys.join(',') + ' → ' + scripts.length + ' 个脚本');
-    }
-  }
-}
 
 console.log('=== 开始前先清一遍 ===');
 sweep('before');

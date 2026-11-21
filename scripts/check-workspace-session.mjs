@@ -162,7 +162,7 @@ console.log('\n四、源码护栏：真干活的那几处都换了口');
 console.log('\n五、真跑一遍 write_file / read_file（不是看代码，是看文件落哪）');
 {
   /* 这里才 import tools.mjs：它一加载就把 config 定下来，必须在环境变量设好之后。 */
-  const { runTool } = await import(pathToFileURL(path.join(ROOT, 'src', 'tools.mjs')).href);
+  const { runTool, tools, runWithToolContext } = await import(pathToFileURL(path.join(ROOT, 'src', 'tools.mjs')).href);
   const a = await runTool('write_file', { path: '_probe.txt', content: 'A 的东西' }, 'sess-aaa');
   const b = await runTool('write_file', { path: '_probe.txt', content: 'B 的东西' }, 'sess-bbb');
   ok(a.ok === true && b.ok === true, '两个会话各写了一份同名文件，都成功');
@@ -177,6 +177,30 @@ console.log('\n五、真跑一遍 write_file / read_file（不是看代码，是
 
   const ra = await runTool('read_file', { path: '_probe.txt' }, 'sess-aaa');
   ok(ra.ok === true && String(ra.output).includes('A 的东西'), 'A 会话相对路径读回来是自己的那份');
+
+  const text = '前😀中\r\n尾';
+  fs.writeFileSync(path.join(da, '_unicode.txt'), text, 'utf8');
+  const page = await runTool('read_file', { path: '_unicode.txt', offset: 1, limit: 3 }, 'sess-aaa');
+  ok(page.ok && page.output === `[第 1~4 字 / 全文共 ${text.length} 字]\n😀中`, '分页保留 UTF-16 偏移和全文长度');
+  const aborted = await runTool('read_file', { path: '_unicode.txt' }, 'sess-aaa', AbortSignal.abort());
+  ok(aborted.ok === false, '已取消的读取不会返回文件内容');
+
+  // The first byte of the emoji falls at the end of the default stream chunk.
+  const big = 'x'.repeat(65535) + '😀\r\n中文'.repeat(240000) + '结尾';
+  fs.writeFileSync(path.join(da, '_big.txt'), big, 'utf8');
+  const bigPage = await runTool('read_file', { path: '_big.txt', offset: 65536, limit: 9 }, 'sess-aaa');
+  ok(bigPage.ok && bigPage.output === `[第 65536~65545 字 / 全文共 ${big.length} 字]\n${big.slice(65536, 65545)}`,
+    '大文件跨 UTF-8 块仍遵守 UTF-16 分页，包括截在代理对中间');
+  const endOffset = big.length - 6;
+  const endPage = await runTool('read_file', { path: '_big.txt', offset: endOffset }, 'sess-aaa');
+  ok(endPage.ok && endPage.output === `[第 ${endOffset}~${big.length} 字 / 全文共 ${big.length} 字]\n${big.slice(endOffset)}`,
+    '大文件仅给偏移时仍读到结尾');
+  const bigAbort = await runTool('read_file', { path: '_big.txt' }, 'sess-aaa', AbortSignal.abort());
+  ok(!bigAbort.ok, '大文件读取同样响应取消');
+  const readFileTool = tools.find((tool) => tool.name === 'read_file');
+  const clipped = await runWithToolContext({ sessionId: 'sess-aaa' }, () => readFileTool.run({ path: '_big.txt' }));
+  const expected = `${big.slice(0, 196000)}\n...[中间省略 ${big.length - 200000} 字，尾巴留着（报错通常在这）]...\n${big.slice(-4000)}`;
+  ok(clipped === expected, '大文件默认读取保留原来的头尾截断语义');
 
   /**
    * 【管理员权限默认是「开」的】—— src/admin-mode.mjs：没显式关过就当开。

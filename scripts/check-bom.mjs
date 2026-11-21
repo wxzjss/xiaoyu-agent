@@ -16,6 +16,8 @@
  */
 import fs from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 
 let pass = 0;
 let fail = 0;
@@ -29,8 +31,8 @@ function check(ok, name, detail = '') {
   }
 }
 
-const STATE = 'C:/Users/35453/AppData/Roaming/小鱼Agent/data/.state';
-const SRC = 'C:/Users/35453/AppData/Roaming/小鱼Agent/data/code/src';
+const STATE = process.env.MINI_AGENT_DATA ? join(process.env.MINI_AGENT_DATA, '.state') : null;
+const SRC = fileURLToPath(new URL('../src/', import.meta.url));
 
 /* 【2026-11-15 修·回归跑得莫名其妙慢】原来这里 readFileSync 整个文件，只为看开头三个字节。
  * .state 底下躺着几十 MB 的 jsonl（chronicle 历史）、还有 GB 级的 asar，
@@ -75,18 +77,22 @@ const walk = (dir, depth) => {
     if (hasBom(p)) bad.push(p.replace(STATE, '.state'));
   }
 };
-walk(STATE, 0);
-check(bad.length === 0, `扫了 ${scanned} 个文件，没有带 BOM 的`, bad.slice(0, 3).join(', '));
-
-// 记忆本单独点名（这是最容易出事的）
-const memDir = join(STATE, 'memory');
-let memBad = [];
-try {
-  for (const f of fs.readdirSync(memDir)) {
-    if (f.endsWith('.md') && hasBom(join(memDir, f))) memBad.push(f);
+if (STATE) walk(STATE, 0);
+if (STATE) {
+  check(bad.length === 0, `扫了 ${scanned} 个文件，没有带 BOM 的`, bad.slice(0, 3).join(', '));
+  const memDir = join(STATE, 'memory');
+  const memBad = [];
+  try {
+    for (const f of fs.readdirSync(memDir)) {
+      if (f.endsWith('.md') && hasBom(join(memDir, f))) memBad.push(f);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
   }
-} catch {}
-check(memBad.length === 0, '记忆本 memory/*.md 全都不带 BOM', memBad.join(', '));
+  check(memBad.length === 0, '记忆本 memory/*.md 全都不带 BOM', memBad.join(', '));
+} else {
+  console.log('SKIP 磁盘检查（未提供 MINI_AGENT_DATA），继续检查仓库源码');
+}
 
 // ── ② 读端三处都要削 BOM ──
 console.log('');
@@ -114,7 +120,8 @@ check(/depth/.test(bomBlock), '开服清扫有深度保护，不会扫穿');
 // ── ④ 真做一次：造一个带 BOM 的文件，读端要能读对 ──
 console.log('');
 console.log('=== 4. 真造一个带 BOM 的文件，看读端认不认 ===');
-const tmp = join(STATE, 'test-bom-tmp.md');
+const fixture = fs.mkdtempSync(join(tmpdir(), 'xiaoyu-bom-'));
+const tmp = join(fixture, 'test-bom-tmp.md');
 try {
   fs.writeFileSync(tmp, '\ufeff# 会话记忆\n\n内容', 'utf8');
   check(hasBom(tmp), '造出来的文件确实带 BOM');
@@ -125,7 +132,11 @@ try {
 } finally {
   try {
     fs.unlinkSync(tmp);
-  } catch {}
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  } finally {
+    fs.rmdirSync(fixture);
+  }
 }
 
 console.log('');

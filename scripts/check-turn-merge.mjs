@@ -87,6 +87,28 @@ const TOOL = (name) => ({ role: 'assistant', turn: 'SAME', text: '', who: '小�
     JSON.stringify(r.asst.map((x) => x.bubbles[0])) === JSON.stringify(['第一轮', '第二轮']));
 }
 
+{
+  const r = bubblesOf([A('第一轮', 'T1'), A('第二轮', 'T2')]);
+  t.ok('相邻、同署名但明确不同轮次的正文保持独立', r.asst.length === 2);
+}
+
+{
+  const snap = snapOf([
+    { role: 'user', turn: 'T1', text: '本轮开头' },
+    A('已经提交的正文', 'T1'),
+  ]);
+  snap.live = { running: true, turnId: 'T1', items: [] };
+  t.ok('同轮空直播清单保留已落盘正文', buildMerged(snap).items.some((x) => x.bubbles?.includes('已经提交的正文')));
+  snap.live = { running: true, turnId: 'T1', items: [{ k: 'user', t: '', who: '访客', atts: [{ path: 'C:/example.txt' }] }] };
+  const rows = buildMerged(snap).items;
+  t.ok('直播接管正文时保留已落盘的开轮用户消息', rows.some((x) => x.kind === 'user' && x.text === '本轮开头'));
+  const attachment = rows.find((x) => x.kind === 'mate');
+  t.ok('仅附件的身份插话保留署名和附件', attachment?.who === '访客' && attachment.atts[0]?.path === 'C:/example.txt');
+  snap.live = { running: false, awaitingHistory: true, turnId: 'T1', items: [{ k: 'text', t: '完整正文' }] };
+  const waiting = buildMerged(snap);
+  t.ok('已结束但等待历史时保留完整正文，并退出运行态', !waiting.running && waiting.items.some((x) => x.bubbles?.includes('完整正文')));
+}
+
 /* ── ③ 没轮次号的老数据：紧挨着仍合并（行为不变） ── */
 {
   const r = bubblesOf([

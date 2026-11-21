@@ -530,37 +530,6 @@ async function runReal(cdp, pubDir, apiBase) {
   if (!ready) { try { px.server.close(); } catch {} return { name: '真对话两轮', skip: '页面没起来' }; }
 
   /**
-   * 【2026-11-11 parity-fixer 修·判重把「前几次跑的历史」当成了重画】
-   *
-   * 现场（run-all-checks 里第三次尝试红的那份日志，全文见
-   * %TEMP%/xy-runall-logs/50-check-no-spontaneous-dup.mjs.log）：
-   *   · 违规帧：`两个气泡开头一样（2 个）：QAT01END（把三个标记重新摆好`
-   *   · 同一帧：`assistant 容器 4 个（其中直播 0 个）`，四个容器全是 [历史]
-   *   · 同一份日志第 33 行：`屏幕上的次数 == 落盘次数 ✔` —— 一个字都没被多画
-   *
-   * 病根：这个脚本默认连跑 3 次（attempts=3，因为老 bug 是间歇性的），
-   * 三次**共用同一间屋子**（每次只 Page.navigate，会话还是服务端 lastSessionId 那个）。
-   * 于是第 3 次开始时屏幕上已经躺着前两次的 4 条回答；而模型的措辞高度一致，
-   * 第 3 次的回答前 40 字跟第 1 次几乎一字不差 → 被「两个气泡开头一样」判成重画。
-   * 那是**两次不同的发言**，不是同一个气泡被贴了两遍。
-   *
-   * 修法：把「这一次跑之前屏幕上就有的气泡」记成基线，判重时排除它们。
-   * 判的仍然是「这次跑的过程中有没有长出第二个一模一样的」—— 本意没变，
-   * 只是不再把上一轮的历史算进这一轮的账。
-   * （为什么不用「新建一间屋子」：页面开局认的是设备本地 lastSessionId，
-   *   `switchSessionSafe` 没暴露到 window，脚本改不了它开哪间屋子。基线更稳。）
-   */
-  const baseline = new Set();
-  try {
-    const pre = await cdp.eval(
-      'return [].slice.call(document.querySelectorAll("#log .msg.assistant .bubble"))'
-      + '.map(function (b) { return String(b.textContent || "").replace(/\\s+/g, ""); });',
-    ).catch(() => []);
-    for (const t of (pre || [])) if (t) baseline.add(t);
-    if (baseline.size) console.log('  基线：这次跑之前屏幕上已有 ' + baseline.size + ' 条历史气泡（判重时排除）');
-  } catch { /* 抓不到基线就当空的：退化成原来的严格口径，宁可多报也不漏报 */ }
-
-  /**
    * 【2026-11-19 修·发话之前得问服务端，别只问界面】
    *
    * 上面 while 那个 `idle >= 4` 只说明**前端** busy 落下了，服务端那一轮可能还在
@@ -600,18 +569,19 @@ async function runReal(cdp, pubDir, apiBase) {
      * 界面 busy 落下 ≠ 服务端那一轮收尾完了；不等就发下一句，服务端回 409、
      * 前端转插话，最后那条「不 interject」判红，看着像产品毛病。 */
     await waitServerIdle();
-    const tok = 'QAT0' + (turn * 3 + 1) + 'END';
+    // 历史容器始终排在本轮容器之前。按数量排除已有容器，保留本轮同文副本。
+    const turnBaselineCount = await cdp.eval(
+      'return document.querySelectorAll("#log .msg.assistant").length;',
+    );
     await cdp.eval('window.__t = window.runTurn({ text: ' + JSON.stringify(prompts[turn]) + ' }); return 1;').catch(() => {});
     const t0 = Date.now();
     let idle = 0;
     while (Date.now() - t0 < 90000) {
       const s = await cdp.eval('return ' + SNAP + ';').catch(() => null);
       if (s) {
-        s.at = Date.now() - t0; s.turn = turn + 1;
-        /* 第一次发现重复，立刻把「屏幕上到底有几个容器、各是什么」抓下来 —— 这就是定位证据 */
-        if (!s.diag && containersWith(s.asst, tok) > 1) {
-          s.diag = await cdp.eval('return (function(){ var lg=document.getElementById("log"); return [].slice.call(lg.querySelectorAll(".msg.assistant")).map(function(m){ return { live: m.dataset.liveTurn === "1", n: String(m.textContent||"").replace(/\\s+/g,"").length, head: String(m.textContent||"").replace(/\\s+/g,"").slice(0,26) }; }); })();').catch(() => null);
-        }
+        s.at = Date.now() - t0;
+        s.turn = turn + 1;
+        s.turnBaselineCount = turnBaselineCount;
         samples.push(s);
       }
       const busy = s ? s.busy : true;
@@ -625,22 +595,10 @@ async function runReal(cdp, pubDir, apiBase) {
 
   const toks = ['QAT01END', 'QAT02END', 'QAT03END', 'QAT04END', 'QAT05END', 'QAT06END'];
   const violations = [];
+  let firstBad = null;
   for (const s of samples) {
-    /* 【容器级判据：两个气泡的「开头」不许一模一样 —— 2026-11-09 第三次修正，这次想清楚了】
-     *
-     * 试过两种都不对：
-     *   · 数「token 在几个容器里」→ 跨轮会长假红。两个 prompt 都带 QAT01END 这种标记，
-     *     第 2 轮她顺口提一句「上次那个 QAT01END」很正常，那不是重复、是新说的一句话。
-     *     （实测把 3 个容器判成红，其实分别是第 1 轮、第 2 轮、收尾语。）
-     *   · 数「整屏文字里出现几次」→ 思考块复述指令 + 提示词本身就带 token，全是假红。
-     *
-     * 真正要抓的那个 bug（#14）是：**同一段话被整段又贴了一遍**。
-     * 它的指纹非常明确 —— 两个气泡的**前 40 个字完全相同**。
-     * 不同的轮次几乎不可能前 40 字一字不差，所以这条判据既准又不误伤。
-     */
-    /* 只算「这次跑出来的」气泡：基线（跑之前就有的历史）里的原文一律排除，
-     * 理由见上面 baseline 那段注释 —— 那是上一次尝试说过的话，不是重画。 */
-    const fresh = (s.asst || []).filter((x) => !baseline.has(norm(x.text)));
+    const before = violations.length;
+    const fresh = s.asst.slice(s.turnBaselineCount);
     const heads = fresh
       .map((x) => String(x.text || '').replace(/^(小鱼|主人|小鲸)/, '').slice(0, 40))
       .filter((h) => h.length >= 20);
@@ -651,27 +609,10 @@ async function runReal(cdp, pubDir, apiBase) {
     }
     const ed = exactDup(fresh);
     if (ed.length) violations.push({ at: s.at, turn: s.turn, kind: '两条一样的气泡 ' + ed.join('|') });
+    if (!firstBad && violations.length > before) firstBad = s;
   }
-  const hit = toks.filter((t) => samples.some((s) => s.all.indexOf(t) >= 0));
-  /* 【真对话专用·判据修正——2026-11-09 收口后这一条连栽两次，必须写清】
-   *
-   * 判据：屏幕上某个 token 的最多次数，必须 == 它在这轮**落盘正文**里出现的次数。
-   *
-   * 假红来源有三处，这里逐条堵上：
-   *   ① **提示词里就写着 token 本身** —— 主人那句必须算进来，否则屏幕上的那 1 次
-   *      会被当成「多出来的」。
-   *   ② **思考块也算「屏幕上」** —— `details.think` 里的正文同样是可见文字，而模型
-   *      经常在 reasoning 里把「每段以 QAT01END 开头」这条指令复述两三遍。
-   *      所以基准必须把 reasoning 也加进来（否则屏幕上 6 次、基准 2 次，全是假红）。
-   *      但——它只在**思考块展开**时可见，`#log` 的 textContent 抓得到它；
-   *      所以「屏幕」这一侧我也只在**正文气泡**里数（见下），两边口径才对齐。
-   *   ③ 只数 `all`（整屏文字）会把「气泡 + 思考块 + 用量行」全算一遍，重复计数。
-   *
-   * 现在两侧都只数**正文**：
-   *   屏幕侧 = `.msg.assistant .bubble` 的合并文字（思考块、工具卡、用量行都不算）
-   *   基准侧 = 落盘里 assistant 的 `text`（不含 reasoning）
-   * 这才是「她说的话有没有被贴两遍」——正是主人报的那个症状。
-   * 思考块自己的重复由 check-think-* 那几条管，不在这条里管。 */
+  const hit = toks.filter((t) => samples.some((s) => s.bubbleText.includes(t)));
+  // 用落盘的 assistant 正文作为上限，检查标记是否在多个气泡或单个气泡中多画。
   let extra = [];
   try {
     const sid = await cdp.eval('return window.sessionId || "";').catch(() => '');
@@ -679,8 +620,7 @@ async function runReal(cdp, pubDir, apiBase) {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sid }),
     }).then((r) => r.json()).catch(() => null);
     const turns = (sel && sel.session && sel.session.turns) || [];
-    /* 基准：她说的正文 + 主人那句（提示词里就有 token） */
-    const histText = norm(turns.map((x) => (x && x.role === 'assistant' ? String(x.text || '') : String((x && x.text) || ''))).join(' '));
+    const histText = norm(turns.filter((x) => x?.role === 'assistant').map((x) => x.text || '').join(' '));
     for (const t of toks) {
       const want = countTok(histText, t);
       const got = Math.max(0, ...samples.map((s) => countTok(s.bubbleText || '', t)));
@@ -699,8 +639,7 @@ async function runReal(cdp, pubDir, apiBase) {
       if (series.length >= 8) break;
     }
   }
-  const firstDiag = (samples.find((s) => s.diag) || {}).diag || null;
-  const firstBad = samples.find((s) => toks.some((t) => containersWith(s.asst, t) > 1)) || null;
+  const firstDiag = firstBad?.asst.map(({ live, text }) => ({ live, n: text.length, head: text.slice(0, 26) })) || null;
   return {
     name: '真对话两轮（真模型）', samples: samples.length, violations, hit, toks, extra,
     maxLive: Math.max(0, ...samples.map((s) => s.liveCount || 0)),

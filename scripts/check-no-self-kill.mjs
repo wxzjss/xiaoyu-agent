@@ -47,8 +47,8 @@ ok('拉回排在 asar 替换之后（先 Copy-Item 后 explorer 拉起）',
   repack.indexOf('Copy-Item $new $asarP') < repack.indexOf('Start-Process explorer.exe'));
 
 /* ── ④⑤ 管理员档自更（-SelfUpdate）── */
-ok('管理员档下 repack 拦截放行（CTX.adminMode 分叉在拦截之前）',
-  /CTX\.adminMode === true/.test(tools) && /管理员档 · 程序本体自更/.test(tools)
+ok('管理员档下 repack 拦截放行（有效权限判断在拦截之前）',
+  /const _admin = toolAdminOn\(\);[\s\S]{0,220}if \(_admin && _isRepack\)/.test(tools) && /管理员档 · 程序本体自更/.test(tools)
   && tools.indexOf('管理员档 · 程序本体自更') < tools.indexOf('这条路是堵死的'));
 ok('放行给的是 -SelfUpdate 姿势（不是裸跑）',
   /repack-installed-app\.ps1 -SelfUpdate/.test(tools));
@@ -62,7 +62,7 @@ ok('restart_self 409 时管理员档自动 force（不再先问主人）',
   /管理员档.*409 会自动带 force|409 会自动带 force 重试/.test(tools)
   && /管理员档自动 force/.test(tools));
 ok('spawn_worker(s) 管理员档不看团队模式开关',
-  (tools.match(/!teamOn\(sid\) && CTX\.adminMode !== true/g) || []).length >= 2);
+  (tools.match(/!teamOn\(sid\) && !toolAdminOn\(\)/g) || []).length >= 2);
 
 /* ── 【2026-11-16 主人点名删】adminPromptBlock 不再往系统提示里塞程序本体那段 ──
  * 原来这条守的是「写明程序本体掌控」，主人明确要求整段删掉（标题段/本体段/三条段），

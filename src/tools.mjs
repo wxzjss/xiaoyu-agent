@@ -1,10 +1,10 @@
 // Built-in tools. Each tool: { name, description, parameters(JSON Schema), run(args) }
 import { readFile, writeFile, readdir, mkdir, stat } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { appendFileSync } from 'node:fs';
-import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, createReadStream } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, lstatSync } from 'node:fs';
 import { exec, execFile, spawnSync } from 'node:child_process';
-import { resolve, dirname, isAbsolute, relative, join } from 'node:path';
+import { resolve, dirname, isAbsolute, relative, join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.mjs';
 /* 【2026-11-18】工作区按会话分（主人问「为什么所有工作区都在同一个文件夹下」） */
@@ -43,6 +43,9 @@ import { snapshotBeforeWrite } from './rewind.mjs';
 import { webSearch, formatResults } from './search.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
 import { borrowedToolDefs } from './borrowed-tools-defs.mjs';
+/* 【2026-11-21 加·工具 schema 渐进加载】见 tool-deferral.mjs 文件头。 */
+import { CORE_TOOLS, EXPAND_TOOL, applyDeferral } from './tool-deferral.mjs';
+import { expandTools, expandedOf } from './tool-expand-book.mjs';
 import { sayTool } from './tools-say.mjs';
 import { qqSendTool } from './tools-qq-send.mjs';
 import { browserTools } from './tools-browser.mjs';
@@ -187,8 +190,13 @@ export function runWithToolContext(ctx, fn) {
    * 调用方给什么覆盖什么。现有调用点要么在最外层（基底=全局，行为不变），
    * 要么显式传全字段，都不受影响。见 scripts/check-signal-isolation.mjs。
    */
-  const base = CTX_STORE.getStore() || CTX;
-  const merged = (ctx && typeof ctx === 'object') ? { ...base, ...ctx } : base;
+  const parent = CTX_STORE.getStore();
+  const base = parent || CTX;
+  const merged = { ...base, ...ctx };
+  // Nested workers can narrow their parent's permissions, never widen them.
+  merged.adminParents = parent ? [...new Set([...parent.adminParents, parent.sessionId])] : [];
+  merged.adminCeiling = !parent || (parent.adminMode === true && toolAdminOn());
+  merged.adminMode = merged.adminCeiling && adminOnSync(merged.sessionId);
   /**
    * 【2026-11-05 加·这一轮跑了多久】
    *
@@ -338,14 +346,15 @@ export function setToolEventPusher(fn) {
 }
 
 export function setToolContext(sessionId, snap = null, signal = null) {
-  CTX.sessionId = sessionId || 'default';
-  CTX.snap = snap && typeof snap === 'object' ? snap : null;
+  const context = ctxNow();
+  context.sessionId = sessionId || 'default';
+  context.snap = snap && typeof snap === 'object' ? snap : null;
   // 这一轮的 AbortSignal：主人点停止 / 点退出时，长命令（Start-Sleep、ffmpeg、装依赖）
   // 要能被真的打断。否则 agent 卡在 await 里，那一轮的 finally 永远不执行，
   // 磁盘上就只剩主人那句话 —— 看起来像「她压根没回」。
-  CTX.signal = signal && typeof signal === 'object' ? signal : null;
+  context.signal = signal && typeof signal === 'object' ? signal : null;
   // 这一轮要发给主人的文件（send_file 往里塞，跑完由 server 挂到回复上）
-  CTX.outbox = null;
+  context.outbox = null;
   /**
    * 这个会话开没开「管理员权限」——每轮开跑时现读一次盘。
    *
@@ -357,13 +366,20 @@ export function setToolContext(sessionId, snap = null, signal = null) {
   try {
     // 同步读：这里必须是同步的，setToolContext 在 agent 主循环之前调，
     // 变成 async 会一路传染到 runAgent 的签名。
-    CTX.adminMode = adminOnSync(sessionId || 'default');
+    context.adminMode = context.adminCeiling !== false && adminOnSync(context.sessionId);
   } catch {
-    CTX.adminMode = false;
+    context.adminMode = false;
   }
 }
 
 /** admin-mode 的同步版本（tools.mjs 在同步上下文里要用，见 setToolContext 注释）。 */
+function toolAdminOn() {
+  const context = ctxNow();
+  return (context === CTX || context.adminMode === true)
+    && adminOnSync(context.sessionId)
+    && (context.adminParents || []).every(adminOnSync);
+}
+
 function adminOnSync(sessionId) {
   try {
     // 循环依赖：admin-mode.mjs → config.mjs，不会回到 tools.mjs，所以静态 import 安全。
@@ -622,12 +638,24 @@ export function safePath(p, { tool = '' } = {}) {
    * 现在改成：以 CTX.sessionId 现查一遍盘上那张表为准，缓存只当兜底。
    * 每次多读一次小 json，这个代价换「权限不会中途变卦」值得。
    */
-  let _adminNow = CTX.adminMode === true;
-  try {
-    const _sid = ctxNow()?.sessionId || CTX.sessionId;
-    if (_sid) _adminNow = adminOnSync(_sid);
-  } catch {}
-  if (_adminNow || CTX.fullAccess === true) return abs;
+  if (toolAdminOn() || ctxNow().fullAccess === true) return abs;
+  const normalizedPath = resolve(abs);
+  const parsedPath = parse(normalizedPath);
+  let cursor = parsedPath.root;
+  const parts = normalizedPath.slice(parsedPath.root.length).split(/[\\/]+/);
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    cursor = part === '..' ? dirname(cursor) : join(cursor, part);
+    let entry;
+    try {
+      entry = lstatSync(cursor);
+    } catch (e) {
+      if (!e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) throw e;
+    }
+    if (entry && entry.isSymbolicLink()) {
+      throw new Error(`symbolic links are not allowed: ${p}`);
+    }
+  }
   /**
    * 【本会话自己的记忆本子，放行】—— 2026-11
    *
@@ -776,6 +804,36 @@ function clip(s) {
   return `${head}\n...[中间省略 ${cut} 字，尾巴留着（报错通常在这）]...\n${tail}`;
 }
 
+async function readTextPage(path, offset, limit, signal) {
+  if ((await stat(path)).size <= 2 * 1024 * 1024) {
+    const text = await readFile(path, { encoding: 'utf8', signal });
+    const part = text.slice(offset, limit ? offset + limit : undefined);
+    return { total: text.length, length: part.length, content: clip(part) };
+  }
+
+  // Count decoded UTF-16 units, including across UTF-8 chunk boundaries.
+  let total = 0;
+  let length = 0;
+  let head = '';
+  let tail = '';
+  const end = limit ? offset + limit : Infinity;
+  for await (const chunk of createReadStream(path, { encoding: 'utf8', signal })) {
+    const chunkEnd = total + chunk.length;
+    if (chunkEnd > offset && total < end) {
+      const part = chunk.slice(Math.max(0, offset - total), end - total);
+      length += part.length;
+      const take = Math.max(0, LIMIT - 4000 - head.length);
+      head += part.slice(0, take);
+      if (take < part.length) tail = (tail + part.slice(take)).slice(-4000);
+    }
+    total = chunkEnd;
+  }
+  const content = length <= LIMIT
+    ? head + tail
+    : `${head}\n...[中间省略 ${length - LIMIT} 字，尾巴留着（报错通常在这）]...\n${tail}`;
+  return { total, length, content };
+}
+
 export const tools = [
   {
     name: 'read_file',
@@ -804,24 +862,14 @@ export const tools = [
           images: [abs],
         };
       }
-      const whole = await readFile(abs, 'utf8');
-      /*
-       * 分段读 —— 2026-11-05 加。
-       * 起因：runTool 出口那道闸门会把超长输出落盘，然后告诉模型「用 offset/limit 去读」，
-       * 可这个工具当时根本没有 offset/limit 两个参数 —— 提示语在说一件不存在的事。
-       * 与其把话改软，不如把功能补上：200000 字的大文件本来也不可能一次看完。
-       * 单位是**字符**不是行：行号得先切一遍再数，中文与 CRLF 都会算错，没必要。
-       */
       const off = Math.max(0, Math.floor(Number(offset) || 0));
       const limRaw = Math.floor(Number(limit) || 0);
-      const lim = limRaw > 0 ? Math.min(limRaw, 200000) : 0;
+      const lim = limRaw > 0 ? Math.min(limRaw, LIMIT) : 0;
+      const page = await readTextPage(abs, off, lim, ctxNow().signal || undefined);
       if (off > 0 || lim > 0) {
-        const end = lim > 0 ? off + lim : undefined;
-        const part = whole.slice(off, end);
-        const head = `[第 ${off}~${off + part.length} 字 / 全文共 ${whole.length} 字]`;
-        return head + '\n' + clip(part);
+        return `[第 ${off}~${off + page.length} 字 / 全文共 ${page.total} 字]\n${page.content}`;
       }
-      return clip(whole);
+      return page.content;
     },
   },
   {
@@ -1224,7 +1272,7 @@ export const tools = [
            * 重启后由开机自续接回（半截话也能显示，见 _t_restart_dup_screen）。
            * 所以管理员档下 repack 不再拦，改给 -SelfUpdate 的正确用法；
            * 其它自杀命令（裸 taskkill 自己）照旧拦 —— 那不是掌控，是自杀，重启请走 restart_self。 */
-          const _admin = CTX.adminMode === true;
+          const _admin = toolAdminOn();
           const _isRepack = /repack-installed-app/i.test(hit) || /repack/i.test(raw);
           if (_admin && _isRepack) {
             return [
@@ -1293,7 +1341,7 @@ export const tools = [
         const verdict = judgeCommand(rawForGuard);
         if (needAsk(verdict.level)) {
           const _ctx = ctxNow() || CTX;
-          const _admin = _ctx.adminMode === true;
+          const _admin = toolAdminOn();
           if (!_admin) {
             /**
              * 【2026-11-18 加·弹窗里得是给主人看的话，不是给人看工具名】
@@ -1622,7 +1670,7 @@ export const tools = [
           if (r.status === 409) {
             /* 【2026-11-13 管理员档】别的会话在跑时不再「先问主人」——主人钦点管理员档下
              * 一切不过问。直接带 force 重试一次（别的轮被安全掐断、各自有接回兜底）。 */
-            if (CTX.adminMode === true) {
+            if (toolAdminOn()) {
               try {
                 const r2 = await fetch('http://127.0.0.1:' + port + '/api/app/restart', {
                   method: 'POST',
@@ -2100,6 +2148,44 @@ export const tools = [
   sayTool,
   sendFileTool,
   qqSendTool,
+  /**
+   * 【2026-11-21 加·工具 schema 渐进加载的展开口】
+   *
+   * 详见 tool-deferral.mjs 文件头。一句话：手上 89 个工具整套 schema 每轮要背
+   * 17,000 token，所以长尾工具只给「名字 + 一句话」，参数收起来。
+   * 这个工具负责把参数放回去 —— 模型调它、记进本会话的展开表，
+   * 下一轮 toolsForTurn 就会把那个工具的完整 schema 交上去。
+   *
+   * 为什么不做成「当场返回 schema 让它直接调」：上游大多要求工具调用是
+   * 模型自己产出 JSON，我们不能替它拼一次调用再偷偷执行（那样对不上协议里的
+   * tool_call id，历史会烂）。所以老老实实走「展开 → 下一轮再调」两跳。
+   */
+  {
+    name: EXPAND_TOOL.name,
+    description: EXPAND_TOOL.description,
+    parameters: EXPAND_TOOL.parameters,
+    run({ names }) {
+      const list = (Array.isArray(names) ? names : [names]).map((n) => String(n || '').trim()).filter(Boolean);
+      if (!list.length) return 'ERROR：names 里给个工具名，不然我不知道展开哪个。';
+      /* 【必须先校验再记账】不能把名字直接丢给 expandTools ——
+       * 它只管记「展开过」，不负责判名字对不对。先记了坏名字，
+       * 展开表里就留一条永远匹配不上的垃圾，还把 LRU 配额占了。 */
+      const known = list.filter((n) => tools.some((x) => x.name === n));
+      const bad = list.filter((n) => !known.includes(n));
+      if (!known.length) {
+        return 'ERROR：这些名字不对应任何工具 —— ' + bad.join('、') + '。手上的工具名都在系统提示的工具清单里，照着写。';
+      }
+      const sid = wsSessionId() || ctxNow()?.sessionId || '';
+      const opened = expandTools(sid, known);
+      const lines = opened.map((n) => {
+        const t = tools.find((x) => x.name === n);
+        return '· ' + n + '：' + String(t?.description || '').replace(/\s+/g, ' ').trim();
+      });
+      return '已展开 ' + opened.join('、') + '，从下一轮起它的完整参数就会交上去。'
+        + (bad.length ? '（没认出来的名字，跳过了：' + bad.join('、') + '）' : '')
+        + '\n' + lines.join('\n');
+    },
+  },
   ...browserTools,
   ...videoTools,
   ...screenTools,
@@ -2850,7 +2936,7 @@ export const tools = [
        * 派活的闸换成【团队模式】的按会话开关。 */
       /* 【2026-11-13 管理员档】主人钦点「完全自主」：管理员档下派鱼不看团队模式开关——
        * 开关是给平时省钱的，管理员档的语义就是「别拿开关绊她」。 */
-      if (!teamOn(sid) && CTX.adminMode !== true) {
+      if (!teamOn(sid) && !toolAdminOn()) {
         return 'ERROR：【团队模式】现在是关着的，派不了活。要用就在功能页里打开「团队模式」；这件活现在你自己动手做。';
       }
       const body = String(task || '').trim();
@@ -3027,7 +3113,7 @@ export const tools = [
       const sid = ctxNow().sessionId || 'default';
       /* 【2026-11-11 换闸】同 spawn_worker：闸换成【团队模式】的按会话开关。 */
       /* 【2026-11-13 管理员档】同上：管理员档下不看团队模式开关。 */
-      if (!teamOn(sid) && CTX.adminMode !== true) {
+      if (!teamOn(sid) && !toolAdminOn()) {
         return 'ERROR：【团队模式】现在是关着的，派不了活。要用就在功能页里打开「团队模式」；这些活现在你自己动手做。';
       }
       const list = (Array.isArray(tasks) ? tasks : []).filter((t) => t && String(t.task || '').trim());
@@ -3431,6 +3517,32 @@ export function enabledToolSchemas(sessionId = '') {
    * 主人在 A 会话关掉的工具，在 A 的请求里连 schema 都不出现。 */
   const on = new Set(enabledToolNames(sessionId));
   return toolSchemas.filter((t) => on.has(t.function.name));
+}
+
+/**
+ * 【2026-11-21 加·真正发给上游的那份 schema】
+ *
+ * 和 enabledToolSchemas 的区别只有一个：长尾工具被收成存根（名字 + 一句话 + 空参数），
+ * 参数说明等 expand_tools 展开后才给。核心工具不受影响。
+ *
+ * 为什么要单独一个函数、不直接改 enabledToolSchemas：
+ *   · subagent.mjs 也在用 enabledToolSchemas（它自己还要做 allowed 过滤、
+ *     还要数「这个子智能体有几个工具」）。那套逻辑是按**完整工具表**算的，
+ *     改成存根会让「子智能体工具数」这种提示词突然变成 0；
+ *   · persona.mjs 的工具清单也是从 enabledToolSchemas 现读的 ——
+ *     它要的是**全部工具名**（这样模型才知道自己有什么），不是存根。
+ * 所以：完整表继续给这两处，只有真正拼 API 请求的那一处换成本函数。
+ */
+export function toolSchemasForRequest(sessionId = '') {
+  const base = enabledToolSchemas(sessionId);
+  const { schemas } = applyDeferral(base, expandedOf(sessionId));
+  return schemas;
+}
+
+/** 这个会话里当前「只给了存根、参数还没展开」的工具名（自检/调试用）。 */
+export function deferredToolNames(sessionId = '') {
+  const { deferredNames } = applyDeferral(enabledToolSchemas(sessionId), expandedOf(sessionId));
+  return deferredNames;
 }
 
 /**

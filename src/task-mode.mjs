@@ -66,6 +66,13 @@ export const KEEP_TOOLS = [
    *   · ask_peer     —— 要问屋里另一个人，得能问
    *  收走它们，等于办事模式下主人叫不动她，跟「只派活别动手」不是一回事。 */
   'restart_self', 'send_file', 'ask_peer',
+  /* 【2026-11-21 加·expand_tools 必须留在办事模式里】
+   *
+   * 长尾工具的 schema 现在默认收起来了（见 tool-deferral.mjs）。
+   * 办事模式下工具又被收窄到这个白名单 —— 如果 expand_tools 不在这儿，
+   * 她就连「把某个工具展开」这一步都做不了，等于所有长尾工具在这一档下永久不可用。
+   * 它本身不是干活的手（不写文件、不跑命令），只是一扇门，留着不违约。 */
+  'expand_tools',
 ];
 
 function file() {

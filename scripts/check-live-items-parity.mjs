@@ -2,15 +2,13 @@
 /**
  * 【QA · 2026-11-09 · 换框架后重写】「这一段算一段」的规则，几份实现必须对得上。
  *
- * ══ 换框架之后谁是「几份」══
+ * 服务端的事件投影有两个入口，共用一个实现：`appendLiveItem` 接收直播增量，
+ * `buildLiveItems` 从头重放（items 空时兜底）。`src-ui/items.js` 的 `buildMerged()`
+ * 再用服务端清单生成屏幕条目。以下检查覆盖这三条路径：
  *
- * 旧版这个检查对了**四份**：服务端两份 + 前端两份镜像（liveItemsFeed / itemsFromEvents）。
- * 换 React 之后前端那两份**被有意删掉了** —— 数据只有一份（服务端 items），
- * 屏幕由 `src-ui/items.js` 的 `buildMerged()` 一次性算出来。所以现在要盯的是：
- *
- *   ① 服务端 `appendLiveItem`  —— 增量攒（/api/chat/live 的 items 就是它）
- *   ② 服务端 `buildLiveItems`  —— 从头重算（items 空时兜底）
- *   ③ 前端 `buildMerged()`     —— 「数据 → 屏幕上的条目」的唯一算法（React 的唯一入口）
+ *   ① 服务端 `appendLiveItem`  —— 增量追加
+ *   ② 服务端 `buildLiveItems`  —— 从头重放
+ *   ③ 前端 `buildMerged()`     —— 清单转为屏幕条目
  *
  * 三条不变式（任何一条破 = 真回归）：
  *   ①==②  同一个接口在不同时刻（items 有 / 没有）不许给出段数不同的清单
@@ -24,6 +22,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const SRV = fs.readFileSync(path.join(ROOT, 'src/server.mjs'), 'utf8').replace(/\r\n/g, '\n');
@@ -56,7 +55,7 @@ const srv = new Function(
 /* src-ui/items.js 是 React 那一侧唯一的算法。它只在函数体里读 window，
  * 所以给一个空 window 就能在 node 里直接跑 —— 不用起浏览器。 */
 globalThis.window = globalThis.window || {};
-const uiMod = await import('file:///' + path.join(ROOT, 'src-ui/items.js').replace(/\\/g, '/'));
+const uiMod = await import(pathToFileURL(path.join(ROOT, 'src-ui/items.js')).href);
 const buildMerged = uiMod.buildMerged;
 
 function compose(events) {
@@ -203,6 +202,75 @@ const EDGE = [
   }
 }
 
+console.log('\n一·二、投影契约：直接断言条目、顺序和字段');
+{
+  const cases = [
+    ['空提示不分段，非轮末事件不封口', [
+      { type: 'text', text: 'A' },
+      { type: 'text', text: '', notice: true },
+      { type: 'rate_limited' },
+      { type: 'text', text: 'B' },
+    ], [{ k: 'text', t: 'AB' }]],
+    ['硬轮末封口，之后的思考不能跨轮把正文拼回去', [
+      { type: 'text', text: 'A' }, { type: 'done' },
+      { type: 'reasoning', text: 'R' }, { type: 'text', text: 'B' },
+    ], [{ k: 'text', t: 'A' }, { k: 'think', t: 'R' }, { k: 'text', t: 'B' }]],
+    ['process、工具时间戳与无开始事件的工具结果', [
+      { type: 'text', text: 'A' },
+      { type: 'tool_start', id: 'a', name: 'read_file', args: '{}', ts: 12 },
+      { type: 'tool_end', id: 'a', ok: true, output: '结果' },
+      { type: 'text', text: 'B' },
+      { type: 'tool_end', id: 'b', name: 'read_file', ok: false, output: '失败' },
+      { type: 'text', text: 'C' },
+    ], [
+      { k: 'text', t: 'A', process: true },
+      { k: 'tool', id: 'a', name: 'read_file', args: '{}', status: 'ok', output: '结果', startedAt: 12 },
+      { k: 'text', t: 'B' },
+      { k: 'tool', id: 'b', name: 'read_file', args: '', status: 'err', output: '失败', startedAt: 0 },
+      { k: 'text', t: 'C' },
+    ]],
+    ['重复文件的卡移到最新位置，纯附件插话仍保留', [
+      { type: 'sentfile', file: { key: 'f', name: '旧文件' } },
+      { type: 'text', text: 'A' },
+      { type: 'files', items: [null, {}, { key: 'f', name: '新文件', path: 'D:/out/f', size: 4 }] },
+      { type: 'steer', ts: 7, who: '主人', atts: [{ path: 'D:/in/f' }], rewindId: 0 },
+      { type: 'text', text: 'B' },
+    ], [
+      { k: 'text', t: 'A' },
+      { k: 'file', fkey: 'f', name: '新文件', size: 4, kind: 'file', path: 'D:/out/f', dir: 'out' },
+      { k: 'user', t: '', steer: true, ts: 7, who: '主人', atts: [{ path: 'D:/in/f' }], rewindId: 0 },
+      { k: 'text', t: 'B' },
+    ]],
+  ];
+  for (const [label, events, expected] of cases) {
+    const { svInc, svOne } = compose(events);
+    for (const [path, items] of [['增量', svInc], ['重放', svOne]]) {
+      ok(J(items) === J(expected), label + '：' + path, diffSummary(items, expected));
+    }
+  }
+  for (const terminal of ['done', 'aborted', 'error']) {
+    const { svInc, svOne } = compose([{ type: 'text', text: 'A' }, { type: terminal }]);
+    ok([svInc, svOne].every(([it]) => {
+      const seal = Object.getOwnPropertyDescriptor(it, '__segEnd');
+      return seal?.value === true && !seal.enumerable;
+    }), terminal + '：两条路径均封口且标记不进入 JSON');
+  }
+  const events = [
+    { type: 'worker', wid: 'w', name: '子任务', kind: 'start', text: '开始', startedAt: 10 },
+    { type: 'text', text: 'A' },
+    ...Array.from({ length: 41 }, (_, i) => ({ type: 'worker', wid: 'w', kind: 'step', text: ' ' + i + ' ' })),
+    { type: 'worker', wid: 'w', kind: 'end', status: 'ok', startedAt: 11, endedAt: 20, note: '完成' },
+    { type: 'text', text: 'B' },
+  ];
+  const { svInc, svOne } = compose(events);
+  for (const [path, [card, ...rest]] of [['增量', svInc], ['重放', svOne]]) {
+    ok(card.k === 'worker' && card.id === 'w' && card.name === '子任务' && card.status === 'ok' && card.note === '完成'
+      && card.startedAt === 10 && card.endedAt === 20
+      && J(card.steps) === J(Array.from({ length: 40 }, (_, i) => ({ kind: 'step', t: String(i + 1) })))
+      && J(rest) === J([{ k: 'text', t: 'AB' }]), '子任务更新不切断正文，保留事件时间和最后 40 步：' + path);
+  }
+}
+
 console.log('\n二、随机串 200 轮（固定种子）');
 {
   const PUSHING = ['text', 'text', 'text', 'reasoning', 'tool_start', 'tool_end', 'done', 'aborted', 'error', 'notice'];
@@ -336,7 +404,23 @@ console.log('\n三·二、小鲸一句话只许一个气泡（2026-11-10 主人�
    * 屏幕就是「小鲸把同一句话说两遍」——刷新前后都在，不是前端重画的锅。
    * 这里把四种真实到达形态各钉一条，少一条都算复发。 */
   const SENT = '（尾鳍轻轻搭在地上，没动）没干啥，就在这儿待着。';
+  const deltaProducer = SRV.match(/onDelta: \(chunk\) => \{\s*try \{\s*send\((\{ type: 'whale_delta'[^\n]+\})\);/);
+  ok(Boolean(deltaProducer), '定位实际的小鲸流式事件生产者');
+  const makeDelta = new Function('WHO', 'sessionId', 'isSpectator', 'chunk', `return (${deltaProducer[1]});`);
+  const fragments = ['看看', '清单', '到哪', '一步'];
+  const interleaved = [{ type: 'whale_stream_start', who: '小鲸' }];
+  fragments.forEach((fragment, index) => {
+    if (index) {
+      const id = `whale-read-${index}`;
+      interleaved.push({ type: 'tool_start', id, name: 'read_file' }, { type: 'tool_end', id, ok: true });
+    }
+    interleaved.push(makeDelta('小鲸', 'test', () => false, fragment));
+  });
+  const interleavedView = compose(interleaved);
+  ok(interleavedView.svInc.find((item) => item.k === 'say')?.t === fragments.join(''), '小鲸四个碎片按顺序完整拼接');
+  ok(interleavedView.svInc.filter((item) => item.k === 'tool' && item.status === 'ok').length === 3, '三张穿插的工具卡仍各自完成');
   const FLOWS = [
+    ['工具卡穿插时，小鲸仍只有一个气泡', interleaved, 1],
     ['① 纯整句（没有流式）：只出一条', [{ type: 'whale', who: '小鲸', text: SENT }], 1],
     ['② start → delta 拼满 → finish → whale 整句：只出一条',
       [{ type: 'whale_stream_start', who: '小鲸' },
@@ -522,6 +606,26 @@ console.log('\n八、历史（跑完 / F5 之后的柜子）：并行工具按 t
   ok(tools2.length === 2 && tools2[1].ok === null && tools2[1].output === '',
     '历史：B 的结果没落盘 → 卡还在，标「没跑完」（ok=null），不冒充失败、不消失',
     J(tools2));
+}
+
+console.log('\n八·二、助手思考点击切换的数据契约');
+{
+  const history = buildMerged({
+    sid: 'reasoning-history',
+    turns: [{ role: 'assistant', text: '最终答复', reasoning: '先检查条件，再推导结果。', turn: 'r1', rewindId: 2 }],
+    live: null, pendingUser: [], notes: [], windowStart: 0,
+  }).items;
+  const assistant = history.find((item) => item.kind === 'assistant');
+  ok(assistant?.reasoning === '先检查条件，再推导结果。', '历史 reasoning 随助手回复输出');
+  ok(history.every((item) => item.kind !== 'think'), '有正文的历史回复不再单独显示 think 行');
+
+  const live = screenOf([
+    { k: 'think', t: '先确认输入，再组织答复。' },
+    { k: 'text', t: '直播回复正文' },
+  ]);
+  ok(live.asst.length === 1 && live.asst[0].reasoning === '先确认输入，再组织答复。', '直播 think 合并到后续助手回复');
+  ok(live.res.items.every((item) => item.kind !== 'think'), '直播有正文时不产生独立 think 行');
+  ok(live.asst[0]?.bubbles?.join('') === '直播回复正文', '切换思考视图不改动回复正文');
 }
 
 console.log('\n结果: ' + pass + ' 过 / ' + fail + ' 挂\n');

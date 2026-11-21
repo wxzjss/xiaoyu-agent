@@ -8,11 +8,10 @@
  * 病根：排队轮（插话 / 定时任务 / 续跑）复用同一份 live 续写，
  * 可 `done` 不是分段线 —— 下一轮的第一段正文接着上一轮最后那段往下拼。
  *
- * 这条检查把三份规则抽出来单独跑（不启服务、不连浏览器）：
- *   ① src/server.mjs 的 appendLiveItem（增量攒清单，界面一直在读它）
- *   ② src/server.mjs 的 buildLiveItems（从头重算）
- *   ③ public/index.html 的 itemsFromEvents（前端镜像）
- * 三份都必须把 done/aborted/error 当分段线，且结果一致。
+ * 这条检查把服务端的两种投影入口抽出来单独跑（不启服务、不连浏览器）：
+ *   ① src/server.mjs 的 appendLiveItem（直播增量）
+ *   ② src/server.mjs 的 buildLiveItems（从头重放，共用增量投影）
+ * 前端只消费服务端 items，不再维护事件投影副本。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -138,25 +137,36 @@ console.log('\n三、两份合成器长期等价（含轮末事件）');
     textsOf(inc).join('').includes('第1句') && textsOf(inc).join('').includes('第200句'));
 }
 
-console.log('\n四、源码层面钉住「这个洞别再开」');
+console.log('\n四、轮末之后的思考不能把两轮正文拼回去');
 
 {
-  t.ok('服务端增量版认轮末（done/aborted/error）',
-    /if \(ev\.type === 'done' \|\| ev\.type === 'aborted' \|\| ev\.type === 'error'\)/.test(SRV));
-  t.ok('服务端一次性版认轮末',
-    /if \(e\.type === 'done' \|\| e\.type === 'aborted' \|\| e\.type === 'error'\) \{[\s\S]{0,400}?flush\(\);[\s\S]{0,600}?continue;/.test(SRV));
-  /* 【2026-11-14 补·轮末封口】
-   * 增量版在轮末会给最后那段正文打不可枚举的 __segEnd（下一段不许拼上去）。
-   * 重算版原来只 flush() 不封口 → 同一串事件两份清单结构不同
-   * （check-live-items-parity 的随机串直接抓出不一致）。现在两边同款：都封口。 */
-  t.ok('服务端一次性版也在轮末给正文封口（与增量版同款）',
-    /__segEnd/.test(SRV.slice(SRV.indexOf('function buildLiveItems('), SRV.indexOf('function buildLiveItems(') + 9000)));
-  /* 【2026-11-09 判据改口径】原来这条查「前端镜像也认轮末」。
-   * 前端那份合成器已经整段删了，所以该守的变成**反面**：
-   * 别再长出第三份（那正是这一轮要根治的东西）。 */
-  t.ok('前端不再有第三份合成器（itemsFromEvents 已删）', FE_MIRROR_GONE);
-  t.ok('轮末标记不会被 JSON 带出去（不可枚举）',
-    /Object\.defineProperty\(it, '__segEnd', \{ value: true, enumerable: false/.test(SRV));
+  const expected = JSON.stringify([
+    { k: 'text', t: 'A' },
+    { k: 'think', t: '下一轮的思考' },
+    { k: 'text', t: 'B' },
+  ]);
+  for (const type of ['done', 'aborted', 'error']) {
+    const { inc, one } = buildBoth([
+      { type: 'text', text: 'A' },
+      { type },
+      { type: 'reasoning', text: '下一轮的思考' },
+      { type: 'text', text: 'B' },
+    ]);
+    t.ok(type + ' 隔开两轮正文且 JSON 只包含公开字段',
+      JSON.stringify(inc) === expected && JSON.stringify(one) === expected,
+      JSON.stringify([inc, one]));
+  }
+
+  const { inc, one } = buildBoth([
+    { type: 'text', text: 'A' },
+    { type: 'text', notice: true, text: '' },
+    { type: 'rate_limited', streak: 1 },
+    { type: 'text', text: 'B' },
+  ]);
+  const continuous = JSON.stringify([{ k: 'text', t: 'AB' }]);
+  t.ok('空通知和同轮重试都让正文继续拼接',
+    JSON.stringify(inc) === continuous && JSON.stringify(one) === continuous,
+    JSON.stringify([inc, one]));
 }
 
 console.log('\n结果: ' + pass + ' 过 / ' + fail + ' 挂\n');

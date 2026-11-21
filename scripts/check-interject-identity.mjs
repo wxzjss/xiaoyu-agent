@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { composeUserMessage } from '../src/attach.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let pass = 0;
@@ -43,6 +44,11 @@ console.log('\n[信箱] steer 带身份 → drainSteps 取回');
   ok(got[0] && got[0].who === '小鲸', 'who 跟着回来了', JSON.stringify(got[0] && got[0].who));
   ok(got[0] && got[0].whoId === 'xiaojing', 'whoId 跟着回来了', JSON.stringify(got[0] && got[0].whoId));
   ok(got[0] && got[0].atChars === 12, 'atChars 没被吞（插话位置仍能算）', String(got[0] && got[0].atChars));
+  const attachments = [{ path: 'fake/photo.png' }, { path: 'fake/file.txt' }];
+  ok(inbox.steer(sid, '  ', { attachments: [{}] }) === 0, '没有有效附件时拒绝空白插话');
+  ok(inbox.steer(sid, '', { attachments }) === 1, '仅附件插话进入信箱');
+  const [onlyAttachments] = inbox.drainSteps(sid);
+  ok(onlyAttachments?.text === '' && JSON.stringify(onlyAttachments.attachments) === JSON.stringify(attachments), '信箱取回完整附件，不替换空正文');
   try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
 }
 
@@ -65,16 +71,20 @@ console.log('\n[服务端] interject → steer 带身份');
 console.log('\n[落盘] agent 把信箱条目写成消息');
 {
   const a = fs.readFileSync(path.join(ROOT, 'src', 'agent.mjs'), 'utf8');
-  const hits = (a.match(/_who: String\(it\.who\)/g) || []).length;
-  ok(hits >= 2, '两处 push（工具轮 / 收尾 drain）都带 _who', 'hits=' + hits);
-  ok(/_whoId: String\(it\.whoId\)/.test(a), '带 _whoId（重画时能认出是哪个身份）');
+  ok(/for \(const it of steered\) appendInboxMessage\(messages, it\)/.test(a)
+    && /for \(const it of late\) appendInboxMessage\(messages, it\)/.test(a), '工具轮和收尾复用同一个信箱消费函数');
+  ok(/_who: String\(it\.who\)/.test(a) && /_whoId: String\(it\.whoId\)/.test(a), '消息带 _who 和 _whoId');
 }
 
 /* ── ④ 界面：认 it.who ───────────────────────────────────── */
 console.log('\n[界面] 直播气泡的署名');
 {
-  const it = fs.readFileSync(path.join(ROOT, 'src-ui', 'items.js'), 'utf8');
-  ok(/who: String\(it\.who \|\| '主人'\)/.test(it), 'liveToItems 用 it.who（服务端给了就不兜底）');
+  globalThis.window = {};
+  const { buildMerged } = await import('../src-ui/items.js');
+  const message = buildMerged({ sid: 'check-interject', turns: [], live: { running: true, items: [
+    { k: 'user', t: '', who: '小鲸', atts: [{ path: 'fake/photo.png' }] },
+  ] } }).items.find((item) => item.tag === '插话');
+  ok(message?.who === '小鲸' && message.atts[0]?.path === 'fake/photo.png', '直播投影保留仅附件插话的署名及附件');
 }
 
 /* ── ⑤ 一轮**跑到一半**才切身份插话：模型那边也要看出换人了 ──
@@ -88,10 +98,35 @@ console.log('\n[界面] 直播气泡的署名');
 console.log('\n[模型视角] 半路插话也要带身份前缀');
 {
   const a = fs.readFileSync(path.join(ROOT, 'src', 'agent.mjs'), 'utf8');
-  ok(/const _needTag = Boolean\(_whoName\)/.test(a), '插话落地时算 needTag');
-  ok(/content: _needTag \? \('\[' \+ _whoName \+ '\] ' \+ _body\) : _body/.test(a), '正文拼上 [名字] 前缀');
-  ok(/_needTag \? \{ _text: String\(it\.text \|\| ''\) \}/.test(a), '原件留在 _text（气泡里不许出现方括号前缀）');
-  ok(/_whoName !== '主人' && _whoName !== '小鱼'/.test(a), '主人/小鱼不自称前缀（不然就是自言自语被标成第三方）');
+  const start = a.indexOf('function appendInboxMessage(');
+  const end = a.indexOf('\n}', start) + 2;
+  const appendInboxMessage = new Function('composeUserMessage', 'isSteerAlreadyLanded',
+    `${a.slice(start, end)}\nreturn appendInboxMessage;`)(composeUserMessage, () => false);
+  const messages = [];
+  appendInboxMessage(messages, { text: '原话', who: '小鲸', whoId: 'xiaojing' });
+  appendInboxMessage(messages, { text: '[小鲸] 原话', who: '小鲸' });
+  appendInboxMessage(messages, { text: '主人原话', who: '主人' });
+  appendInboxMessage(messages, { text: '小鱼原话', who: '小鱼' });
+  ok(messages[0].content === '[小鲸] 原话' && messages[0]._text === '原话', '模型正文加署名前缀，显示保留原话');
+  ok(messages[0]._whoId === 'xiaojing' && messages[1].content === '[小鲸] 原话', '带身份档案 ID，原话已有署名时不叠加');
+  ok(messages[2].content === '主人原话' && messages[3].content === '小鱼原话', '主人和小鱼的原话不加署名前缀');
+
+  const item = {
+    text: '', who: '小鲸', whoId: 'xiaojing', at: 1234, atChars: 12,
+    attachments: [{ path: 'fake/photo.png' }, { path: 'fake/file.txt' }],
+  };
+  const withAttachments = [];
+  appendInboxMessage(withAttachments, item);
+  appendInboxMessage(withAttachments, item);
+  appendInboxMessage(withAttachments, { ...item, at: 1235 });
+  const message = withAttachments[0];
+  ok(message._text === '' && message.content.startsWith('[小鲸] '), '仅附件时显示正文为空，模型附件说明保留署名');
+  ok(message.content.includes('fake/photo.png') && message._images?.[0] === 'fake/photo.png', '图片说明和图片路径都保留');
+  ok(message.content.includes('fake/file.txt') && message._files?.[0] === 'fake/file.txt', '文件说明和文件路径都保留');
+  ok(message._steer && message._atChars === 12 && message.at === 1234, '保留插话位置和时间');
+  ok(withAttachments.length === 2, '同次入队去重，重新发送同一附件仍保留');
+  appendInboxMessage(messages, { text: '内部提示', _sysNote: true, who: '小鲸' });
+  ok(messages.at(-1).context === true && messages.at(-1)._sysNote === true && !messages.at(-1)._who, '内部提示继续作为隐藏上下文');
 }
 
 console.log('\n结果：' + pass + ' 过 / ' + fail + ' 挂');

@@ -9,12 +9,13 @@
 import { writeFileSync, mkdirSync, existsSync, statSync, unlinkSync } from 'node:fs';
 import { resolve, isAbsolute, join, dirname } from 'node:path';
 import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { config } from './config.mjs';
 import { workspaceFor, sharedWorkspace, currentSessionId } from './workspace.mjs';
 
 /** 脚本所在的 scripts 目录：仓库版和打包版位置不同，按运行时目录往上找。 */
 function scriptsDir() {
-  const here = dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  const here = dirname(fileURLToPath(import.meta.url));
   const cands = [
     resolve(here, '..', 'scripts'),                        // data/code/src -> data/code/scripts
     resolve(here, '..', '..', 'scripts'),
@@ -29,6 +30,7 @@ function runScript(script, args, timeoutMs = 90000) {
   return new Promise((ok, bad) => {
     execFile(process.execPath, [join(scriptsDir(), script), ...args], {
       timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+      env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env,
     }, (err, stdout, stderr) => {
       if (err) {
         const msg = String(stderr || err.message || '').trim().slice(-800);

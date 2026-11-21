@@ -14,6 +14,8 @@
  * 临时会话用完就删。
  */
 import { readFileSync, existsSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { readUISource } from './_ui-src.mjs';
 
 /* 【2026-11-12 修·别再往真身 App 里塞测试会话】
@@ -24,7 +26,7 @@ import { readUISource } from './_ui-src.mjs';
  * —— 主人看到的「跑个回归却弹干完了、会话名一串英文」就是它。
  * 现在固定起隔离实例（自己的端口 + 临时数据目录），跟真身彻底无关。 */
 import { startIsolated } from './_test-instance.mjs';
-const iso = await startIsolated({ appPort: 8793 });
+const iso = await startIsolated({ appPort: 8793, browser: false });
 const BASE = iso.base;
 /* 【2026-11-09】隔离全量回归时数据目录是临时的，不能再写死主人那份 */
 const DATA = iso.dataDir;
@@ -204,6 +206,123 @@ for (let k = 0; k < 50; k++) {
 }
 ok(!!d2, '中断后会话还在');
 ok(!!d2 && d2.running !== true, '停止后 running 被清掉');
+
+if (iso.localModel) {
+  console.log('\n=== 8. 仅附件插话 ===');
+  const attachments = [
+    { path: DATA + '/fake-image.png', name: 'fake-image.png', kind: 'image' },
+    { path: DATA + '/fake-file.txt', name: 'fake-file.txt', kind: 'file' },
+  ];
+  const post = (route, data) => api(route, { method: 'POST', body: JSON.stringify(data) });
+  const newAttachmentSession = async (title) => {
+    const result = await post('/api/sessions/new', { title, opening: false, agentIds: ['xiaoyu'] });
+    const id = result.j?.session?.id;
+    if (!id) throw new Error('建附件测试会话失败：' + result.t.slice(0, 200));
+    created.push(id);
+    return id;
+  };
+  const sendAttachment = (sessionId) => post('/api/interject', { sessionId, attachments, atChars: 4 });
+  const checkAttachment = async (id, label) => {
+    const msg = onDisk(id)?.messages?.find((m) => m._steer && m._images?.includes(attachments[0].path));
+    ok(msg?._text === '' && msg._files?.includes(attachments[1].path) && msg._who === '主人', label + '保留附件、空原文和署名');
+    ok(attachments.every((a) => msg?.content.includes(a.path)), label + '模型正文保留图和文件路径');
+    const history = await post('/api/sessions/select', { id });
+    const turn = history.j?.session?.turns?.find((m) => m.steer && m.atts?.some((a) => a.path === attachments[0].path));
+    ok(turn?.text === '' && turn.atts.length === 2 && turn.steerAt === 4, label + '历史回读仍可显示附件及插话位置');
+    return msg;
+  };
+
+  const idleId = await newAttachmentSession('__e2e_idle_attachment__');
+  const idle = await sendAttachment(idleId);
+  ok(idle.j?.ok === true && idle.j?.running === false, '空闲插话直接落盘');
+  await checkAttachment(idleId, '空闲插话');
+
+  const fakeModel = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ data: [{ id: 'qa-interject' }] }));
+      return;
+    }
+    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+      res.writeHead(404).end();
+      return;
+    }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const payload = JSON.parse(raw);
+    const content = '本地模型附件回归回复。';
+    if (!payload.stream) {
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content } }] }) + '\n\n');
+    if (gate) {
+      const current = gate;
+      gate = null;
+      current.started.resolve();
+      await current.release.promise;
+    }
+    if (!res.destroyed) res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  let gate = null;
+  fakeModel.listen(0, '127.0.0.1');
+  await once(fakeModel, 'listening');
+  try {
+    const saved = await post('/api/models/save', {
+      model: 'qa-interject', apiKey: 'qa-local',
+      baseURL: 'http://127.0.0.1:' + fakeModel.address().port + '/v1',
+    });
+    if (!saved.j?.model?.id) throw new Error('无法保存附件回归使用的本地模型：' + saved.t);
+    const selected = await post('/api/models/select', { id: saved.j.model.id });
+    if (selected.status !== 200) throw new Error('无法切换到附件回归模型：' + selected.t);
+    for (const stop of [false, true]) {
+      const label = stop ? '停止后' : '忙时收尾后';
+      const id = await newAttachmentSession('__e2e_' + label + '__');
+      const current = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+      gate = current;
+      const signal = AbortSignal.timeout(20000);
+      const stream = fetch(BASE + '/api/chat', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: id, message: '测试插话' }), signal,
+      }).then((res) => res.text());
+      try {
+        await Promise.race([
+          current.started.promise,
+          stream.then(() => { throw new Error('假模型启动之前该轮已结束'); }),
+        ]);
+        const queued = await sendAttachment(id);
+        ok(queued.j?.running === true && queued.j?.steered === true && queued.j?.count === 1, label + '的仅附件插话成功进入信箱');
+        const live = await api('/api/chat/live?sessionId=' + id);
+        const hasAttachments = (entry) => entry?.who === '主人' && attachments.every((a) =>
+          entry.atts?.some((att) => att.path === a.path && att.kind === a.kind && att.name === a.name));
+        ok(hasAttachments(live.j?.events?.find((event) => event.type === 'steer' && event.atts))
+          && hasAttachments(live.j?.items?.find((item) => item.k === 'user')), label + '保留直播原始事件及投影的附件与署名');
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const sameText = await post('/api/interject', { sessionId: id, message: '同一句插话', atChars: 4 });
+          ok(sameText.j?.steered === true && sameText.j?.count === attempt + 2, label + '接纳第 ' + (attempt + 1) + ' 次同文插话');
+        }
+        if (stop) await post('/api/stop', { sessionId: id });
+      } finally {
+        current.release.resolve();
+        await stream;
+      }
+      const msg = await checkAttachment(id, label);
+      if (stop) {
+        ok(msg?._keptOnStop === true, '停止保留信箱里尚未消费的附件');
+        await post('/api/stop', { sessionId: id });
+      }
+      const matching = onDisk(id)?.messages?.filter((m) => m._images?.includes(attachments[0].path));
+      ok(matching?.length === 1, label + '附件在历史中恰好保留一次');
+      const repeated = onDisk(id)?.messages?.filter((m) => m._steer && (m._text ?? m.content) === '同一句插话');
+      ok(repeated?.length === 2 && repeated.every((m) => m._inboxId)
+        && new Set(repeated.map((m) => m._inboxId)).size === 2, label + '同文插话分别落盘且保留各自的投递标识');
+    }
+  } finally {
+    fakeModel.closeAllConnections();
+    fakeModel.close();
+  }
+}
 
 console.log('\n=== 清理 ===');
 for (const id of created) {

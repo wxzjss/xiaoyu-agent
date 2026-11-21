@@ -5,11 +5,12 @@
 // 【坑】隔离数据目录的环境变量是 MINI_AGENT_DATA（config.mjs 只认这个）。
 // 写成 XIAOYU_DATA_DIR 的话 config 照样落到真实 APPDATA 目录，
 // 测试会在主人真信箱里建文件 —— 看着全 PASS，其实测的是真数据。
-import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-const DATA = join(tmpdir(), 'xy-peer-ack-' + Date.now());
+const DATA = mkdtempSync(join(tmpdir(), 'xy-peer-ack-'));
 process.env.MINI_AGENT_DATA = DATA;
 mkdirSync(join(DATA, '.state', 'peers'), { recursive: true });
 
@@ -69,14 +70,18 @@ const bad = peer.takeMail(ME);
 ok('坏行被跳过、好行留下', bad.length === 1, 'len=' + bad.length);
 
 console.log('=== 6. 占用不会永久卡住（模拟进程崩在中间） ===');
-// 拿一封、不签收不释放，直接换一个"新会话"取 —— 老占用同 id 已占，应当取不到；
-// 但 releaseClaimedMail 之后必须能取到（模拟进程重启后占用清零）
+// 旧进程取信后不签收、不释放。新进程读取同一个临时数据目录，必须能重新拿到这封信。
 clean();
 peer.postMail({ from: OTHER, to: ME, text: '崩在半路的信' });
 peer.takeMail(ME);
-peer.releaseClaimedMail(ME);   // 进程重启后内存里的占用天然全没了，等价于这一步
-const again = peer.takeMail(ME);
-ok('进程重启后这封信还能取到', again.length === 1, 'len=' + again.length);
+const peerUrl = new URL('../src/peer.mjs', import.meta.url).href;
+const restarted = spawnSync(process.execPath, ['--input-type=module', '-e',
+  'const peer = await import(process.argv[1]); process.stdout.write(JSON.stringify(peer.takeMail(process.argv[2])));',
+  peerUrl, ME], { encoding: 'utf8', timeout: 5000, env: process.env });
+let again = [];
+try { again = JSON.parse(restarted.stdout.trim().split(/\r?\n/).at(-1)); } catch {}
+ok('新进程能重新取到旧进程未签收的信', restarted.status === 0 && again.length === 1
+  && again[0].text === '崩在半路的信', restarted.error?.message || 'len=' + again.length);
 
 clean();
 rmSync(DATA, { recursive: true, force: true });

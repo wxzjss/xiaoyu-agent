@@ -1,88 +1,132 @@
-﻿/* 【2026-11-15】send_file 重复发同一文件 → 自动移除旧卡（主人钦点）
- * 验三处同口径去重逻辑：appendLiveItem / buildLiveItems（server.mjs）+
- * dedupeFileCards（src-ui/items.js）。同名文件常驻，正式回归进 run-all-checks。 */
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { makeTempDir } from './_tmp.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const t = {
-  n: 0, pass: 0,
-  ok(name, cond) { this.n++; if (cond) { this.pass++; console.log('  ✔ ' + name); } else console.log('  ✘ ' + name); },
-  done() { console.log(`\n${this.pass}/${this.n} 过`); process.exit(this.pass === this.n ? 0 : 1); },
-};
+const data = makeTempDir('xy-sentfile-dedupe-');
+const workspace = join(data, 'workspace');
+const fileA = join(workspace, 'a', '报告.txt');
+const fileB = join(workspace, 'b', '报告.txt');
+for (const dir of ['a', 'b']) mkdirSync(join(workspace, dir), { recursive: true });
+writeFileSync(fileA, '第一份');
+writeFileSync(fileB, '第二份');
+writeFileSync(join(data, '.env'), '');
 
-const SERVER = fs.readFileSync(path.join(ROOT, 'src', 'server.mjs'), 'utf8');
-const ITEMS = fs.readFileSync(path.join(ROOT, 'src-ui', 'items.js'), 'utf8');
+// 老直播日志只有路径。一张卡更新时应移到正文之后，同名的另一张仍在。
+const replayId = 'sentfile-replay';
+const journalDir = join(data, '.state', 'live');
+mkdirSync(journalDir, { recursive: true });
+const legacyFile = (path, size) => ({ type: 'sentfile', file: { path, size, name: '报告.txt' } });
+const journal = [legacyFile(fileA, 1), legacyFile(fileB, 2), { type: 'text', text: '中间的话' }, legacyFile(fileA, 3)];
+writeFileSync(join(journalDir, replayId + '.jsonl'), [
+  { k: 'head', sid: replayId, startedAt: Date.now() },
+  ...journal.map((ev) => ({ k: 'ev', ev })),
+].map((row) => JSON.stringify(row)).join('\n') + '\n');
 
-/** 从源码里按大括号配对抠出一个函数体（跟 check-steer-dedupe 同款） */
-function grabFn(src, name) {
-  const i = src.indexOf('function ' + name + '(');
-  if (i < 0) return null;
-  const open = src.indexOf('{', i);
-  if (open < 0) return null;
-  let depth = 0;
-  for (let k = open; k < src.length; k++) {
-    if (src[k] === '{') depth++;
-    else if (src[k] === '}') {
-      depth--;
-      if (depth === 0) { try { return new Function(src.slice(i, k + 1) + '\nreturn ' + name + ';')(); } catch (e) { console.log('  (grab ' + name + ' 报错: ' + e.message + ')'); return null; } }
+const ready = Promise.withResolvers();
+const release = Promise.withResolvers();
+const calls = [fileA, null, fileA, fileB, fileA];
+let step = 0;
+const upstream = createServer(async (req, res) => {
+  if (req.method !== 'POST' || req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+  for await (const _ of req) { /* 只需消费请求，回复由步骤决定。 */ }
+  const index = step++;
+  const file = calls[index];
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  const emit = (delta, finish_reason = null) => res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+  if (file) {
+    emit({ tool_calls: [{ index: 0, id: `send-${index}`, type: 'function', function: {
+      name: 'send_file', arguments: JSON.stringify({ path: file, note: `交付 ${index}` }),
+    } }] });
+    emit({}, 'tool_calls');
+  } else {
+    if (index === calls.length) {
+      ready.resolve();
+      await release.promise;
     }
+    emit({ content: index === 1 ? '第一次交付' : '第二次交付' });
+    emit({}, 'stop');
   }
-  return null;
+  res.end('data: [DONE]\n\n');
+});
+upstream.listen(0, '127.0.0.1');
+await once(upstream, 'listening');
+
+let server;
+let failure = false;
+try {
+  Object.assign(process.env, {
+    MINI_AGENT_DATA: data, MINI_AGENT_QUIET: '1', XY_TEST_INSTANCE: '1', WORKSPACE: workspace,
+    BASE_URL: `http://127.0.0.1:${upstream.address().port}/v1`, MODEL: 'qa-sentfile', API_KEY: 'qa-sentfile',
+  });
+  const { startServer } = await import('../src/server.mjs');
+  globalThis.window = {};
+  const { buildMerged } = await import('../src-ui/items.js');
+  server = await startServer({ port: 0, quiet: true, selfCheck: false });
+  async function request(route, payload) {
+    const res = await fetch(server.url + route, {
+      signal: AbortSignal.timeout(20_000),
+      ...(payload ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : {}),
+    });
+    assert.ok(res.ok, `${route} 返回 ${res.status}`);
+    return route === '/api/chat' ? res.text() : res.json();
+  }
+  const live = (id) => request('/api/chat/live?sessionId=' + id);
+  const replay = await live(replayId);
+  assert.deepEqual(replay.items.map((item) => [item.k, item.path ?? item.t, item.size ?? null]), [
+    ['file', fileB, 2], ['text', '中间的话', null], ['file', fileA, 3],
+  ], '恢复日志按路径合并重复文件，保留同名异路径文件及中间正文');
+  console.log('通过：重放文件卡');
+
+  const { session: { id } } = await request('/api/sessions/new', { title: '文件卡回归', opening: false, agentIds: ['xiaoyu'] });
+  const chat = (message) => request('/api/chat', { sessionId: id, message });
+  const history = async () => (await request('/api/sessions/select', { id })).session.turns;
+  const landed = () => JSON.parse(readFileSync(join(data, '.state', 'sessions', id + '.json'), 'utf8')).messages;
+  const first = await chat('第一次发报告');
+  assert.match(first, /"type":"done"/);
+  const firstTurns = await history();
+  assert.deepEqual(landed().flatMap((msg) => msg._out ?? []).map((file) => file.path), [fileA], '初次发送已写入磁盘');
+
+  const second = chat('发两份报告，再重发第一份');
+  try {
+    await Promise.race([ready.promise, second.then(() => { throw new Error('文件尚未按指定顺序发送，当前轮已经结束'); })]);
+    const snapshot = await live(id);
+    assert.equal(snapshot.running, true);
+    assert.deepEqual(snapshot.events.filter((ev) => ev.type === 'sentfile').map((ev) => ev.file.path), [fileA, fileB, fileA]);
+    const cards = snapshot.items.filter((item) => item.k === 'file');
+    assert.deepEqual(cards.map((item) => item.path), [fileB, fileA], '增量只保留最新位置的重复卡，保留同名异路径卡');
+    assert.ok(cards.every((item) => item.name === '报告.txt'));
+    console.log('通过：直播重复发送');
+
+    const turns = [...firstTurns, { role: 'user', text: '发两份报告，再重发第一份', turn: snapshot.turnId }];
+    const merged = buildMerged({ sid: id, turns, live: snapshot }).items;
+    assert.deepEqual(merged.filter((item) => item.kind === 'file').map((item) => [item.path, item.isLive]), [
+      [fileB, true], [fileA, true],
+    ], '历史与直播都有该文件时，屏幕只留直播最新卡');
+    assert.ok(merged.some((item) => item.kind === 'assistant' && item.bubbles.includes('第一次交付')), '旧回复继续显示');
+    console.log('通过：历史与直播合并');
+  } finally {
+    release.resolve();
+    await second;
+  }
+  assert.match(await second, /"type":"done"/);
+  const messages = landed();
+  const finalFiles = messages.flatMap((msg) => (msg._out ?? []).map((file) => [msg.content, file.path]));
+  assert.deepEqual(finalFiles.map(([, path]) => path).sort(), [fileA, fileB].sort(), '轮末落盘清除前轮的重复卡，保留两条独立路径');
+  assert.ok(finalFiles.every(([text]) => text !== '第一次交付'), '前轮消息不再挂同一批文件');
+  const reopened = buildMerged({ sid: id, turns: await history() }).items;
+  assert.deepEqual(reopened.filter((item) => item.kind === 'file').map((item) => item.path).sort(), [fileA, fileB].sort());
+  console.log('通过：磁盘落盘及历史回读');
+} catch (error) {
+  failure = true;
+  console.error(error);
+} finally {
+  await server?.close();
+  upstream.closeAllConnections();
+  await new Promise((resolve) => upstream.close(resolve));
 }
-
-const appendLiveItem = grabFn(SERVER, 'appendLiveItem');
-const dedupeFileCards = grabFn(ITEMS, 'dedupeFileCards');
-
-t.ok('appendLiveItem 能从 server.mjs 抠出来跑', typeof appendLiveItem === 'function');
-t.ok('dedupeFileCards 能从 items.js 抠出来跑', typeof dedupeFileCards === 'function');
-
-/* ── ① appendLiveItem：同 fkey 旧卡被移除、新卡在尾部 ── */
-if (typeof appendLiveItem === 'function') {
-  const items = [
-    { k: 'file', name: '提示词.txt', fkey: 'C:\\x\\提示词.txt', t: 1 },
-    { k: 'text', text: '别的消息' },
-  ];
-  appendLiveItem(items, { type: 'sentfile', file: { name: '提示词.txt', path: 'C:\\x\\提示词.txt' }, ts: 2 });
-  const fileCards = items.filter((x) => x.k === 'file' && x.name === '提示词.txt');
-  t.ok('旧文件卡被移除（只剩 1 张）', fileCards.length === 1);
-  t.ok('新卡在清单尾部', items[items.length - 1]?.name === '提示词.txt');
-  t.ok('别的消息没被误伤', items.some((x) => x.k === 'text' && x.text === '别的消息'));
-
-  /* 不同文件不受影响 */
-  const items2 = [
-    { k: 'file', name: 'a.txt', fkey: 'C:\\a.txt' },
-    { k: 'file', name: 'b.txt', fkey: 'C:\\b.txt' },
-  ];
-  appendLiveItem(items2, { type: 'sentfile', file: { name: 'c.txt', path: 'C:\\c.txt' } });
-  t.ok('发不同文件时旧卡都保留', items2.filter((x) => x.k === 'file').length === 3);
-
-  /* 【防误删】同名但不同路径 ≠ 同一个文件，不许互相顶掉 */
-  const items3 = [
-    { k: 'file', name: 'x.txt', fkey: 'C:\\a\\x.txt' },
-    { k: 'file', name: 'x.txt', fkey: 'C:\\b\\x.txt' },
-  ];
-  appendLiveItem(items3, { type: 'sentfile', file: { name: 'x.txt', path: 'C:\\c\\x.txt' } });
-  t.ok('同名不同路径的三张卡互不顶掉', items3.filter((x) => x.k === 'file').length === 3);
-}
-
-/* ── ② dedupeFileCards：跨来源合并（历史轮 _out + 直播卡）只留最新 ── */
-if (typeof dedupeFileCards === 'function') {
-  const merged = [
-    { kind: 'file', name: '提示词.txt', fkey: 'C:\\\\x\\\\提示词.txt', ts: 1 },
-    { kind: 'text', text: '中间的话' },
-    { kind: 'file', name: '提示词.txt', fkey: 'C:\\\\x\\\\提示词.txt', ts: 2 },
-  ];
-  const out = dedupeFileCards(merged);
-  t.ok('跨来源同 fkey 只留最新一张', out.filter((x) => x.kind === 'file' && x.name === '提示词.txt').length === 1);
-  t.ok('留下的那张是 ts 较新的', out.find((x) => x.kind === 'file')?.ts === 2);
-  t.ok('text 气泡不受影响', out.some((x) => x.kind === 'text' && x.text === '中间的话'));
-}
-
-/* ── ③ 历史轮 _out 合并点：合并前先清前面消息里的同 key 旧条目 ── */
-t.ok('server.mjs 落盘处有「先清历史 _out 同 key」的合并逻辑',
-  SERVER.includes('自动移除旧卡片') && SERVER.includes('_newKeys'));
-t.ok('三处口径都用 fkey 指纹', (SERVER.match(/fkey/g) || []).length >= 4 && (ITEMS.match(/fkey/g) || []).length >= 2);
-
-t.done();
+// 服务端的后台定时器不属于这项检查。
+process.exit(failure ? 1 : 0);

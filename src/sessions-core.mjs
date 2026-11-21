@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, rename
 import * as fsp from 'node:fs/promises';
 import { join, dirname, basename } from 'node:path';
 import { config } from './config.mjs';
+import { acknowledgeSavedTools } from './tool-journal.mjs';
 
 const DIR = join(config.dataDir, '.state', 'sessions');
 const TRASH = join(DIR, '.trash');
@@ -711,6 +712,7 @@ export function saveSession(session, _attempt = 0) {
     return saveSession(session, _attempt + 1);
   }
   writeFileAtomic(fileFor(session.id), JSON.stringify(payload));
+  acknowledgeSavedTools(session.id, payload.messages);
   if (session._wipe) delete session._wipe;
   return session;
 }

@@ -110,7 +110,19 @@ class CheckBootLogic {
         check("forModel：结尾[图片]当作占位符", !Pure.forModel("我想发[图片]").contains("[图片]"),
                 "得到 " + Pure.forModel("我想发[图片]"));
 
-        // ── 6. clip：会话标题截断不能切坏 emoji ──
+        // ── 7. shouldCollapse：折叠的三条边界（0.9.53 P2） ──
+        String longText = repeat("鲸", Pure.COLLAPSE_CHARS + 1);
+        check("折叠：超长又来自历史 → 折", Pure.shouldCollapse("assistant", longText, 3), "长文没被折起来");
+        check("折叠：正好等于阈值不折", !Pure.shouldCollapse("assistant",
+                repeat("鲸", Pure.COLLAPSE_CHARS), 3), "边界差一位就折了，短回复也加展开键");
+        check("折叠：短回复不折", !Pure.shouldCollapse("assistant", "好的", 3), "短回复也折了");
+        // 错误提示再长也不能折 —— 报错就是要让人一眼看全
+        check("折叠：错误提示不折", !Pure.shouldCollapse("error", longText, -1), "错误被折起来了");
+        // 流式里的临时气泡不在历史里（msgIndex = -1），它一会儿还要变长
+        check("折叠：临时气泡不折", !Pure.shouldCollapse("assistant", longText, -1), "等待中的气泡被折了");
+        check("折叠：null content 安全", !Pure.shouldCollapse("assistant", null, 0), "空内容被判成要折");
+
+        // ── 8. clip：会话标题截断不能切坏 emoji ──
         String clipped = Pure.clip("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十", 24);
         check("clip：24 字截断", clipped.codePointCount(0, clipped.length()) == 25, "得到 " + clipped);
         String emoji = Pure.clip("🐳🐳🐳🐳🐳", 3);
@@ -129,5 +141,12 @@ class CheckBootLogic {
         } catch (org.json.JSONException e) {
             return false;
         }
+    }
+
+    /** 造一段指定长度的字符串（Java 8 没有 String.repeat） */
+    private static String repeat(String unit, int times) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < times; i++) sb.append(unit);
+        return sb.toString();
     }
 }

@@ -16,7 +16,7 @@ SRC = HERE.parent.parent / "app/src/main/java/com/xiaoyu/agent/mobile/LocalChatA
 COPY = HERE / "Pure.java"
 
 # 要核对的方法名
-METHODS = ["contentOf", "flatText", "forModel", "clip", "validateMessages"]
+METHODS = ["contentOf", "flatText", "forModel", "clip", "validateMessages", "shouldCollapse"]
 
 
 def strip_comments(text: str) -> str:

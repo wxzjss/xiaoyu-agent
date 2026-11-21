@@ -61,9 +61,11 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -160,6 +162,56 @@ public class LocalChatActivity extends Activity {
     private String pendingJumpQuery = "";
     /** render() 里被标为命中的那个气泡，滚完就置空 */
     private TextView jumpTarget;
+
+    /**
+     * 【0.9.53 加】每个会话各自记住滚到哪儿了。
+     *
+     * 为什么不写进存档：这是「这次打开 App 里翻到哪儿」的临时状态，
+     * 冷启动从头看更合理，也会让 local-chat.json 多出一堆没人看的数据。
+     *
+     * 为什么连消息条数一起记：主人翻到中间、切去隔壁问一句，隔壁在跑回复时
+     * 这条会话的历史可能又多了几条。这种时候还原旧位置就会停在中间，
+     * 看不见新来的回复 —— 条数变了就当「上次的位置作废」，直接跳到底。
+     */
+    private final Map<String, ScrollMark> scrollMemory = new HashMap<>();
+
+    private static final class ScrollMark {
+        final int y;
+        final int messageCount;
+
+        ScrollMark(int y, int messageCount) {
+            this.y = y;
+            this.messageCount = messageCount;
+        }
+    }
+
+    /**
+     * 【0.9.53 加】下一次 render() 无视 scrollMemory，一定跳到底。
+     *
+     * 发消息、重新生成、重试之后要看到新内容 —— 这时候还原「上次翻到中间的位置」
+     * 就变成 bug 了（发了消息却看不见回复）。这些入口先把它置 true。
+     */
+    private boolean scrollToBottomNext = false;
+
+    /**
+     * 【0.9.53】多长算「长文」。按字符算而不是按行算 —— 渲染前拿不到行数，
+     * 按字符是最省事的近似。约 600 字在手机上已经超过一屏了。
+     */
+    private static final int COLLAPSE_CHARS = 600;
+    /** 收起时露几行：12 行大约一屏多一点，够看清在讲什么 */
+    private static final int COLLAPSED_LINES = 12;
+
+    /**
+     * 【0.9.53】这条气泡要不要折起来。
+     *
+     * 单独抽成方法是为了能离机验（见 docs/offline-checks）：三条边界很容易写错 ——
+     * 错误提示不该折、流式里的临时气泡不该折（它一会儿还要长）、短回复不该折。
+     */
+    static boolean shouldCollapse(String role, String content, int msgIndex) {
+        if ("error".equals(role)) return false;          // 错误提示要让人立刻看全
+        if (msgIndex < 0) return false;                  // 不在历史里的临时气泡（等待中、流式）
+        return content != null && content.length() > COLLAPSE_CHARS;
+    }
 
     private static final int STORE_VERSION = 1;
 
@@ -488,6 +540,21 @@ public class LocalChatActivity extends Activity {
                 empty.addView(configure, Ui.lpMT(ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 10, this));
             }
+            /**
+             * 【0.9.53 加】空会话时给个「看历史会话」的入口。
+             *
+             * 以前新开一个空会话，屏幕上只有一句「开启对话」，想说「我上次问的那个呢」
+             * 只能自己去猜左上角那个「≡」是干什么的。这里直接把路指出来。
+             * 只在**真的有别的会话**时才显示 —— 整个 App 只有一个空会话时，
+             * 摆个「看历史会话」点进去还是空的，纯属添乱。
+             */
+            if (sessions.size() > 1) {
+                Button history = compactButton("看历史会话");
+                history.setOnClickListener(v -> openDrawer());
+                LinearLayout.LayoutParams hp = Ui.lpMT(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, needsKey ? 6 : 12, this);
+                empty.addView(history, hp);
+            }
             list.addView(empty, Ui.lpMT(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 16, this));
         } else {
@@ -515,7 +582,24 @@ public class LocalChatActivity extends Activity {
                 scroll.smoothScrollTo(0, Math.max(0, y));
             });
         } else {
-            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+            /**
+             * 【0.9.53】切回来时还原上次翻到的位置；没记过（新会话、冷启动）才跳到底。
+             *
+             * 以前这里无条件 fullScroll(FOCUS_DOWN)：主人翻到三天前的对话，
+             * 去隔壁会话问一句再切回来，直接被弹到最底下，得重新往上翻。
+             */
+            final ScrollMark mark = scrollToBottomNext ? null : scrollMemory.get(activeSession.id);
+            scrollToBottomNext = false;
+            // 历史条数变了就说明期间又来了消息，旧位置作废
+            final Integer remembered = (mark == null || mark.messageCount != activeSession.messages.length())
+                    ? null : mark.y;
+            scroll.post(() -> {
+                if (remembered != null) {
+                    scroll.scrollTo(0, remembered);
+                } else {
+                    scroll.fullScroll(View.FOCUS_DOWN);
+                }
+            });
         }
     }
 
@@ -1230,6 +1314,8 @@ public class LocalChatActivity extends Activity {
                 .setPositiveButton("删除", (d, w) -> {
                     if (activeTurn != null && activeTurn.session == session) return;
                     sessions.remove(session);
+                    // 【0.9.53】会话没了，它的滚动记忆也得跟上，否则死死攥着一个没人认领的 id
+                    scrollMemory.remove(session.id);
                     if (activeSession == session) {
                         activeSession = orderedSessions().get(0);
                         render();
@@ -1254,6 +1340,7 @@ public class LocalChatActivity extends Activity {
                     for (Session session : targets) {
                         if (activeTurn != null && activeTurn.session == session) continue;
                         sessions.remove(session);
+                        scrollMemory.remove(session.id);
                     }
                     if (sessions.isEmpty()) {
                         sessions.add(new Session(UUID.randomUUID().toString(), new JSONArray()));
@@ -1295,6 +1382,7 @@ public class LocalChatActivity extends Activity {
                 .setMessage("所有对话将都被清空且无法找回。")
                 .setPositiveButton("全部删除", (d, w) -> {
                     sessions.clear();
+                    scrollMemory.clear();
                     activeSession = new Session(UUID.randomUUID().toString(), new JSONArray());
                     sessions.add(activeSession);
                     picked.clear();
@@ -1312,10 +1400,21 @@ public class LocalChatActivity extends Activity {
             Toast.makeText(this, "等这一轮说完再新建", Toast.LENGTH_SHORT).show();
             return;
         }
+        /**
+         * 【0.9.53】这里不走 selectSession，所以两件本该它做的事得自己做：
+         *  · 记下当前会话翻到哪儿了（不然从 A 新建会话，A 的位置就丢了）
+         *  · 清掉待发图片（那是准备发给 A 的，带到新会话里点发送不是主人的意思）
+         */
+        if (activeSession != null) {
+            scrollMemory.put(activeSession.id,
+                    new ScrollMark(scroll.getScrollY(), activeSession.messages.length()));
+        }
+        clearPendingImages(true);
         Session session = new Session(UUID.randomUUID().toString(), new JSONArray());
         session.updatedAt = System.currentTimeMillis();
         sessions.add(session);
         activeSession = session;
+        scrollToBottomNext = true;
         save();
         render();
         closeOverlay();
@@ -1409,6 +1508,14 @@ public class LocalChatActivity extends Activity {
              * 带到另一个会话里再点发送，主人根本没这个意思。
              */
             clearPendingImages(true);
+            /**
+             * 【0.9.53】走之前把当前会话翻到哪儿记下来，一会儿切回来能原位还回去。
+             * 记在 scrollMemory 里而不是存档里 —— 这是本次运行的临时状态。
+             */
+            if (activeSession != null) {
+                scrollMemory.put(activeSession.id,
+                        new ScrollMark(scroll.getScrollY(), activeSession.messages.length()));
+            }
         }
         activeSession = session;
         input.setText("");
@@ -1467,6 +1574,44 @@ public class LocalChatActivity extends Activity {
         // 最宽占屏幕八成，再长就自己换行（TextView 自己的上限，不用外面套壳）
         b.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
         box.addView(b);
+        /**
+         * 【0.9.53 加】长文折叠。
+         *
+         * 模型一答两千字，一条气泡就铺满整屏，想回头找上一句得一直往上划。
+         * 收起时只露前 12 行（约一屏多一点点，能看清在说什么），下面给「展开全文」。
+         *
+         * 三条约束，缺一个就变成新的麻烦：
+         *  · 只折「本来就长」的（字符数够多）。短回复也加个展开键就是画蛇添足。
+         *  · 错误提示和「正在等待回复…」绝不折 —— 那两种就是要让人立刻看全。
+         *  · 折叠是纯界面行为，**不动 content**：复制、搜索、发给模型拿到的还是全文。
+         * 用 maxLines 而不是截字符串，就是为了留全文；展开只需把 maxLines 设回 MAX。
+         *
+         * 【跟 finishTurn 的配合】流式过程中的气泡 msgIndex = -1，本来就不折（见 shouldCollapse）；
+         * 回复结束时 finishTurn 只调 updateReply 改文字、不重画，所以正在长出来的那条
+         * 不会在瞬间被折回去。折叠只在「下次重画」时出现 —— 主人重新打开这一段时才收起，
+         * 这个时机是对的：刚说完时他想看全文，隔天再看时收起才省地方。
+         */
+        if (shouldCollapse(role, content, msgIndex)) {
+            b.setMaxLines(COLLAPSED_LINES);
+            b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            TextView toggle = Ui.text(this, "展开全文", 12.5f, me ? 0xFFE8F4FF : Ui.ACCENT, true);
+            toggle.setPadding(0, Ui.dp(this, 6), 0, 0);
+            final boolean[] expanded = {false};
+            toggle.setOnClickListener(v -> {
+                expanded[0] = !expanded[0];
+                b.setMaxLines(expanded[0] ? Integer.MAX_VALUE : COLLAPSED_LINES);
+                b.setEllipsize(expanded[0] ? null : android.text.TextUtils.TruncateAt.END);
+                toggle.setText(expanded[0] ? "收起" : "展开全文");
+                if (!expanded[0]) {
+                    // 收起时要让气泡自己露出来，否则主人收完发现眼前是空的
+                    scroll.post(() -> {
+                        int y = box.getTop() - Ui.dp(this, 60);
+                        scroll.smoothScrollTo(0, Math.max(0, y));
+                    });
+                }
+            });
+            box.addView(toggle);
+        }
 
         /**
          * 【0.9.52 加】长按操作：复制 / 重新生成 / 删除这条。
@@ -2706,6 +2851,8 @@ public class LocalChatActivity extends Activity {
          * 已经不在布局里的 TextView，流式更新全打在空气上，界面永远停在「正在等待回复…」。
          * 这里保持原顺序，别改。
          */
+        // 【0.9.53】发送/重生成/重试都要看见新内容，别还原上次翻到中间的位置
+        scrollToBottomNext = true;
         render();
         turn.bubble = addBubble("assistant", "正在等待回复…");
         new Thread(() -> runTurn(turn), "local-chat").start();
@@ -2728,9 +2875,19 @@ public class LocalChatActivity extends Activity {
         return parts;
     }
 
+    /**
+     * 切换「回复中 / 空闲」时的界面状态。
+     *
+     * 【0.9.53 注意，别再把 input 加回来】以前这里是 input.setEnabled(!busy)。
+     * 禁用 EditText 会让它立刻失去焦点，系统跟着把键盘收回去 —— 主人正打着字，
+     * 一点发送键盘就「啪」地掉下去，光标也没了，想接着说下一句得再点一次输入框。
+     * 而且禁用还会让正在打的草稿被系统存进「禁用态」，回来时要重画。
+     *
+     * 保持输入框可用是安全的：busy 时发送键已经变成「停止」，
+     * send() 和 retryLast() 开头都有 activeTurn 拦截，不会误发第二条。
+     */
     private void setBusy(boolean busy) {
         sendBtn.setText(busy ? "停止" : "发送");
-        input.setEnabled(!busy);
         drawerBtn.setEnabled(!busy);
         modelBtn.setEnabled(!busy);
         thinkingBtn.setEnabled(!busy);

@@ -89,6 +89,22 @@ final class Pure {
                 + text.substring(tail.end());
     }
 
+    /**
+     * 【0.9.53】这条气泡要不要折起来。
+     *
+     * 单独抽成方法是为了能离机验（见 docs/offline-checks）：三条边界很容易写错 ——
+     * 错误提示不该折、流式里的临时气泡不该折（它一会儿还要长）、短回复不该折。
+     */
+    static boolean shouldCollapse(String role, String content, int msgIndex) {
+        if ("error".equals(role)) return false;          // 错误提示要让人立刻看全
+        if (msgIndex < 0) return false;                  // 不在历史里的临时气泡（等待中、流式）
+        return content != null && content.length() > COLLAPSE_CHARS;
+    }
+
+    /** 与源码一致：多长算长文 / 收起时露几行 */
+    static final int COLLAPSE_CHARS = 600;
+    static final int COLLAPSED_LINES = 12;
+
     /** 与 LocalChatActivity.clip 逐字一致 */
     static String clip(String raw, int limit) {
         String text = raw == null ? "" : raw.replaceAll("\\s+", " ").trim();

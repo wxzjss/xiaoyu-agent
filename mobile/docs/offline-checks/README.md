@@ -12,7 +12,7 @@ bash run.sh
 两步，任一挂掉退出码非 0：
 
 1. `check_sync.py` —— 核对 `Pure.java` 里的副本与 `LocalChatActivity.java` 的真身是否逐字一致
-2. `javac` + `java` —— 真跑 `CheckBootLogic.java` 里的断言（当前 33 项）
+2. `javac` + `java` —— 真跑 `CheckBootLogic.java` 里的断言（当前 39 项）
 
 ## 为什么要有「一致性校验」
 
@@ -32,7 +32,7 @@ bash run.sh
 | `run.sh` | 一条命令跑全流程 |
 | `check_sync.py` | 副本 / 源码一致性校验 |
 | `Pure.java` | 从 `LocalChatActivity` 逐字搬出的纯函数副本 |
-| `CheckBootLogic.java` | 断言（图片 content 两种形态、flatText、forModel、读档校验、存档体积、emoji 截断） |
+| `CheckBootLogic.java` | 断言（图片 content 两种形态、flatText、forModel、读档校验、存档体积、长文折叠边界、emoji 截断） |
 | `org/json/*.java` | 自写的最小 `org.json` 实现 |
 | `CheckImportedText.java` | 历史遗留：导入文本的 32KB 字节上限校验，独立运行 |
 
@@ -54,6 +54,7 @@ bash run.sh
 - 存档里不写 base64（体积断言 <200 字节）
 - `forModel` 把结尾的图片占位符改写成说明，且**不改主人句中自己打的方括号**
 - `clip` 截断不把 emoji 切成半个码点
+- `shouldCollapse` 的四条边界：超长才折、正好等于阈值不折、错误提示不折、流式临时气泡不折
 
 没覆盖到的（**必须如实说**）：
 

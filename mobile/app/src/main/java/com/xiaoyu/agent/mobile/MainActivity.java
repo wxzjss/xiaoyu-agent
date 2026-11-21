@@ -79,6 +79,16 @@ public class MainActivity extends Activity {
      */
     private boolean webParked = false;
 
+    /**
+     * 【0.9.52 加·白屏根因】这次启动只是「跳板」，已经跳去本地聊天页了。
+     *
+     * 以前 onCreate 跳走之后自己留在栈底，而 root 从头到尾没塞过任何内容。
+     * 用户从聊天页按返回 → 露出这个空壳 = 一片白；再点图标，singleTask 复用
+     * 同一个空壳、onCreate 不再执行 → 永远白下去，只能清后台。
+     * 现在跳完立刻 finish()，并且用这个标记挡住 onResume 的兜底渲染（免得闪一下连接页）。
+     */
+    private boolean jumpedToLocal = false;
+
     private ValueCallback<Uri[]> fileCallback;
     private static final int REQ_FILE = 4242;
     private static final int REQ_CAMERA = 4243;
@@ -122,7 +132,22 @@ public class MainActivity extends Activity {
 
         boolean connectFromLocal = getIntent().getBooleanExtra(EXTRA_CONNECT_FROM_LOCAL, false);
         if (savedInstanceState == null && !connectFromLocal) {
-            startActivity(new Intent(this, LocalChatActivity.class));
+            /**
+             * 【0.9.52 改】跳板跳完必须退场。
+             *
+             * 之前这里只 startActivity 不 finish，空壳留在栈底 —— 从聊天页按返回
+             * 就露出空白页，再点图标又复用这个空壳（singleTask），onCreate 不跑，
+             * 于是永久白屏，只能清后台。这就是主人报的「大退再进一片白」。
+             */
+            jumpedToLocal = true;
+            /**
+             * 【0.9.52】带上 CLEAR_TOP|SINGLE_TOP：
+             * 从桌面图标再进来时，任务栈里已经有聊天页了，这里要「回到它」而不是再压一个新的。
+             * 不加的话每点一次图标就多一层聊天页，返回键要按好几次，状态还是旧的。
+             */
+            startActivity(new Intent(this, LocalChatActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            finish();
         } else {
             showConnectScreen(false);
         }
@@ -134,7 +159,22 @@ public class MainActivity extends Activity {
         setIntent(intent);
         if (intent.getBooleanExtra(EXTRA_CONNECT_FROM_LOCAL, false)) {
             showConnectScreen(false);
+            return;
         }
+        // 【0.9.52 兜底】复用实例进来但界面是空的，补上内容，别留白
+        ensureNotEmpty();
+    }
+
+    /**
+     * 【0.9.52 加】空壳兜底：root 一个子 View 都没有、也没有网页，就补一页出来。
+     *
+     * 白屏的共性都是「Activity 活着，但没人给它塞内容」。不管是哪条路径进来的，
+     * 这里兜一下，最差也是连接页，不会是一片白。
+     */
+    private void ensureNotEmpty() {
+        if (jumpedToLocal || isFinishing() || isDestroyed()) return;
+        if (web != null || root.getChildCount() > 0) return;
+        showConnectScreen(false);
     }
 
     // ────────────────────────────── 连接页 ──────────────────────────────
@@ -943,6 +983,8 @@ public class MainActivity extends Activity {
             web.onResume();
             web.resumeTimers();
         }
+        // 【0.9.52 兜底】从后台回来发现界面是空的，补内容（白屏的最后一道保险）
+        ensureNotEmpty();
     }
 
     @Override

@@ -11,8 +11,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.AtomicFile;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -55,9 +57,13 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -103,7 +109,7 @@ public class LocalChatActivity extends Activity {
     private ScrollView scroll;
     private EditText input;
     private Button sendBtn;
-    private Button sessionsBtn;
+    private Button drawerBtn;
     private Button modelBtn;
     private Button thinkingBtn;
     private TextView subtitle;
@@ -116,6 +122,22 @@ public class LocalChatActivity extends Activity {
     /** 聊天内容区，视频关闭时保持纯色背景 */
     private LinearLayout page;
 
+    /**
+     * 【0.9.52 加】浮层宿主：侧边栏和底部面板都挂在 root 最上面。
+     *
+     * 为什么不用 AlertDialog：主人明确说讨厌那套系统白框（「有时候不是你UI做的不好，
+     * 而是麻烦」）。系统弹窗要选、要取消、层级还深；自绘浮层点遮罩就收，一步到位。
+     */
+    private FrameLayout overlay;
+    /** 侧边栏 / 面板开着的时候按返回键先收它，而不是退出页面 */
+    private boolean overlayOpen;
+    /** 侧边栏多选模式：选中的会话 id */
+    private final Set<String> picked = new HashSet<>();
+    private boolean selecting;
+    private String sessionQuery = "";
+    /** 侧边栏里的会话列表容器（搜索时只重画它，不动搜索框，免得打字丢焦点） */
+    private LinearLayout drawerList;
+
     private static final int STORE_VERSION = 1;
 
     private static final class Session {
@@ -123,6 +145,12 @@ public class LocalChatActivity extends Activity {
         JSONArray messages;
         String modelOverride = "";
         ThinkingLevel thinking = ThinkingLevel.DEFAULT;
+        /** 【0.9.52 加】用户手动改的名字；空 = 自动取第一条用户消息 */
+        String title = "";
+        /** 【0.9.52 加】置顶的排在侧边栏最上面 */
+        boolean pinned = false;
+        /** 【0.9.52 加】最后动过的时间，侧边栏按它倒序（老的存档是 0，稳定排序保持原顺序） */
+        long updatedAt = 0L;
 
         Session(String id, JSONArray messages) {
             this.id = id;
@@ -274,13 +302,25 @@ public class LocalChatActivity extends Activity {
         identity.addView(title);
         subtitle = Ui.text(this, "独立模式 · 数据留在手机", 12, Ui.DIM, false);
         identity.addView(subtitle);
-        bar.addView(identity, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2));
 
-        sessionsBtn = compactButton("会话");
-        sessionsBtn.setOnClickListener(v -> showSessions());
-        LinearLayout.LayoutParams sessionParams = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 3);
-        sessionParams.leftMargin = Ui.dp(this, 8);
-        bar.addView(sessionsBtn, sessionParams);
+        /**
+         * 【0.9.52 改】左上角一个「≡」开侧边栏，取代原来那个「会话 ▾」下拉。
+         *
+         * 原来点「会话」弹系统单选对话框：要选、要取消、还只能新建/清空，
+         * 删不了单个会话。主人说「不如 deepseek 侧边栏方便」—— 侧边栏能看见全部
+         * 会话、长按多选、单条删除/重命名/置顶，一步到位。
+         */
+        drawerBtn = compactButton("≡");
+        drawerBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        drawerBtn.setMinWidth(Ui.dp(this, 44));
+        drawerBtn.setContentDescription("打开会话侧边栏");
+        drawerBtn.setOnClickListener(v -> openDrawer());
+        bar.addView(drawerBtn, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0));
+
+        LinearLayout.LayoutParams identityParams = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        identityParams.leftMargin = Ui.dp(this, 10);
+        bar.addView(identity, identityParams);
         page.addView(bar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
         LinearLayout modelBar = Ui.row(this);
@@ -321,6 +361,25 @@ public class LocalChatActivity extends Activity {
         LinearLayout bar2 = Ui.row(this);
         bar2.setGravity(Gravity.BOTTOM);
 
+        /**
+         * 【0.9.52 改】输入框左边一个「+」，替掉原来底部那排「导入文本 / 工具 / 更多」。
+         *
+         * 那三个等分大按钮常驻占一整行，点开还是系统白框（主人截图里最烦的两张），
+         * 二次选择 + 还得按取消。现在低频功能全收进「+」：一次点击、面板就地弹出、
+         * 点遮罩就收，跟 DeepSeek 的附件面板同一个路子。
+         */
+        Button plusBtn = compactButton("+");
+        plusBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        plusBtn.setMinWidth(Ui.dp(this, 46));
+        plusBtn.setMinHeight(Ui.dp(this, 50));
+        plusBtn.setBackground(Ui.roundStroke(Ui.PANEL, Ui.LINE, 14, this));
+        plusBtn.setContentDescription("更多功能：导入文本、本机记忆、设置");
+        plusBtn.setOnClickListener(v -> openPlusSheet());
+        LinearLayout.LayoutParams plusParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        plusParams.rightMargin = Ui.dp(this, 8);
+        bar2.addView(plusBtn, plusParams);
+
         input = new EditText(this);
         input.setHint("跟小鱼说点什么…");
         input.setHintTextColor(Ui.DIM);
@@ -347,15 +406,6 @@ public class LocalChatActivity extends Activity {
             else stopTurn();
         });
         composer.addView(bar2, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
-
-        LinearLayout shortcuts = Ui.row(this);
-        addShortcut(shortcuts, "导入文本", this::pickTextDocument);
-        addShortcut(shortcuts, "工具", this::showLocalTools);
-        addShortcut(shortcuts, "更多", this::showMore);
-        LinearLayout.LayoutParams shortcutParams = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
-        shortcutParams.topMargin = Ui.dp(this, 5);
-        composer.addView(shortcuts, shortcutParams);
         page.addView(composer, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
         // 纯色底；仅在用户手动开启视频时叠加视频与压暗层。
@@ -376,16 +426,6 @@ public class LocalChatActivity extends Activity {
         return button;
     }
 
-    private void addShortcut(LinearLayout row, String label, Runnable action) {
-        Button button = compactButton(label);
-        button.setSingleLine(false);
-        button.setMaxLines(2);
-        button.setPadding(Ui.dp(this, 2), Ui.dp(this, 4), Ui.dp(this, 2), Ui.dp(this, 4));
-        button.setBackground(Ui.round(Ui.bgAlpha(70), 8, this));
-        button.setOnClickListener(v -> action.run());
-        row.addView(button, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-    }
-
     /** 切换会话时重画历史，流式回复只更新自己的气泡。 */
     private void render() {
         list.removeAllViews();
@@ -398,7 +438,7 @@ public class LocalChatActivity extends Activity {
             TextView headline = Ui.text(this, needsKey ? "先配置聊天模型" : "开启对话", 19, Ui.TEXT, true);
             empty.addView(headline);
             TextView guidance = Ui.text(this, needsKey ? "添加接口地址和密钥后即可聊天。"
-                    : "在下方输入消息，或导入文本。", 14, Ui.DIM, false);
+                    : "在下方输入消息；导入文本、本机记忆这些都在「+」里。", 14, Ui.DIM, false);
             guidance.setPadding(0, Ui.dp(this, 5), 0, 0);
             empty.addView(guidance);
             if (needsKey) {
@@ -426,8 +466,7 @@ public class LocalChatActivity extends Activity {
 
     private void updateHeader() {
         String label = sessionLabel(activeSession, sessions.indexOf(activeSession));
-        sessionsBtn.setText(label.startsWith("会话 ") ? label + " ▾" : "会话 · " + label + " ▾");
-        sessionsBtn.setContentDescription("切换会话，当前：" + label);
+        drawerBtn.setContentDescription("打开会话侧边栏，当前：" + label);
         String model = modelFor(activeSession);
         String base = sp.getString(K_BASE, DEFAULT_BASE);
         ThinkingSupport support = thinkingSupport(base, model);
@@ -443,37 +482,527 @@ public class LocalChatActivity extends Activity {
     }
 
     private static String sessionLabel(Session session, int index) {
+        // 【0.9.52 改】改过名字就用名字，否则取第一条用户消息
+        if (!TextUtils.isEmpty(session.title)) return clip(session.title, 26);
         for (int i = 0; i < session.messages.length(); i++) {
             JSONObject message = session.messages.optJSONObject(i);
             if (message == null || !"user".equals(message.optString("role"))) continue;
-            String text = message.optString("content", "").replaceAll("\\s+", " ").trim();
+            String text = clip(message.optString("content", ""), 24);
             if (text.isEmpty()) continue;
-            int limit = Math.min(24, text.codePointCount(0, text.length()));
-            int end = text.offsetByCodePoints(0, limit);
-            return end == text.length() ? text : text.substring(0, end) + "…";
+            return text;
         }
         return "会话 " + (index + 1);
     }
 
-    private void showSessions() {
-        if (activeTurn != null) return;
-        String[] labels = new String[sessions.size()];
-        for (int i = 0; i < labels.length; i++) labels[i] = sessionLabel(sessions.get(i), i);
+    private static String clip(String raw, int limit) {
+        String text = raw == null ? "" : raw.replaceAll("\\s+", " ").trim();
+        if (text.isEmpty()) return "";
+        int n = Math.min(limit, text.codePointCount(0, text.length()));
+        int end = text.offsetByCodePoints(0, n);
+        return end == text.length() ? text : text.substring(0, end) + "…";
+    }
+
+    // ────────────────────── 侧边栏与底部面板（自绘，不用系统弹窗） ──────────────────────
+
+    /**
+     * 【0.9.52 新】点「+」弹的底部面板。
+     *
+     * 把原来「工具」「更多」两级系统弹窗压平成一张面板：一次点击看到全部，
+     * 点遮罩就收。顺序按使用频率排，不是按原来的分组。
+     */
+    private void openPlusSheet() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        openSheet("更多功能",
+                new String[]{"导入文本", "本机记忆", "模型设置", "外观与背景", "连接电脑"},
+                new Runnable[]{
+                        this::pickTextDocument,
+                        this::showLocalMemory,
+                        this::showSettings,
+                        this::showLook,
+                        this::connectDesktop,
+                });
+    }
+
+    /** 通用底部面板：标题 + 若干行，点行就执行并收起，点遮罩也收起。 */
+    private void openSheet(String title, String[] labels, Runnable[] actions) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
+
+        TextView head = Ui.text(this, title, 12.5f, Ui.DIM, true);
+        head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 6));
+        card.addView(head);
+
+        for (int i = 0; i < labels.length; i++) {
+            final Runnable action = actions[i];
+            TextView row = Ui.text(this, labels[i], 16, Ui.TEXT, false);
+            row.setPadding(Ui.dp(this, 22), Ui.dp(this, 15), Ui.dp(this, 22), Ui.dp(this, 15));
+            row.setOnClickListener(v -> {
+                closeOverlay();
+                if (action != null) action.run();
+            });
+            card.addView(row);
+        }
+
+        View gap = new View(this);
+        gap.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 8)));
+        gap.setBackgroundColor(Ui.BG);
+        card.addView(gap);
+
+        TextView cancel = Ui.text(this, "取消", 15, Ui.DIM, false);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        cancel.setOnClickListener(v -> closeOverlay());
+        card.addView(cancel);
+
+        showOverlay(card, true);
+    }
+
+    /** 侧边栏：新对话 / 搜索 / 会话列表 / 底部动作。每次重新打开都清掉多选状态。 */
+    private void openDrawer() {
+        selecting = false;
+        picked.clear();
+        buildDrawer();
+    }
+
+    /** 只重画，不动多选状态（勾选、长按进多选都走这里，不然刚勾上就被清了）。 */
+    private void refreshDrawer() {
+        buildDrawer();
+    }
+
+    private void buildDrawer() {
+        closeOverlay();
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(Ui.PANEL);
+
+        // ---- 头：标题 + 新对话 ----
+        LinearLayout head = Ui.row(this);
+        head.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 6));
+        TextView title = Ui.text(this, "会话", 19, Ui.TEXT, true);
+        head.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button fresh = compactButton("＋ 新对话");
+        fresh.setOnClickListener(v -> newSession());
+        head.addView(fresh);
+        card.addView(head);
+
+        // ---- 搜索 ----
+        EditText search = Ui.input(this, "搜索对话内容…", false);
+        search.setSingleLine(true);
+        search.setText(sessionQuery);
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchParams.leftMargin = Ui.dp(this, 16);
+        searchParams.rightMargin = Ui.dp(this, 16);
+        searchParams.topMargin = Ui.dp(this, 6);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                sessionQuery = s == null ? "" : s.toString().trim();
+                fillDrawerList();
+            }
+        });
+        card.addView(search, searchParams);
+
+        // ---- 列表 ----
+        drawerList = new LinearLayout(this);
+        drawerList.setOrientation(LinearLayout.VERTICAL);
+        drawerList.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+        ScrollView sc = new ScrollView(this);
+        sc.setFillViewport(true);
+        sc.addView(drawerList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(sc, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        fillDrawerList();
+
+        // ---- 底部 ----
+        card.addView(selecting ? selectFooter() : drawerFooter());
+
+        showOverlay(card, false);
+    }
+
+    private void fillDrawerList() {
+        if (drawerList == null) return;
+        drawerList.removeAllViews();
+        int shown = 0;
+        for (Session session : orderedSessions()) {
+            if (!matchesQuery(session, sessionQuery)) continue;
+            drawerList.addView(sessionRow(session));
+            shown++;
+        }
+        if (shown == 0) {
+            TextView empty = Ui.text(this,
+                    sessionQuery.isEmpty() ? "还没有会话，点右上角新建" : "没有匹配的对话",
+                    13.5f, Ui.DIM, false);
+            empty.setPadding(Ui.dp(this, 22), Ui.dp(this, 22), Ui.dp(this, 22), Ui.dp(this, 22));
+            drawerList.addView(empty);
+        }
+    }
+
+    private View sessionRow(Session session) {
+        LinearLayout row = Ui.row(this);
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10));
+        boolean on = selecting && picked.contains(session.id);
+        if (on) row.setBackground(Ui.round(Ui.bgAlpha(72), 10, this));
+
+        if (selecting) {
+            TextView tick = Ui.text(this, on ? "✓" : "○", 16, on ? Ui.ACCENT : Ui.DIM, true);
+            tick.setGravity(Gravity.CENTER);
+            tick.setWidth(Ui.dp(this, 30));
+            row.addView(tick);
+        }
+
+        LinearLayout col = Ui.column(this, 0);
+        String name = (session.pinned ? "置顶 · " : "") + sessionLabel(session, sessions.indexOf(session));
+        TextView label = Ui.text(this, name, 15, Ui.TEXT, on || session == activeSession);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(label);
+        String meta = metaOf(session);
+        if (!meta.isEmpty()) {
+            TextView m = Ui.text(this, meta, 11.5f, Ui.DIM, false);
+            m.setPadding(0, Ui.dp(this, 3), 0, 0);
+            col.addView(m);
+        }
+        row.addView(col, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        if (!selecting) {
+            Button more = compactButton("⋯");
+            more.setMinWidth(Ui.dp(this, 38));
+            more.setContentDescription("这个会话的更多操作");
+            more.setOnClickListener(v -> showSessionMenu(session));
+            row.addView(more);
+        }
+
+        row.setOnClickListener(v -> {
+            if (selecting) {
+                if (!picked.add(session.id)) picked.remove(session.id);
+                refreshDrawer();
+            } else {
+                selectSession(session);
+                closeOverlay();
+            }
+        });
+        row.setOnLongClickListener(v -> {
+            if (!selecting) {
+                selecting = true;
+                picked.add(session.id);
+                refreshDrawer();
+            }
+            return true;
+        });
+        return row;
+    }
+
+    private String metaOf(Session session) {
+        StringBuilder b = new StringBuilder();
+        int n = session.messages.length();
+        if (n > 0) b.append(n).append(" 条");
+        if (session.updatedAt > 0) {
+            if (b.length() > 0) b.append(" · ");
+            b.append(new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(session.updatedAt)));
+        }
+        return b.toString();
+    }
+
+    private View drawerFooter() {
+        LinearLayout foot = Ui.column(this, 0);
+        foot.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 12));
+
+        LinearLayout row = Ui.row(this);
+        Button settings = compactButton("设置");
+        settings.setOnClickListener(v -> openSettingsSheet());
+        Button pc = compactButton("连接电脑");
+        pc.setOnClickListener(v -> {
+            closeOverlay();
+            connectDesktop();
+        });
+        LinearLayout.LayoutParams half = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        row.addView(settings, half);
+        LinearLayout.LayoutParams half2 = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        half2.leftMargin = Ui.dp(this, 8);
+        row.addView(pc, half2);
+        foot.addView(row);
+
+        TextView delAll = Ui.text(this, "删除所有对话", 13, Ui.RED, false);
+        delAll.setGravity(Gravity.CENTER);
+        delAll.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 4));
+        delAll.setOnClickListener(v -> confirmDeleteAll());
+        foot.addView(delAll);
+        return foot;
+    }
+
+    private View selectFooter() {
+        LinearLayout foot = Ui.row(this);
+        foot.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 12));
+
+        Button pin = compactButton("置顶 (" + picked.size() + ")");
+        pin.setOnClickListener(v -> pinPicked());
+        Button del = compactButton("删除 (" + picked.size() + ")");
+        del.setTextColor(Ui.RED);
+        del.setOnClickListener(v -> deletePicked());
+        Button cancel = compactButton("取消");
+        cancel.setOnClickListener(v -> {
+            selecting = false;
+            picked.clear();
+            openDrawer();
+        });
+
+        foot.addView(pin, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams dp2 = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        dp2.leftMargin = Ui.dp(this, 8);
+        foot.addView(del, dp2);
+        LinearLayout.LayoutParams cp2 = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        cp2.leftMargin = Ui.dp(this, 8);
+        foot.addView(cancel, cp2);
+        return foot;
+    }
+
+    /** 单个会话的「⋯」：重命名 / 置顶 / 清空 / 删除。 */
+    private void showSessionMenu(Session session) {
+        boolean pinned = session.pinned;
+        openSheet(sessionLabel(session, sessions.indexOf(session)),
+                new String[]{
+                        "重命名",
+                        pinned ? "取消置顶" : "置顶",
+                        "清空这个会话",
+                        "删除这个会话",
+                },
+                new Runnable[]{
+                        () -> renameSession(session),
+                        () -> {
+                            session.pinned = !session.pinned;
+                            save();
+                            openDrawer();
+                        },
+                        () -> clearSession(session),
+                        () -> deleteSession(session),
+                });
+    }
+
+    private void renameSession(Session session) {
+        EditText editor = new EditText(this);
+        editor.setSingleLine(true);
+        editor.setText(session.title);
+        editor.setHint(sessionLabel(session, sessions.indexOf(session)));
+        editor.setSelection(editor.getText().length());
+        editor.setInputType(InputType.TYPE_CLASS_TEXT);
+        LinearLayout form = Ui.column(this, 0);
+        int pad = Ui.dp(this, 20);
+        form.setPadding(pad, Ui.dp(this, 4), pad, 0);
+        form.addView(editor, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         new AlertDialog.Builder(this)
-                .setTitle("本地会话")
-                .setSingleChoiceItems(labels, sessions.indexOf(activeSession), (d, index) -> {
-                    d.dismiss();
-                    if (activeTurn == null) selectSession(sessions.get(index));
+                .setTitle("重命名会话")
+                .setView(form)
+                .setPositiveButton("保存", (d, w) -> {
+                    session.title = editor.getText().toString().trim();
+                    save();
+                    openDrawer();
                 })
-                .setPositiveButton("新建", (d, w) -> {
-                    if (activeTurn != null) return;
-                    Session session = new Session(UUID.randomUUID().toString(), new JSONArray());
-                    sessions.add(session);
-                    selectSession(session);
-                })
-                .setNeutralButton("清空当前", (d, w) -> confirmClear())
-                .setNegativeButton("取消", null)
+                .setNegativeButton("算了", (d, w) -> openDrawer())
                 .show();
+    }
+
+    private void clearSession(Session session) {
+        if (activeTurn != null && activeTurn.session == session) {
+            Toast.makeText(this, "这一轮还在跑，先停一下", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("清空这个会话")
+                .setMessage("只清空这个会话的聊天记录；其他会话和模型设置不受影响。")
+                .setPositiveButton("清空", (d, w) -> {
+                    session.messages = new JSONArray();
+                    save();
+                    render();
+                })
+                .setNegativeButton("算了", null)
+                .show();
+    }
+
+    private void deleteSession(Session session) {
+        if (sessions.size() <= 1) {
+            // 只剩一个就退回「清空」，不然删完连输入框都没地方放
+            clearSession(session);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("删除这个会话")
+                .setMessage("删除后该对话将不可恢复。")
+                .setPositiveButton("删除", (d, w) -> {
+                    if (activeTurn != null && activeTurn.session == session) return;
+                    sessions.remove(session);
+                    if (activeSession == session) {
+                        activeSession = orderedSessions().get(0);
+                        render();
+                    }
+                    save();
+                    openDrawer();
+                })
+                .setNegativeButton("算了", null)
+                .show();
+    }
+
+    private void deletePicked() {
+        final List<Session> targets = new ArrayList<>();
+        for (Session session : sessions) {
+            if (picked.contains(session.id)) targets.add(session);
+        }
+        if (targets.isEmpty()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("删除选择的 " + targets.size() + " 个对话")
+                .setMessage("删除后这些对话将不可恢复。")
+                .setPositiveButton("删除", (d, w) -> {
+                    for (Session session : targets) {
+                        if (activeTurn != null && activeTurn.session == session) continue;
+                        sessions.remove(session);
+                    }
+                    if (sessions.isEmpty()) {
+                        sessions.add(new Session(UUID.randomUUID().toString(), new JSONArray()));
+                    }
+                    if (!sessions.contains(activeSession)) {
+                        activeSession = orderedSessions().get(0);
+                        render();
+                    }
+                    picked.clear();
+                    selecting = false;
+                    save();
+                    openDrawer();
+                })
+                .setNegativeButton("算了", null)
+                .show();
+    }
+
+    private void pinPicked() {
+        boolean pin = false;
+        for (Session session : sessions) {
+            if (picked.contains(session.id) && !session.pinned) pin = true;
+        }
+        for (Session session : sessions) {
+            if (picked.contains(session.id)) session.pinned = pin;
+        }
+        save();
+        picked.clear();
+        selecting = false;
+        openDrawer();
+    }
+
+    private void confirmDeleteAll() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "这一轮还在跑，先停一下", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("删除所有对话")
+                .setMessage("所有对话将都被清空且无法找回。")
+                .setPositiveButton("全部删除", (d, w) -> {
+                    sessions.clear();
+                    activeSession = new Session(UUID.randomUUID().toString(), new JSONArray());
+                    sessions.add(activeSession);
+                    picked.clear();
+                    selecting = false;
+                    save();
+                    render();
+                    closeOverlay();
+                })
+                .setNegativeButton("算了", null)
+                .show();
+    }
+
+    private void newSession() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再新建", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Session session = new Session(UUID.randomUUID().toString(), new JSONArray());
+        session.updatedAt = System.currentTimeMillis();
+        sessions.add(session);
+        activeSession = session;
+        save();
+        render();
+        closeOverlay();
+    }
+
+    /** 置顶优先，其余按最近动过的排前面；老存档 updatedAt 都是 0，稳定排序保住原顺序。 */
+    private List<Session> orderedSessions() {
+        List<Session> out = new ArrayList<>(sessions);
+        Collections.sort(out, (a, b) -> {
+            if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+            return Long.compare(b.updatedAt, a.updatedAt);
+        });
+        return out;
+    }
+
+    private boolean matchesQuery(Session session, String query) {
+        if (TextUtils.isEmpty(query)) return true;
+        String q = query.toLowerCase(Locale.CHINA);
+        if (sessionLabel(session, sessions.indexOf(session)).toLowerCase(Locale.CHINA).contains(q)) return true;
+        for (int i = 0; i < session.messages.length(); i++) {
+            JSONObject m = session.messages.optJSONObject(i);
+            if (m == null) continue;
+            if (m.optString("content", "").toLowerCase(Locale.CHINA).contains(q)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 把浮层挂到 root 最上面。
+     *
+     * @param bottom true = 从底部弹出的面板（铺满宽、只圆上边），false = 左侧抽屉
+     */
+    private void showOverlay(View card, boolean bottom) {
+        // 先收掉上一个浮层，免得抽屉里再开面板时两层叠一起
+        closeOverlay();
+        overlay = new FrameLayout(this);
+        View mask = new View(this);
+        mask.setBackgroundColor(0x66000000);
+        mask.setOnClickListener(v -> closeOverlay());
+        overlay.addView(mask, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout.LayoutParams lp;
+        if (bottom) {
+            lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        } else {
+            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.86f);
+            lp = new FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START);
+        }
+        overlay.addView(card, lp);
+        root.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        overlayOpen = true;
+    }
+
+    private void closeOverlay() {
+        if (overlay != null) {
+            try {
+                root.removeView(overlay);
+            } catch (Exception ignore) {
+            }
+            overlay = null;
+        }
+        drawerList = null;
+        overlayOpen = false;
+        // 多选状态故意不清：勾选后要重画列表，清了就等于白勾。
+        // 真正要复位的地方是 openDrawer()（从「≡」或底部按钮进来）。
+    }
+
+    /** 浮层开着的时候，返回键先收浮层，别直接退出页面。 */
+    @Override
+    public void onBackPressed() {
+        if (overlayOpen) {
+            closeOverlay();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private void selectSession(Session session) {
@@ -588,37 +1117,14 @@ public class LocalChatActivity extends Activity {
                 .show();
     }
 
-    private void showLocalTools() {
-        new AlertDialog.Builder(this)
-                .setTitle("本机工具")
-                .setItems(new CharSequence[]{"本机记忆", "导入文本"}, (dialog, which) -> {
-                    if (which == 0) showLocalMemory();
-                    else pickTextDocument();
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private void showLocalSettings() {
-        new AlertDialog.Builder(this)
-                .setTitle("设置")
-                .setItems(new CharSequence[]{"模型设置", "外观与背景"}, (dialog, which) -> {
-                    if (which == 0) showSettings();
-                    else showLook();
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private void showMore() {
-        new AlertDialog.Builder(this)
-                .setTitle("更多")
-                .setItems(new CharSequence[]{"本机设置", "连接电脑"}, (dialog, which) -> {
-                    if (which == 0) showLocalSettings();
-                    else connectDesktop();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+    /**
+     * 【0.9.52】设置不再走「点工具 → 点本机设置 → 再选」的两级系统弹窗，
+     * 直接一张底部面板两行，跟「+」里同一套形态。
+     */
+    private void openSettingsSheet() {
+        openSheet("设置",
+                new String[]{"模型设置", "外观与背景"},
+                new Runnable[]{this::showSettings, this::showLook});
     }
 
     private void connectDesktop() {
@@ -1442,22 +1948,6 @@ public class LocalChatActivity extends Activity {
         return v;
     }
 
-    private void confirmClear() {
-        if (activeTurn != null) return;
-        Session target = activeSession;
-        new AlertDialog.Builder(this)
-                .setTitle("清空当前会话")
-                .setMessage("只清空这个会话的聊天记录；其他会话和模型设置不受影响。")
-                .setPositiveButton("清空", (d, w) -> {
-                    if (activeTurn != null || activeSession != target) return;
-                    target.messages = new JSONArray();
-                    save();
-                    render();
-                })
-                .setNegativeButton("算了", null)
-                .show();
-    }
-
     // ────────────────────────────── 发消息 ──────────────────────────────
 
     private void send() {
@@ -1497,6 +1987,8 @@ public class LocalChatActivity extends Activity {
             applyThinking(body, support, target.thinking);
             turn = new Turn(target, url, key, body.toString().getBytes(StandardCharsets.UTF_8));
             target.messages.put(user);
+            // 【0.9.52】动过的会话排到侧边栏前面
+            target.updatedAt = System.currentTimeMillis();
         } catch (JSONException e) {
             Toast.makeText(this, "无法组装聊天请求", Toast.LENGTH_LONG).show();
             return;
@@ -1514,7 +2006,7 @@ public class LocalChatActivity extends Activity {
     private void setBusy(boolean busy) {
         sendBtn.setText(busy ? "停止" : "发送");
         input.setEnabled(!busy);
-        sessionsBtn.setEnabled(!busy);
+        drawerBtn.setEnabled(!busy);
         modelBtn.setEnabled(!busy);
         thinkingBtn.setEnabled(!busy);
     }
@@ -1773,6 +2265,10 @@ public class LocalChatActivity extends Activity {
                 JSONObject entry = new JSONObject().put("id", session.id).put("messages", session.messages);
                 if (!session.modelOverride.isEmpty()) entry.put("modelOverride", session.modelOverride);
                 if (session.thinking != ThinkingLevel.DEFAULT) entry.put("thinking", session.thinking.id);
+                // 【0.9.52】新字段都可选：老版本读到会忽略，新版本读老存档就是空/假/0
+                if (!TextUtils.isEmpty(session.title)) entry.put("title", session.title);
+                if (session.pinned) entry.put("pinned", true);
+                if (session.updatedAt > 0) entry.put("updatedAt", session.updatedAt);
                 entries.put(entry);
             }
             JSONObject data = new JSONObject().put("version", STORE_VERSION)
@@ -1821,6 +2317,9 @@ public class LocalChatActivity extends Activity {
                 Session session = new Session((String) id, validateMessages(entry.getJSONArray("messages")));
                 session.modelOverride = messageText(entry, "modelOverride").trim();
                 session.thinking = ThinkingLevel.fromId(messageText(entry, "thinking"));
+                session.title = messageText(entry, "title").trim();
+                session.pinned = entry.optBoolean("pinned", false);
+                session.updatedAt = entry.optLong("updatedAt", 0L);
                 loaded.add(session);
                 if (session.id.equals(activeId)) selected = session;
             }

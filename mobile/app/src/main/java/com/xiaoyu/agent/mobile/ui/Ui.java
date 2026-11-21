@@ -96,6 +96,18 @@ public final class Ui {
         return d;
     }
 
+    /**
+     * 【0.9.52 加】只圆上面两个角 —— 底部弹出的面板用。
+     * 底边贴着屏幕，圆了反而露出背景，看着像没铺满。
+     */
+    public static GradientDrawable roundTop(int color, float radiusDp, Context c) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        float r = dp(c, radiusDp);
+        d.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        return d;
+    }
+
     public static TextView text(Context c, String s, float sp, int color, boolean bold) {
         TextView t = new TextView(c);
         t.setText(s);

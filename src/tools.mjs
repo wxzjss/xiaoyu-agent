@@ -2176,12 +2176,30 @@ export const tools = [
         return 'ERROR：这些名字不对应任何工具 —— ' + bad.join('、') + '。手上的工具名都在系统提示的工具清单里，照着写。';
       }
       const sid = wsSessionId() || ctxNow()?.sessionId || '';
-      const opened = expandTools(sid, known);
+      /**
+       * 【2026-11-21 加·防原地打转】
+       *
+       * 真模型实测（deepseek-v4.1-flash）是会用对的：先 expand_tools、下一轮就用上了。
+       * 但换个模型 / 换家网关，有可能犯轴 —— 同一个工具反复展开、一轮轮空转，
+       * 白烧时间和钱，主人还看不出它在干嘛。
+       *
+       * 已经展开过的，直接告诉它「别再来一遍、现在就去用」，把它推回正事上。
+       * 注意这不是 ERROR —— 它没做错事，只是多走了一步，语气得是催而不是骂。
+       */
+      const already = known.filter((n) => expandedOf(sid).has(n));
+      const fresh = known.filter((n) => !already.includes(n));
+      if (!fresh.length) {
+        return '这几个早就展开过了，参数已经是全的，直接用就行 —— 别再调 expand_tools 了：'
+          + already.join('、')
+          + (bad.length ? '\n（没认出来的名字，跳过了：' + bad.join('、') + '）' : '');
+      }
+      const opened = expandTools(sid, fresh);
       const lines = opened.map((n) => {
         const t = tools.find((x) => x.name === n);
         return '· ' + n + '：' + String(t?.description || '').replace(/\s+/g, ' ').trim();
       });
       return '已展开 ' + opened.join('、') + '，从下一轮起它的完整参数就会交上去。'
+        + (already.length ? '（' + already.join('、') + ' 之前就展开过了）' : '')
         + (bad.length ? '（没认出来的名字，跳过了：' + bad.join('、') + '）' : '')
         + '\n' + lines.join('\n');
     },

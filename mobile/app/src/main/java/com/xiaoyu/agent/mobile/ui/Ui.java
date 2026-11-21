@@ -1,7 +1,11 @@
 package com.xiaoyu.agent.mobile.ui;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -23,13 +27,14 @@ import android.widget.TextView;
 public final class Ui {
     private Ui() {}
 
-    public static final int BG = 0xFF0b0e13;
-    public static final int PANEL = 0xFF151a22;
-    public static final int LINE = 0xFF232936;
-    public static final int TEXT = 0xFFe6eaf2;
-    public static final int DIM = 0xFF98a2b3;
-    public static final int ACCENT = 0xFF4d8dff;
-    public static final int RED = 0xFFe2564a;
+    public static final int BG = 0xFFF9FAFC;
+    public static final int PANEL = 0xFFFFFFFF;
+    public static final int LINE = 0xFFE5EAF0;
+    public static final int TEXT = 0xFF202A36;
+    public static final int DIM = 0xFF687789;
+    public static final int ACCENT = 0xFF46A9F5;
+    public static final int RED = 0xFFE2564A;
+    private static final int GRID = 0xFFF0F3F6;
 
     /**
      * 底色（带透明度）。BG 是不透明的，压在视频背景上会把画面全糊掉，
@@ -47,6 +52,31 @@ public final class Ui {
         int a = Math.max(0, Math.min(100, alpha0to100));
         int byteA = Math.round(a * 255f / 100f);
         return (byteA << 24) | (PANEL & 0x00FFFFFF);
+    }
+
+    public static Drawable patternedBackground(Context c) {
+        return new Drawable() {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override public void draw(Canvas canvas) {
+                android.graphics.Rect b = getBounds();
+                canvas.drawColor(BG);
+                paint.setColor(GRID);
+                paint.setStrokeWidth(dp(c, 1));
+                float step = dp(c, 42);
+                float extent = b.width() + b.height();
+                for (float x = -extent; x < extent; x += step) {
+                    Path path = new Path();
+                    path.moveTo(x, 0); path.lineTo(x + extent, extent);
+                    canvas.drawPath(path, paint);
+                    Path reverse = new Path();
+                    reverse.moveTo(x, extent); reverse.lineTo(x + extent, 0);
+                    canvas.drawPath(reverse, paint);
+                }
+            }
+            @Override public void setAlpha(int alpha) {}
+            @Override public void setColorFilter(android.graphics.ColorFilter filter) {}
+            @Override public int getOpacity() { return android.graphics.PixelFormat.OPAQUE; }
+        };
     }
 
     public static int dp(Context c, float v) {
@@ -91,7 +121,7 @@ public final class Ui {
     public static EditText input(Context c, String hint, boolean mono) {
         EditText e = new EditText(c);
         e.setHint(hint);
-        e.setHintTextColor(0xFF6b7484);
+        e.setHintTextColor(DIM);
         e.setTextColor(TEXT);
         e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         e.setBackground(roundStroke(PANEL, LINE, 10, c));
@@ -153,7 +183,7 @@ public final class Ui {
     public static ScrollView scroll(Context c, View child, boolean bottomPad) {
         ScrollView s = new ScrollView(c);
         s.setFillViewport(true);
-        s.setBackgroundColor(BG);
+        s.setBackground(patternedBackground(c));
         FrameLayout wrap = new FrameLayout(c);
         int p = dp(c, 22);
         wrap.setPadding(p, dp(c, 40), p, bottomPad ? dp(c, 120) : p);

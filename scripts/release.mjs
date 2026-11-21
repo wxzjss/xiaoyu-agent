@@ -1,7 +1,7 @@
 // 发布 GitHub Release 并上传附件（桌面 exe ×2 + 手机 APK）
-// 用法：node scripts/release.mjs
+// 用法：node scripts/release.mjs --commit <40 位 Git SHA> [--assets-dir <目录>] [--mobile-version <版本>] [--check]
 import { readFileSync, existsSync, createReadStream, statSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
@@ -126,7 +126,7 @@ function changelogFor(v) {
    * 所以这份说明按「你实际会感觉到什么」来写，不按提交记录写。
    */
   if (v === '1.0.0') {
-    return `这是第一个**承诺稳定**的版本。1.0 的意思是：数据格式不再随意变动，行为不再大改。
+    return `这一版整理了桌面消息链路、工具调度与 Android 独立聊天。已完成隔离回归；真实供应商长对话、Windows 安装向导和 Android 真机升级仍需验收。
 
 ## 一、她动危险命令之前，会先问你
 
@@ -183,13 +183,21 @@ node scripts/mem-gc.mjs --apply      # 真收
 | 「拉一下」拉不到出图模型 | 同一中转的多把 key 是**多套模型**，旧代码只试第一把 |
 | 出图模型的图变成一屏乱码 | 流式把 base64 切成小块，旧代码逐块跑正则，永远凑不齐 |
 
-## 六、已知限制（写在这儿，不藏）
+## 六、聊天消息和 Android
 
-1. **偶尔会有消息重复 / 闪一下 / 顺序不对** —— 根因已定位：落盘的消息**没有稳定 id**，
-   前端只能靠"正文文本"把直播和历史对齐。文本能对上 95%，剩下 5% 就是你看到的异常。
-   这是 1.1 的第一优先级。
-2. 压缩摘要由**她自己写**，不调模型总结 —— 有意设计（她带着当前上下文写更准），
-   代价是写的时候要花一轮 token。
+- 桌面实时显示和刷新重放共用消息处理逻辑。回复穿过工具卡时保持连贯，轮末历史暂时没写齐时继续保留屏幕上的回复。
+- 每次插话有独立投递编号。相同内容可以连续发送，纯附件插话也可以保存和回读。
+- 思考强度根据当前会话模型展示可用档位。预发送保留自动放行和操作按钮。
+- Android 可直接配置模型独立使用，也可以从「更多」连接电脑。随包提供鲸鱼娘静态背景。
+- Windows 安装版和便携版未作 Authenticode 签名。Android APK 的版本号单独标在附件名里。
+
+## 七、验收范围
+
+- 桌面隔离回归已通过 224 项，本机覆盖层文件核对 168 项一致。
+- 候选桌面包的 166 个应用源码与资源文件与发布前仓库一致。
+- Android 0.9.51（versionCode 31）通过 APK v2 验签，图标与弹窗浅色主题已更新（图标像素与参考 APK 一致），设备当前离线，未完成真机安装、升级和权限操作实测。
+- Android 不等于完整桌面工具环境；插件与无 Root 任务的完整覆盖仍未验收。
+- 真实模型的长回复、生成中刷新与插话、正式安装向导仍需验收。
 `;
   }
   if (v === '0.9.49') {
@@ -1220,56 +1228,93 @@ imm32 脚本、ime:matchSystem 桥、功能开关、设置项全部删干净。
 
 
 async function main() {
+  const args = process.argv.slice(2);
+  const options = {};
+  const valueOptions = new Set(['--commit', '--assets-dir', '--mobile-version']);
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (Object.hasOwn(options, flag)) throw new Error('重复参数：' + flag);
+    if (flag === '--check') {
+      options[flag] = true;
+      continue;
+    }
+    if (!valueOptions.has(flag) || !args[i + 1] || args[i + 1].startsWith('--')) {
+      throw new Error('无效参数：' + flag);
+    }
+    options[flag] = args[++i];
+  }
+  const commit = options['--commit']?.toLowerCase();
+  const checkOnly = options['--check'] === true;
+  if ((!checkOnly || commit) && !/^[a-f0-9]{40}$/.test(commit ?? '')) {
+    throw new Error('请用 --commit 指定完整 Git 提交 SHA');
+  }
+  const mobileVersion = options['--mobile-version'] ?? VERSION;
+  if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(mobileVersion)) {
+    throw new Error('无效的 Android 版本号');
+  }
+  const assetsDir = resolve(ROOT, options['--assets-dir'] ?? 'dist/installer');
+  const files = [
+    `XiaoyuAgent-${VERSION}-Setup-x64.exe`,
+    `XiaoyuAgent-${VERSION}-Portable.exe`,
+    `XiaoyuAgent-${mobileVersion}-Mobile.apk`,
+  ].map((name) => {
+    const abs = join(assetsDir, name);
+    if (!existsSync(abs)) throw new Error('缺少发布附件：' + abs);
+    const info = statSync(abs);
+    if (!info.isFile() || info.size === 0) throw new Error('发布附件不是有效文件：' + abs);
+    return { abs, size: info.size, name };
+  });
+  if (checkOnly) {
+    for (const { name, size } of files) console.log(`${name} (${size} bytes)`);
+    return;
+  }
+
   const token = readToken();
   if (!token) throw new Error('找不到 GitHub token（环境变量 GITHUB_TOKEN 或 GitHub仓库/ghp.txt）');
   const headers = { Authorization: `token ${token}`, 'User-Agent': 'xiaoyu-release', Accept: 'application/vnd.github+json' };
 
-  // 1) 已有同名 release 就复用，方便重跑
-  let rel = null;
-  const listRes = await fetch(`https://api.github.com/repos/${REPO}/releases`, { headers });
-  const list = await listRes.json();
-  if (Array.isArray(list)) rel = list.find((r) => r.tag_name === TAG) || null;
+  const api = `https://api.github.com/repos/${REPO}`;
+  const target = await fetch(`${api}/commits/${commit}`, { headers });
+  if (!target.ok || (await target.json()).sha !== commit) {
+    throw new Error('GitHub 上无法验证发布提交（HTTP ' + target.status + '）');
+  }
+  const tagRef = await fetch(`${api}/git/ref/tags/${TAG}`, { headers });
+  if (tagRef.status !== 404) {
+    if (!tagRef.ok) throw new Error('查询标签失败 HTTP ' + tagRef.status);
+    const taggedCommit = await fetch(`${api}/commits/${TAG}`, { headers });
+    if (!taggedCommit.ok || (await taggedCommit.json()).sha !== commit) {
+      throw new Error('标签已指向其他提交：' + TAG);
+    }
+  }
+  const tagged = await fetch(`${api}/releases/tags/${TAG}`, { headers });
+  if (!tagged.ok && tagged.status !== 404) throw new Error('查询版本失败 HTTP ' + tagged.status);
+  let rel = tagged.ok ? await tagged.json() : null;
+  if (rel && !rel.draft) throw new Error('此版本已发布，请使用新版本号');
 
   if (!rel) {
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases`, {
+    const body = (changelogFor(VERSION) || BODY) + `\n\n## 安装包\n\n${files.map(({ name }) => '- `' + name + '`').join('\n')}\n`;
+    const res = await fetch(`${api}/releases`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ tag_name: TAG, name: NAME, body: changelogFor(VERSION) || BODY, draft: false, prerelease: false, target_commitish: 'main' }),
+      body: JSON.stringify({ tag_name: TAG, name: NAME, body, draft: true, prerelease: false, target_commitish: commit }),
     });
+    if (!res.ok) throw new Error('创建草稿失败 HTTP ' + res.status);
     rel = await res.json();
-    if (!rel.id) throw new Error('创建 release 失败：' + JSON.stringify(rel).slice(0, 400));
-    console.log('created release ' + rel.tag_name + ' id=' + rel.id);
+    console.log('created draft ' + TAG);
   } else {
     console.log('reuse release ' + rel.tag_name + ' id=' + rel.id);
   }
 
-  // 2) 上传附件（同名先删）
-  // 附件名一律用英文。
-  // GitHub 的 asset 名只认 ASCII，中文会被逐字剥掉（实测「小鱼Agent-免安装版-0.9.0.exe」
-  // 传上去变成「Agent-.-0.9.0.exe」，装完根本看不出是什么）。
-  // 中文名留给桌面和安装目录，下载列表用英文反而更清楚。
-  const files = [
-    `dist/installer/XiaoyuAgent-${VERSION}-Setup-x64.exe`,
-    `dist/installer/XiaoyuAgent-${VERSION}-Portable.exe`,
-    `dist/installer/XiaoyuAgent-${VERSION}-Mobile.apk`,
-  ];
-  const have = Array.isArray(rel.assets) ? rel.assets : [];
+  if (!rel.id || rel.draft !== true || rel.tag_name !== TAG || rel.target_commitish !== commit || !Array.isArray(rel.assets)) {
+    throw new Error('发布草稿响应校验失败');
+  }
+  const have = rel.assets;
+  const collisions = files.filter(({ name }) => have.some((asset) => asset.name === name));
+  if (collisions.length) {
+    throw new Error('此版本已有同名附件，请使用新版本号：' + collisions.map(({ name }) => name).join(', '));
+  }
 
-  for (const relPath of files) {
-    const abs = join(ROOT, relPath);
-    if (!existsSync(abs)) {
-      console.error('missing ' + relPath);
-      continue;
-    }
-    const base = abs.split(/[\\/]/).pop();
-
-    const dup = have.find((a) => a.name === base);
-    if (dup) {
-      await fetch(`https://api.github.com/repos/${REPO}/releases/assets/${dup.id}`, { method: 'DELETE', headers });
-      console.log('deleted old asset ' + base);
-    }
-
-    const size = statSync(abs).size;
+  for (const { abs, size, name: base } of files) {
     console.log(`uploading ${base} (${(size / 1048576).toFixed(1)} MB)…`);
     const res = await fetch(
       `https://uploads.github.com/repos/${REPO}/releases/${rel.id}/assets?name=${encodeURIComponent(base)}`,
@@ -1281,10 +1326,18 @@ async function main() {
       },
     );
     const out = await res.json();
-    if (out.state === 'uploaded') console.log('  ✓ ' + out.browser_download_url);
-    else console.error('  ✗ ' + JSON.stringify(out).slice(0, 300));
+    if (!res.ok || out.state !== 'uploaded' || out.size !== size) {
+      throw new Error(`附件上传未通过校验：${base}（HTTP ${res.status}）`);
+    }
+    console.log('  ✓ ' + base);
   }
 
+  const published = await fetch(`https://api.github.com/repos/${REPO}/releases/${rel.id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ draft: false }),
+  });
+  if (!published.ok) throw new Error('发布草稿失败 HTTP ' + published.status);
+  const finalRelease = await published.json();
+  if (finalRelease.draft !== false || finalRelease.tag_name !== TAG) throw new Error('发布状态校验失败');
   console.log('done: https://github.com/' + REPO + '/releases/tag/' + TAG);
 }
 

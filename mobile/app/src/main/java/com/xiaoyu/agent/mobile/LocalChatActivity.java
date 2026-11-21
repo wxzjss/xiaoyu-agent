@@ -138,6 +138,29 @@ public class LocalChatActivity extends Activity {
     /** 侧边栏里的会话列表容器（搜索时只重画它，不动搜索框，免得打字丢焦点） */
     private LinearLayout drawerList;
 
+    /**
+     * 【0.9.52】待发送的图片（绝对路径）。
+     *
+     * 为什么存路径不存 base64：base64 让一条消息膨胀 33%，存档每次 save() 都要重写
+     * 整个 local-chat.json —— 挂两张截图就是几 MB，写一次卡一下。
+     * 只存路径，请求前才读出来转 data URL。
+     */
+    private final List<String> pendingImages = new ArrayList<>();
+    /** 待发图片那一行（缩略图 + 删除按钮），有条目时才显示 */
+    private LinearLayout attachStrip;
+    /** 拍照落到哪儿（必须记下来，相机回来只有一个 data 里没有 data.getData()） */
+    private File cameraTarget;
+
+    /**
+     * 【0.9.52】从侧边栏搜索点进来时要定位的消息下标；-1 = 不定位。
+     * 由 render() 一次性消费（读完就清零），避免切会话时乱滚。
+     */
+    private int pendingJumpIndex = -1;
+    /** 定位时顺手高亮的关键词；空 = 只按下标高亮 */
+    private String pendingJumpQuery = "";
+    /** render() 里被标为命中的那个气泡，滚完就置空 */
+    private TextView jumpTarget;
+
     private static final int STORE_VERSION = 1;
 
     private static final class Session {
@@ -406,6 +429,16 @@ public class LocalChatActivity extends Activity {
             else stopTurn();
         });
         composer.addView(bar2, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
+
+        // 【0.9.52】待发图片：有图才占位，没图不显示（不留一条空条）
+        attachStrip = new LinearLayout(this);
+        attachStrip.setOrientation(LinearLayout.HORIZONTAL);
+        attachStrip.setVisibility(View.GONE);
+        LinearLayout.LayoutParams stripParams = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        stripParams.topMargin = Ui.dp(this, 6);
+        composer.addView(attachStrip, stripParams);
+
         page.addView(composer, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
         // 纯色底；仅在用户手动开启视频时叠加视频与压暗层。
@@ -430,6 +463,14 @@ public class LocalChatActivity extends Activity {
     private void render() {
         list.removeAllViews();
         JSONArray msgs = activeSession.messages;
+        /**
+         * 【0.9.52】搜索命中定位：从侧边栏点进来时，记着要跳到第几条、标哪一条。
+         * 一次性消费 —— 跳完就清，免得下次切换会话又自己滚回去。
+         */
+        final int jumpTo = pendingJumpIndex;
+        pendingJumpIndex = -1;
+        final String hitQuery = pendingJumpQuery;
+        pendingJumpQuery = "";
 
         if (msgs.length() == 0) {
             boolean needsKey = sp.getString(K_KEY, "").trim().isEmpty();
@@ -454,14 +495,28 @@ public class LocalChatActivity extends Activity {
                 JSONObject m = msgs.optJSONObject(i);
                 if (m == null) continue;
                 String role = m.optString("role", "assistant");
-                String content = m.optString("content", "");
+                String content = flatText(m.opt("content"));
                 if (TextUtils.isEmpty(content)) continue;
-                addBubble(role, content);
+                boolean hit = i == jumpTo
+                        || (!hitQuery.isEmpty()
+                            && content.toLowerCase(Locale.CHINA).contains(hitQuery.toLowerCase(Locale.CHINA)));
+                TextView bubble = addBubble(role, content, i, hit);
+                if (i == jumpTo) jumpTarget = bubble;
             }
         }
 
         updateHeader();
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        if (jumpTarget != null && jumpTo >= 0) {
+            // 滚到命中那条，让它停在屏幕靠上的位置，别被输入框压住
+            final View target = jumpTarget;
+            jumpTarget = null;
+            scroll.post(() -> {
+                int y = target.getTop() - Ui.dp(this, 40);
+                scroll.smoothScrollTo(0, Math.max(0, y));
+            });
+        } else {
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        }
     }
 
     private void updateHeader() {
@@ -487,11 +542,44 @@ public class LocalChatActivity extends Activity {
         for (int i = 0; i < session.messages.length(); i++) {
             JSONObject message = session.messages.optJSONObject(i);
             if (message == null || !"user".equals(message.optString("role"))) continue;
-            String text = clip(message.optString("content", ""), 24);
+            String text = clip(flatText(message.opt("content")), 24);
             if (text.isEmpty()) continue;
             return text;
         }
         return "会话 " + (index + 1);
+    }
+
+    /**
+     * content 可能是纯字符串，也可能是多模态数组，统一取「能读给人看的那部分」。
+     *
+     * 数组形如 [{type:"text",text:"..."},{type:"image_url",image_url:{url:"data:..."}}]，
+     * 图片那部分不能直接甩在界面上（几千字符的 base64），换成一句「[图片]」。
+     */
+    private static String flatText(Object content) {
+        if (content instanceof String) return (String) content;
+        if (!(content instanceof JSONArray)) return "";
+        JSONArray parts = (JSONArray) content;
+        StringBuilder out = new StringBuilder();
+        int images = 0;
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject part = parts.optJSONObject(i);
+            if (part == null) continue;
+            String type = part.optString("type", "");
+            if ("image_url".equals(type)) {
+                images++;
+            } else if ("text".equals(type)) {
+                String t = part.optString("text", "");
+                if (!t.isEmpty()) {
+                    if (out.length() > 0) out.append('\n');
+                    out.append(t);
+                }
+            }
+        }
+        if (images > 0) {
+            if (out.length() > 0) out.append('\n');
+            out.append(images == 1 ? "[图片]" : "[图片 ×" + images + "]");
+        }
+        return out.toString();
     }
 
     private static String clip(String raw, int limit) {
@@ -500,6 +588,31 @@ public class LocalChatActivity extends Activity {
         int n = Math.min(limit, text.codePointCount(0, text.length()));
         int end = text.offsetByCodePoints(0, n);
         return end == text.length() ? text : text.substring(0, end) + "…";
+    }
+
+    /**
+     * 存档里给眼睛看的占位符，塞给模型前换成它能读懂的话。
+     *
+     * 存档为了体积和可读性，图片只留 "[图片]" / "[图片 ×2]"（见 flatText）。
+     * 下次请求把这段历史发回去时，模型会以为主人真的打了这几个方括号字，
+     * 回复里就可能冒出「你发的[图片]我看不到」这种怪话。这里改成一句陈述。
+     * 只改请求副本，不动存档本体。
+     */
+    private static String forModel(Object content) {
+        String text = flatText(content);
+        // 绝大多数消息不含占位符，这里直接返回，顺带省掉一次正则编译
+        if (!text.contains("[图片")) return text;
+        /**
+         * 只改写**结尾**那个占位符 —— flatText 生成它时永远是最后追加的一段。
+         * 不能用 replaceAll 全文替换：主人可能真的在正文里打了「[图片]」两个字
+         * （比如问「[图片] 这个写法对吗」），那是他自己的话，不该被我们改掉。
+         */
+        java.util.regex.Matcher tail = java.util.regex.Pattern
+                .compile("\\[图片(?: ×\\d+)?\\]$").matcher(text);
+        if (!tail.find()) return text;
+        return text.substring(0, tail.start())
+                + "（此处原有一张图片，本次对话中看不到）"
+                + text.substring(tail.end());
     }
 
     // ────────────────────── 侧边栏与底部面板（自绘，不用系统弹窗） ──────────────────────
@@ -516,14 +629,229 @@ public class LocalChatActivity extends Activity {
             return;
         }
         openSheet("更多功能",
-                new String[]{"导入文本", "本机记忆", "模型设置", "外观与背景", "连接电脑"},
+                new String[]{"拍照", "相册", "导入文本", "本机记忆", "模型设置", "外观与背景", "连接电脑"},
                 new Runnable[]{
+                        this::takePhoto,
+                        this::pickImage,
                         this::pickTextDocument,
                         this::showLocalMemory,
                         this::showSettings,
                         this::showLook,
                         this::connectDesktop,
                 });
+    }
+
+    // ────────────────────── 图片附件（0.9.52） ──────────────────────
+
+    /** 相册：系统文档选择器，只挑图片。选完压缩落地到 shots/。 */
+    private void pickImage() {
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType("image/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, REQ_GALLERY);
+        } catch (Exception e) {
+            Toast.makeText(this, "这台手机没有图片选择器", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 拍照：先查相机权限，再拉起系统相机写进我们自己的临时文件。 */
+    private void takePhoto() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.CAMERA)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
+            return;
+        }
+        Intent i = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
+        try {
+            cameraTarget = new File(LocalFileProvider.shotsDir(this), "cam-" + System.currentTimeMillis() + ".jpg");
+            android.net.Uri out = LocalFileProvider.uriFor(cameraTarget);
+            i.putExtra(android.provider.MediaStore.EXTRA_OUTPUT, out);
+            /**
+             * 光 addFlags 在部分国产 ROM 上不够，相机拿到 uri 仍然 Permission Denial。
+             * 老办法是同时塞进 clipData —— 系统会按 clipData 里的 uri 批量授权。
+             */
+            i.setClipData(android.content.ClipData.newRawUri("", out));
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(i, REQ_CAMERA_SHOT);
+        } catch (Exception e) {
+            cameraTarget = null;
+            Toast.makeText(this, "这台手机没有可用的相机", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] granted) {
+        super.onRequestPermissionsResult(req, perms, granted);
+        if (req != REQ_CAMERA_PERM) return;
+        if (granted.length > 0 && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            takePhoto();
+        } else {
+            Toast.makeText(this, "没给相机权限，拍照用不了；可以先从相册选", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /**
+     * 把一张图读进来、缩到长边 1280、JPEG 质量 85，落到 shots/。
+     *
+     * 为什么要缩：现在手机随手一张 4000×3000 十几 MB，base64 之后更大，
+     * 大多模型中转直接 413 或者超时。1280 长边够看清截图和文字，也压得住体积。
+     */
+    private File shrinkToFile(android.net.Uri src) throws Exception {
+        android.graphics.BitmapFactory.Options probe = new android.graphics.BitmapFactory.Options();
+        probe.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(src)) {
+            if (in == null) throw new IOException("读不到这张图");
+            android.graphics.BitmapFactory.decodeStream(in, null, probe);
+        }
+        if (probe.outWidth <= 0 || probe.outHeight <= 0) throw new IOException("这不是一张能识别的图");
+
+        int longEdge = Math.max(probe.outWidth, probe.outHeight);
+        int sample = 1;
+        while (longEdge / sample > 1280) sample *= 2;
+
+        android.graphics.BitmapFactory.Options opt = new android.graphics.BitmapFactory.Options();
+        opt.inSampleSize = sample;
+        android.graphics.Bitmap bmp;
+        try (InputStream in = getContentResolver().openInputStream(src)) {
+            if (in == null) throw new IOException("读不到这张图");
+            bmp = android.graphics.BitmapFactory.decodeStream(in, null, opt);
+        }
+        if (bmp == null) throw new IOException("这不是一张能识别的图");
+
+        // 二次精确缩放：inSampleSize 只能按 2 的幂，缩完可能还大
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        int bigger = Math.max(w, h);
+        if (bigger > 1280) {
+            float k = 1280f / bigger;
+            android.graphics.Bitmap scaled = android.graphics.Bitmap.createScaledBitmap(
+                    bmp, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), true);
+            if (scaled != bmp) bmp.recycle();
+            bmp = scaled;
+        }
+
+        File dir = LocalFileProvider.shotsDir(this);
+        File out = new File(dir, "img-" + System.currentTimeMillis() + "-" + Math.abs(src.hashCode()) + ".jpg");
+        try (java.io.FileOutputStream os = new java.io.FileOutputStream(out)) {
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, os);
+        }
+        bmp.recycle();
+        return out;
+    }
+
+    private void addPendingImage(File file) {
+        if (file == null || !file.exists() || file.length() == 0) return;
+        // 一图一轮上限 4 张，跟主流客户端一致，再多了模型也看不完
+        if (pendingImages.size() >= 4) {
+            Toast.makeText(this, "一次最多带 4 张图", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        pendingImages.add(file.getAbsolutePath());
+        refreshAttachStrip();
+    }
+
+    /** 待发图片那一行：缩略图（点一下删掉）。 */
+    private void refreshAttachStrip() {
+        if (attachStrip == null) return;
+        attachStrip.removeAllViews();
+        if (pendingImages.isEmpty()) {
+            attachStrip.setVisibility(View.GONE);
+            return;
+        }
+        attachStrip.setVisibility(View.VISIBLE);
+        for (int i = 0; i < pendingImages.size(); i++) {
+            final String path = pendingImages.get(i);
+            final File f = new File(path);
+
+            FrameLayout cell = new FrameLayout(this);
+            android.widget.ImageView iv = new android.widget.ImageView(this);
+            iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            /**
+             * 缩略图按 62dp 目标尺寸解码。
+             *
+             * 直接 decodeFile 会按原图尺寸解（1280 长边 → 一张 6MB 的 Bitmap），
+             * 挂 4 张就是 24MB，低端机直接 OOM。inSampleSize 让它一上手就小。
+             */
+            android.graphics.BitmapFactory.Options to = new android.graphics.BitmapFactory.Options();
+            to.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeFile(path, to);
+            int want = Ui.dp(this, 62);
+            int s = 1;
+            if (to.outWidth > 0 && to.outHeight > 0) {
+                while (to.outWidth / (s * 2) >= want && to.outHeight / (s * 2) >= want) s *= 2;
+            }
+            android.graphics.BitmapFactory.Options to2 = new android.graphics.BitmapFactory.Options();
+            to2.inSampleSize = s;
+            android.graphics.Bitmap thumb = android.graphics.BitmapFactory.decodeFile(path, to2);
+            if (thumb != null) iv.setImageBitmap(thumb);
+            iv.setBackground(Ui.round(Ui.LINE, 10, this));
+            cell.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 62), Ui.dp(this, 62)));
+
+            TextView x = Ui.text(this, "×", 13, 0xFFFFFFFF, true);
+            x.setGravity(Gravity.CENTER);
+            x.setBackground(Ui.round(0x99000000, 9, this));
+            FrameLayout.LayoutParams xp = new FrameLayout.LayoutParams(Ui.dp(this, 18), Ui.dp(this, 18),
+                    Gravity.TOP | Gravity.END);
+            xp.topMargin = Ui.dp(this, -2);
+            xp.rightMargin = Ui.dp(this, -2);
+            cell.addView(x, xp);
+            x.setContentDescription("移除这张图");
+            x.setOnClickListener(v -> {
+                pendingImages.remove(path);
+                // 临时文件是我们自己缩出来的，删了就删了；不删会在私有目录里越堆越多
+                try {
+                    if (f.getName().startsWith("img-") || f.getName().startsWith("cam-")) f.delete();
+                } catch (Exception ignore) {
+                }
+                refreshAttachStrip();
+            });
+
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cp.rightMargin = Ui.dp(this, 8);
+            attachStrip.addView(cell, cp);
+        }
+    }
+
+    /** 把待发图片读成 data URL 列表。失败就跳过，不让一张坏图把整条消息卡死。 */
+    private List<String> pendingImageUrls() {
+        List<String> urls = new ArrayList<>();
+        for (String path : pendingImages) {
+            try {
+                File f = new File(path);
+                if (!f.exists() || f.length() == 0) continue;
+                byte[] raw = new byte[(int) f.length()];
+                try (InputStream in = new java.io.FileInputStream(f)) {
+                    int off = 0;
+                    while (off < raw.length) {
+                        int n = in.read(raw, off, raw.length - off);
+                        if (n < 0) break;
+                        off += n;
+                    }
+                }
+                urls.add("data:image/jpeg;base64,"
+                        + android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP));
+            } catch (Exception ignore) {
+                // 单张读失败就当没有这张，继续
+            }
+        }
+        return urls;
+    }
+
+    private void clearPendingImages(boolean deleteFiles) {
+        if (deleteFiles) {
+            for (String path : pendingImages) {
+                try {
+                    File f = new File(path);
+                    if (f.getName().startsWith("img-") || f.getName().startsWith("cam-")) f.delete();
+                } catch (Exception ignore) {
+                }
+            }
+        }
+        pendingImages.clear();
+        refreshAttachStrip();
     }
 
     /** 通用底部面板：标题 + 若干行，点行就执行并收起，点遮罩也收起。 */
@@ -664,11 +992,28 @@ public class LocalChatActivity extends Activity {
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.END);
         col.addView(label);
-        String meta = metaOf(session);
-        if (!meta.isEmpty()) {
-            TextView m = Ui.text(this, meta, 11.5f, Ui.DIM, false);
-            m.setPadding(0, Ui.dp(this, 3), 0, 0);
-            col.addView(m);
+
+        /**
+         * 【0.9.52】搜索时多出一行「命中片段」。
+         *
+         * 以前搜索只把会话筛出来，点进去还得自己往下翻找在哪 —— 等于搜了但没搜着。
+         * 这里直接把命中那句截出来给看，点它跳过去并高亮。
+         */
+        int hitIndex = sessionQuery.isEmpty() ? -1 : firstHitIndex(session, sessionQuery);
+        if (hitIndex >= 0) {
+            TextView snip = Ui.text(this, "…" + snippetOf(session, hitIndex, sessionQuery) + "…",
+                    12, Ui.ACCENT, false);
+            snip.setSingleLine(true);
+            snip.setEllipsize(TextUtils.TruncateAt.END);
+            snip.setPadding(0, Ui.dp(this, 4), 0, 0);
+            col.addView(snip);
+        } else {
+            String meta = metaOf(session);
+            if (!meta.isEmpty()) {
+                TextView m = Ui.text(this, meta, 11.5f, Ui.DIM, false);
+                m.setPadding(0, Ui.dp(this, 3), 0, 0);
+                col.addView(m);
+            }
         }
         row.addView(col, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
@@ -680,11 +1025,16 @@ public class LocalChatActivity extends Activity {
             row.addView(more);
         }
 
+        final int jump = hitIndex;
         row.setOnClickListener(v -> {
             if (selecting) {
                 if (!picked.add(session.id)) picked.remove(session.id);
                 refreshDrawer();
             } else {
+                if (jump >= 0) {
+                    pendingJumpIndex = jump;
+                    pendingJumpQuery = sessionQuery;
+                }
                 selectSession(session);
                 closeOverlay();
             }
@@ -700,15 +1050,56 @@ public class LocalChatActivity extends Activity {
         return row;
     }
 
+    /** 会话里第一条含关键词的消息下标；没有就 -1。 */
+    private int firstHitIndex(Session session, String query) {
+        if (TextUtils.isEmpty(query)) return -1;
+        String q = query.toLowerCase(Locale.CHINA);
+        for (int i = 0; i < session.messages.length(); i++) {
+            JSONObject m = session.messages.optJSONObject(i);
+            if (m == null) continue;
+            if (flatText(m.opt("content")).toLowerCase(Locale.CHINA).contains(q)) return i;
+        }
+        return -1;
+    }
+
+    /** 命中处前后各留一些字，太长就只给一句。 */
+    private static String snippetOf(Session session, int index, String query) {
+        JSONObject m = session.messages.optJSONObject(index);
+        if (m == null) return "";
+        String text = flatText(m.opt("content")).replaceAll("\\s+", " ").trim();
+        if (query.isEmpty()) return clip(text, 40);
+        int at = text.toLowerCase(Locale.CHINA).indexOf(query.toLowerCase(Locale.CHINA));
+        if (at < 0) return clip(text, 40);
+        int from = Math.max(0, at - 12);
+        int to = Math.min(text.length(), at + query.length() + 18);
+        return clip(text.substring(from, to), 46);
+    }
+
     private String metaOf(Session session) {
         StringBuilder b = new StringBuilder();
         int n = session.messages.length();
         if (n > 0) b.append(n).append(" 条");
         if (session.updatedAt > 0) {
             if (b.length() > 0) b.append(" · ");
-            b.append(new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(session.updatedAt)));
+            b.append(shortTime(session.updatedAt));
         }
         return b.toString();
+    }
+
+    /**
+     * 时间显示：今天只给「时:分」，昨天以后才带日期。
+     *
+     * 侧边栏一行就那么宽，全都写成「11-21 22:38」既挤又没用 —— 会话大多是今天昨天的。
+     */
+    private static String shortTime(long at) {
+        if (at <= 0) return "";
+        java.util.Calendar then = java.util.Calendar.getInstance();
+        then.setTimeInMillis(at);
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        boolean sameDay = then.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR)
+                && then.get(java.util.Calendar.DAY_OF_YEAR) == now.get(java.util.Calendar.DAY_OF_YEAR);
+        String pattern = sameDay ? "HH:mm" : "MM-dd HH:mm";
+        return new SimpleDateFormat(pattern, Locale.CHINA).format(new Date(at));
     }
 
     private View drawerFooter() {
@@ -947,7 +1338,7 @@ public class LocalChatActivity extends Activity {
         for (int i = 0; i < session.messages.length(); i++) {
             JSONObject m = session.messages.optJSONObject(i);
             if (m == null) continue;
-            if (m.optString("content", "").toLowerCase(Locale.CHINA).contains(q)) return true;
+            if (flatText(m.opt("content")).toLowerCase(Locale.CHINA).contains(q)) return true;
         }
         return false;
     }
@@ -1006,7 +1397,19 @@ public class LocalChatActivity extends Activity {
     }
 
     private void selectSession(Session session) {
-        if (session == activeSession) return;
+        /**
+         * 【0.9.52 修】原来是「同一个会话就直接 return」。
+         * 但搜索点进来时可能点的就是当前会话 —— 那样 return 掉就永远不会滚到命中那条，
+         * 看着像「搜了没反应」。所以有定位需求时，即使同一个会话也重画一遍。
+         */
+        if (session == activeSession && pendingJumpIndex < 0) return;
+        if (session != activeSession) {
+            /**
+             * 换会话时把待发图片收掉：那几张是「准备发给上一个会话」的，
+             * 带到另一个会话里再点发送，主人根本没这个意思。
+             */
+            clearPendingImages(true);
+        }
         activeSession = session;
         input.setText("");
         save();
@@ -1014,7 +1417,20 @@ public class LocalChatActivity extends Activity {
     }
 
     /** 一条气泡。user 靠右、assistant 靠左，error 是提示（不算对话内容）。 */
-    private TextView addBubble(String role, String content) {
+    /**
+     * 一条气泡。
+     *
+     * @param msgIndex 这条消息在 {@code activeSession.messages} 里的下标；
+     *                 流式过程中的临时气泡、错误提示传 -1（它们不在历史里，不能删也不能重生成）。
+     */
+    private TextView addBubble(String role, String content, int msgIndex) {
+        return addBubble(role, content, msgIndex, false);
+    }
+
+    /**
+     * @param hit 搜索命中的那条：气泡外面加一圈主色描边，进会话一眼就看到在哪
+     */
+    private TextView addBubble(String role, String content, int msgIndex, boolean hit) {
         boolean me = "user".equals(role);
         boolean err = "error".equals(role);
 
@@ -1027,9 +1443,20 @@ public class LocalChatActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         int p = Ui.dp(this, 11);
         box.setPadding(p, Ui.dp(this, 9), p, Ui.dp(this, 9));
-        box.setBackground(me
-                ? Ui.round(Ui.ACCENT, 12, this)
-                : Ui.roundStroke(err ? 0xFFFFF2E8 : Ui.PANEL, err ? 0xFFE2A06A : Ui.LINE, 12, this));
+        if (hit) {
+            /**
+             * 命中用「描边」不用「换底色」：气泡本身有蓝底（用户侧）和白底（助手侧），
+             * 再涂一层任何颜色都会把字压暗。描一圈主色哪个底上都看得清。
+             */
+            android.graphics.drawable.GradientDrawable d = Ui.roundStroke(
+                    me ? Ui.ACCENT : Ui.PANEL, Ui.ACCENT, 12, this);
+            d.setStroke(Ui.dp(this, 2), Ui.ACCENT);
+            box.setBackground(d);
+        } else {
+            box.setBackground(me
+                    ? Ui.round(Ui.ACCENT, 12, this)
+                    : Ui.roundStroke(err ? 0xFFFFF2E8 : Ui.PANEL, err ? 0xFFE2A06A : Ui.LINE, 12, this));
+        }
 
         TextView b = new TextView(this);
         b.setText(content);
@@ -1041,12 +1468,115 @@ public class LocalChatActivity extends Activity {
         b.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
         box.addView(b);
 
+        /**
+         * 【0.9.52 加】长按操作：复制 / 重新生成 / 删除这条。
+         *
+         * 以前消息只能看、只能长按选中文字，想删一条只能整段清空。
+         * 这里挂在 box 上（不是 TextView），点气泡任何地方都算。
+         * 按住要看得到反馈 —— 长按选中文字（textIsSelectable）本身也会响应长按，
+         * 所以这里额外给个震动，让用户知道是「菜单」而不是「选字」。
+         */
+        if (msgIndex >= 0) {
+            box.setOnLongClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                showMessageActions(msgIndex, role, content);
+                return true;
+            });
+        }
+
         rowWrap.addView(box, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         list.addView(rowWrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return b;
+    }
+
+    /** 老签名：临时气泡 / 错误提示用，默认不在历史里。 */
+    private TextView addBubble(String role, String content) {
+        return addBubble(role, content, -1);
+    }
+
+    /** 消息操作面板：复制 / 重新生成 / 删除这条。 */
+    private void showMessageActions(int index, String role, String content) {
+        boolean fromMe = "user".equals(role);
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+
+        labels.add("复制");
+        actions.add(() -> copyText(content));
+
+        if (!fromMe) {
+            labels.add("重新生成");
+            actions.add(() -> regenerate(index));
+        }
+
+        labels.add("删除这条");
+        actions.add(() -> deleteMessage(index));
+
+        openSheet("消息", labels.toArray(new String[0]), actions.toArray(new Runnable[0]));
+    }
+
+    private void copyText(String text) {
+        android.content.ClipboardManager cm =
+                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm == null) {
+            Toast.makeText(this, "这台手机没有剪贴板", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("小鱼Agent", text));
+        // Android 13 起系统自己会弹「已复制」，再弹一条就重复了
+        if (Build.VERSION.SDK_INT < 33) {
+            Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void deleteMessage(int index) {
+        if (activeTurn != null) {
+            Toast.makeText(this, "这一轮还在跑，先停一下", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        JSONArray msgs = activeSession.messages;
+        if (index < 0 || index >= msgs.length()) return;
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < msgs.length(); i++) {
+            if (i == index) continue;
+            JSONObject m = msgs.optJSONObject(i);
+            if (m != null) next.put(m);
+        }
+        activeSession.messages = next;
+        save();
+        render();
+    }
+
+    /**
+     * 重新生成：把这条助手回复从历史里摘掉，用剩下的历史（末尾是那条用户消息）再问一次。
+     *
+     * 只允许对最后一条动手。中间那条重生成等于把后面的对话全丢了 ——
+     * 主人没要求的东西不能顺手删，所以直接说清楚、不给按。
+     */
+    private void regenerate(int index) {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        JSONArray msgs = activeSession.messages;
+        if (index < 0 || index >= msgs.length()) return;
+        if (index != msgs.length() - 1) {
+            Toast.makeText(this, "只能重生成最后一条，不然后面的对话就被删了", Toast.LENGTH_LONG).show();
+            return;
+        }
+        JSONObject target = msgs.optJSONObject(index);
+        if (target == null || "user".equals(target.optString("role"))) return;
+
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < msgs.length(); i++) {
+            if (i == index) continue;
+            JSONObject m = msgs.optJSONObject(i);
+            if (m != null) next.put(m);
+        }
+        activeSession.messages = next;
+        startTurn(null, null);
     }
 
     // ────────────────────────────── 模型设置 ──────────────────────────────
@@ -1745,6 +2275,11 @@ public class LocalChatActivity extends Activity {
 
     private static final int REQ_MUSIC = 4301;
     private static final int REQ_TEXT = 4303;
+    /** 【0.9.52】相册选图 */
+    private static final int REQ_GALLERY = 4304;
+    /** 【0.9.52】拍照（结果落在 LocalFileProvider 给的 content:// 上） */
+    private static final int REQ_CAMERA_SHOT = 4305;
+    private static final int REQ_CAMERA_PERM = 4306;
     private static final int IMPORT_LIMIT_BYTES = 32 * 1024;
     private static final String STATE_TEXT_PICKER_SESSION = "textPickerSession";
     private Session textImportTarget;
@@ -1889,9 +2424,26 @@ public class LocalChatActivity extends Activity {
             }
             return;
         }
-        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        if (res != RESULT_OK || data == null || data.getData() == null) {
+            // 【0.9.52】拍照这条 data 里没有 data.getData()，必须单独处理
+            if (req == REQ_CAMERA_SHOT) {
+                onPickedCamera(res);
+                return;
+            }
+            // 相册点了取消：什么都不做。之前已经挂上去的那几张不能被顺手清掉。
+            if (req == REQ_GALLERY) {
+                android.content.ClipData clip = data == null ? null : data.getClipData();
+                if (clip != null) onPickedGallery(data);   // 有些机型取消也回 clip，靠 onPickedGallery 自己判空
+            }
+            return;
+        }
         if (req == REQ_VIDEO) {
             onPickedVideo(data);
+            return;
+        }
+        // 【0.9.52】相册（支持多选，也要兼容单选）
+        if (req == REQ_GALLERY) {
+            onPickedGallery(data);
             return;
         }
         if (req != REQ_MUSIC) return;
@@ -1910,6 +2462,74 @@ public class LocalChatActivity extends Activity {
         } catch (Exception e) {
             Toast.makeText(this, "这首读不出来：" + e.getMessage(), Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** 相册回来：可能多选也可能单选，都要接住。 */
+    private void onPickedGallery(Intent data) {
+        final List<android.net.Uri> uris = new ArrayList<>();
+        android.content.ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                android.net.Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+        // 读图 + 缩放要走磁盘，别在主线程上顿一下
+        Toast.makeText(this, "正在处理图片…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            int ok = 0;
+            String why = null;
+            for (android.net.Uri u : uris) {
+                try {
+                    File f = shrinkToFile(u);
+                    final File landed = f;
+                    ui.post(() -> addPendingImage(landed));
+                    ok++;
+                } catch (Exception e) {
+                    why = e.getMessage();
+                }
+            }
+            final int done = ok;
+            final String reason = why;
+            ui.post(() -> {
+                if (done == 0) {
+                    Toast.makeText(this, "这张图读不出来" + (reason == null ? "" : "：" + reason),
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "image-shrink").start();
+    }
+
+    /** 拍照回来：图片已经写在 cameraTarget 里了，缩一下再挂上去。 */
+    private void onPickedCamera(int res) {
+        final File shot = cameraTarget;
+        cameraTarget = null;
+        if (res != RESULT_OK || shot == null || !shot.exists() || shot.length() == 0) {
+            if (shot != null) {
+                try {
+                    shot.delete();
+                } catch (Exception ignore) {
+                }
+            }
+            return;
+        }
+        new Thread(() -> {
+            try {
+                File f = shrinkToFile(android.net.Uri.fromFile(shot));
+                try {
+                    shot.delete();
+                } catch (Exception ignore) {
+                }
+                final File landed = f;
+                ui.post(() -> addPendingImage(landed));
+            } catch (Exception e) {
+                final String why = e.getMessage();
+                ui.post(() -> Toast.makeText(this, "这张图读不出来：" + why, Toast.LENGTH_LONG).show());
+            }
+        }, "image-shrink").start();
     }
 
     @Override
@@ -1931,6 +2551,20 @@ public class LocalChatActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        /**
+         * 【0.9.52】退出前把临时图片收干净。
+         *
+         * 待发图片和拍照半成品都落在 filesDir/shots/ 里，不删就一直在，
+         * 用得久了会攒出几十上百 MB —— 用户看不见也清不掉。
+         */
+        clearPendingImages(true);
+        if (cameraTarget != null) {
+            try {
+                cameraTarget.delete();
+            } catch (Exception ignore) {
+            }
+            cameraTarget = null;
+        }
         finishTextImport(textImport, true);
         cancelActiveTurn();
         ui.removeCallbacksAndMessages(null);
@@ -1953,15 +2587,49 @@ public class LocalChatActivity extends Activity {
     private void send() {
         if (activeTurn != null) return;
         String text = input.getText().toString().trim();
-        if (text.isEmpty()) return;
+        if (text.isEmpty()) {
+            // 【0.9.52】只发图不写字也算一条消息，但得给个占位文字，不然模型不知道要干嘛
+            if (pendingImages.isEmpty()) return;
+            text = "看看这张图";
+        }
+        if (!hasKey()) return;
+        List<String> urls = pendingImageUrls();
+        input.setText("");
+        startTurn(text, urls);
+    }
 
+    private boolean hasKey() {
         String key = sp.getString(K_KEY, "").trim();
         if (key.isEmpty()) {
             Toast.makeText(this, "请先填写模型密钥", Toast.LENGTH_LONG).show();
             showSettings();
+            return false;
+        }
+        return true;
+    }
+
+    /** 重试用：历史里已经有一条没答上的用户消息，直接再问一遍。 */
+    private void retryLast() {
+        if (activeTurn != null) return;
+        if (!hasKey()) return;
+        JSONArray msgs = activeSession.messages;
+        if (msgs.length() == 0) return;
+        JSONObject last = msgs.optJSONObject(msgs.length() - 1);
+        if (last == null || !"user".equals(last.optString("role"))) {
+            Toast.makeText(this, "上一次的问题已经不在历史里了，重新输入吧", Toast.LENGTH_SHORT).show();
             return;
         }
+        startTurn(null, null);
+    }
 
+    /**
+     * 真正发请求的地方。send / 重新生成 / 重试 都从这里走，保证三条路的行为一致。
+     *
+     * @param userText 要追加的新用户消息；null = 不追加，直接用现有历史（重新生成、重试）
+     * @param images   随这条消息一起发的图片（base64 data URL 列表）；null/空 = 纯文字
+     */
+    private void startTurn(String userText, List<String> images) {
+        String key = sp.getString(K_KEY, "").trim();
         String base = sp.getString(K_BASE, DEFAULT_BASE);
         String url = chatUrl(base);
         String sys = sp.getString(K_SYS, "").trim();
@@ -1980,15 +2648,48 @@ public class LocalChatActivity extends Activity {
             if (!systemContext.isEmpty()) {
                 requestMessages.put(new JSONObject().put("role", "system").put("content", systemContext));
             }
-            for (int i = 0; i < target.messages.length(); i++) requestMessages.put(target.messages.getJSONObject(i));
-            JSONObject user = new JSONObject().put("role", "user").put("content", text);
-            requestMessages.put(user);
-            JSONObject body = new JSONObject().put("model", model).put("messages", requestMessages).put("stream", true);
+            for (int i = 0; i < target.messages.length(); i++) {
+                JSONObject kept = target.messages.getJSONObject(i);
+                Object keptContent = kept.opt("content");
+                /**
+                 * 【0.9.52】存档里的图片只剩占位符（"[图片]" / "[图片 ×2]"），那是给眼睛看的。
+                 * 原样塞回请求里，模型会当成主人真的打出了这串方括号文字。
+                 * 所以发出去之前把占位符改写成一句说明：图看不到，但知道当时有图。
+                 * 注意只在「含占位符」时才新建对象 —— 绝不能就地改 kept，那是存档本体。
+                 */
+                if (keptContent instanceof String && ((String) keptContent).contains("[图片")) {
+                    requestMessages.put(new JSONObject()
+                            .put("role", kept.optString("role"))
+                            .put("content", forModel(keptContent)));
+                } else {
+                    requestMessages.put(kept);
+                }
+            }
+
+            if (userText != null) {
+                /**
+                 * 发出去的 content 可能带 base64 图片数组，但**存档里只存文字**。
+                 *
+                 * 一开始写成「原样存进去」，等于把几百 KB 的 base64 写进 local-chat.json：
+                 * 之后每按一次发送、切一次会话，save() 都要把整个档重写一遍，卡得明显；
+                 * 而且存档体积失控。这里拆成两份：
+                 *  · 请求用 contentOf()（带图，一次性）
+                 *  · 存档用 flatText()（"[图片]" 占位，可读、可搜、体积不涨）
+                 * 视觉上不变 —— 界面本来就是显示 "[图片]"。
+                 */
+                JSONObject user = new JSONObject().put("role", "user")
+                        .put("content", contentOf(userText, images));
+                requestMessages.put(user);
+                target.messages.put(new JSONObject().put("role", "user")
+                        .put("content", flatText(user.get("content"))));
+                // 【0.9.52】动过的会话排到侧边栏前面
+                target.updatedAt = System.currentTimeMillis();
+            }
+
+            JSONObject body = new JSONObject().put("model", model)
+                    .put("messages", requestMessages).put("stream", true);
             applyThinking(body, support, target.thinking);
             turn = new Turn(target, url, key, body.toString().getBytes(StandardCharsets.UTF_8));
-            target.messages.put(user);
-            // 【0.9.52】动过的会话排到侧边栏前面
-            target.updatedAt = System.currentTimeMillis();
         } catch (JSONException e) {
             Toast.makeText(this, "无法组装聊天请求", Toast.LENGTH_LONG).show();
             return;
@@ -1996,11 +2697,35 @@ public class LocalChatActivity extends Activity {
 
         activeTurn = turn;
         setBusy(true);
-        input.setText("");
+        // 图已经读进 payload 了，临时文件留着没用，直接删（存档里只留文字）
+        clearPendingImages(true);
         save();
+        /**
+         * 【0.9.52 注意】render() 会重画整列气泡，等于把上一次 turn 的 bubble 从界面上摘掉。
+         * 顺序必须是「先 render、再挂占位气泡」—— 反过来写，turn.bubble 就指向一个
+         * 已经不在布局里的 TextView，流式更新全打在空气上，界面永远停在「正在等待回复…」。
+         * 这里保持原顺序，别改。
+         */
         render();
         turn.bubble = addBubble("assistant", "正在等待回复…");
         new Thread(() -> runTurn(turn), "local-chat").start();
+    }
+
+    /**
+     * 消息的 content：没图就是纯字符串，有图才用 OpenAI 的多模态数组。
+     *
+     * 为什么不一律用数组：不少中转站和小模型只认纯字符串，见到数组直接 400。
+     * 只有真带图的时候才冒险，没图时保持最保守的形态。
+     */
+    private static Object contentOf(String text, List<String> images) throws JSONException {
+        if (images == null || images.isEmpty()) return text;
+        JSONArray parts = new JSONArray();
+        parts.put(new JSONObject().put("type", "text").put("text", text));
+        for (String url : images) {
+            parts.put(new JSONObject().put("type", "image_url")
+                    .put("image_url", new JSONObject().put("url", url)));
+        }
+        return parts;
     }
 
     private void setBusy(boolean busy) {
@@ -2092,8 +2817,44 @@ public class LocalChatActivity extends Activity {
         // 未完成的回复不进入历史或下一次模型上下文。
         boolean atBottom = !scroll.canScrollVertically(1);
         removeReplyBubble(turn);
-        addBubble("error", "回复未完成：" + error);
+        addErrorBubble("回复未完成：" + error);
         if (atBottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    /**
+     * 【0.9.52 加】失败气泡带一个「重试」。
+     *
+     * 以前失败只在屏幕上留一行红字，想再试一次得把问题重新打一遍 —— 明明历史里
+     * 那条用户消息还在。重试直接把历史尾巴再发一次，不新增用户消息。
+     */
+    private void addErrorBubble(String text) {
+        LinearLayout rowWrap = new LinearLayout(this);
+        rowWrap.setOrientation(LinearLayout.HORIZONTAL);
+        rowWrap.setGravity(Gravity.START);
+        rowWrap.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(this, 11);
+        box.setPadding(p, Ui.dp(this, 9), p, Ui.dp(this, 9));
+        box.setBackground(Ui.roundStroke(0xFFFFF2E8, 0xFFE2A06A, 12, this));
+
+        TextView b = Ui.text(this, text, 15, 0xFFAE5B25, false);
+        b.setTextIsSelectable(true);
+        b.setLineSpacing(Ui.dp(this, 3), 1f);
+        b.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
+        box.addView(b);
+
+        TextView retry = Ui.text(this, "重试", 13.5f, Ui.ACCENT, true);
+        retry.setPadding(0, Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 2));
+        retry.setContentDescription("重新发送上一条消息");
+        retry.setOnClickListener(v -> retryLast());
+        box.addView(retry);
+
+        rowWrap.addView(box, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        list.addView(rowWrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private static String askModel(Turn turn, Consumer<CharSequence> progress) throws Exception {
@@ -2343,8 +3104,19 @@ public class LocalChatActivity extends Activity {
         for (int i = 0; i < messages.length(); i++) {
             JSONObject message = messages.getJSONObject(i);
             Object role = message.opt("role");
-            if ((!"user".equals(role) && !"assistant".equals(role))
-                    || !(message.opt("content") instanceof String)) {
+            if (!"user".equals(role) && !"assistant".equals(role)) {
+                throw new JSONException("无效的聊天消息");
+            }
+            /**
+             * 【0.9.52 改】content 允许两种形态：
+             *  · 纯字符串（没图的老消息，占绝大多数）
+             *  · 多模态数组（带图那条，OpenAI 那套 {type:text|image_url}）
+             *
+             * 以前这里只认字符串 —— 发过一张图之后，下次启动读存档会判定「无效消息」，
+             * 整个存档变只读，等于聊天记录全废。这条必须跟 contentOf() 一起改。
+             */
+            Object content = message.opt("content");
+            if (!(content instanceof String) && !(content instanceof JSONArray)) {
                 throw new JSONException("无效的聊天消息");
             }
         }

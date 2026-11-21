@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# 手机版纯逻辑的离机验证。没有真机、没有模拟器时，这是唯一能真跑起来的证据。
+#
+#   bash run.sh
+#
+# 两步：
+#   1. check_sync.py 核对 Pure.java 的副本和 LocalChatActivity.java 的真身是否逐字一致
+#      （副本漂移了，后面的全绿就是假的）
+#   2. javac 编译 + java 真跑那 33 项断言
+#
+# JAVA_HOME 默认指向 D:/jdk21；换成你机器上的 JDK 17+ 也行。
+# 别用 PyCharm 自带的 JBR（那是 JDK 25，Gradle 8.11.1 会报 class file major version 69）。
+set -e
+cd "$(dirname "$0")"
+
+JAVA_HOME="${JAVA_HOME:-D:/jdk21/jdk-21.0.12.1+1}"
+JAVAC="$JAVA_HOME/bin/javac"
+JAVA="$JAVA_HOME/bin/java"
+
+if [ ! -x "$JAVAC" ] && [ ! -f "$JAVAC.exe" ]; then
+    echo "找不到 javac：$JAVAC" >&2
+    echo "请设置 JAVA_HOME 指向 JDK 17 或更高版本" >&2
+    exit 1
+fi
+
+echo "── 1/2 副本与源码一致性 ──"
+python check_sync.py
+
+echo
+echo "── 2/2 编译并真跑断言 ──"
+rm -rf out
+"$JAVAC" -nowarn -encoding UTF-8 -d out org/json/*.java Pure.java CheckBootLogic.java
+"$JAVA" -Dfile.encoding=UTF-8 -cp out CheckBootLogic

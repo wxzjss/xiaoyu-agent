@@ -22,6 +22,16 @@
         android:usesCleartextTraffic="true"
         android:theme="@style/AppTheme">
 
+        <!--
+            只为把图片临时交给系统相机用。没有它，API 24+ 直接传 file:// 会
+            抛 FileUriExposedException，一调相机就崩。
+        -->
+        <provider
+            android:name=".LocalFileProvider"
+            android:authorities="com.xiaoyu.agent.mobile.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|density|uiMode"

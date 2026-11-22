@@ -4160,16 +4160,10 @@
    * 高度收到 440px：几百上千字就折成一小块，不再一条占满整屏。 */
   max-height: 440px; overflow-y: auto; position: relative;
 }
-.bubble.folded::after {
-  /* 【2026-11-05 主人截了图问「这段话上面会有一层阴影」】
-   * 原来这层是 88px 高、几乎不透明的黑（.96），压在 460px 框的底部 ——
-   * 一条 1264 字的回复被折起来之后，那 88px 正好盖住五六行正文，
-   * 字直接变灰黑，看着就像"上面有一层阴影"。字不是装饰，不许被盖住。
-   * 现在：只在最底下留 18px 的极淡渐隐（.45），够暗示"下面还有"，压不黑任何字。 */
-  content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 18px;
-  background: linear-gradient(to bottom, rgba(15, 17, 21, 0), rgba(15, 17, 21, .45));
-  pointer-events: none;
-}
+/* 【2026-11-22 主人报·折叠框末端有黑影、滚轮一动黑影跟着滚】
+ * 原来这层 ::after 渐变贴在滚动内容的 bottom 上 —— 在 overflow 滚动容器里
+ * 绝对定位是跟着内容走的，滚到哪它跟到哪，永远横在可视区末端盖住文字。
+ * 现在框内滚动已经能自然看到全文，这层"暗示下面还有"的渐变没用了，整个删掉。 */
 .foldToggle {
   display: block; margin: 6px 0 0; padding: 3px 12px; border-radius: 6px; cursor: pointer;
   border: 1px solid var(--border); background: rgba(127, 127, 127, .1);

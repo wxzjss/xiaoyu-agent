@@ -241,6 +241,35 @@ async function cycle(n) {
     await sleep(300);
   }
   await sleep(800);
+  /**
+   * 【2026-11-22 修·「行数 8 → 7」的假失败】
+   *
+   * 症状：第二轮全量里这条挂了（第一次 8 行 / 第二次 7 行 / 第三次 7 行），
+   * 但同一份日志里 msg=6、messages=62、_recovered=1 三次**完全一致** ——
+   * 数据是稳的，晃的只有「DOM 行数」。
+   *
+   * 根因：SNAP 的 rows 除了气泡，还算 `button.loadEarlier`（「再往前看」那个按钮）。
+   * 那个按钮是**异步渲染**的（要等历史窗口算完才知道还有没有更早的），
+   * 固定 sleep(800) 有时够、有时不够 —— 第一次侥幸赶上，后两次没赶上。
+   * 差的那一行从头到尾就是这个按钮，不是消息多了或少了。
+   *
+   * 修法：不赌固定时长，轮询等「有没有 loadEarlier」这个状态**连续两次一样**再取样。
+   * 这样两次采样的口径必然一致，测的才是「数据有没有叠」，而不是「谁跑得快」。
+   */
+  const leProbe = `(function(){
+    var lg = document.getElementById('log');
+    if (!lg) return { ok:false };
+    return { ok:true, le: !!lg.querySelector('button.loadEarlier'), n: lg.querySelectorAll('.msg').length };
+  })();`;
+  let prev = null;
+  for (let i = 0; i < 40; i++) {
+    const cur2 = await cdp.eval(leProbe).catch(() => null);
+    if (cur2 && cur2.ok) {
+      if (prev && prev.le === cur2.le && prev.n === cur2.n) break;
+      prev = cur2;
+    }
+    await sleep(200);
+  }
   return openSessionAndSnap('第 ' + n + ' 次打开');
 }
 
@@ -330,6 +359,11 @@ try {
   })();
   c.ok('第二次冷启动：最后一条对话仍是接回的半截话（不重复、不消失）',
     __lastTalks2.indexOf('assistant:') === 0 && /半截话|接回/.test(__lastTalks2), '最后一条对话：' + __lastTalks2.slice(0, 30));
+  /* 【2026-11-22 修·这条曾经时挂时不挂，根因在 src-ui/items.js】
+   * 症状是「第一次 8 行 / 第二次 7 行」，而三次冷启动的 msg、messages、_recovered 全一致。
+   * 差的那一行是个**文本为空的 sysnote** —— 它能被画出来、但屏幕上什么都看不见。
+   * 已在 items.js 的 turn.note 分支里修掉（空文本且没挂文件就不生成条目）。
+   * 断言本身不动：它一直是正确的，只是以前真的有东西在晃。 */
   c.ok('两次冷启动的 DOM 阅读顺序一致（没有一次比一次多/少）',
     JSON.stringify(s1.rows) === JSON.stringify(s2.rows),
     '第一次 ' + s1.rows.length + ' 行 / 第二次 ' + s2.rows.length + ' 行');

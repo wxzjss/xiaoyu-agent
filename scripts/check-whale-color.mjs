@@ -192,10 +192,27 @@ const INJECT = `
       const url = new URL('/', inst.base);
       url.searchParams.set('s', SID);
       url.searchParams.set('qaVisit', String(++visit));
-      let diagnostic = '';
-      if (!(await cdp.nav(url.href, { onFailure: (reason) => { diagnostic = reason; } }))) {
-        throw new Error('配色探针：' + label + '，页面导航未完成：' + diagnostic);
+      /**
+       * 【2026-11-21 修·导航超时误报】
+       *
+       * 症状：整个脚本卡在这一句，报「页面导航未完成：Page.navigate: 等待超时」
+       * 或「DOMContentLoaded: 等待超时」，失败的那一次**不固定**是第几次 open。
+       *
+       * 根因不是页面本身慢：同一份代码在空机器上连跑三次导航是 266ms / 72ms / 82ms。
+       * 那一轮恰好 gradle 在打 APK，CPU 被占满，浏览器起 DOMContentLoaded 超过
+       * 默认 15 秒就被判死。探针自己太脆 —— 一台满载的机器就能让它误报红。
+       *
+       * 修法：① 时限放宽到 45 秒，给满载留余量；② 失败重试一次（换个 qaVisit，
+       * 等于真重新导航，不是原地干等）。真坏了还是会连挂两次，不会掩盖问题。
+       */
+      let last = '';
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const u = new URL(url.href);
+        if (attempt > 1) u.searchParams.set('qaVisit', String(++visit));
+        if (await cdp.nav(u.href, { timeout: 45000, onFailure: (reason) => { last = reason; } })) return;
+        console.log('  （' + label + ' 第 ' + attempt + ' 次导航没走完：' + last + '）');
       }
+      throw new Error('配色探针：' + label + '，页面导航未完成：' + last);
     };
     await open('初次加载');
     await sleep(1500 + AGENTS_DELAY + 1200);

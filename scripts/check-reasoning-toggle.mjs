@@ -66,13 +66,39 @@ async function state() {
   return cdp.eval('return ' + SNAP + ';');
 }
 
+/**
+ * 造一屏历史。
+ *
+ * 【2026-11-21 修·全量里必挂、单独跑全过】
+ *
+ * 症状：这一条在全量回归里稳定 4 过 / 9 挂，9 条断言全是同一个味道 ——
+ * `{"ok":true,"body":false,"think":false,"hasToggle":false}`，也就是页面读到了、
+ * 可屏幕上一条消息都没有。单独跑同一个脚本又 13 过 / 0 挂。
+ *
+ * 根因不是并发抢资源（runner 是串行跑的），是**固定等待不够**：
+ * 以前 seed 完 `sleep(600)` 就断言。全量时机器前面已经跑了几十个探针，
+ * CPU 和内存都不在轻装状态，React 把这一屏画出来可能要 1 秒以上 ——
+ * 600ms 一到就去读，读到的是还没画完的空 #log。
+ *
+ * 为什么「页面可读」那条一直 OK：它判的是 `#log` 元素在不在，骨架早就有了；
+ * 只有判内容的那些断言才暴露出来。这种「骨架在、内容没到」最容易被误当成
+ * 功能坏了，所以这里改成**等真画出来**，不再赌固定时长。
+ */
 async function seed() {
   const turns = [
     { role: 'user', text: 'QA 主人问一句' },
     { role: 'assistant', text: BODY, reasoning: THINK, rewindId: 1, ts: Date.now() },
   ];
   await cdp.eval('window.renderTurns(' + JSON.stringify(turns) + '); return 1;');
-  await sleep(600);
+  /* 等到屏幕上真的出现正文再往下走；最多等 6 秒，超时就把当时的样子报出来，
+   * 不静默继续 —— 否则后面 9 条断言全是拿空页面去比，红得莫名其妙。 */
+  for (let i = 0; i < 30; i++) {
+    const s = await state();
+    if (s && s.body === true && s.hasToggle === true) return;
+    await sleep(200);
+  }
+  const last = await state();
+  throw new Error('seed 之后 6 秒内没画出正文/切换标记：' + JSON.stringify(last));
 }
 
 async function click(sel) {

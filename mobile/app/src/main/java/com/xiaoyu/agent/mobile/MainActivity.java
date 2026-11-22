@@ -100,6 +100,15 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        /**
+         * 【0.9.54·深色模式】跳板也要跟着变。
+         *
+         * 这个页面只是启动时露一下（随即跳去聊天页），但它是任务的**第一帧**：
+         * 不切主题的话，深色用户每次冷启动都先闪一下白色再变黑，比不闪还难受。
+         * 这里读的是 xiaoyu_local 那份偏好（见 Prefs.K_DARK 的注释）。
+         */
+        Ui.applyTheme(Prefs.dark(this));
+
         root = new FrameLayout(this);
         root.setBackground(Ui.patternedBackground(this));
 
@@ -289,7 +298,7 @@ public class MainActivity extends Activity {
         TextView tip = Ui.text(this,
                 "电脑端：设置 → 手机连接 → 开启局域网。\n"
                         + "手机和电脑同一个 Wi-Fi 能连；两边都开着 Radmin 这类组网工具，出门用流量也能连。",
-                12, 0xFF6b7484, false);
+                12, Ui.DIM, false);
         tip.setGravity(Gravity.CENTER);
         tip.setLineSpacing(Ui.dp(this, 3), 1f);
         LinearLayout.LayoutParams ttp = new LinearLayout.LayoutParams(
@@ -306,6 +315,9 @@ public class MainActivity extends Activity {
          */
         col.addView(Ui.spacer(this, 22));
         Button localBtn = Ui.button(this, "不连电脑，手机上直接用", false);
+        // 【0.9.54】去掉方框：淡底胶囊代替「白底 + 灰描边」，跟本地模式那套统一
+        localBtn.setBackground(Ui.round(Ui.chipBg(), 12, this));
+        localBtn.setTextColor(Ui.ACCENT);
         LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         col.addView(localBtn, lbp);
@@ -320,7 +332,12 @@ public class MainActivity extends Activity {
         // 连接页铺静态图案底（跟图标同一套白底菱格）；表单压一张浅色卡片保证字读得清。
         ScrollView page = Ui.scroll(this, col, false);
         page.setBackground(Ui.patternedBackground(this));
-        col.setBackground(Ui.round(0xEFFFFFFF, 16, this));
+        /**
+         * 【0.9.54·深色】原来写死 0xEFFFFFFF（半透明白）—— 浅色下是把白卡片，
+         * 深色下就是一块发光的白牌，字反而看不清。改成拿 PANEL 的色值配同样的透明度，
+         * 深色时自然变成半透明深灰。
+         */
+        col.setBackground(Ui.round((0xEF << 24) | (Ui.PANEL & 0x00FFFFFF), 16, this));
         int cardPad = Ui.dp(this, 18);
         col.setPadding(cardPad, cardPad, cardPad, cardPad);
         root.addView(page,
@@ -839,7 +856,7 @@ public class MainActivity extends Activity {
         errorText.setGravity(Gravity.CENTER);
         col.addView(errorText);
         col.addView(Ui.spacer(this, 6));
-        TextView hint = Ui.text(this, "最常有的两种：电脑关了 / 换了 Wi-Fi 不是同一个网", 12.5f, 0xFF6b7484, false);
+        TextView hint = Ui.text(this, "最常有的两种：电脑关了 / 换了 Wi-Fi 不是同一个网", 12.5f, Ui.DIM, false);
         hint.setGravity(Gravity.CENTER);
         col.addView(hint);
 
@@ -854,6 +871,9 @@ public class MainActivity extends Activity {
 
         col.addView(Ui.spacer(this, 10));
         android.widget.Button re = Ui.button(this, "换个地址 / 重新配对", false);
+        // 【0.9.54】同上：淡底不描边
+        re.setBackground(Ui.round(Ui.chipBg(), 12, this));
+        re.setTextColor(Ui.DIM);
         col.addView(re, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         re.setOnClickListener(v -> {

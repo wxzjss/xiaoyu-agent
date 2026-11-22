@@ -47,6 +47,21 @@ for (const m of fsrc.matchAll(/tools:\s*\[([^\]]*)\]/g)) {
   for (const q of m[1].matchAll(/'([^']+)'/g)) registered.add(q[1]);
 }
 
+/**
+ * 【2026-11-22 修·元工具误报】
+ *
+ * features.mjs 里有一层 META_TOOLS（现在只有 expand_tools）：它不属于任何功能，
+ * 而是「把长尾工具的参数展开」这扇门本身，isToolEnabled 里被显式放行。
+ * 但上面那段静态抓取只认 `tools: [...]`，META_TOOLS 不是那个形状 ——
+ * 于是 expand_tools 被误判成「漏登记」，查岗的捅了自己人。
+ *
+ * 这里把 META_TOOLS 里的名字也算作「已登记」：它确实登记了，
+ * 只是登记的机制叫「元工具豁免」，不叫「挂在某个功能下面」。
+ */
+for (const m of fsrc.matchAll(/META_TOOLS\s*=\s*new Set\(\[([^\]]*)\]\)/g)) {
+  for (const q of m[1].matchAll(/'([^']+)'/g)) registered.add(q[1]);
+}
+
 const names = tools.map((t) => (t && t.name) || '').filter(Boolean);
 one(names.length > 0, '读到了工具清单', names.length + ' 个');
 

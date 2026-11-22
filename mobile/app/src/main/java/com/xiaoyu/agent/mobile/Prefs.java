@@ -19,6 +19,27 @@ final class Prefs {
     private static final String K_TOKEN = "token";
     private static final String K_LABEL = "label";
 
+    /**
+     * 深色模式的存处。
+     *
+     * 【0.9.54】注意这里**不是**上面那个 FILE —— 「连哪台电脑」和「界面偏好」本来就分两个
+     * SharedPreferences 文件（xiaoyu / xiaoyu_local），LocalChatActivity 一直写的是后者。
+     * 深色开关在设置面板里改（LocalChatActivity），却要在启动跳板 MainActivity 里
+     * 建立界面**之前**就读到，所以把「文件 + 键」这两个容易写岔的东西收到这里，
+     * 两边都从这里拿，免得哪天一边改名另一边还用着旧键、界面忽然切不回来。
+     */
+    static final String LOCAL_FILE = "xiaoyu_local";
+    static final String K_DARK = "darkMode";
+
+    static SharedPreferences localSp(Context c) {
+        return c.getApplicationContext().getSharedPreferences(LOCAL_FILE, Context.MODE_PRIVATE);
+    }
+
+    /** 该用深色吗。没有记录就是浅色（跟 0.9.53 之前一样，不留迁移负担）。 */
+    static boolean dark(Context c) {
+        return localSp(c).getBoolean(K_DARK, false);
+    }
+
     static SharedPreferences sp(Context c) {
         return c.getApplicationContext().getSharedPreferences(FILE, Context.MODE_PRIVATE);
     }

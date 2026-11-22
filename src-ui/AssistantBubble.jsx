@@ -20,7 +20,7 @@ const __seenSegs = new Set();
  *  ② **收尾不截断**：`animate` 变 false 只是「不再等新字」，循环会把剩下的按速度吐完。
  *  ③ 只补画不重吐：见过这个段的 key、或一次来一大坨（>900 字，切回会话补画），直接全显。
  */
-function TypedText({ text, animate, streaming, segKey, className }) {
+function TypedText({ text, animate, streaming, segKey, className, attrs }) {
   const full = String(text == null ? '' : text);
   const boot = (() => {
     if (!animate) return full.length;
@@ -44,6 +44,7 @@ function TypedText({ text, animate, streaming, segKey, className }) {
     __seenSegs.add(segKey);
     runningRef.current = true;
     let last = 0;
+    let lastPublish = -Infinity;
     let id = 0;
     const step = (ts) => {
       const target = String(targetRef.current || '').length;
@@ -58,7 +59,12 @@ function TypedText({ text, animate, streaming, segKey, className }) {
         const cps = gap > 300 ? 420 : 150;
         cur = Math.min(target, cur + Math.max(1, Math.round(cps * dt)));
         curRef.current = cur;
-        setShown(cur);
+        // Markdown rebuilds its DOM for each visible prefix. Keep the typing clock,
+        // but batch intermediate prefixes and always publish the final one immediately.
+        if (cur === target || now - lastPublish >= 50) {
+          lastPublish = now;
+          setShown(cur);
+        }
       } else if (!animateRef.current) {
         runningRef.current = false;
         return;                       // 吐完 + 已不是直播 → 收工，不空转
@@ -83,6 +89,7 @@ function TypedText({ text, animate, streaming, segKey, className }) {
     <MdDiv
       className={(className || 'bubble') + (typing ? ' streaming' : '')}
       text={shown < full.length ? full.slice(0, shown) : full}
+      attrs={attrs}
     />
   );
 }
@@ -99,6 +106,23 @@ export default function AssistantBubble({ it, ask, streaming }) {
   const wrap = useRef(null);
   const bubbles = Array.isArray(it.bubbles) ? it.bubbles : [];
   const who = String(it.who || '小鱼');
+  const reasoning = String(it.reasoning || '');
+  const [showReasoning, setShowReasoning] = useState(false);
+  const showReasoningRef = useRef(false);
+  useEffect(() => {
+    const reset = () => {
+      if (showReasoningRef.current) {
+        showReasoningRef.current = false;
+        setShowReasoning(false);
+      }
+    };
+    window.addEventListener('xiaoyu:user-message', reset);
+    return () => window.removeEventListener('xiaoyu:user-message', reset);
+  }, []);
+  const toggleReasoning = (show) => {
+    showReasoningRef.current = show;
+    setShowReasoning(show);
+  };
   /* 吐字动画只作用于「直播条目」——判据是 it.isLive（服务端说这条还在直播），
    * 不再看「是不是清单里最后一项」，也不看全局 running：
    * 工具卡一进来，这段正文就不是最后一项了，旧判据当场失效 → 整段瞬间砸出。 */
@@ -163,6 +187,22 @@ export default function AssistantBubble({ it, ask, streaming }) {
       ) : (
         bubbles.map((t, i) => {
           const cls = 'bubble' + (i > 0 ? ' cont' : '');
+          if (reasoning && i === lastIdx && showReasoning) {
+            return (
+              <div
+                key={'b' + i + ':' + String(it.key || '') + ':reasoning'}
+                className={cls + ' reasoningToggle reasoningShown'}
+                role="button"
+                tabIndex={0}
+                aria-label="切回回复正文"
+                title="点击切回回复正文"
+                onClick={() => toggleReasoning(false)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleReasoning(false); } }}
+              >
+                {reasoning}
+              </div>
+            );
+          }
           /* 【吐字动画】直播条目的**最后一段**逐字揭示（换段时 key 变、组件重建、从头吐）；
            * 其余段整段直出。光标由 TypedText 自己在「还在吐」时挂 streaming。 */
           /* 【2026-11-15】最后一段**无论是不是直播**都走 TypedText：
@@ -176,7 +216,14 @@ export default function AssistantBubble({ it, ask, streaming }) {
                 text={String(t == null ? '' : t)}
                 animate={liveItem}
                 streaming={!!streaming && i === lastIdx}
-                className={cls}
+                className={cls + (reasoning && i === lastIdx ? ' reasoningToggle' : '')}
+                attrs={reasoning && i === lastIdx ? {
+                  onClick: () => toggleReasoning(true),
+                  onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleReasoning(true); } },
+                  role: 'button', tabIndex: 0,
+                  'aria-label': '点击查看思考内容',
+                  title: '点击查看思考内容',
+                } : undefined}
               />
             );
           }

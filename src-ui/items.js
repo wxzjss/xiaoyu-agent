@@ -571,6 +571,15 @@ function liveToItems(items, running, startedAt) {
        * 现在在「清单 → 行」这一步就滤掉：这是唯一入口，后面谁画都看不到它。
        */
       if (String(it.name || '') === 'compress') continue;
+      /**
+       * 【2026-11-22 主人要求·别一股脑挤一起】
+       *
+       * 刚冒出来的工具卡先不出场：等正文那一段先在屏幕上渲染出来，
+       * 再让柜子压上去（判定与计时都在 store.js 的 _syncToolHold 里，
+       * 一次决定只写在那儿，渲染层只问「现在能不能出场」）。
+       */
+      if (typeof window !== 'undefined' && typeof window.__xyToolVisible === 'function'
+          && !window.__xyToolVisible(key)) continue;
       out.push({
         kind: 'tool',
         key,

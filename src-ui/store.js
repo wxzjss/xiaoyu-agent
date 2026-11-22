@@ -74,8 +74,55 @@ let _falseWriteTimer = 0;
 let _falseWriteSid = '';
 let _falseWritePrevLive = null;
 let _falseWritePrevTurns = 0;
+/** 【2026-11-22】工具卡延迟出场用的定时器句柄（见 _syncToolHold 那段） */
+let _toolRevealTimer = 0;
 /** 系统提示（报错 / 限流 / 断线）。老实现里它挂在屏幕末尾，下次整屏重画时被冲掉 —— 口径照旧。 */
 let notes = [];
+/**
+ * 【2026-11-22 主人要求·别一股脑挤一起：文字先出现，工具卡紧随其后】
+ *
+ * 主人原话：「我希望不要一股脑把所有消息出现的瞬间全挤一块渲染出来，
+ *            先渲染发的消息，消息渲染完了才渲染工具调用消息」。
+ *
+ * 病根不在数据顺序（服务端 items 本来就是 正文 → 工具，顺序是对的），
+ * 而在**同一拍快照里同时出现**：模型吐完一句、立刻发工具调用，
+ * 这两个变化落在同一次拉取里 —— React 一次 setState 就把正文和柜子
+ * 一起摆上屏，看着就是「凭空蹦出一整块」。正文的打字机还在慢慢吐，
+ * 柜子已经抢先压在上面了。
+ *
+ * 做法：新出现的工具卡先不进屏，记下「它第一次被看见的时刻」，
+ * 隔一小会儿（等正文那版先渲染出来）再放行。
+ *   · key = 该卡在直播清单里的 key（l-<下标>），换轮就换 key，不会串。
+ *   · 只延后**新出现**的卡；已经在屏上的卡不重复延后（否则柜子会一直闪）。
+ */
+const _toolsHold = new Map();     // key → 第一次被看见的时刻
+const TOOL_REVEAL_MS = 260;       // ≈ 正文那一段先渲染出来的时间
+/** 每拍快照进来时登记新工具卡的「出场时间」，并清理已经不存在的 */
+function _syncToolHold(live) {
+  const items = Array.isArray(live?.items) ? live.items : null;
+  if (!items) { if (!live) _toolsHold.clear(); return; }
+  const now = Date.now();
+  const alive = new Set();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || it.k !== 'tool') continue;
+    const key = 'l-' + i;
+    alive.add(key);
+    if (!_toolsHold.has(key)) _toolsHold.set(key, now);
+  }
+  for (const k of _toolsHold.keys()) if (!alive.has(k)) _toolsHold.delete(k);
+}
+/** 这张工具卡现在该不该出现（刚冒出来的先等一会儿） */
+function _toolVisible(key, now) {
+  const t = _toolsHold.get(key);
+  if (t === undefined) return true;        // 没登记过（历史/换屏）→ 不拦
+  return now - t >= TOOL_REVEAL_MS;
+}
+/** 有卡还在等 → 告诉外面「一会儿还要重画一次」 */
+function _anyToolHolding(now) {
+  for (const t of _toolsHold.values()) if (now - t < TOOL_REVEAL_MS) return true;
+  return false;
+}
 /** 历史窗口起点（只画最近 N 轮）。key 是 sid。 */
 const histWin = new Map();
 let seq = 0;
@@ -457,9 +504,20 @@ export function setLive(sid, live) {
    * 现在她一开口干活（直播 running 进来）提示就收掉 —— 它的使命
    * 只是「你回来时交代一句」，不是常驻横幅。主人发话也一样收（见 pushPendingUser）。 */
   if (live?.running && notes.length) notes = [];
+  /* 【2026-11-22】登记这一拍新冒出来的工具卡，让它们比正文晚一小会儿出场 */
+  try { _syncToolHold(live || null); } catch {}
   writeLive(sid, live);
   if (!live || _nowFalse) settleScreenPending(st.turns);
   bump();
+  /* 还有卡在等出场 → 到点自己再 bump 一次，把它们放上屏（不靠下一拍恰好有事件） */
+  try {
+    if (_anyToolHolding(Date.now()) && !_toolRevealTimer) {
+      _toolRevealTimer = setTimeout(() => {
+        _toolRevealTimer = 0;
+        try { bump(); } catch {}
+      }, TOOL_REVEAL_MS + 30);
+    }
+  } catch {}
   return true;
 }
 
@@ -754,6 +812,9 @@ window.__logStore = {
   notify,
   setHistory,
   setLive,
+  /* 【2026-11-22】「这张工具卡现在能不能出场」——items.js 渲染时问的就是这一句。
+   * 判定只在这里做一份，免得两处各写一套阈值。 */
+  toolVisible: (key) => _toolVisible(String(key || ''), Date.now()),
   pushPendingUser,
   setPendingRewind,
   dropPending,
@@ -767,3 +828,6 @@ window.__logStore = {
   endEdit,
   getEdit,
 };
+
+/* items.js 在渲染里问「这张卡能不能出场」，挂一个扁平版（它没有 store 实例可用）。 */
+try { window.__xyToolVisible = (key) => _toolVisible(String(key || ''), Date.now()); } catch {}

@@ -7349,7 +7349,36 @@
   var _falseWriteSid = "";
   var _falseWritePrevLive = null;
   var _falseWritePrevTurns = 0;
+  var _toolRevealTimer = 0;
   var notes = [];
+  var _toolsHold = /* @__PURE__ */ new Map();
+  var TOOL_REVEAL_MS = 260;
+  function _syncToolHold(live) {
+    const items = Array.isArray(live?.items) ? live.items : null;
+    if (!items) {
+      if (!live) _toolsHold.clear();
+      return;
+    }
+    const now = Date.now();
+    const alive = /* @__PURE__ */ new Set();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || it.k !== "tool") continue;
+      const key = "l-" + i;
+      alive.add(key);
+      if (!_toolsHold.has(key)) _toolsHold.set(key, now);
+    }
+    for (const k of _toolsHold.keys()) if (!alive.has(k)) _toolsHold.delete(k);
+  }
+  function _toolVisible(key, now) {
+    const t = _toolsHold.get(key);
+    if (t === void 0) return true;
+    return now - t >= TOOL_REVEAL_MS;
+  }
+  function _anyToolHolding(now) {
+    for (const t of _toolsHold.values()) if (now - t < TOOL_REVEAL_MS) return true;
+    return false;
+  }
   var histWin = /* @__PURE__ */ new Map();
   var seq = 0;
   var edit = null;
@@ -7557,9 +7586,25 @@
       live = { ...live, items: prevItems };
     }
     if (live?.running && notes.length) notes = [];
+    try {
+      _syncToolHold(live || null);
+    } catch {
+    }
     writeLive(sid, live);
     if (!live || _nowFalse) settleScreenPending(st.turns);
     bump();
+    try {
+      if (_anyToolHolding(Date.now()) && !_toolRevealTimer) {
+        _toolRevealTimer = setTimeout(() => {
+          _toolRevealTimer = 0;
+          try {
+            bump();
+          } catch {
+          }
+        }, TOOL_REVEAL_MS + 30);
+      }
+    } catch {
+    }
     return true;
   }
   function _fireFalseWrite() {
@@ -7754,6 +7799,9 @@
     notify,
     setHistory,
     setLive,
+    /* 【2026-11-22】「这张工具卡现在能不能出场」——items.js 渲染时问的就是这一句。
+     * 判定只在这里做一份，免得两处各写一套阈值。 */
+    toolVisible: (key) => _toolVisible(String(key || ""), Date.now()),
     pushPendingUser,
     setPendingRewind,
     dropPending,
@@ -7767,6 +7815,10 @@
     endEdit,
     getEdit
   };
+  try {
+    window.__xyToolVisible = (key) => _toolVisible(String(key || ""), Date.now());
+  } catch {
+  }
 
   // src-ui/items.js
   var WINDOW = 40;
@@ -8029,6 +8081,7 @@
         out.push({ kind: "think", key, text: thinkText, running: running !== false, isLive: true });
       } else if (it.k === "tool") {
         if (String(it.name || "") === "compress") continue;
+        if (typeof window !== "undefined" && typeof window.__xyToolVisible === "function" && !window.__xyToolVisible(key)) continue;
         out.push({
           kind: "tool",
           key,

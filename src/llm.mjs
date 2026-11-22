@@ -1390,7 +1390,40 @@ export function createXmlCallGuard(knownNames) {
     '<(?:(?:tool_call|invoke|call|run_command)' + (_extra.length ? '|' + _extra.join('|') : '') + ')\\b',
     'i',
   );
-  const KEEP = 24;
+  /**
+   * 【2026-11-22 修·「话说到一半被工具卡截断」的真凶就是这里】
+   *
+   * 原来这里写死 `KEEP = 24`：**不管后面还有没有字**，永远把最后 24 个字符
+   * 扣在手里不放。设计初衷是好的 —— 标记 `<tool_call` 可能被切在两块之间，
+   * 得留几个字才能拼出完整标记。可它有两个致命后果：
+   *
+   *   ① 这 24 字要等**整条流结束**才交出去，而工具卡是**先**交的 →
+   *      屏幕上的顺序变成「正文少了最后 24 字 → 一串工具卡 → 那 24 字补在后面」，
+   *      主人看到的就是「话被工具截成两截」。
+   *      实测（修理鱼 18:17）：全文 45 字，屏上只剩 21 字，差 24 —— 一字不差。
+   *      被扣住的正是「istant 说的话、工具结果）是不是实时落盘：」。
+   *   ② 更糟的是**每一段**正文都被这样砍掉 24 字尾巴，只要这段后面跟了工具调用，
+   *      这 24 字就永远到不了屏幕上（历史里有、直播里没有 = 刷新前后对不上）。
+   *
+   * 现在的判据只看「**这段尾巴像不像标记的开头**」：
+   *   · 最后一个 '<' 后面那串，确实是某个工具名的前缀 → 扣着等下一块（该扣）
+   *   · 其余情况（绝大多数正文）→ **一个字都不扣，立刻放出去**
+   * 这样正文永远不会被腰斩，标记也照样不会被切成两半漏到屏幕上。
+   */
+  const _nameList = ['tool_call', 'invoke', 'call', 'run_command'].concat(_extra.map((x) => x.toLowerCase()));
+  const _maxNameLen = _nameList.reduce((n, x) => Math.max(n, x.length), 0);
+  /** 这段正文的尾巴里，有没有可能是「标记刚刚开了个头」——只扣它，别的一个字不动 */
+  const holdLen = (s) => {
+    const p = s.lastIndexOf('<');
+    if (p < 0) return 0;
+    const tail = s.slice(p + 1);
+    if (!tail) return 1;                                  // 只到了一个 '<'
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tail)) return 0;  // 出现了不可能出现在标记里的字 → 不是标记
+    if (tail.length > _maxNameLen) return 0;               // 比最长的工具名还长 → 肯定不是
+    const low = tail.toLowerCase();
+    if (_nameList.some((n) => n === low || n.startsWith(low))) return tail.length + 1;
+    return 0;
+  };
   let pend = '';
   let held = '';
   let hit = false;
@@ -1409,9 +1442,10 @@ export function createXmlCallGuard(knownNames) {
         pend = '';
         return before;
       }
-      if (pend.length <= KEEP) return '';
-      const out = pend.slice(0, pend.length - KEEP);
-      pend = pend.slice(-KEEP);
+      const hold = holdLen(pend);
+      if (hold <= 0) { const out = pend; pend = ''; return out; }
+      const out = pend.slice(0, pend.length - hold);
+      pend = pend.slice(-hold);
       return out;
     },
     /** 流正常结束：把尾巴交出去（命中过就交空的，剩下的交给 held） */

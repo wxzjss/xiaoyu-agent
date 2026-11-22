@@ -157,6 +157,25 @@ public final class Ui {
         return dark ? panelAlpha(92) : bgAlpha(78);
     }
 
+    /**
+     * 【2026-11-23 加·主人报「手机版左下角的加号有些灰，与背景不搭」】
+     *
+     * 病根就是上面 chipBg()：浅色下它是 `BG@78%` —— **拿背景色盖背景**。
+     * 压在 #F9FAFC 的网格底上，等于什么都没画，只剩一块被压暗的灰白；
+     * 而它右边紧挨着的输入框是「实白 + #E5EAF0 描边」，反差全落在加号身上。
+     * 于是整条输入栏里，加号是唯一「不白、也没边」的东西 —— 看着就像脏了一块。
+     *
+     * 这里给一个**实心**的淡底：浅色取 #EEF2F7（比 BG 深一档、比 PANEL 浅一档，
+     * 正好卡在两者中间，既不像背景也不抢输入框），深色取 #262C34（比 PANEL 亮一档，
+     * 跟深色下「卡片要浮起来」的直觉一致）。
+     *
+     * 用它的地方记得配 `roundStroke(..., LINE, ...)` 给一圈细描边 ——
+     * 光有实心底没有边，在纯色区域上仍然会「糊」进去，这是 0.9.54 淡底方案漏掉的一步。
+     */
+    public static int chipSolid() {
+        return dark ? 0xFF262C34 : 0xFFEEF2F7;
+    }
+
     public static Drawable patternedBackground(Context c) {
         return new Drawable() {
             private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -248,6 +267,33 @@ public final class Ui {
         b.setPadding(px, dp(c, 10), px, dp(c, 10));
         b.setMinHeight(dp(c, 46));
         return b;
+    }
+
+    /**
+     * 【2026-11-23 加·人设面板要用】
+     *
+     * input() 是给「地址 / 密钥 / 模型名」这种一行值准备的：singleLine + IME_ACTION_DONE。
+     * 人设是一大段话，塞进单行框里会横向滚、看不见自己写了啥，回车也直接收键盘。
+     *
+     * 这里单独给一个多行版：最少 5 行高、自动换行、可以回车换行，
+     * 但**不**给 IME_ACTION_DONE —— 多行框上按回车就该换行，不是提交。
+     */
+    public static EditText inputMultiline(Context c, String hint, int minLines) {
+        EditText e = new EditText(c);
+        e.setHint(hint);
+        e.setHintTextColor(DIM);
+        e.setTextColor(TEXT);
+        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        e.setBackground(roundStroke(PANEL, LINE, 10, c));
+        int px = dp(c, 12);
+        e.setPadding(px, dp(c, 10), px, dp(c, 10));
+        e.setSingleLine(false);
+        e.setMinLines(minLines);
+        e.setGravity(Gravity.TOP | Gravity.START);
+        e.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        return e;
     }
 
     public static EditText input(Context c, String hint, boolean mono) {

@@ -36,6 +36,30 @@ import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { adoptTmpEnv, tmpPath } from '../src/tmpdir.mjs';
+/* 【2026-11-22 加·临时文件别再往 C 盘塞】
+ * 主人原话：「C盘总是满，就不能把文件默认放到D盘吗？」
+ * 在起任何子进程**之前**把 TEMP/TMP 指到 D:\临时 ——
+ * 子进程继承环境变量，于是 seventy-plus 个直接写 os.tmpdir() 的 check 脚本
+ * 全都自动落到 D 盘，不用逐个改。 */
+const _TMP_ROOT = adoptTmpEnv();
+/**
+ * 【2026-11-23 加·开跑前先扫一遍磁盘】
+ *
+ * 每个隔离实例都会留一份 Edge 用户目录（200~750MB）。跑挂的脚本不自清，
+ * 一天下来实测攒到 196 个 / 20.4GB，直接把 C 盘吃满，之后所有回归都起不来
+ * （git clone、写文件全都 ENOSPC）。
+ *
+ * 清扫器（_sweep-tmp.mjs）本来就有，但从没被任何人调用过 —— 等于没有。
+ * 现在钉在门禁入口：只删我们自己前缀白名单、且 10 分钟内没动过的目录。
+ */
+try {
+  const { sweepTmpDirs } = await import('./_sweep-tmp.mjs');
+  const r = sweepTmpDirs({ verbose: true });
+  if (r.removed) console.log('  [sweep-tmp] 顺手清掉 ' + r.removed + ' 个上次跑剩的临时目录');
+} catch (e) {
+  console.log('  [sweep-tmp] 跳过（' + String((e && e.message) || e).slice(0, 80) + '）');
+}
 import { startIsolated, requireIsolatedTarget } from './_test-instance.mjs';
 // Only clean up the isolated instance owned by this run.
 
@@ -61,7 +85,7 @@ if (onlyArg !== undefined) {
 
 // This live desktop probe expects the model to select native tools. The
 // offline fixture replies with text only, so report the untested probe explicitly.
-const liveModelChecks = new Set(['check-ask-approval.mjs']);
+const liveModelChecks = new Set();
 if (process.env.XY_TEST_LOCAL_MODEL !== '0') {
   const skipped = scripts.filter((file) => liveModelChecks.has(file));
   if (onlyArg !== undefined && skipped.length === scripts.length) {
@@ -148,7 +172,7 @@ const TAIL_MAX = 200;
 /** 定位用的关键行：命中就**全部**打出来，不受尾巴截断影响 */
 const KEY_LINE_RE = /\[!!\]|FAIL|Error|✘/;
 /** 完整日志留在这儿（不在隔离数据目录里，隔离实例删掉不影响它） */
-const LOG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-runall-logs-'));
+const LOG_DIR = fs.mkdtempSync(path.join(_TMP_ROOT, 'xy-runall-logs-'));
 process.once('exit', () => {
   // 只删本轮的空目录，失败或重试日志留给排查。
   try { fs.rmdirSync(LOG_DIR); } catch {}

@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
+import { tmpRoot } from './tmpdir.mjs';
 
 // ---------- 跑一条 PowerShell，收字符串 ----------
 
@@ -330,7 +331,8 @@ export async function installNapCat(onStep = () => {}) {
   const asset = await findNapCatAsset(qq.version);
   onStep(`选中的包：${asset.name}${asset.fallback ? '（没有完全对版本的，用最新的，装完会对齐）' : ''}`);
 
-  const tmp = path.join(os.tmpdir(), `xiaoyu-napcat-${Date.now()}`);
+  /* 【2026-11-22】临时包解压到 D:\临时，别吃 C 盘（NapCat 包 + 解压出一份，动辄上百 MB） */
+  const tmp = path.join(tmpRoot(), `xiaoyu-napcat-${Date.now()}`);
   fs.mkdirSync(tmp, { recursive: true });
   const zipPath = path.join(tmp, asset.name);
 

@@ -29,6 +29,7 @@ import { createServer } from 'node:http';
 import net from 'node:net';
 import { mkdtempSync, mkdirSync, readdirSync, copyFileSync, existsSync, rmSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { tmpRoot } from '../src/tmpdir.mjs';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 
@@ -362,7 +363,10 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
   const localModel = process.env.XY_TEST_LOCAL_MODEL !== '0';
   appPort = await pickFreePort(appPort);
   const base = 'http://127.0.0.1:' + appPort;
-  const dataDir = mkdtempSync(join(tmpdir(), 'xy-check-'));
+  /* 【2026-11-22 改】原来写的是 join(tmpdir(), 'xy-check-') —— 每跑一次回归
+   * 就在 C 盘留一个几十 MB 的目录（含 Edge profile），跑挂的还不自清。
+   * 实测攒到 161 个，把 C 盘吃满。现在统一走 tmpRoot()（优先 D:\临时）。 */
+  const dataDir = mkdtempSync(join(tmpRoot(), 'xy-check-'));
   const workspace = join(dataDir, 'workspace');
   const profile = join(dataDir, 'edge-profile');
   const token = randomBytes(32).toString('hex');

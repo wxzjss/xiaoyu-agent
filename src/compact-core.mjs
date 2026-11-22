@@ -724,6 +724,19 @@ export function stripImages(messages, sessionId = '', opts = {}) {
  *   ③ **必须标明是兜底的** —— 摘要里第一行就写明白，好让下一次的我看清
  *      「这一段不是我写的，可信度要打折，关键处回查原文」。
  *
+ * 【2026-11-22 修·兜底段只剩尾巴（主人报「修理鱼反复失忆」）】
+ *
+ * 现场：30 万 token 的一段历史，兜底段只摘出 1758 字，而且**全是最末尾那几句**。
+ * 因为老写法只取 `talks.slice(-6)` / `users.slice(-6)` —— 只看得见尾巴。
+ * 于是一段活开头定的目标、中途被证明不通的路、动过的文件路径，压完全没了。
+ * 下一次的我看那份记忆，只剩「最后六句话」，自然接不上，只能从头再干一遍。
+ *
+ * 现在按「任务交接单」的顺序取，不再只取尾巴：
+ *   目标（开头主人要什么）→ 坑（试过不通的）→ 关键路径 → 主人原话（头 + 尾）
+ *   → 我做完了什么（尾）→ 清单 → 断在哪。
+ *
+ * 仍然是**只摘不写**：每一节都是原文切片，没有一句是新编的。
+ *
  * @param {Array} messages 当前完整历史
  * @param {{planText?:string, segId?:string}} opts 清单原文、段号
  */
@@ -734,6 +747,8 @@ export function buildRescueNote(messages, { planText = '', segId = '' } = {}) {
   out.push('【压缩记忆 · 程序兜底段' + (segId ? ' ' + segId : '') + '】');
   out.push('这一份不是我写的：上下文已到保命线，我这一轮没顾上写压缩记忆，程序从我自己的话里摘了下面这些，保住这一段不丢。关键处请回查原文。');
 
+  const one = (s, n) => String(s || '').trim().replace(/\s+/g, ' ').slice(0, n);
+
   const talks = body.filter(
     (m) => m.role === 'assistant' && typeof m.content === 'string' && m.content.trim().length > 20,
   );
@@ -743,23 +758,75 @@ export function buildRescueNote(messages, { planText = '', segId = '' } = {}) {
    * 这份是「她没顾上写」时程序替她留的底。以前只摘她自己说过的话 ——
    * 可真正不可再生的恰恰是**主人的原话**：他定的规矩、改口纠正过的地方、
    * 说过的数字。她的旁白可以重编，主人的话编不出来。
-   *
-   * 所以兜底段也加一节「主人原话」，逐条照抄（单条 200 字、整节 1500 字封顶）。
-   * 注意：这是**摘原话**，不是生成 —— 跟本函数开头那三条规矩一致。
    */
   const users = body.filter(
     (m) => m.role === 'user' && !m.context && typeof m.content === 'string'
       && m.content.trim().length > 0,
   );
+
+  /* ① 目标 —— 这一段开头主人要什么。目标写在最前面，绝不在尾巴上。 */
   if (users.length) {
-    const pickedU = users.slice(-6);
+    out.push('## 目标（这一段开头主人要的，照抄）');
+    for (const m of users.slice(0, 2)) out.push('- ' + one(m.content, 260));
+  }
+
+  /**
+   * ② 坑 —— 整段里我自己承认过「不通/报错/没成」的那些行。
+   *
+   * 为什么值钱：这三条比「做过什么」重要得多 —— 做过的事下一轮可以重做，
+   * 走过的死路下一轮要是不知道，会原样再撞一次。
+   * 只认「我自己说过的话里的行」，仍然不生成。
+   */
+  const PIT = /不通|报错|失败|不行|没成|挂了|跑挂|修不了|死路|别再试|禁止|不能这么|是错的|没生效|没同步/;
+  const pits = [];
+  for (const m of talks) {
+    for (const raw of String(m.content).split(/\r?\n/)) {
+      const line = raw.replace(/^[\s>*\-·]+/, '').trim();
+      if (line.length < 8 || line.length > 140) continue;
+      if (!PIT.test(line)) continue;
+      if (pits.includes(line)) continue;
+      pits.push(line);
+    }
+  }
+  if (pits.length) {
+    out.push('## 坑（试过不通的，照抄我的原话）');
+    for (const line of pits.slice(-8)) out.push('- ' + line);
+  }
+
+  /* ③ 关键路径 —— 整段里出现过的文件路径 / 命令，去重后留前 10 条。 */
+  const textAll = body
+    .map((m) => (typeof m.content === 'string' ? m.content : ''))
+    .join('\n');
+  const paths = [];
+  const pushPath = (s) => {
+    const v = String(s).trim();
+    if (v.length < 4 || v.length > 120) return;
+    if (paths.includes(v) || paths.length >= 10) return;
+    paths.push(v);
+  };
+  for (const m of textAll.matchAll(/[A-Za-z]:[\\/][^\s"'`，。、；：）)】]{3,110}/g)) pushPath(m[0]);
+  for (const m of textAll.matchAll(/(?:^|[\s"'`（(])((?:src|scripts|public|skills|persona|mobile|docs|dist)\/[A-Za-z0-9_.\-\/]{2,100})/g)) pushPath(m[1]);
+  if (paths.length) {
+    out.push('## 关键路径（照抄，不许改写）');
+    for (const p of paths) out.push('- ' + p);
+  }
+
+  /* ④ 主人原话 —— 开头两条 + 末尾五条。头部的硬要求比尾部更容易被丢掉。 */
+  if (users.length) {
+    const pickedU = users.length <= 7
+      ? users
+      : users.slice(0, 2).concat(users.slice(-5));
     const lines = [];
     let total = 0;
+    const seen = new Set();
     for (const m of pickedU) {
-      const one = '- ' + m.content.trim().replace(/\s+/g, ' ').slice(0, 200);
-      if (total + one.length > 1500) break;
-      lines.push(one);
-      total += one.length + 1;
+      const key = one(m.content, 60);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const line = '- ' + one(m.content, 200);
+      if (total + line.length > 1600) break;
+      lines.push(line);
+      total += line.length + 1;
     }
     if (lines.length) {
       out.push('主人原话（照抄，最关键的就是这些）：');
@@ -767,12 +834,12 @@ export function buildRescueNote(messages, { planText = '', segId = '' } = {}) {
     }
   }
 
+  /* ⑤ 我做完了什么 —— 末尾六条（这条只关心最新进展，取尾巴是对的）。 */
   const picked = talks.slice(-6);
   if (picked.length) {
     out.push('我做完了什么（从我自己的话里摘）：');
-    for (const m of picked) out.push('- ' + m.content.trim().replace(/\s+/g, ' ').slice(0, 80));
+    for (const m of picked) out.push('- ' + one(m.content, 80));
   }
-
 
   if (planText && String(planText).trim()) {
     out.push('清单：');

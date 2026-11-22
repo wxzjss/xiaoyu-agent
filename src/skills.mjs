@@ -41,6 +41,24 @@ function skillsDir() {
   return user;
 }
 
+/**
+ * 【2026-11-22 修·随包新技能永远到不了老用户手里】
+ *
+ * 上面那条「用户目录有东西就用用户那份」是**二选一**。后果：
+ * 这台机器上 <dataDir>/skills/ 早在 11-05 就有 5 份了，于是
+ * **以后随包新增的技能，一个都进不来** —— 打包带了也没用，索引里不出现。
+ * 表现就是「明明加了技能，她好像不会」。
+ *
+ * 改成**两份都扫、同名以用户那份为准**（用户复制一份出来改，仍然能覆盖出厂版）。
+ * 顺序：用户目录在前 → 后面遇到同名就跳过，等于用户那份赢。
+ */
+function skillDirs() {
+  const list = [];
+  try { list.push(join(config.dataDir, 'skills')); } catch {}
+  try { list.push(join(config.root, 'skills')); } catch {}
+  return list.filter((d, i, a) => d && a.indexOf(d) === i && existsSync(d));
+}
+
 /** 名字只许字母数字横线，防路径穿越 */
 function safeName(raw) {
   const s = String(raw || '').trim();
@@ -80,35 +98,38 @@ export function listSkills({ force = false } = {}) {
   const now = Date.now();
   if (!force && now - _cache.at < 1500) return _cache.list;
 
-  const dir = skillsDir();
   const out = [];
-  let names = [];
-  try {
-    names = readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-      .filter((n) => safeName(n));
-  } catch {
-    _cache = { at: now, list: [] };
-    return [];
-  }
-
-  for (const n of names) {
-    const file = join(dir, n, 'SKILL.md');
-    if (!existsSync(file)) continue;
+  const seen = new Set();
+  for (const dir of skillDirs()) {
+    let names = [];
     try {
-      const st = statSync(file);
-      const { meta } = parseFrontmatter(readFileSync(file, 'utf8'));
-      out.push({
-        name: String(meta.name || n),
-        dirName: n,
-        description: String(meta.description || '').slice(0, 160),
-        when: String(meta.when || '').slice(0, 120),
-        size: st.size,
-        mtime: st.mtimeMs,
-      });
-    } catch {
-      /* 某一份坏了不影响别的 */
+      names = readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .filter((n) => safeName(n));
+    } catch { continue; }
+
+    for (const n of names) {
+      /* 用户目录排前面：同名已经在 seen 里，就跳过出厂那份（用户覆盖出厂） */
+      if (seen.has(n)) continue;
+      const file = join(dir, n, 'SKILL.md');
+      if (!existsSync(file)) continue;
+      try {
+        const st = statSync(file);
+        const { meta } = parseFrontmatter(readFileSync(file, 'utf8'));
+        seen.add(n);
+        out.push({
+          name: String(meta.name || n),
+          dirName: n,
+          dir,
+          description: String(meta.description || '').slice(0, 160),
+          when: String(meta.when || '').slice(0, 120),
+          size: st.size,
+          mtime: st.mtimeMs,
+        });
+      } catch {
+        /* 某一份坏了不影响别的 */
+      }
     }
   }
 
@@ -128,7 +149,7 @@ export function readSkill(name) {
     return { ok: false, error: '没有这个 skill：' + want + '。现有：' + names };
   }
   try {
-    const raw = readFileSync(join(skillsDir(), hit.dirName, 'SKILL.md'), 'utf8');
+    const raw = readFileSync(join(hit.dir || skillsDir(), hit.dirName, 'SKILL.md'), 'utf8');
     const { body } = parseFrontmatter(raw);
     if (!body.trim()) return { ok: false, error: '这份 skill 正文是空的：' + hit.name };
     const cut = body.length > MAX_BODY;

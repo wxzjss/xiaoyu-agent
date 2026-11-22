@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { config } from './config.mjs';
 /* 【2026-11-18】工作区按会话分（主人问「为什么所有工作区都在同一个文件夹下」） */
 import { workspaceFor, sharedWorkspace, runInSession, currentSessionId as wsSessionId } from './workspace.mjs';
+// 读文件记账（供压缩后「刚才看过哪些文件」用，见 read-track.mjs 顶部说明）
+import { noteFileRead } from './read-track.mjs';
 /* 【2026-11-07 harness 重做 · P5】简单命令不进 PowerShell（省约 300ms/次启动）。
  * 直接引子模块，不绕 index —— tools.mjs 和 tools-sendfile 是循环依赖，加载链越短越稳。 */
 import { pickShell } from './harness/exec-shell.mjs';
@@ -3081,7 +3083,7 @@ export const tools = [
 
       if (typeof push === 'function') {
         try {
-          push({ type: 'whale', who: nick + ' → 主智能体', text: text || '（它没说话）', as: 'whale', tag: 'worker' });
+          /* 主人 2026-11-22：不想看到【子Agent → 主智能体】这类 worker 汇报气泡，静默不推界面；汇报正文走 spawn_worker 返回值给主智能体。 */
         } catch {}
       }
 
@@ -3242,7 +3244,7 @@ export const tools = [
           finishWorker(sid, p.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
           __wPush('end', '', { status: r?.ok ? 'ok' : 'err', note: text.slice(0, 400) });
           if (typeof push === 'function') {
-            try { push({ type: 'whale', who: p.nick + ' → 主智能体', text: text || '（它没说话）', as: 'whale', tag: 'worker' }); } catch {}
+            try { /* 主人 2026-11-22：静默不推 worker 汇报气泡，正文走返回值给主智能体 */ } catch {}
           }
           return { nick: p.nick, id: p.id, ok: !!r?.ok, text };
         } catch (e) {
@@ -3638,8 +3640,31 @@ async function saveToolOut(sessionId, name, text) {
 }
 
 /** 出门闸门本体：超阈值就截成「头 + 尾 + 落盘路径」。 */
-async function clipToolResult(name, r, sessionId) {
+async function clipToolResult(name, r, sessionId, rawArgs) {
   const out = r && r.output;
+
+  /**
+   * 【2026-11-22 加】读文件成功就记一笔，供压缩后「刚才看过哪些文件」用。
+   *
+   * 为什么从 rawArgs 拿路径：read_file 成功时**直接返回字符串正文**（见 run 里
+   * `return page.content`），返回值里根本没有 path 字段。只有「读到的是图片」那种
+   * 才返回 { text }。所以路径只能从入参拿。
+   *
+   * 为什么放闸门前面：截没截断都算「她看过这个文件」，记的是路径不是内容。
+   *
+   * 为什么要求 ok：失败那次她其实什么都没看到，记下来反而误导。
+   */
+  if (name === 'read_file' && r && r.ok) {
+    try {
+      const p = rawArgs && typeof rawArgs.path === 'string' ? rawArgs.path : '';
+      if (p) {
+        const body = typeof out === 'string' ? out : String((out && out.text) || '');
+        noteFileRead(sessionId, p, body ? body.split('\n').length : 0);
+      }
+    } catch {
+      // 记账失败不该影响工具本身返回什么
+    }
+  }
 
   /**
    * 【2026-11-17 主人查上下文时揪出的真凶·对象型返回整段不截】
@@ -3716,7 +3741,7 @@ async function clipToolResult(name, r, sessionId) {
 export async function runTool(name, rawArgs, sessionId, overrideSignal) {
   const run = async () => {
     const r = await runToolInner(name, rawArgs, sessionId);
-    return await clipToolResult(name, r, sessionId);
+    return await clipToolResult(name, r, sessionId, rawArgs);
   };
   // 【2026-11-08 严检补】sessionId 可能是空的（会话外跑、启动自检）。空的时候别往 ctx 里塞
   // 一个 undefined —— runWithToolContext 里是 { ...CTX, ...ctx }，塞进去会把全局那份好值盖成空。

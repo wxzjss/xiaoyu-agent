@@ -212,6 +212,10 @@ function cleanContentOf(m) {
   if (/<\/?(thinking|think|reasoning)[\s>]/i.test(c)) c = stripThinkTags(c);
   if (/<\/?(assistant|user|system)\s*>/i.test(c)) c = c.replace(/<\/?(?:assistant|user|system)\s*>/gi, '').trim();
   if (c.indexOf('【压缩记忆') >= 0) c = stripCompressMemory(c);
+  // 剥掉模型嘴瓢漏出的 XML 伪标签（<paragraph> / </paragraph> / <toolger> 等），读盘即干净
+  if (/<\/?(?:toolger|tool_call|paragraph|tool_use|tool_result|function_calls|invoke|answer)\s*>/i.test(c)) {
+    c = c.replace(/<\/?(?:toolger|tool_call|paragraph|tool_use|tool_result|function_calls|invoke|answer)\s*>/gi, '').trim();
+  }
   return c;
 }
 
@@ -331,7 +335,8 @@ function dropRepeatedTurns(ms, maxScan = 400) {
   const start = Math.max(0, ms.length - maxScan);
   const seen = new Set();
   const kill = [];
-  for (let i = start; i < ms.length; i++) {
+  // 倒序扫：同一次生成的重复，保留**最后（最新）**那条，删更早的（主人要求「不删最新」）
+  for (let i = ms.length - 1; i >= start; i--) {
     const m = ms[i];
     if (!m || m.role !== 'assistant') continue;
     if (Array.isArray(m.tool_calls) && m.tool_calls.length) continue;
@@ -343,7 +348,8 @@ function dropRepeatedTurns(ms, maxScan = 400) {
     if (seen.has(k)) { kill.push(i); continue; }
     seen.add(k);
   }
-  for (let n = kill.length - 1; n >= 0; n--) ms.splice(kill[n], 1);
+  kill.sort((a, b) => b - a);
+  for (let n = 0; n < kill.length; n++) ms.splice(kill[n], 1);
   if (kill.length) {
     try { console.log('[dedupe] 落盘前清掉 ' + kill.length + ' 条重复的回复'); } catch {}
   }

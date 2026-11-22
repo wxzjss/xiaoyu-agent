@@ -1174,6 +1174,19 @@ export function setFeatureNumber(key, value) {
  */
 const META_TOOLS = new Set(['expand_tools']);
 
+/**
+ * 【2026-11-22 加】把元工具名单交出去，供启动自检认。
+ *
+ * server.mjs 启动时有一道自检：tools 数组里的工具如果不在
+ * TOOL_FEATURE / TOOL_OWNERS 里，就打「会被静默关闭，永远用不了」的告警。
+ * 那道自检漏了 META_TOOLS 这一层豁免 —— expand_tools 明明由
+ * isToolEnabled 里显式放行、功能上永远可用，却每次启动都被报一次假警。
+ * 假警的坏处不只是吵：真的漏登记时，人已经习惯性忽略这条告警了。
+ */
+export function metaToolNames() {
+  return [...META_TOOLS];
+}
+
 /** 现在能用的工具名。给了 sessionId 就按会话算，没给退回全局。 */
 export function enabledToolNames(sessionId = '') {
   const list = getFeatures(sessionId).enabledTools;

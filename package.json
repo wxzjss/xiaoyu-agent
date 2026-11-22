@@ -32,7 +32,7 @@
     "models:fix": "node scripts/refresh-model-presets.mjs --apply"
   },
   "devDependencies": {
-    "electron": "33.4.11",
+    "electron": "38.8.6",
     "electron-builder": "^26.15.3",
     "esbuild": "^0.28.2",
     "react": "^18.3.1",
@@ -55,6 +55,12 @@
       "assets/**/*",
       "scripts/voice/**/*",
       "scripts/fetch-txt.mjs",
+      "scripts/fetch-batch.mjs",
+      "scripts/fetch-engine.mjs",
+      "scripts/qq-protocol.mjs",
+      "scripts/make-docx.mjs",
+      "scripts/make-pptx.mjs",
+      "scripts/make-xlsx.mjs",
       "scripts/screen-off.ps1",
       "package.json",
       "!**/*.bak",

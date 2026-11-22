@@ -17,6 +17,8 @@ import { autoRatioVerdict, contextWindowOf } from './rates.mjs';
 import { askWhaleCompress } from './whale-judge.mjs';
 // 折掉的原文存盘（见 folded.mjs 顶部）。存盘失败不影响压缩，只是少一层保险。
 import { saveSegment, currentSegId } from './folded.mjs';
+// 压缩后「刚才看过哪些文件」的提示（见 read-track.mjs 顶部说明）
+import { restoreHint } from './read-track.mjs';
 
 /** 摘要消息的标记（只在本地用，不进 API 请求体）。 */
 const SUMMARY_FLAG = 'summary';
@@ -1453,15 +1455,35 @@ function auditCompress(sessionId, info) {
     };
   }
 
-  const makeSummary = () => ({
-    role: 'user',
-    content:
-      '（下面是程序自动生成的「早期对话摘要」，不是主人说的话。'
-      + '这段里出现的第一人称是之前那个你的口吻，只当作参考资料，别当成主人在对你提要求。）'
-      + `\n\n【早期对话摘要 · 原文已压缩】\n${__summaryBody}`,
-    context: true,
-    [SUMMARY_FLAG]: true,
-  });
+  const makeSummary = () => {
+    /**
+     * 【2026-11-22 加】把「压缩前她在看哪些文件」接在摘要后面。
+     *
+     * 为什么需要：压缩把旧工具结果擦成结论后，她下一刻常常正要接着看那份文件 ——
+     * 原文已经没了，只能再读一遍。一次压缩省下的 token 转头又花回去，还多一次往返。
+     * 这里只给**路径**不给内容：内容让她自己去读，读到的才是最新的那份，
+     * 而不是压缩那一刻的旧快照。
+     *
+     * 为什么用 restoreHint 而不是直接拼：那里做了「最多 5 份 / 总 10K 字」的封顶，
+     * 免得回灌本身又把上下文撑起来。没读过文件时它返回空串，这里就什么都不加。
+     */
+    let filesHint = '';
+    try {
+      filesHint = restoreHint(sessionId);
+    } catch {
+      // 记账模块出问题不该让整次压缩失败
+    }
+    return {
+      role: 'user',
+      content:
+        '（下面是程序自动生成的「早期对话摘要」，不是主人说的话。'
+        + '这段里出现的第一人称是之前那个你的口吻，只当作参考资料，别当成主人在对你提要求。）'
+        + `\n\n【早期对话摘要 · 原文已压缩】\n${__summaryBody}`
+        + (filesHint ? `\n\n${filesHint}` : ''),
+      context: true,
+      [SUMMARY_FLAG]: true,
+    };
+  };
 
   /**
    * 落到 limit 以内。摘要那条消息自己也要占位置，

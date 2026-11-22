@@ -987,7 +987,7 @@ const FILLER_LOOSE = (s) => {
 const stripAside = (s) => String(s || '').replace(/^[（(][^）)]{0,40}[）)]\s*/, '').replace(/\s+/g, '');
 /** 【2026-11-17 加·嘴瓢清洗】正文里复读 context 提示的行、半截标签（如 <toolger>）落盘前剥掉 —— 这些是她对自己看的提示，被嘴瓢抄进正文就不该上主人的屏 */
 const CONTEXT_LINE_RE = /^\s{0,3}[【\[]?\s*(每轮开始|判断当前是在闲聊还是在工作|当前会话名|清单[\d\s]*步|如果需要跑回归|没有剩余步骤|以前做过的别再回头)/;
-const HALF_TAG_RE = /<\/?(?:toolger|tool_call)[^>\n]{0,40}>?/gi;
+const HALF_TAG_RE = /<\/?(?:toolger|tool_call|paragraph|tool_use|tool_result|function_calls|invoke|answer)[^>\n]{0,40}>?/gi;
 const scrubNarration = (text) => String(text || '')
   .split('\n')
   .filter((line) => !CONTEXT_LINE_RE.test(line.trim()))

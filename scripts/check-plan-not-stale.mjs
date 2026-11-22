@@ -38,9 +38,21 @@ if (mFn) {
   ok('liveOpenSteps 改成 if (steps)', /if \(steps\) \{/.test(mFn[0]));
 }
 
-/* ② 每轮开头那句：不许无条件说「未完成的内容」 */
-ok('每轮开头按实时清单分流（_planLine）', /let _planLine =/.test(text));
-ok('全 done 时明说没有剩余步骤', /没有剩余步骤/.test(text));
+/* ② 每轮开头那句：2026-11-22 主人要求整段删掉了
+ *
+ * 原来这条钉的是「必须按实时清单分三种说法」。主人后来说：
+ * 「把我发送消息（非插话消息）后显示的关于列清单的系统提示内容删掉」——
+ * 所以现在反过来钉：开场提示里不许再有清单分流代码。
+ * 清单本身没废：底线的「做任务前必须先列清单」还在，进度块也照旧带清单。 */
+ok('开场提示里不再有清单分流（_planLine 已撤）', !/let _planLine =/.test(text));
+ok('开场提示里不再有「没建清单就建」那句', !/这一轮还没建清单/.test(text));
+ok('开场提示里不再有「清单还剩 N 步」那句', !/清单还剩 ' \+ _openNow\.length/.test(text));
+/* 底线里「必须先列清单」这条规矩必须还在（删的是提示，不是规矩）——
+ * 注意它在 src/settings.mjs，不在 server.mjs */
+{
+  const settingsSrc = readFileSync(new URL('../src/settings.mjs', import.meta.url), 'utf8');
+  ok('底线的「做任务前必须先列清单」没被误删', /做任务前：必须先列清单再做/.test(settingsSrc));
+}
 
 /* ③ 续跑提示末尾不许写死「请先整理清单」 */
 ok('续跑提示「【重启续上·第一条】」不再写死求清单',
@@ -93,15 +105,11 @@ ok('读不到清单 → 快照兜底（这是唯一该用快照的时候）',
 
 console.log('\n=== 第三组：清单全 done 时，提示文案里不许出现"剩余/接着干"的催命句 ===');
 
-/* 揪出每轮那句的分流代码，模拟全 done 分支算出它给的文案 */
-const mLine = text.match(/else if \(!_openNow\.length\) \{\s*_planLine = '([\s\S]{0,320}?)';/);
-ok('找到 _planLine 的三分支', !!mLine);
-if (mLine) {
-  const allDoneMsg = mLine[1];
-  ok('全 done 文案里明说「没有剩余步骤」', /没有剩余步骤/.test(allDoneMsg), allDoneMsg);
-  ok('全 done 文案里明说「别再回头重做」', /别再回头重做/.test(allDoneMsg), allDoneMsg);
-  ok('全 done 文案不催「往下做」', !/往下做/.test(allDoneMsg), allDoneMsg);
-}
+/* 【2026-11-22】原来这一组是去 server.mjs 里揪 _planLine 的三分支文案。
+ * 主人要求「开场提示里关于列清单的内容删掉」之后，_planLine 整段已经不存在了，
+ * 所以这里改成钉「它确实没了」，而不是假装还能读到文案。 */
+ok('开场提示里的 _planLine 三分支已删除（别再回来）',
+  !/_openNow\.length/.test(text));
 
 const mResumeTail = text.match(/Array\.isArray\(_open\) && _open\.length\)\s*\?\s*'([^']*)'\s*:\s*'([^']*)'/);
 ok('重启唤醒文案分了「有剩 / 没剩」两支', !!mResumeTail);

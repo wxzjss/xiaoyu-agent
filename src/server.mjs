@@ -13359,24 +13359,18 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
               + '鱼就叫「xx鱼」、猫娘类叫「xx猫」、人类或别的身份叫「xx人」，2~6 个字。'
               + '起完接着干。')
             : '';
-          /* 【2026-11-16 根治·清单全勾完还逼我找「未完成的内容」】
-           * 原来这句是无条件的：不管清单什么状态，都叫我「根据清单上未完成的内容」决定干什么。
-           * 清单早就全 done 了也照样这么喊，我一读就回头去历史里翻旧清单，
-           * 越翻越觉得自己没做完 —— 主人看到的「墨迹两小时怀疑自己」就是这么来的。
-           * 现在按实时清单分三种说法：全勾完就说「没有了，别回头重做」。 */
-          let _planLine = '如果当前不是闲聊，那么请先整理清单，然后根据清单上未完成的内容决定是否调用子Agent。';
-          try {
-            const _pNow = loadPlan(sessionId);
-            const _stNow = (_pNow && Array.isArray(_pNow.steps)) ? _pNow.steps : [];
-            const _openNow = _stNow.filter((x) => x && x.status !== 'done' && x.status !== 'skipped');
-            if (!_stNow.length) {
-              _planLine = '这一轮还没建清单 —— 先 plan create 把要做的几步列出来，再动手。';
-            } else if (!_openNow.length) {
-              _planLine = '清单 ' + _stNow.length + ' 步已经全部打勾做完了 —— 没有剩余步骤。以前做过的别再回头重做、别再重新验证已经成立的事；主人有新要求就照新要求做，没有就把这一轮收工。';
-            } else {
-              _planLine = '清单还剩 ' + _openNow.length + ' 步没打勾，照那几步往下做（别从头重来），然后决定要不要调用子Agent。';
-            }
-          } catch {}
+          /* 【2026-11-22 主人要求·清单那段从开场提示里撤掉】
+           *
+           * 主人原话：「把我发送消息（非插话消息）后显示的关于列清单的系统提示内容删掉」。
+           *
+           * 删的是这一整段（原来按实时清单分三种说法：没建清单催你建、清单没做完催你照做、
+           * 全勾完了说别回头）。它每轮都重申一遍「先整理清单」，正是让她反复回去
+           * 重排清单、越翻越觉得自己没做完的那根线。
+           *
+           * 清单这件事本身没废：底线里还写着「做任务前必须先列清单再做」，
+           * 进度块（progressBlock）也照旧把清单末尾带上；只是**不再在开场提示里
+           * 单独喊一遍**。所以这里留空，不再拼 _planLine。
+           */
           /* 【2026-11-16 加·上一轮想清楚的结论，跨轮带一句】
            * 只带结论不带原文：她上一轮那两万字思考留在历史里给自己看，
            * 这一句（≤200 字）才是「我现在脑子里装着什么」，防的是重新想一遍。 */
@@ -13385,7 +13379,6 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           wireMessages = wireMessages.concat([{
             role: 'user',
             content: '【每轮开始·第一条】' + '\n' + TURN_MODE_HINT + '\n当前会话名：「' + _nameNow + '」。' + _nameAsk
-              + '\n' + _planLine
               + (_thinkEcho ? '\n上一段我想清楚的：' + _thinkEcho : '')
               + '\n如果需要跑回归以及耗时长的工具调用时，请优先让子Agent跑。',
             context: true,

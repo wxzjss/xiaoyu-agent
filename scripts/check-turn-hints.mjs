@@ -21,14 +21,28 @@ const ok = (n, c, x) => {
   else { fail++; console.log('  [!!] ' + n + (x ? '  → ' + x : '')); }
 };
 
-const HINT = '如果当前不是闲聊，那么请先整理清单，然后根据清单上未完成的内容决定是否调用子Agent';
-
+/* 【2026-11-22 改判·清单那句已经从开场提示里撤掉】
+ *
+ * 主人原话：「把我发送消息（非插话消息）后显示的关于列清单的系统提示内容删掉」。
+ * 原来这里钉的是「主路必须拼上那句『先整理清单，然后根据清单上未完成的内容…』」，
+ * 现在反过来钉：**这句一个字都不许再出现在开场提示里**，
+ * 而开场提示本身（【每轮开始·第一条】 + 说话状态切换那句 + 会话名）必须还在 ——
+ * 免得有人修这个 bug 时把整条提示一起删了。
+ */
 /* ── ① 每轮主消息 ─────────────────────────────────────── */
 const atChat = src.indexOf("url.pathname === '/api/chat'");
 ok('找到 /api/chat 主路', atChat > 0);
 const chatTail = atChat < 0 ? '' : src.slice(atChat, atChat + 180000);
 
-ok('主路拼了那句提示', chatTail.includes(HINT), '提示词不在 /api/chat 这条路上');
+const BANNED = '如果当前不是闲聊，那么请先整理清单';
+const BANNED2 = '根据清单上未完成的内容决定是否调用子Agent';
+const BANNED3 = '这一轮还没建清单';
+/* BANNED4 未用到，删掉避免告警 */
+ok('开场提示里不再出现「先整理清单」那句', !chatTail.includes(BANNED), '清单提示又回来了');
+ok('开场提示里不再出现「根据清单未完成的内容」', !chatTail.includes(BANNED2), '清单提示又回来了');
+ok('开场提示里不再出现三种清单说法（没建/还剩/全做完）',
+  !chatTail.includes(BANNED3), '清单分流文案又回来了');
+ok('开场提示本身还在（别连整条提示一起删）', chatTail.includes('【每轮开始·第一条】'));
 ok('那句提示的标记是【每轮开始·第一条】', chatTail.includes('【每轮开始·第一条】'));
 ok('拼在 wireMessages 上（只给模型看，不进历史）',
   /* 【2026-11-17 三次放宽】这条提示的对象里现在多了 _turnStartHint 字段，
@@ -56,7 +70,7 @@ const resumeBody = (() => {
   }
   return '';
 })();
-ok('续跑引子不再喊「先整理清单」（见 2026-11-17 改动）', !resumeBody.includes(HINT), '还在喊整理清单 —— 会让她反复重排');
+ok('续跑引子不再喊「先整理清单」（见 2026-11-17 改动）', !resumeBody.includes(BANNED), '还在喊整理清单 —— 会让她反复重排');
 ok('续跑那条也是【重启续上·第一条】+ context',
   resumeBody.includes('【重启续上·第一条】') && /context:\s*true/.test(resumeBody));
 

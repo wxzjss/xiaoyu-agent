@@ -17966,7 +17966,15 @@ document.getElementById('idSave').onclick = () => saveIdentityEdit();
   const setDefBtn2 = document.getElementById('idSetDefault');
   if (setDefBtn2) setDefBtn2.onclick = async (ev) => {
     ev.preventDefault();
-    if (!idState.sel) return;
+    /**
+     * 【2026-11-22 修·主人报「设为默认点了没用」】
+     *
+     * 原来这里写的是 `if (!idState.sel) return;` —— 但后端 identityState() 返回的是
+     * `{current, identities, ...}`，压根没有 `sel` 这个字段。于是这个判断恒为真，
+     * 一点按钮就静悄悄 return，什么都不发、什么都不提示（主人说的「点了没用」）。
+     * 正确要做的是「面板里正在选中哪个」，存在前端自己的 idSel 里。
+     */
+    if (!idState || !idSel) return;
     /**
      * 【2026-11-11 修·主人报「设为默认会把恢复出厂默认设成默认」】
      *
@@ -17984,7 +17992,7 @@ document.getElementById('idSave').onclick = () => saveIdentityEdit();
     };
     const r = await fetch('/api/identity/as-default', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: idState.sel, patch: _patch }),
+      body: JSON.stringify({ id: idSel, patch: _patch }),
     }).then((x) => x.json()).catch(() => null);
     const tip = document.getElementById('idTip');
     if (!r || r.error) { if (tip) tip.textContent = '没设成：' + ((r && r.error) || '网络问题'); return; }
@@ -17997,10 +18005,11 @@ document.getElementById('idSave').onclick = () => saveIdentityEdit();
   const restDefBtn2 = document.getElementById('idRestoreDefault');
   if (restDefBtn2) restDefBtn2.onclick = async (ev) => {
     ev.preventDefault();
-    if (!idState.sel) return;
+    // 【2026-11-22 修】同「设为默认」：idState.sel 不存在，判断恒真导致点了没反应。用 idSel。
+    if (!idState || !idSel) return;
     const r = await fetch('/api/identity/restore-default', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: idState.sel }),
+      body: JSON.stringify({ id: idSel }),
     }).then((x) => x.json()).catch(() => null);
     const tip = document.getElementById('idTip');
     if (!r || r.error) { if (tip) tip.textContent = '没恢复成：' + ((r && r.error) || '网络问题'); return; }

@@ -48,16 +48,26 @@ t.ok('快照有正文', snap.length > 4000, snap.length + ' 字');
  * 不参与逐字节相等；否则换台电脑跑这条永远红。 */
 const stripLocal = (x) => {
   const out = [];
-  let mode = 0; // 0=正常 1=跳开场白 2=跳知识库
+  let mode = 0; // 0=正常 1=跳开场白 2=跳知识库 3=跳技能索引 4=跳记忆本子
   for (const line of x.split('\n')) {
     if (/^## 开场白/.test(line)) { mode = 1; continue; }
     if (/^【会话知识库·手路索引】/.test(line)) { mode = 2; continue; }
+    /* 【2026-11-22 加·「记忆本子」也是本机数据】
+     * 这一块来自 <数据目录>/.state/memory/<会话>.md，是主人这台机器聊出来的，
+     * 而且里面还写着绝对路径（C:/Users/35453/...）。换台机器必然不一样。
+     * 关键：它是**一整行**（memoryBlock 最后 join 起来，块内没有换行），
+     * 所以不能像知识库那样「跳过标题行、继续跳条目」——整行跳过就完事。 */
+    if (/^【这个会话的记忆本子】/.test(line)) { mode = 4; continue; }
     /* 【2026-11-15 晚·技能索引也是本机数据】
      * 「【你还会这些（按需翻）】」那段列的是**这台机器装了什么技能**（data/skills），
      * 换台机器装的不一样、字数自然不同 —— 跟开场白、会话知识库同一个性质，
      * 不该要求逐字节相等。整段跳过，到下一个「【」开头的块为止。 */
     if (/^【你还会这些/.test(line)) { mode = 3; continue; }
     if (mode === 3) { if (/^【/.test(line)) mode = 0; else continue; }
+    /* mode 4 = 记忆本子整块。它内部的句子**不以 · 开头**（是正常句子），
+     * 所以不能借用 mode 2 的「非 · 就收手」判据 —— 一进第一句就被判结束了。
+     * 这里一直跳到下一个「【」开头的块为止，跟 mode 3 同一套收手方式。 */
+    if (mode === 4) { if (/^【/.test(line)) mode = 0; else continue; }
     if (mode === 1 && /^(?:## |【)/.test(line)) mode = 0;
     else if (mode === 2 && !/^[ \t]*· /.test(line)) mode = 0;
     if (mode === 0) out.push(line);

@@ -12,15 +12,6 @@ import FileCard from './FileCard.jsx';
 import { ToolGroup } from './ToolCard.jsx';
 import RowBoundary from './RowBoundary.jsx';
 
-/** 一行里最后那段文字有多长（滚动 effect 要跟着它走：流式吐字不增条目也在长） */
-function tailLen(items) {
-  if (!items || !items.length) return 0;
-  const it = items[items.length - 1];
-  if (!it) return 0;
-  if (Array.isArray(it.bubbles)) return it.bubbles.join('').length;
-  return String(it.text || '').length;
-}
-
 /**
  * 这个 item 属于「哪一段活」。
  *
@@ -415,6 +406,21 @@ export default function LogView() {
         if (!t || t === el || !el.contains(t)) return false;
         const box = t.closest && t.closest('.hubBody, .thinkBody, details.tool > pre');
         if (!box) return false;
+        /**
+         * 【2026-11-22 修·主人报「鼠标停在柜子标题上小幅滚轮滚不动上下文」】
+         *
+         * 主人自己找出了根因：「哪怕没展开柜子，鼠标停在标题上滚动时，
+         * 柜子里面的内容也会上下滚动，这就是上下文滚不动的原因」——完全正确。
+         *
+         * 一个收起的 <details> 里，内容虽然不显示，但只要它的 scrollHeight 大于
+         * clientHeight，浏览器仍然会把它当成滚动链上的一站：wheel 落到柜门上
+         * 先滚它，外层 #log 一格都动不了。
+         *
+         * 所以第一道：**盒子所在的那个 details 是关着的，就完全不管它**。
+         * 柜门上的滚轮应该百分之百交给外层聊天区。
+         */
+        const hostDetails = box.closest && box.closest('details');
+        if (hostDetails && !hostDetails.open) return false;
         if (box.scrollHeight <= box.clientHeight + 1) return false;
 
         /**
@@ -590,7 +596,6 @@ export default function LogView() {
   }, [snap.sid]);
 
   const count = merged.items.length;
-  const lastLen = tailLen(merged.items);
 
   /**
    * 滚动（规格 4.4）：只有这一处写 scrollTop。

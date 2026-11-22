@@ -1524,7 +1524,7 @@ for (let round = 0; round < config.maxRounds; round++) {
     }
     if (signal?.aborted) {
       onEvent({ type: 'aborted' });
-      return { text: '', usage: usageTotal, aborted: true, files: outbox };
+      return { text: (typeof text === 'string' ? text : ''), usage: usageTotal, aborted: true, files: outbox };
     }
     /**
      * 【主人的插话 —— 下一步就带上（2026-11-01，照 dsh 的 steering 做的）】
@@ -2072,6 +2072,24 @@ for (let round = 0; round < config.maxRounds; round++) {
           try { dropCompressOrders(); } catch {}
         } else {
           try { console.warn('[compress] 压缩记忆这次没收：' + String(_saved?.reason || '未知')); } catch {}
+          /**
+           * 【2026-11-22 修·被闸门吞掉的正文不能就这么消失】
+           *
+           * 闸门（makeSelfNoteGate）一旦认了"记忆开始"，后面**全部**进 note、
+           * 一个字都不进 text。它只判了开头像不像，判不完整段是不是真的记忆。
+           *
+           * 万一认错了（最典型：她把压缩指令原文当正文回吐，里面有示例记号），
+           * 又恰好在 acceptSelfNote 这关被拒收 —— 那这段内容就彻底消失了：
+           * 既不在历史里（text 没有），也不在本子里（被拒）。
+           * 屏幕上看到的就是「话说到一半硬断，后面没了」，主人报的就是这个。
+           *
+           * 所以拒收时把 note 还给正文：宁可让她多说一段话，也不能让主人的对话人间蒸发。
+           * 只在它确实不是合法记忆时这么做 —— 拒收本身就是「这不是记忆」的判定。
+           */
+          if (!text.includes(_liveNote)) {
+            text = (String(text || '').trimEnd() + '\n\n' + _liveNote).trim();
+            try { console.log('[compress] 那份没收的记忆已并回正文，不丢字（' + _liveNote.length + ' 字）'); } catch {}
+          }
         }
       }
     } catch (e) {
@@ -2680,7 +2698,7 @@ for (let round = 0; round < config.maxRounds; round++) {
   // 只有设了具体上限才会走到这里；不限模式（Infinity）下循环只会因 abort 或模型收尾结束。
   if (!Number.isFinite(config.maxRounds)) {
     onEvent({ type: 'aborted' });
-    return { text: '', usage: usageTotal, aborted: true, files: outbox };
+    return { text: (typeof text === 'string' ? text : ''), usage: usageTotal, aborted: true, files: outbox };
   }
   const stop = `\n\n[stopped: reached MAX_ROUNDS=${config.maxRounds}]`;
   onEvent({ type: 'text', text: stop });

@@ -77,7 +77,15 @@ export function trimTurnsForLive(turns, opts = {}) {
    * 不会因为这次改动变差。
    */
   const _byTurn = Number.isInteger(opts && opts.liveTurnIndex) ? opts.liveTurnIndex : -1;
-  if (_byTurn >= 0) return turns.slice(0, _byTurn);
+  if (_byTurn >= 0) {
+    // 起轮的用户消息已落盘，直播只补正文和中途插话。
+    let boundary = _byTurn;
+    const turnId = turns[_byTurn]?.turn;
+    while (turns[boundary]?.role === 'user' && turns[boundary].turn === turnId && !turns[boundary].steer) {
+      boundary += 1;
+    }
+    return turns.slice(0, boundary);
+  }
   /**
    * 【2026-11-11 再修·主人报「一个小鲸白名字、一个小鲸蓝名字，然后都不见了」】
    *
@@ -228,6 +236,25 @@ function turnToItems(turn, abs, userChars) {
         isLive: false,
       });
     }
+    /**
+     * 【2026-11-22 修·空 note 会变成屏幕上一个看不见但占位的空行】
+     *
+     * check-restart-cold-start 在第二轮全量里挂了：「第一次 8 行 / 第二次 7 行」，
+     * 三次冷启动的 msg、messages、_recovered 全都一样（数据稳的），
+     * 晃的只有 DOM 行数。把两次的 rows 打出来对比，差的就是一个 `note:` 空串。
+     *
+     * 根因：服务端在「半截话被接回」时补的这条 note，**text 可能是空串**
+     * （不同路径补出来的东西不一样）。这里原来无条件 push 一条，
+     * SysNote 虽然 trim 了正文，但空文本仍然渲染出一个 `<div class="sysnote">` ——
+     * 页面上看不见，DOM 里实实在在多一个节点，占一行。
+     *
+     * 所以空文本的 note 不再单独占位。但**挂了文件的不能丢**：那种 note 的用途是
+     * 给图/文件找个栖身处（见上面 2026-11-18 那条），文字为空反而是常见的。
+     * 判据就是「既没字、也没文件」才整条丢掉。
+     */
+    const _hasText = String(turn.text || '').replace(/[\s\u3000]/g, '') !== '';
+    if (!_hasText && _nouts.length === 0) return [];
+    if (!_hasText) return _items.slice(1);   // 只有文件：丢掉那条空 note，文件照画
     return _items;
   }
   if (turn.role === 'system' || turn.context || turn.sysNote) return out;
@@ -281,10 +308,8 @@ function turnToItems(turn, abs, userChars) {
     return out;
   }
 
-  /* 她这一轮想过什么：挂在她说的话**上面**（想在前、说在后） */
-  if (turn.reasoning && !turn.whale) {
-    out.push({ kind: 'think', key: key + '-k', text: String(turn.reasoning || ''), running: false });
-  }
+  /* reasoning 在正文生成后附到同一条助手气泡，默认不单独占屏。 */
+  const reasoning = !turn.whale ? String(turn.reasoning || '') : '';
 
   const tools = Array.isArray(turn.tools) ? turn.tools : [];
   /** 她这一轮发出去的文件（服务端存的是 turn.out，老字段名 _out）：
@@ -332,6 +357,7 @@ function turnToItems(turn, abs, userChars) {
           key,
           who: String(turn.who || '').trim() || mainAgentName(),
           bubbles: [text],
+          reasoning,
           rewindId: numOrNull(turn.rewindId),
           ts: numOrNull(turn.ts),
           edited: Boolean(turn.edited),
@@ -348,6 +374,7 @@ function turnToItems(turn, abs, userChars) {
       key,
       who: String(turn.who || '').trim() || mainAgentName(),
       bubbles: hasText(text) ? [text] : [],
+      reasoning,
       rewindId: numOrNull(turn.rewindId),
       ts: numOrNull(turn.ts),
       edited: Boolean(turn.edited),
@@ -493,6 +520,7 @@ function liveToItems(items, running, startedAt) {
             key,
             who: speaker,
             bubbles: [String(it.t || '')],
+            reasoning: String(it.reasoning || ''),
             rewindId: null,
             ts: T,
             edited: false,
@@ -507,6 +535,7 @@ function liveToItems(items, running, startedAt) {
         key,
         who: speaker,
         bubbles: [String(it.t || '')],
+        reasoning: String(it.reasoning || ''),
         rewindId: null,
         ts: T,
         edited: false,
@@ -514,7 +543,23 @@ function liveToItems(items, running, startedAt) {
         isLive: true,
       });
     } else if (it.k === 'think') {
-      out.push({ kind: 'think', key, text: String(it.t || ''), running: running !== false, isLive: true });
+      /**
+       * 【2026-11-22 修·主人报「发消息时有时候会出现标题是『正在想…』的空内容思考链」】
+       *
+       * 病根：这条分支原来不判内容，只要事件是 think 就 push 一条。
+       * 而 ThinkBlock 的 titleOf 遇到空文本会兜底成「正在想…」——
+       * 于是屏幕上就出现一个标题写着正在想、点开里面什么都没有的折叠框。
+       *
+       * 真实成因有两类，都能到这儿：
+       *  · 后端开了思考，但这一轮先推了个「开始思考」的空 think 事件占位；
+       *  · 模型这次没吐 reasoning（有的模型拒答 / 走了缓存），通道仍然收到了 think。
+       *
+       * 处理：没字就不生成条目。真在想的时候没有这块也不丢信息 ——
+       * 流式状态由 sendingHint 那行负责；一旦有字，下个事件照样会补上这一块。
+       */
+      const thinkText = String(it.t || '');
+      if (!thinkText.trim()) continue;
+      out.push({ kind: 'think', key, text: thinkText, running: running !== false, isLive: true });
     } else if (it.k === 'tool') {
       /**
        * 【2026-11-10 主人定：压缩一律不显示】
@@ -614,14 +659,17 @@ function liveToItems(items, running, startedAt) {
        * ＝屏幕最底，正是主人不满意的地方。轮末落盘换历史时，
        * 这句已经在 turns 里了，key 从 l-N 换成 t-N，内容一致、位置不跳。
        */
-      const _t = String(it.t || '');
-      if (!_t.trim()) continue;
+      const text = String(it.t || '');
+      const atts = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
+      const who = String(it.who || '主人');
+      if (!hasText(text) && !atts.length) continue;
       out.push({
-        kind: 'user',
+        kind: who === '主人' ? 'user' : 'mate',
         key,
-        text: _t,
-        atts: Array.isArray(it.atts) ? it.atts : [],
-        who: String(it.who || '主人'),
+        text,
+        bubbles: hasText(text) ? [text] : [],
+        atts,
+        who,
         tag: '插话',
         steer: true,
         ts: Number(it.ts) || null,
@@ -688,7 +736,7 @@ export function applySteerSplits(items) {
       it.kind === 'assistant' &&
       !it.isLive &&
       nx &&
-      nx.kind === 'user' &&
+      (nx.kind === 'user' || nx.kind === 'mate') &&
       nx.steer &&
       typeof nx.steerAt === 'number' &&
       Number.isFinite(nx.steerAt)
@@ -721,12 +769,12 @@ function splitSteerAt(prev, steerItem, at) {
    *    她这一整段已经说完，插话本来就该排在这一段之后） */
   if (cut >= last.length) return null;
   /* ② 0 字：她这一段还没开始说 → 插话排在这一段**前面** */
-  if (cut === 0) return [steerItem, prev];
+  if (cut === 0 && lastIdx === 0) return [steerItem, prev];
   /* ③ 中间：前半 / 插话 / 后半 */
   const frontItem = Object.assign({}, prev, {
     /* 前半保住原 key / rewindId / 用量行 —— 「这一轮」的按钮和用量都挂在它上面，
      * 挪到后半就等于把编辑、回退、分支全挂到了一段"残句"上。 */
-    bubbles: bs.slice(0, lastIdx).concat([last.slice(0, cut)]),
+    bubbles: cut === 0 ? bs.slice(0, lastIdx) : bs.slice(0, lastIdx).concat([last.slice(0, cut)]),
   });
   const backItem = {
     kind: 'assistant',
@@ -853,7 +901,13 @@ export function buildMerged(snap) {
     }
     return -1;
   })();
-  const all = running ? trimTurnsForLive(snap.turns, { hasPending: _hasPending, pendingLanded: _pendingLanded, startedAt: (snap.live && Number(snap.live.startedAt)) || 0, liveTurnIndex: _liveTurnIndex }) : snap.turns;
+  const liveItems = Array.isArray(snap.live?.items) ? snap.live.items : [];
+  const awaitingHistory = snap.live?.running === false && snap.live.awaitingHistory === true;
+  const showLive = running || awaitingHistory;
+  // 等直播确实有内容可画，再让它接管历史中属于这一轮的消息。
+  const all = showLive && liveItems.length
+    ? trimTurnsForLive(snap.turns, { hasPending: _hasPending, pendingLanded: _pendingLanded, startedAt: Number(snap.live?.startedAt) || 0, liveTurnIndex: _liveTurnIndex })
+    : snap.turns;
   const sid = snap.sid;
 
   /* 窗口：只画最近 WINDOW 轮（长会话一次性建上万个节点会把主线程顶住） */
@@ -957,12 +1011,13 @@ export function buildMerged(snap) {
       if (it.kind === 'assistant' && !it.isLive) {
         if (turnId && lastAsstTurn === turnId && lastAsst && lastAsst.who === it.who) {
           target = lastAsst;                       // 同一轮、隔着工具也能认回来
-        } else if (prev && prev.kind === 'assistant' && prev.who === it.who && !prev.isLive) {
+        } else if ((!turnId || !lastAsstTurn) && prev && prev.kind === 'assistant' && prev.who === it.who && !prev.isLive) {
           target = prev;                           // 老数据没轮次号：仍只合并紧挨着的
         }
       }
       if (target) {
         target.bubbles = (target.bubbles || []).concat(it.bubbles || []);
+        if (it.reasoning) target.reasoning = String(it.reasoning);
         if (it.rewindId != null) target.rewindId = target.rewindId == null ? it.rewindId : target.rewindId;
         if (it.usageRow) target.usageRow = true;
         if (it.usage && !target.usage) target.usage = it.usage;
@@ -988,6 +1043,73 @@ export function buildMerged(snap) {
     }
   }
 
+  /**
+   * 将同一段活的 think 归到助手回复里，避免思考单独占屏。
+   *
+   * 【2026-11-21 修·思考被这条吞掉了，柜子里一段都看不到】
+   *
+   * 症状（真机实测 + 探针复现）：给她一串「思考 → 工具 → 思考 → 工具 → 她说一句」，
+   * 屏幕上柜子里只有 2 张工具卡，**两段思考一段都不见了** ——
+   * 不在柜子里（details.think = 0），也不在柜子外（柜外游离思考也是 0）。
+   * 也就是凭空消失，不是位置错了。
+   *
+   * 病根就在这一条：原来只要 think 后面碰到一条 assistant，就无条件
+   * 把**攒着的所有思考**塞进它的 reasoning 字段然后从清单里删掉。
+   * 可「思考」和「她说的话」之间往往隔着好几个工具调用 ——
+   * 那几段思考属于**正在干的那段活**，应该留在柜子里跟工具并排，
+   * 而不是被并进结论里当隐藏内容。
+   *
+   * 具体差在哪：只有「思考后面**再没有工具**、直接就是她的话」这种，
+   * 才真的该并进去（那才是「她想了想然后说了」）；
+   * 中间只要有工具，这段思考就归柜子。
+   *
+   * 判据换成扫一眼后面还有没有工具（到下一个说话人/结尾为止）：
+   *   · 有工具 → 留在清单里，照常被 toRows 收进柜子；
+   *   · 没有工具 → 照旧并进 reasoning，不单独占屏。
+   */
+  const attachThink = (list) => {
+    const kept = [];
+    let i = 0;
+    while (i < list.length) {
+      /* 先切出「一段活」：从当前位置到下一个说话人为止（不含说话人本身）。
+       * 说话人 = user / mate / say / assistant 之外的东西都算干活（think / tool / 文件卡）。 */
+      let end = i;
+      while (end < list.length) {
+        const k = list[end] && list[end].kind;
+        if (k === 'user' || k === 'mate' || k === 'say' || k === 'assistant') break;
+        end++;
+      }
+      const seg = list.slice(i, end);
+      const segHasTool = seg.some((x) => x && x.kind === 'tool');
+      const segThinks = seg.filter((x) => x && x.kind === 'think');
+
+      if (segHasTool) {
+        /* 这一段在干活：思考属于这段活，**原位置保留**，让它跟工具一起进柜子。 */
+        kept.push(...seg);
+      } else if (segThinks.length && end < list.length && list[end].kind === 'assistant') {
+        /* 一段纯思考 + 紧跟着她的话：并进那句的 reasoning，不单独占屏。
+         *
+         * 【2026-11-22 修·别再给这里加 isLive 判断】
+         * 我一度在这里加了 `&& !list[end].isLive`，想法是「她正想着就该看得见」——
+         * 结果是 6 条探针同时挂（check-live-items-parity 2 条、check-log-react 4 条），
+         * 而且挂得很隐蔽：数据没崩，只是 think 留在屏幕上多占一行。
+         *
+         * 原来的契约就是**无条件合并**（直播态也一样），屏幕对这一条早有断言。
+         * 真要看「她正在想」这件事，有专门的流式思考通道，不靠这行独立的 think 条目。
+         * 所以这里不加任何 isLive 条件。 */
+        const as = list[end];
+        as.reasoning = [as.reasoning].concat([segThinks.map((x) => x.text).filter(Boolean).join('\n\n')])
+          .filter(Boolean).join('\n\n');
+      } else {
+        /* 其余（纯思考后面没人说话 / 直播）原样留着，别丢。 */
+        kept.push(...seg);
+      }
+
+      if (end < list.length) { kept.push(list[end]); i = end + 1; } else { i = end; }
+    }
+    return kept;
+  };
+
   /* 【2026-11-13 严检·主人问「一轮结束后会不会把我曾说过的消息重渲染一遍」—— 会，漏点在这】
    * pend（乐观气泡）原来**无条件拼接**（live 有 running 闸，pend 没有）：
    * 收尾那一拍 running:false 快照进来 → 历史全量接管（主人消息已在历史里）→
@@ -1009,7 +1131,7 @@ export function buildMerged(snap) {
    * 其余（live=null 刚发出 / live.running=true 正在跑）一律照常画乐观气泡。
    * live 真被置 null 之后，store 的 dropLandedPending 已把账收干净，
    * pendingUser 自然为空，不会把「收尾后」误判成「刚发出」。 */
-  const _liveEnded = !!(snap.live && snap.live.running === false);
+  const _liveEnded = snap.live?.running === false && !awaitingHistory;
   const pend = (_liveEnded || _pendingLanded) ? [] : (snap.pendingUser || []).map((p) => ({
     kind: p.who && p.who !== '主人' ? 'mate' : 'user',
     key: p.id.indexOf('p') === 0 ? 'p-' + p.id.slice(1) : 'p-' + p.id,
@@ -1026,10 +1148,12 @@ export function buildMerged(snap) {
     isLive: true,
   }));
 
-  /* 【2026-11-11】isRunning 现在只要服务端说在跑就算 —— 清单可能还是空的（第一个字没到），
-   * 这里加一道数组保护，空清单就当一个都不画，不会画出空气泡。 */
-  const _liveItems = (snap.live && Array.isArray(snap.live.items)) ? snap.live.items : [];
-  const live = running ? liveToItems(_liveItems, true, (snap.live && Number(snap.live.startedAt)) || 0) : [];
+  const live = showLive ? liveToItems(liveItems, running, Number(snap.live?.startedAt) || 0) : [];
+  if (awaitingHistory) {
+    for (const item of live) {
+      if (item.kind === 'assistant') item.isLive = false;
+    }
+  }
   const noteItems = (snap.notes || []).map((n) => ({ kind: 'note', key: n.id, text: n.text, actions: n.actions || null }));
 
   return {
@@ -1039,6 +1163,6 @@ export function buildMerged(snap) {
     /* 【2026-11-11】历史这一份先过一道「插话劈段」：带 steerAt 的插话要把她那段话
      * 劈成两半、自己嵌在中间（见 applySteerSplits）。只对历史做 —— pend 是新发的
      * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。 */
-    items: dedupeFileCards(applySteerSplits(items).concat(pend, live, noteItems)),
+    items: dedupeFileCards(attachThink(applySteerSplits(items)).concat(pend, attachThink(live), noteItems)),
   };
 }

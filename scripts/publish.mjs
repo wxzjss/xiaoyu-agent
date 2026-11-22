@@ -254,6 +254,14 @@ function scanRules(extraNames) {
      * 出厂默认是给人装机看的，必须发；本机私设（.state/）才是不能发的。
      * 只放行这三个文件，别的一律照旧拦。 */
     'persona/agents/xiaobaixi.md', 'persona/agents/pangbai.md', 'persona/agents/jingyuniang.md',
+    /* 【2026-11-22 加·手机版内置人设同性质】
+     *
+     * mobile/.../LocalChatActivity.java 里的 DEFAULT_PERSONA 是**手机版出厂人设**：
+     * 主人明确要求「给小鱼Agent手机版内置以下人设」，装到任何一台手机上首次启动
+     * 就该是这一套。它命中 local-persona 片段是因为出厂定稿本来就沿用主人那套
+     * （跟 persona/xiaoyu.md、FACTORY-PROMPT.md 一模一样的关系），不是泄露私设。
+     * 本机私设仍然只活在 .state/ 里，照旧不外发。 */
+    'mobile/app/src/main/java/com/xiaoyu/agent/mobile/LocalChatActivity.java',
   ];
   for (const [i, frag] of mine.entries()) {
     const esc = frag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

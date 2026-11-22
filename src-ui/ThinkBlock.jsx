@@ -4,7 +4,16 @@ import { ThinkMeta } from './GrayText.jsx';
 
 function titleOf(text) {
   const flat = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!flat) return '正在想…';
+  /**
+   * 【2026-11-22】原来这里 return '正在想…'，作为「开始了但还没吐字」的标题。
+   *
+   * 问题是：只要上游漏一个空 think 事件进来，屏幕上就留下一个标题「正在想…」、
+   * 点开里面空空的折叠框（主人报的就是这个）。
+   * 真正的入口已经挡住了空条目（见 items.js 的 `it.k === 'think'` 分支），
+   * 这里再兜一层：真的空就返回空串，让 summary 什么都不写，
+   * 而不是挂一句「正在想…」在屏幕上骗人。
+   */
+  if (!flat) return '';
   try {
     if (typeof window.thinkTitleOf === 'function') {
       const t = String(window.thinkTitleOf(flat) || '');

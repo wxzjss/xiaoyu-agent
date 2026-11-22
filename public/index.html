@@ -521,7 +521,24 @@
       border: 1px solid var(--border);
       border-radius: 8px;
       background: transparent;   /* 【主人要求】工具条不要底色，透明 */
+      /**
+       * 【2026-11-22 修·主人报「鼠标停在柜子标题上，小幅滚轮滚不动上下文」】
+       *
+       * 病根：这里原来写的是 `overflow: hidden`，本意只是裁圆角。
+       * 但 overflow:hidden 的元素**仍然是一个滚动容器**（只是不画滚动条）——
+       * 而柜子里面那层 .hubBody 是 340px 封顶、内容真的超出，
+       * 于是「柜子本体」的 scrollHeight > clientHeight，它就成了一个可滚的盒子。
+       *
+       * 结果：鼠标落在柜门（summary）上滚轮时，滚动链先找到这个盒子，
+       * 滚的是柜子内部（主人看到的「没展开，柜子里面的内容也在上下滚」），
+       * 外层聊天区一步都动不了 —— 因为 wheel 监听是 passive 的，拦不住。
+       *
+       * 正解：`overflow: clip`。它同样裁掉圆角外的东西，但**不创建滚动容器**，
+       * 也不会成为滚动链上的一站。四个圆角各有 clip 版本，现代 Chromium 都支持；
+       * 老内核不认就退回 hidden（Electron 内部版本是够新的）。
+       */
       overflow: hidden;
+      overflow: clip;
       box-sizing: border-box;
     }
     details.toolhub > summary {
@@ -596,6 +613,23 @@
        * 只有「A 真的已经到头、滚轮还在往那个方向推」时才让上下文接管，
        * 中途滚动仍然全归 A，不会出现「滚柜子把对话带跑」那个老毛病。 */
       overscroll-behavior: auto;
+    }
+
+    /**
+     * 【2026-11-22 加·柜子收起时，里面那层绝对不许滚】
+     *
+     * 主人实测：「哪怕没展开柜子，鼠标停在标题上滚动时，柜子里面的内容也会上下滚动」。
+     * 收起态 <details> 会把非 summary 的内容整个藏起来，
+     * 但它依然算在滚动链上（hubBody 有 max-height + overflow-y:auto，
+     * scrollHeight > clientHeight 就一直是个滚动容器），
+     * 于是柜门上的滚轮被它接管，外层聊天区一点不动。
+     *
+     * 所以收起时直接把 hubBody 的滚动能力关掉，只有 open 时才放开。
+     * 这样「柜门上的滚轮」无论浏览器怎么算，都只能落到外层聊天区。
+     */
+    details.toolhub:not([open]) > .hubBody {
+      overflow: hidden;
+      max-height: none;
     }
 
     /* 【2026-11-14 修·B 框滚到头要带 A 框滚】
@@ -4120,7 +4154,11 @@
 
 /* 【2026-11-05 加】超长正文先折起来，别让一条回复占满整屏 */
 .bubble.folded {
-  max-height: 900px; overflow: hidden; position: relative;
+  /* 【2026-11-22 主人要「长消息折叠成框、只在框内滚动看全文，不许截掉」】
+   * 原来 overflow:hidden = 把半截藏起来只露按钮，等于看不见；
+   * 改成 overflow-y:auto：内容全在，框内自己滚，滚到哪看哪，一个字不丢。
+   * 高度收到 440px：几百上千字就折成一小块，不再一条占满整屏。 */
+  max-height: 440px; overflow-y: auto; position: relative;
 }
 .bubble.folded::after {
   /* 【2026-11-05 主人截了图问「这段话上面会有一层阴影」】
@@ -5386,44 +5424,11 @@
         <div class="mdlForm hidden" id="mdlForm">
         <div class="mdlFormTitle field"><label id="mdlFormTitle">添加模型</label></div>
         <div class="row">
-          <div class="field">
-            <label>给它起个名（随便，方便你认）</label>
-            <input type="text" id="mdlName" spellcheck="false" placeholder="不填就跟着模型名走" />
-          </div>
-          <div class="field">
-            <label>这条拿来干嘛</label>
-            <div class="mdlKindRow">
-              <label class="mdlKind"><input type="radio" name="mdlKind" value="chat" id="mdlKindChat" checked /><span>说话 / 干活</span></label>
-              <label class="mdlKind"><input type="radio" name="mdlKind" value="image" id="mdlKindImage" /><span>出图</span></label>
-            </div>
-          </div>
-          <div class="field">
-            <label>这一条怎么算钱</label>
-            <div class="priceBox">
-              <div class="priceHead">
-                <span class="priceTitle">这一条自己填价（每百万 token）</span>
-                <span class="priceGrow"></span>
-                <span class="priceCur">
-                  <label><input type="radio" name="mdlPriceCur" value="cny" id="mdlPriceCny" checked /><span>￥</span></label>
-                  <label><input type="radio" name="mdlPriceCur" value="usd" id="mdlPriceUsd" /><span>$</span></label>
-                </span>
-              </div>
-              <div class="priceGrid">
-                <label class="priceCell"><span>输入 · 未命中缓存</span>
-                  <input type="number" id="mdlPriceIn" step="any" min="0" placeholder="留空" spellcheck="false" /></label>
-                <label class="priceCell"><span>输入 · 命中缓存（读缓存）</span>
-                  <input type="number" id="mdlPriceInHit" step="any" min="0" placeholder="留空" spellcheck="false" /></label>
-                <label class="priceCell"><span>输出</span>
-                  <input type="number" id="mdlPriceOut" step="any" min="0" placeholder="留空" spellcheck="false" /></label>
-                <label class="priceCell"><span>缓存写入（有才算）</span>
-                  <input type="number" id="mdlPriceCW" step="any" min="0" placeholder="留空" spellcheck="false" /></label>
-              </div>
-              <!-- 【2026-11-01 主人：倍率这栏删了】
-                   它跟价格四格打架：四格填的是最终价、倍率又乘一次，
-                   同一笔账两条口子，算出来的数谁都说不清。
-                   现在只认四格，填多少就是多少。 -->
-            </div>
-          </div>
+          <!-- 【2026-11-22 主人】顺序改成「模型名 → 起个名 → 拿来干嘛」：
+               模型名是这张表单唯一必填的核心项，放最左边第一眼就看到。
+               原来它在右边第三格，主人每次都要横着扫过去才找得到。
+               同时把「这一条怎么算钱」整栏删了（主人：「把这栏删了」）——
+               价格四格 + 币种那套在模型面板里已经有一份，这里重复一遍纯属碍事。 -->
           <div class="field">
             <label>模型名（API 里的 model）</label>
             <div class="pickRow">
@@ -5435,6 +5440,17 @@
               <datalist id="mdlModelList"></datalist>
             </div>
             <span class="hint" id="mdlModelHint"></span>
+          </div>
+          <div class="field">
+            <label>给它起个名（随便，方便你认）</label>
+            <input type="text" id="mdlName" spellcheck="false" placeholder="不填就跟着模型名走" />
+          </div>
+          <div class="field">
+            <label>这条拿来干嘛</label>
+            <div class="mdlKindRow">
+              <label class="mdlKind"><input type="radio" name="mdlKind" value="chat" id="mdlKindChat" checked /><span>说话 / 干活</span></label>
+              <label class="mdlKind"><input type="radio" name="mdlKind" value="image" id="mdlKindImage" /><span>出图</span></label>
+            </div>
           </div>
         </div>
         <div class="field">
@@ -9009,7 +9025,8 @@ function attachTime(wrap, ts) {
  */
 function maybeFoldBubble(el, rawText) {
   if (!el) return;
-  const len = String(rawText ?? '').length;
+  const s = String(rawText ?? '');
+  const len = s.length;
   /* 【2026-11-06 主人截图问「你的后面的消息呢？怎么被截断了？」】
    *  门槛原来是 1200 字 —— 我这种长回复几乎条条都超，等于每一条都被硬切在 460px，
    *  主人只看到半截，剩下的藏在按钮后面。折叠本来是为了「别让一条占满整屏」，
@@ -9023,8 +9040,25 @@ function maybeFoldBubble(el, rawText) {
    *  才折，折的时候按钮也会写着「展开全文（N 字）」，一眼知道下面还有东西。
    *
    *  取舍：长回复会占屏，但**能滚**；截断是看不到，比占屏糟得多。
+   *
+   * 【2026-11-22 主人定调】几百上千字就要折叠成框、框内滚动看全文，别再等到几万字。
+   *  门槛降到 800 字：超过就套 .folded（现在是 overflow-y:auto 的滚动框，不藏内容）。
+   *  真正要「截断」只在内容海量重复时兜底 —— 见下面的重复率检测。
    */
-  if (len < 40000) return;
+  // 【极端重复兜底】只有当内容超过 2 万字、且抽样看几乎全是同一段在疯转（唯一片段 <15%），
+  // 才真截断到前 8000 字 + 提示；正常长消息永远不截，靠上面的 .folded 框内滚动看全文。
+  if (len > 20000) {
+    const uniq = new Set();
+    for (let i = 0; i < len; i += 200) uniq.add(s.slice(i, i + 200));
+    const est = Math.ceil(len / 200);
+    if (uniq.size < est * 0.15) {
+      el.textContent = s.slice(0, 8000) + '\n\n…（后面是大量重复内容，已截断，原文共 ' + len + ' 字）';
+      el.classList.add('folded');
+      return;
+    }
+  }
+  const FOLD_MIN = 800;
+  if (len < FOLD_MIN) return;
   if (el.parentNode && el.parentNode.querySelector(':scope > .foldToggle')) return;
   el.classList.add('folded');
   const btn = document.createElement('button');
@@ -20042,60 +20076,35 @@ function appendTurnUsage(u, at, modelOverride, host, underMsg, replyChars, userC
    * 也不再挂悬停说明 —— 主人要的就是一个干净的数字。真要核对就翻服务端日志。
    */
   segs.push(mk(fmtTok(total) + ' tokens', 'tt'));
-  row.append(...segs);
 
-  // 花了多少钱。
-  // 【2026-11-02 改】优先用「这一轮当时存下来的模型名」（u.model，服务端写进 _usage 的），
-  // 其次才是传进来的 / 当前会话的 —— 主人在会话里换过模型，旧轮次还得按旧价算。
-  // 以前只用「现在用哪个」，一换模型历史全按新价重算，而且新模型认不出就整行不报价。
-  const model = String(u.model || '') || String(modelOverride || '')
-    || (typeof turnModelName === 'function' ? turnModelName() : '') || '';
-  const money = costOf(model, u);
-  if (money) {
-    row.append(mk('·', 'sep'));
-    // 倍率不是 1 就标出来：主人看到「×1.5」才知道这钱是按中转站的价算的，不是官方价
-    const rateMul = Number(money.markup || 1);
-    const mkTxt = Math.abs(rateMul - 1) > 1e-9 ? '（×' + (Math.round(rateMul * 100) / 100) + '）' : '';
-    const yen = mk('≈' + moneySign() + fmtMoney(inMoney(money.cost)) + mkTxt + (money.off ? '（谷）' : ''), 'cost');
-    row.append(yen);
-  } else if (model) {
-    // 【2026-11-02】价目表里没这个模型：别整行不报价让人以为坏了，明说一句为什么。
-    // 以前这里静默跳过 → 主人看到的就是「花费不显示了」。
-    row.append(mk('·', 'sep'));
-    const noRate = mk('没这个模型的价', 'na');
-    noRate.title = '价目表里没有「' + model + '」这条，算不出钱来。'
-      + '\n要么是自建/中转的模型名，要么是新模型还没加进 RATES（public/index.html 里那张表）。'
-      + '\ntoken 数是真数，可以照常看。';
-    row.append(noRate);
-  }
-
-  // 【2026-11-11 上下文用量百分比】静默小尾巴。pin = 最后一次请求的 prompt_tokens，
-  // 口径跟上面那条注释一致（上下文 = 最后一次请求有多大），拿它除以模型窗口。
-  // 模型没标注窗口（known:false）就不显示 —— 不猜。
-  try { appendCtxUsagePct(row, model, pin); } catch (e) {}
-
-  // 分支按钮不在这儿了 —— 见 attachBranchBtn：它现在贴着每条消息的气泡。
-
-  // host 是「画进哪个容器」：实时那一轮不传，直接挂到 log 上；
-  // 回放历史时传 frag，否则 renderTurns 最后的 log.replaceChildren(frag) 会把它一起冲掉（真踩过）。
-  /* 【2026-11-05 加·这一轮跑了多久】
+  /**
+   * 【2026-11-22 主人】「末尾那串 ↑输入 · ↓输出 · N tokens · ≈￥x · ▓ 0% 只留前三项」
    *
-   * 主人要的：在 tokens 消耗那行右边显示本轮耗时。
+   * 删掉两段：
+   *  · 价格（≈￥0.0036 / （谷）/（×倍率））—— 主人不想在气泡底下看见钱；
+   *  · 上下文百分比（▓ 0%）—— 同理，那是个诊断数字，不是聊天该看的东西。
+   * 两个都还能在别处查：价目表在模型面板，用量在服务端日志。
+   * 注意 costOf / appendCtxUsagePct 函数本体**留着**，别的地方还在用。
+   */
+
+  /* 【2026-11-05 加·这一轮跑了多久】主人要的：token 数后面显示本轮耗时。
    * 数据来自后端 usage._ms —— 在 runWithToolContext 那个统一出口补的，
    * 跟着 usage 一起落盘，所以重绘历史、切走再回来都还在。
-   * 旧消息没有这个字段，就不显示（不拿「现在 - 创建时间」瞎凑）。
-   */
+   * 旧消息没有这个字段，就不显示（不拿「现在 - 创建时间」瞎凑）。 */
   try {
     const ms = Number(u && u._ms);
     if (Number.isFinite(ms) && ms > 0) {
       const dur = document.createElement('span');
       dur.className = 'usageMs';
-      dur.textContent = '· ' + turnElapsedText(ms);
+      dur.textContent = ' · ' + turnElapsedText(ms);
       dur.title = '这一轮从开口到说完，一共 ' + (ms >= 60000 ? Math.round(ms / 1000) + ' 秒' : ms + ' 毫秒');
-      row.appendChild(dur);
+      segs.push(dur);
     }
   } catch (e) {}
 
+  row.append(...segs);
+  // host 是「画进哪个容器」：实时那一轮不传，直接挂到 log 上；
+  // 回放历史时传 frag，否则 renderTurns 最后的 log.replaceChildren(frag) 会把它一起冲掉（真踩过）。
   (host || log).appendChild(row);
   if (!host) noteNewContent();
 }
@@ -22510,7 +22519,15 @@ if (mdlDiscoverBtn) {
          *
          * 现在按类型挑那一把（image 表单问 image key）就问它一个，
          * 返回的 ids 全部属于当前这把。kind 照旧带上，服务端靠它选 key。 */
-        body: JSON.stringify({ base, key, kind: (document.querySelector('input[name="mdlKind"]:checked') || {}).value || '' }),
+        body: JSON.stringify({
+          base,
+          key,
+          kind: (document.querySelector('input[name="mdlKind"]:checked') || {}).value || '',
+          /* 【2026-11-22】告诉服务端这是「编辑已有模型」还是「新增」：
+           * 编辑态下面板里 Key 框本来就是空的（后端不回传明文），需要服务端拿已存的 key 兜底；
+           * 新增态没填 key 就该直接拒绝 —— 不能偷偷用别的账号的 key 拉一堆模型出来。 */
+          editing: Boolean(mdlEditing),
+        }),
       }).then((x) => x.json()).catch(() => null);
       if (r && r.ok && Array.isArray(r.ids) && r.ids.length) {
         mdlDiscovered = { base, ids: r.ids };
@@ -22519,10 +22536,12 @@ if (mdlDiscoverBtn) {
          * 局部改动：id 排序保持服务商给的顺序（toSorted 不一定有，用 slice）。 */
         saveModelIdCache(base, r.ids);
         paintModelPicker(base);
-        /* 【2026-11-18 补】同地址上还存着别的 key 时，把这件事说清楚 ——
-         * 主人可能以为「只有这几个模型」，其实是另一把 key 能看的组。
-         * 只在多于一把时提示，一把的时候一个字都不加（别没事找话）。 */
-        if (mdlModelHint && !opts.silent && Number(r.keyCount) > 1) {
+        /* 【2026-11-22 主人】拉到之后明确告诉他「这批是拿哪把 key 拉的」，
+         * 免得又出现「我没填 key 怎么也有列表」这种摸不着头脑。 */
+        if (mdlModelHint && !opts.silent && r.keyHint) {
+          mdlModelHint.className = 'hint';
+          mdlModelHint.textContent = r.ids.length + ' 个模型（用' + r.keyHint + ' 拉的）';
+        } else if (mdlModelHint && !opts.silent && Number(r.keyCount) > 1) {
           mdlModelHint.className = 'hint';
           mdlModelHint.textContent = `${r.ids.length} 个模型（只属于当前这把 Key；这个地址还存着 ${r.keyCount - 1} 把，想看那批就把那条 Key 填进来再拉）`;
         }
@@ -22908,27 +22927,11 @@ function formPayload() {
   if (mdlEditing) payload.id = mdlEditing;
   // 生图那条走另一个端点；不带着它，后端只能当聊天模型存，测连通也会问错地方
   payload.kind = (mdlKindImage && mdlKindImage.checked) ? 'image' : 'chat';
-  // 倍率：空着就是 1（官方原价）。不做四舍五入到整数 —— 0.8 折很常见。
-  {
-    // 四格价目：填几格算几格，全空就不发（后端会当成「没填」，照官方价算）
-    const numOrNull = (el) => {
-      if (!el) return null;
-      const raw = String(el.value || '').trim();
-      if (!raw) return null;
-      const n = Number(raw);
-      return Number.isFinite(n) && n >= 0 ? n : null;
-    };
-    const price = {
-      inMiss: numOrNull(mdlPriceIn),
-      inHit: numOrNull(mdlPriceInHit),
-      out: numOrNull(mdlPriceOut),
-      cacheWrite: numOrNull(mdlPriceCW),
-    };
-    const any = Object.values(price).some((v) => v !== null);
-    payload.price = any ? price : null;
-    payload.priceCurrency = (mdlPriceUsd && mdlPriceUsd.checked) ? 'usd' : 'cny';
-  }
-    /* 【2026-11-01 倍率栏删了】不再读它。payload.markup 不传，服务端按 1 处理。 */
+  /* 【2026-11-22 主人】价格四格那栏已经整块删了（模型面板里不再填价），
+   * 所以这里**不再提交 price / priceCurrency**：
+   *  · 真传 null 会把老模型上已经填过的自定义价洗掉 —— 那才是坑；
+   *  · 不传 = 后端保持原值，新模型照官方价目表算。
+   * moneyCurrency（记账币种）是全局设置，跟单个模型无关，也不在这里改。 */
   return payload;
 }
 

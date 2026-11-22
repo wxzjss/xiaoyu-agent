@@ -40,12 +40,28 @@ t.ok('默认档位就是自动', mod.DEFAULT_LEVEL === 'auto', mod.DEFAULT_LEVEL
 const sessionIds = (endpoint) => mod.sessionLevelsFor(endpoint).map(({ id }) => id).join(',');
 const deepSeek = { baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-flash' };
 t.ok('官方实测的 DeepSeek 接入点只提供自动和关', sessionIds(deepSeek) === 'auto,off');
-t.ok('中转站同名模型的能力未知，只提供自动', sessionIds({ ...deepSeek, baseURL: 'https://example.invalid/v1' }) === 'auto');
+/* 【2026-11-22 改·主人要求「思考档位恢复多档可选」】
+ * 原来这条钉的是「中转站同名模型能力未知 → 只给自动」。那条规则已经被推翻了：
+ * 实测 api.gonka24.com 的 deepseek-v4-flash-0731，low 和 high 的思考链长度、
+ * 措辞明显不同（medium / xhigh / max 也全 200，只有字面 'off' 会 400）。
+ * 把「官方 deepseek 固定强度」的实测结论放大到所有中转站，结果就是主人的
+ * 选择权被没收 —— 界面上只剩一个「自动」。
+ *
+ * 现在的规矩：没探测到就**全档放出去试**，不认的档网关会报错，主人自己切回来。
+ * 官方 api.deepseek.com 仍然只给 auto,off（那条实测是准的，见上一条）。 */
+t.ok('中转站同名模型能力未知时，全档放出去试（不再只剩自动）',
+  sessionIds({ ...deepSeek, baseURL: 'https://example.invalid/v1' }) === 'auto,off,low,medium,high,xhigh,max',
+  sessionIds({ ...deepSeek, baseURL: 'https://example.invalid/v1' }));
 t.ok('明确声明可以覆盖已知能力，即使声明没有手动档', sessionIds({ ...deepSeek, thinkingLevels: [] }) === 'auto');
 t.ok('仅显示声明过的有效档，按界面顺序去重',
   sessionIds({ baseURL: 'https://example.invalid/v1', thinkingLevels: ['xhigh', 'medium', 'medium', 'bogus'] }) === 'auto,medium,xhigh');
-t.ok('只支持开关的传输不展示重复强度',
-  sessionIds({ ...deepSeek, thinkingLevels: ['off', 'low', 'high'] }) === 'auto,off');
+/* 【2026-11-22 改·同上】
+ * 原来这条要求「模型声明里只有 off/low/high 时，砍成只剩 auto,off」——
+ * 但模型**自己报**了 low 和 high，那是它的能力声明，凭什么替它砍掉？
+ * 现在的规矩是「模型自己报的 → 信它」，声明了哪几档就显示哪几档（外加自动）。 */
+t.ok('模型自己声明了强度档就照它显示（不再被砍成只剩开关）',
+  sessionIds({ ...deepSeek, thinkingLevels: ['off', 'low', 'high'] }) === 'auto,off,low,high',
+  sessionIds({ ...deepSeek, thinkingLevels: ['off', 'low', 'high'] }));
 
 // ── ② 老值都能落到七档里，不会卡住 ────────────────────────────
 /* 【2026-11-17 改】默认从 high 变成 auto（主人钦点）。

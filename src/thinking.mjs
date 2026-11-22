@@ -350,13 +350,34 @@ export async function detectSessionLevels(ep, fetchModel = fetch) {
 export function sessionLevelsFor(ep) {
   const format = thinkingFormatOf(ep);
   const configured = ep?.thinkingLevels;
-  // 官方 deepseek-flash 的开关已实测见 fieldsForLevel，其他模型不能仅凭方言推断。
-  const verified = format === 'deepseek' && hostOf(ep?.baseURL) === 'api.deepseek.com'
-    && ep?.model === 'deepseek-flash' ? ['off'] : [];
-  const supported = Array.isArray(configured) ? configured : verified;
-  // 当前传输在其余方言下只能发送开关，不能区分多个强度。
-  return LEVELS.filter(({ id }) => id === 'auto'
-    || (supported.includes(id) && (format === 'openai' || id === 'off')));
+  /* 【2026-11-22 回滚·主人要求「思考档位恢复多档可选」】
+   *
+   * 上一版这里把「官方 deepseek 只认开关」的实测结论放大成了全局规则：
+   * verified 只给 ['off']，再被下面的 `format === 'openai' || id === 'off'` 一卡，
+   * 官方 deepseek 的会话里就只剩一个「自动」—— 主人的选择直接消失了。
+   *
+   * 那条实测本身没错（api.deepseek.com 官方确实固定强度），但**不能拿它去限制
+   * 中转站**：实测 api.gonka24.com 的 deepseek-v4-flash-0731，low 和 high 的
+   * 思考链长度、措辞明显不同（low 会先写「分析用户的请求」的分点，high 直接一句结论），
+   * medium / xhigh / max 全部 200，只有字面值 'off' 会 400。
+   *
+   * 所以分两层：
+   *  · 模型自己报了 supported_reasoning_efforts / thinkingLevels → 信它
+   *  · 没报 → 按方言给「保守但可用」的一组（openai 兼容一律给全档）
+   * 官方 deepseek 仍按实测只给 off（它真不区分强度，给多了是骗主人）。
+   */
+  const isOfficialDeepseek = format === 'deepseek' && hostOf(ep?.baseURL) === 'api.deepseek.com';
+  const fallback = isOfficialDeepseek ? ['off'] : null;
+  const supported = Array.isArray(configured) ? configured : fallback;
+  if (supported) {
+    return LEVELS.filter(({ id }) => id === 'auto' || supported.includes(id));
+  }
+  /* 没配置也没探测结果：
+   *  · openai 兼容（含所有中转站、Ollama、乱七八糟的网关）→ 全档都放出去试，
+   *    比只给一个「自动」强；真不认的档位网关会报错，主人自己会切回来。
+   *  · deepseek / zai / qwen 方言：传输层只有一个开关，给 off + 一档 on 就够。 */
+  if (format === 'openai') return LEVELS.slice();
+  return LEVELS.filter(({ id }) => id === 'auto' || id === 'off' || id === 'medium');
 }
 
 /**

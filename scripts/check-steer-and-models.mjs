@@ -205,7 +205,11 @@ try {
   assert.ok(form.presets.length > 0 && form.otherPresets.length > 0, '模型下拉有厂商预设兜底');
   assert.deepEqual(form.discovered.ids, ids.image, '出图表单下拉只显示所选 Key 的真实模型');
   assert.equal(form.discovered.model, ids.image[0]);
-  assert.match(form.discovered.hint, /当前.+Key.*1\s*把/i);
+  /* 【2026-11-22 改·文案跟着实现走】
+   * 现在的提示是「N 个模型（用已保存的 image Key（尾 -key） 拉的）」——
+   * 比原来那句「当前 Key 1 把」信息量更大：说了是哪一类 key、末尾几位是什么。
+   * 这条断言的目的是「界面说清了这次用的是哪把 key」，别再钉死旧措辞。 */
+  assert.match(form.discovered.hint, /用已保存的.+Key（尾 .{1,4}）/, form.discovered.hint);
   assert.deepEqual(form.explicit.ids, ids.explicit, '同地址改填显式 Key 后，下拉换成该 Key 的真实列表');
   assert.deepEqual(form.missing.ids, form.otherPresets, '切换地址后，拉取失败仍显示该地址的预设');
   assert.match(form.missing.hint, /没拉到/);

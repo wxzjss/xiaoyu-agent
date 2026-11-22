@@ -202,10 +202,12 @@ import {
 import { setTeamChannels, markInterruptedWorkers, resumeInterruptedWorkers, stopWorker, isWorkerAlive, BOOT_AT, startWorkerReaper } from './team.mjs';
 // 【陪看屏幕】最近看过的几帧 + 帧目录（界面点开看大图用，见 /api/screen/frames）
 import { recentFrames, turnOffScreen, turnOnScreen } from './tools-screen.mjs';
+// 【2026-11-22 加】读文件记账本：会话删了要跟着撕，否则内存里攒一堆没人认领的 id
+import { forgetSession as forgetReadTrack } from './read-track.mjs';
 /* 【增强提示词】输入框那颗星星的一次性改写调用（src/enhance-prompt.mjs，2026-11-11） */
 import { enhancePrompt } from './enhance-prompt.mjs';
 import { frameDir as screenFrameDir, prune as pruneFrames } from './screen-capture.mjs';
-import { getFeatures, featureNameOfTool, getEnabledMap, featureOnFor, setFeatureScoped, GLOBAL_ONLY_FEATURES, TOOL_FEATURE, TOOL_OWNERS, exportFeatures, exportFeaturesTo, importFeatures, removeCustomFeature, featureNumber, setFeatureNumber } from './features.mjs';
+import { getFeatures, featureNameOfTool, getEnabledMap, featureOnFor, setFeatureScoped, GLOBAL_ONLY_FEATURES, TOOL_FEATURE, TOOL_OWNERS, exportFeatures, exportFeaturesTo, importFeatures, removeCustomFeature, featureNumber, setFeatureNumber, metaToolNames } from './features.mjs';
 import {
   identityState,
   currentIdentity,
@@ -1769,7 +1771,7 @@ async function whaleMaybeReply({ session, userText, send, sessionId, live = null
        *   · 40 轮：够她把一件事查完干完，又不至于像小鱼那样跑 200 轮收不住。
        */
       noTools: false,
-      maxRounds: 40,
+      maxRounds: Infinity,
       sessionId,
       /**
        * 【小鲸也得知道现在是谁在跟她说话】—— 身份功能（主人 2026-10-27 定）
@@ -3425,6 +3427,7 @@ function dropIfEmptyShell(keepId) {
     if (!deleteSession(id)) return null;
     try { trashMemory(id); } catch {}
     try { forgetTaskSession(id); } catch {}
+    try { forgetReadTrack(id); } catch {}
     try { clearSessionPersona(id); } catch {}
     sessions.delete(id);
     try { diagLog('drop-empty-shell', id + ' → 切到 ' + String(keepId || '') + '（' + verdict.why + '）'); } catch {}
@@ -6277,6 +6280,8 @@ const server = createServer(async (req, res) => {
      */
     let _keyList = [];
     let _keyCount = 0;
+    /** 拉列表时实际用的是哪把 key（只给「尾 4 位」这种脱敏描述，供界面说清楚） */
+    let _usedKeyHint = '';
     if (!_base0) return json(res, 400, { ok: false, error: '先填接口地址' });
     if (!/^https?:\/\//i.test(_base0)) return json(res, 400, { ok: false, error: '接口地址要以 http:// 或 https:// 开头' });
 
@@ -6294,6 +6299,37 @@ const server = createServer(async (req, res) => {
      * 主人没填就代表「用已保存的那个」，这正是他的意思。
      */
     if (!_key0) {
+      /**
+       * 【2026-11-22 主人问「为什么我没有填 API Key，点拉一下也会拉出模型列表」】
+       *
+       * 答案就是下面这段兜底：没填 key 时，服务端会拿「这个地址上已经存过的 key」去问。
+       * 这个兜底本身是必要的 —— 编辑已有模型时前端拿不到 key（后端从不回传明文），
+       * 不兜底就永远 401（那是 11-10 修过的老 bug）。
+       *
+       * 但它被用到了「新增模型」身上，就变成了主人说的那种莫名其妙：
+       * 新表单明明空着 key，却拉出了一堆模型，主人根本不知道拿谁的身份拉的。
+       *
+       * 现在按表单种类分开：
+       *  · 编辑已有模型（payload.editing = true）→ 照旧兜底，并回一个 keyHint 让界面说清是哪把；
+       *  · 新增模型 + 没填 key → 直接拒绝，让主人先把 key 填上。
+       *    这不是刁难：没有 key 就不知道这堆模型属于谁，拉出来也不敢用。
+       */
+      /* 【2026-11-22 二次修·别把「用已存 key」正当地拦掉】
+       *
+       * 上一版写成 `if (!payload.editing) 直接 400`，太一刀切了：
+       * 脚本走 /api/models/discover 时 key 传空串、也不带 editing，
+       * 但那个地址上**明明存着 key**（前面刚 /api/models/save 过），
+       * 这正是「主人不填 key，用已保存的那把」的正当用法 —— 被拦成了 400。
+       *
+       * 真正的意图窄得多：**新增模型**时，如果这个地址上从来没存过 key，
+       * 那就没资格拉列表（不知道这批模型属于谁）。
+       * 所以判据从「是不是编辑态」换成「这个地址上有没有已存的 key」：
+       * 有 → 照旧兜底（并回 keyHint 说清是哪把）；没有 → 才拒绝。 */
+      let _hasSaved = 0;
+      try { _hasSaved = keysForBaseURL(_base0, { kind: String((payload && payload.kind) || '') }).length; } catch { _hasSaved = 0; }
+      if (!_hasSaved) {
+        return json(res, 400, { ok: false, error: '先填 API Key 再拉 —— 不然不知道这批模型属于哪一个账号' });
+      }
       try {
         /* 注意：不能用 listModels() 的返回去找 key（它只回 hasKey，从来不带 apiKey）。
          * 必须走 keysForBaseURL —— 它是专门为这件事开的口子。 */
@@ -6303,6 +6339,7 @@ const server = createServer(async (req, res) => {
           /* 【只取第一把】排序已经把「跟表单类型一致的那把」排在前面（keysForBaseURL 的 ranked）。
            * 一把一份列表 —— 合并多把就是 11-18 主人报的那个「拉出不属于这个 key 的模型」。 */
           _keyList = [_found[0].key];
+          _usedKeyHint = '已保存的 ' + _found[0].kind + ' Key（尾 ' + String(_found[0].key).slice(-4) + '）';
           try {
             diagLog('models-discover-keypick', '按地址选了 ' + _found[0].kind + '(尾' + _found[0].key.slice(-4) + ')'
               + '，同地址共 ' + _found.length + ' 把 key');
@@ -6311,6 +6348,10 @@ const server = createServer(async (req, res) => {
           try { diagLog('models-discover-nokey', 'base=' + _base0 + ' 没有已保存的 key，按无 key 请求'); } catch {}
         }
       } catch (e) { /* 拿不到就用空 key 去试（有些自建站不校验） */ }
+      /* 编辑态但一把已存 key 都没有 —— 那也一样得让主人填，别拿空 key 去撞 */
+      if (!_keyList.length) {
+        return json(res, 400, { ok: false, error: '这个地址上没有存过 Key，先填一把再拉' });
+      }
     } else {
       /* 主人自己填了 key：就只问这一把，别自作主张再去试别的 */
       _keyList = [_key0];
@@ -6379,7 +6420,7 @@ const server = createServer(async (req, res) => {
       try { diagLog('models-discover', `ok base=${_b} keys=${_keyList.length} count=${_allIds.length}`); } catch {}
       /* keyCount = 这个地址上还存着几把 key。界面据此提示「还有 N 把 key」，
        * 但列表本身只属于刚问的那一把 —— 不再混在一起。 */
-      return json(res, 200, { ok: true, ids: _allIds, url: _okUrl, keys: _keyList.length, keyCount: _keyCount || _keyList.length });
+      return json(res, 200, { ok: true, ids: _allIds, url: _okUrl, keys: _keyList.length, keyCount: _keyCount || _keyList.length, keyHint: _usedKeyHint });
     }
     if (!_allIds.length) {
       /* 日志里只记地址和失败原因 —— key 一个字都不写 */
@@ -10515,6 +10556,10 @@ const server = createServer(async (req, res) => {
     try {
       forgetTaskSession(id);
     } catch {}
+    // 读文件记账本同理：会话没了，记着它看过哪些文件也没意义
+    try {
+      forgetReadTrack(id);
+    } catch {}
     // 人设按会话：这条会话没了，它「用过哪套人设」的记录也没意义了
     try {
       clearSessionPersona(id);
@@ -10551,6 +10596,9 @@ const server = createServer(async (req, res) => {
         } catch {}
         try {
           forgetTaskSession(id);
+        } catch {}
+        try {
+          forgetReadTrack(id);
         } catch {}
         sessions.delete(id);
         if (ok) done.push(id);
@@ -14621,6 +14669,46 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
            *     （它推的那条框架消息 _sysNote=true，她读得到、界面不画）；
            *   · 超了上限才在历史里落一条 note（系统提示，不冒充谁说话）。
            *   · 账在正常收尾（commitWireBack）时清零。 */
+          /**
+           * 【2026-11-22 加·凭证类错误不许重试（主人报「每做一会就自己停了」）】
+           *
+           * 现场（本机 diag.log）：整段会话反复撞 api.a6api.vip 的
+           *   HTTP 500 → 503 → 500 → `stuck-retry-fail`
+           * 主人看到的就是「每做一会自己停」。实测那把 Key 现在直接回 **401
+           * 「API Key 无效、已删除或已禁用」** —— 也就是说上游从故障变成了凭证失效。
+           *
+           * 关键区别：
+           *   · 5xx / 429 / 网络抖动 → 真的可能过一会儿就好，重试有意义；
+           *   · 401 / 403 / 余额不足 / Key 无效 → **重试一万次也一样**，
+           *     把自动接回额度（半小时 10 次）白白烧光，
+           *     最后只留一句「上游连着几次都没接上」，主人根本不知道要换 Key。
+           *
+           * 所以这几类先单拎出来：不消耗接回额度，直接落一条**能照着做**的提示。
+           */
+          const _authLike = /LLM HTTP (401|403)|invalid_api_key|API Key 无效|已删除、已禁用|Insufficient|INSUFFICIENT_BALANCE|余额不足|unauthorized|Authentication|invalid.*key/i.test(errText);
+          if (_authLike) {
+            try { diagLog('upstream-auth-dead', sessionId + ' ' + String(errText).slice(0, 220)); } catch {}
+            try {
+              const _s = getSession(sessionId);
+              if (_s && Date.now() - (upNotedAt.get(sessionId) || 0) > 60_000) {
+                upNotedAt.set(sessionId, Date.now());
+                _s.messages.push({
+                  role: 'assistant',
+                  note: true,
+                  content: '',
+                  text: '（停了 —— 不是网络抖，是这把模型的 Key 不能用了：'
+                    + String(errText).replace(/^LLM HTTP \d+[:：]?\s*/, '').slice(0, 120)
+                    + '。换一把 Key（或者换个模型）再喊我一声就行，重试接回没意义。）',
+                  at: Date.now(),
+                  __turnErr: true,
+                });
+                try { saveSession(_s); } catch {}
+              }
+            } catch {}
+            /* 不再 scheduleStuckRetry —— 接回额度留给真的可能恢复的故障（5xx / 网络） */
+            try { commitWireBack(); } catch {}
+            return;
+          }
           const _upLike = /LLM HTTP (5\d\d|429)|ECONN|fetch failed|socket|network|terminated|temporarily unavailable/i.test(errText);
           if (_upLike) {
             const _now = Date.now();
@@ -16018,6 +16106,11 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
      * 等于给她的眼睛又戴回眼罩，而且**任何检查都不报错**。
      */
     const registered = new Set([...TOOL_FEATURE.keys(), ...TOOL_OWNERS.keys()]);
+    /* 【2026-11-22 修】元工具（META_TOOLS，现在只有 expand_tools）不算漏登记。
+     * 它本来就不属于任何功能，是由 isToolEnabled 里显式放行的那扇门 ——
+     * 不加这一句的话，每次启动都刷一条假警，久了就没人看这条告警了，
+     * 真的漏登记时反而漏过去。 */
+    for (const n of metaToolNames()) registered.add(n);
     for (const t of allTools) {
       if (!registered.has(t.name)) {
         problems.push(t.name + ': 没登记到 features 的功能表（会被静默关闭，永远用不了）');

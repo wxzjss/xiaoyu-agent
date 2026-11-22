@@ -31,17 +31,25 @@ const ok = (name, cond, detail = '') => {
   else { fail++; console.log('  [!!]', name, detail); }
 };
 
-/* ══ ① 机制：扣 24 字符，flush 交得出来 ══ */
+/* ══ ① 机制：正文一个字都不许扣（2026-11-22 改判） ══
+ *
+ * 原来这一节断言的是「守护器扣 24 字、flush 才交」——
+ * 那正是把话说一半截断的病根（27 字只上屏 3 字）。
+ * 2026-11-22 已改成「只扣真正像标记开头的尾巴」，普通正文立刻放行。
+ * 所以这里反过来钉：27 字必须**一次性完整**放出来，一个字都不许剩。
+ */
 {
   const g = llm.createXmlCallGuard([]);
   const body = '（耳朵竖起来）主人～给模型加新地址，我先找到那一行喵。';
   ok('① 夹具正好 27 个字（和主人那次一样）', body.length === 27, '实际 ' + body.length + ' 字');
-  const shown = g.feed(body);
-  ok('① 流式过程中只放出去 3 个字（后面 24 个被扣着）',
-    shown.length === 3 && shown === '（耳朵', JSON.stringify(shown));
+  /* 按字喂（最坏情况：打字机式流），一个字都不许少 */
+  let shown = '';
+  for (const ch of body) shown += g.feed(ch);
+  ok('① 逐字喂完，27 个字全部上屏（不再扣 24 字）',
+    shown === body && shown.length === 27,
+    '实际 ' + shown.length + ' 字：' + JSON.stringify(shown.slice(-14)));
   const tail = g.flush();
-  ok('① flush 把扣着的 24 个字原样交出来', tail.length === 24 && shown + tail === body,
-    JSON.stringify(tail.slice(0, 12)) + '…共 ' + tail.length + ' 字');
+  ok('① flush 没有残留（正文已经交干净）', tail === '', JSON.stringify(tail));
 }
 
 /* ══ ② 顺序：源码里每一处交 tool_calls 之前都有 flush ══ */

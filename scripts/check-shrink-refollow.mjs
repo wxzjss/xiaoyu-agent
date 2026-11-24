@@ -127,8 +127,21 @@ try {
      * 到底是 Page.enable 超时、Page.navigate 报错、还是等 DOMContentLoaded 卡住（phase）
      * 全都看不见 —— 全量跑时反复红却说不清原因。把 phase + message 带出来。 */
     let why = '';
-    if (!(await cdp.nav(url.href, { onFailure: (w) => { why = w; } }))) {
-      throw new Error('页面导航没完成：' + sid + (why ? '（' + why + '）' : ''));
+    /**
+     * 【2026-11-24 修·导航超时别一枪判死】
+     *
+     * 症状：全量里 `qa-shrink-short（Page.navigate: 等待超时）` 偶发红，
+     * 而前一条断言（长屏能滚到中间 294px）刚过 —— 页面本身没坏，是导航那一下卡住。
+     * 默认 15 秒时限在满载机器上不够（回归跑满时 CPU 被别的门禁占着）。
+     *
+     * 处置：时限放宽到 45 秒，失败换 qaVisit 再来一次（真重新导航，不是原地干等）。
+     * 真坏了会连挂两次，不会掩盖问题。
+     */
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (attempt > 1) url.searchParams.set('qaVisit', String(visit) + 'r' + attempt);
+      if (await cdp.nav(url.href, { timeout: 45000, onFailure: (w) => { why = w; } })) break;
+      if (attempt === 2) throw new Error('页面导航没完成：' + sid + (why ? '（' + why + '）' : ''));
+      console.log('  （' + sid + ' 第 ' + attempt + ' 次导航没走完：' + why + '）');
     }
     await waitFor('画出 ' + sid, () => cdp.eval(`
       return String(window.sessionId || '') === ${JSON.stringify(sid)}

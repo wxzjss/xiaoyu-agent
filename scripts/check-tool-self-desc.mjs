@@ -53,11 +53,45 @@ t.ok('② required 只有 command（没把 description 塞进去）',
 const uiNice = /function niceTool\(name, args\)[\s\S]{0,900}?\n\}/.exec(uiSrc);
 const uiNiceBody = uiNice ? uiNice[0] : '';
 t.ok('③ 前端 niceTool 找到', uiNiceBody.length > 100);
-t.ok('③ 有 description 时优先用它', /a\.description[\s\S]{0,60}return\s+a\.description/.test(uiNiceBody));
+/**
+ * 【2026-11-24 修·判据落后于实现】
+ *
+ * 原来这里钉的是 `a.description ... return a.description` —— 直接读字段。
+ * 现在 niceTool 把「取哪几个键」收进了 toolSelfNote()（认 description / why /
+ * reason / note / summary 五个键），niceTool 只负责 `if (self) return self.slice(...)`。
+ * 判据跟着改成「优先用 toolSelfNote 的结果」，不再钉具体字段名。
+ */
+const selfNoteBody = (function () {
+  const m = /function\s+toolSelfNote\s*\([^)]*\)\s*\{/.exec(uiSrc);
+  if (!m) return '';
+  let i = m.index + m[0].length;
+  let depth = 1;
+  while (i < uiSrc.length && depth > 0) {
+    if (uiSrc[i] === '{') depth++;
+    else if (uiSrc[i] === '}') depth--;
+    i++;
+  }
+  return uiSrc.slice(m.index, i);
+})();
+t.ok('③ toolSelfNote 存在（描述取值的收口点）', selfNoteBody.length > 50,
+  '长度 ' + selfNoteBody.length);
+t.ok('③ 有 description 时优先用它',
+  /const\s+self\s*=\s*toolSelfNote\(a\)[\s\S]{0,80}if\s*\(\s*self\s*\)\s*return/.test(uiNiceBody),
+  uiNiceBody.slice(0, 200));
 
 /* ── ⑦⑧ 截断 + 压平 ── */
-t.ok('⑦ 超长描述被截断', /\.slice\(0,\s*\d+\)/.test(uiNiceBody));
-t.ok('⑧ 换行被压平', /replace\(\/\\s\+\/g/.test(uiNiceBody));
+/* 【2026-11-24 修】压平挪进了 toolSelfNote（`v.replace(/\s+/g, ' ')`），
+ * 截断仍在 niceTool（`self.slice(0, 32)`）。两处各查各的。
+ *
+ * 上限数字**从源码读回来**，别写死 —— 实现从 24 调到 32 过一次，
+ * 写死的话下次再调又白红一遍（「红久了等于没门禁」的同一个形状）。 */
+const SELF_MAX = (function () {
+  const m = /\.slice\(0,\s*(\d+)\)/.exec(uiNiceBody);
+  return m ? Number(m[1]) : 0;
+})();
+t.ok('⑦ 超长描述被截断', SELF_MAX > 0, '上限 ' + SELF_MAX + ' 字');
+t.ok('⑧ 换行被压平', /replace\(\/\\s\+\/g/.test(selfNoteBody),
+  selfNoteBody.slice(0, 160));
 
 /* ── ④⑤ 回落不炸：抽出 niceTool 真跑一遍 ── */
 /* 把 index.html 里 niceTool / niceCommand / toolArgsOf / TOOL_NICE 抽出来求值。
@@ -78,9 +112,10 @@ function extractFn(src, name) {
 const niceBody = extractFn(uiSrc, 'niceTool');
 const cmdBody = extractFn(uiSrc, 'niceCommand');
 const argsBody = extractFn(uiSrc, 'toolArgsOf');
+const selfNoteSrc = extractFn(uiSrc, 'toolSelfNote');
 const niceTable = /const TOOL_NICE = \{[\s\S]*?\n\};/.exec(uiSrc);
 const evalSrc = (niceTable ? niceTable[0] : 'const TOOL_NICE = {};') + '\n'
-  + argsBody + '\n' + cmdBody + '\n' + niceBody + '\n'
+  + argsBody + '\n' + cmdBody + '\n' + selfNoteSrc + '\n' + niceBody + '\n'
   + 'return { niceTool, niceCommand, toolArgsOf };';
 let api = null;
 try {
@@ -110,7 +145,8 @@ if (!api) {
 
   /* ⑦ 行为：超长截断 */
   const longDesc = api.niceTool('run_command', { command: 'ls', description: '很长的描述'.repeat(20) });
-  t.ok('⑦ 行为：超长 → 不超过 24 字', longDesc.length <= 24, '长度 ' + longDesc.length + ' / ' + longDesc);
+  t.ok('⑦ 行为：超长 → 不超过实现声明的上限（' + SELF_MAX + ' 字）',
+    longDesc.length <= SELF_MAX, '长度 ' + longDesc.length + ' / ' + longDesc);
 
   /* ⑧ 行为：换行压平 */
   const nl = api.niceTool('run_command', { command: 'ls', description: '第一行\n第二行' });

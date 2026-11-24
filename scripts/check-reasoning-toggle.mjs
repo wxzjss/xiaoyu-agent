@@ -89,7 +89,23 @@ async function seed() {
     { role: 'user', text: 'QA 主人问一句' },
     { role: 'assistant', text: BODY, reasoning: THINK, rewindId: 1, ts: Date.now() },
   ];
-  await cdp.eval('window.renderTurns(' + JSON.stringify(turns) + '); return 1;');
+  /**
+   * 【2026-11-24 修·夹具入口换了，探针还在敲旧门】
+   *
+   * 原来这里是 `window.renderTurns(turns)` —— 而 `renderTurns` **已经被删了**
+   * （全仓只剩 EditArea.jsx 里一处 `typeof window.renderTurns === 'function'`
+   * 的防御式调用，永远进不去）。于是 CDP 里那句直接抛 TypeError，
+   * 被外层当「还没画出来」吞掉，断言全拿空页面去比 → 4 过 / 9 挂。
+   *
+   * 现在 React 接管 #log，塞历史的正门是 `window.__logStore.setHistory(sid, turns)`
+   * （src-ui/store.js:372，main.jsx 把 storeApi 挂到 __logDebug 但 setHistory
+   * 本身就在 window.__logStore 上）。sid 必须跟当前会话一致，否则 store 的
+   * 「换屏」逻辑会把刚塞进去的账当成别人的清掉。
+   */
+  const sid = await cdp.eval('return String(window.sessionId || "");');
+  if (!sid) throw new Error('拿不到当前会话 id（window.sessionId 是空的），没法塞夹具');
+  await cdp.eval('if (!window.__logStore || !window.__logStore.setHistory) throw new Error("没有 __logStore.setHistory");'
+    + 'window.__logStore.setHistory(' + JSON.stringify(sid) + ',' + JSON.stringify(turns) + '); return 1;');
   /* 等到屏幕上真的出现正文再往下走；最多等 6 秒，超时就把当时的样子报出来，
    * 不静默继续 —— 否则后面 9 条断言全是拿空页面去比，红得莫名其妙。 */
   for (let i = 0; i < 30; i++) {

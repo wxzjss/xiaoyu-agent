@@ -60,7 +60,7 @@ const ok = (name, cond, detail = '') => {
    * XML 解析那一处（toolCalls: _xc）不需要前置 flush —— 它本来就从整段文本里
    * 解析出来的，不存在「扣着的尾巴还没交」的问题。 */
   const sites = [];
-  const re = /yield \{ type: 'tool_calls', toolCalls: \[\.\.\.acc\.values\(\)\]/g;
+  const re = /yield \{\s*type: 'tool_calls',\s*toolCalls: \[\.\.\.acc\.values\(\)\]/g;
   let m;
   while ((m = re.exec(src))) sites.push(m.index);
   ok('② 找到 3 处从流里交付工具调用（正常 / [DONE] / 断流）', sites.length === 3, '实际 ' + sites.length + ' 处');
@@ -75,9 +75,24 @@ const ok = (name, cond, detail = '') => {
   ok('② 每一处都先 flush 再交工具（话不会被工具截断）', bad === 0,
     bad ? bad + ' 处漏了' : '三处都在');
 
-  /* 反向守卫：别有人把 flush 挪到 tool_calls 后面（那样等于没修） */
-  const doneBranch = /if \(!payload \|\| payload === '\[DONE\]'\)[\s\S]{0,900}?yield \{ type: 'tool_calls'/;
-  ok('② [DONE] 兜底分支里也是先 flush 后交', doneBranch.test(src));
+  /* 反向守卫：别有人把 flush 挪到 tool_calls 后面（那样等于没修）。
+   *
+   * 【2026-11-24 修·别拿固定字符数赌】
+   * 这里原来写 `[\s\S]{0,900}?`，后来放宽到 1600，还是红 —— 实测
+   * 从 `[DONE]` 分支头到 `yield tool_calls` 现在**隔 3552 字符**
+   * （中间塞了 P1-1 的 _lenCut 注释、flush、截断标记）。
+   * 数字跟着注释一起长大，这种判据永远追不上。
+   *
+   * 改成切出整个 `[DONE]` 分支段落，再断言「段内既有 flush、且 flush 在 yield 之前」。
+   * 语义清楚，加多少注释都不受影响。
+   */
+  const doneAt = src.indexOf("if (!payload || payload === '[DONE]')");
+  const doneSeg = doneAt >= 0 ? src.slice(doneAt, doneAt + 6000) : '';
+  const doneFlush = doneSeg.indexOf('_xmlGuard.flush()');
+  const doneYield = doneSeg.indexOf("yield { type: 'tool_calls'");
+  ok('② [DONE] 兜底分支里也是先 flush 后交',
+    doneSeg.length > 0 && doneFlush >= 0 && doneYield >= 0 && doneFlush < doneYield,
+    'flush@' + doneFlush + ' / yield@' + doneYield + '（间隔 ' + (doneYield - doneFlush) + '）');
 }
 
 console.log('\n工具截断正文：' + pass + ' 过 / ' + fail + ' 挂');

@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 /**
  * 【2026-11-11 加·小鲸名字颜色·真机实测】
- *
- * 主人报：「重启后历史上下文里小鲸的名字是白色（应该是蓝色）」。
+ * 【2026-11-24 重写·判据跟着实现走（见 docs/流式渲染根治计划书.md 第 19 节）】
  *
  * 为什么不能只读一眼稳定态：
  *   本地回环下 /api/agents 几毫秒就回来了，改前改后**都是蓝的** —— 这种测法永远抓不到。
@@ -11,12 +10,28 @@
  *     ① 在文档执行前注入 MutationObserver，记下每个新 .msg 出现那一拍的 .role 颜色；
  *     ② 把 /api/agents 人为拖慢（默认 2500ms，可用 XY_AGENTS_DELAY 调）——
  *        模拟重启后「颜色表还没回来，历史已经画完了」那一拍。
- *   改之前：这两拍都是白；改之后：第一拍就该是蓝的（内置表），网络回来也不用补。
+ *
+ * 【2026-11-24 修掉三条陈旧判据 —— 原来 8 条一直红，红到没人看】
+ *   ① `?s=<sid>` 根本没人读：全仓 `URLSearchParams` 出现 0 次。会话入口是
+ *      `localStorage['mini-agent.sessionId']`（index.html:7900 定义 / :22363 启动读）。
+ *      原来探针开的是一个**空会话**，于是「屏幕上画出了历史」永远 0 条。
+ *   ② 历史里小鲸是 `kind:'say'` → MateBubble → `msg whale whaleSelf`，
+ *      不是 `.msg.assistant`（LogView.jsx:691）。原来断言全用 `/assistant/` 过滤，
+ *      明明 READ 里算了 `whale` 却一次都没用上 —— 知道正确答案，拿另一把尺去量。
+ *   ③ `window.__mateColors` 是 index.html 模块内 `const Map`，没挂到 window，
+ *      永远 `no-map`；`localStorage['xy_mateColors.v1']` 这个缓存键源码里也不存在。
+ *      所以「断网用缓存色」那一档是测一个**已经不存在**的机制。
+ *
+ * 现在只守产品**真的承诺**的四件事：
+ *   A. 历史里小鲸署名「创建那一拍 + 稳定态」都是蓝的（三档网络都不许白）；
+ *   B. 小鱼（并排说话者）署名是她的 #f0a6a0，首拍也不许白；
+ *   C. 自建卡（小白曦）的颜色来自 /api/agents，表回来后能自己重渲染成新色；
+ *   D. 断网时自建卡回落默认白 —— 这是**已知降级**，写进判据让它显式化，不是承诺。
  *
  * 环境：隔离实例（临时数据目录 + 独立端口 + 独立 headless 浏览器），不碰主人那份。
  * 用法：node scripts/check-whale-color.mjs
  */
-import { copyFileSync, mkdirSync, existsSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { connect } from './_cdp-connect.mjs';
 import { startIsolated } from './_test-instance.mjs';
@@ -27,58 +42,65 @@ const USER_DATA = process.env.XY_USER_DATA
   || join(process.env.APPDATA || '', '小鱼Agent', 'data');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const READ = `return (function(){
-  const rows = [];
-  document.querySelectorAll('#log .msg').forEach((el) => {
-    const rl = el.querySelector('.role');
-    if (!rl) return;
-    const nm = String(rl.textContent || '').replace(/\\s*·\\s*姐妹\\s*/g, '').trim();
-    const cs = getComputedStyle(rl);
-    rows.push({
-      cls: String(el.className),
+/** 产品里小鲸 / 小鱼的固定署名色（CSS 写死，见 public/index.html:382/386） */
+const BLUE = 'rgb(122, 168, 232)';   // .whale .role
+const PINK = 'rgb(240, 166, 160)';   // .assistant / .msg.mate 的 --whoC 兜底
+const GRAY = 'rgb(230, 230, 230)';   // --whoC 默认
+const CARD0 = 'rgb(51, 119, 170)';   // 小白曦 ag_qa_bx = #3377aa
+const CARD1 = 'rgb(255, 107, 107)';  // 临时改成 #ff6b6b
+
+const normFn = `
+  var norm = function (el) {
+    var rl = el.querySelector && el.querySelector('.role');
+    if (!rl) return null;
+    var nm = String(rl.textContent || '').replace(/\\s*·\\s*姐妹\\s*/g, '').trim();
+    var cs = getComputedStyle(rl);
+    return {
+      cls: String(el.className || ''),
       who: nm,
       inline: String(rl.style.color || ''),
       whoC: String(el.style.getPropertyValue('--whoC') || ''),
       color: cs.color,
-    });
+    };
+  };
+`;
+
+const READ = `return (function(){
+  ${normFn}
+  var rows = [];
+  document.querySelectorAll('#log .msg').forEach(function (el) {
+    var r = norm(el); if (r) rows.push(r);
   });
+  var FC = Array.isArray(window.__firstColors) ? window.__firstColors : [];
   return {
     total: rows.length,
-    rows,
-    filtered: rows.filter((r) => /\\bassistant\\b/.test(r.cls) && r.who === '小鲸'),
-    whale: rows.filter((r) => /\\bwhale\\b/.test(r.cls) && r.who === '小鲸'),
-    /* 【2026-11-11 二补·小鱼并排说话者】主人把小鲸挪到前面后，小鱼在【屋里的人】里
-     * 也变成 MateBubble —— 她的署名必须是她自己的 #f0a6a0（rgb(240,166,166)），
-     * 不能退回默认白 rgb(230,230,230)。 */
-    xiaoyu: rows.filter((r) => /\\bmate\\b/.test(r.cls) && r.who === '小鱼'),
-    /* 【2026-11-11 三补·小鱼冷启动首拍】断网 / 颜色表没回来那一拍，小鱼的
-     * MateBubble 署名也要首拍即 #f0a6a0（内置表兜底，不许白）。 */
-    xiaoyuFirst: (Array.isArray(window.__firstColors) ? window.__firstColors : [])
-      .filter((x) => /\\bmate\\b/.test(x.cls) && x.who === '小鱼'),
-    firstFrames: (Array.isArray(window.__firstColors) ? window.__firstColors : [])
-      .filter((x) => /\\bassistant\\b/.test(x.cls) && x.who === '小鲸'),
-    mapSize: (function(){ try { return window.__mateColors ? window.__mateColors.size : 'no-map'; } catch(e){ return 'err'; } })(),
+    rows: rows,
+    whale: rows.filter(function (r) { return /\\bwhale\\b/.test(r.cls) && r.who === '小鲸'; }),
+    xiaoyu: rows.filter(function (r) { return /\\bmate\\b/.test(r.cls) && r.who === '小鱼'; }),
+    card: rows.filter(function (r) { return /\\bmate\\b/.test(r.cls) && r.who === '小白曦'; }),
+    firstWhale: FC.filter(function (x) { return /\\bwhale\\b/.test(x.cls) && x.who === '小鲸'; }),
+    firstXiaoyu: FC.filter(function (x) { return /\\bmate\\b/.test(x.cls) && x.who === '小鱼'; }),
+    firstCard: FC.filter(function (x) { return /\\bmate\\b/.test(x.cls) && x.who === '小白曦'; }),
+    colorProbe: (function(){ try { return window.mateColorOf ? window.mateColorOf('小白曦') : 'no-fn'; } catch(e){ return 'err'; } })(),
+    /* 断网档必须真的断：不然「回落默认白」那条断言就是在自欺欺人 */
+    agentsBlocked: !!window.__agentsBlocked,
   };
 })();`;
 
-const isBlue = (c) => {
-  const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(String(c)) || [];
-  return Number(m[3]) > Number(m[1]) + 20;
-};
-
-/** 注入到每份新文档：记录「节点创建那一拍」的颜色 + 拖慢 /api/agents */
+/** 注入到每份新文档：选会话 + 记录「节点创建那一拍」的颜色 + 拖慢 /api/agents */
 const INJECT = `
 (function(){
+  /* 【2026-11-24 修】会话入口不是 ?s=，是这台设备「上次看的那个会话」。
+   * 不设它，bootSessions 挑不到就自己新建一个空会话，屏幕上 0 条消息。 */
+  try { localStorage.setItem('mini-agent.sessionId', ${JSON.stringify(SID)}); } catch (e) {}
+
   window.__firstColors = [];
+  ${normFn}
   var take = function (el) {
-    var rl = el.querySelector && el.querySelector('.role');
-    if (!rl) return;
-    var nm = String(rl.textContent || '').replace(/\\s*·\\s*姐妹\\s*/g, '').trim();
+    var r = norm(el);
+    if (!r) return;
     window.__firstColors.push({
-      cls: String(el.className || ''),
-      who: nm,
-      inline: String(rl.style.color || ''),
-      color: getComputedStyle(rl).color,
+      cls: r.cls, who: r.who, inline: r.inline, color: r.color,
       t: Math.round(performance.now()),
     });
   };
@@ -113,13 +135,18 @@ const INJECT = `
 `;
 
 /**
- * 【2026-11-11 perf2 修·别再硬编码死会话】
- * 原来 SID 写死 smwa2p0lqyxjo，那条会话被删/清理后探针直接炸（exit 2），全量回归跟着红。
- * 现在的取法：
- *   ① 显式指定 XY_WHALE_SID → 就用它，不存在要炸响（故意给的指定，静默跳过反而骗人）；
- *   ② 默认 SID 还在 → 照旧用；
- *   ③ 都不行 → 扫真实数据目录，自动挑「assistant + _who=小鲸 消息最多」的会话；
- *   ④ 一个都挑不出来（全新机器 / 数据清空）→ 打 SKIP、exit 0，不给全量回归添堵。
+ * 会话从哪来？
+ *   ① 真实会话文件还在（XY_WHALE_SID 可换号）→ 只读复制，保留原样复现能力；
+ *   ② 文件不在（现在的常态）→ 自造隔离会话：按**产品真实落盘形状**造。
+ *
+ * 【字段名注意】会话文件里消息正文是 `content`（server.mjs select 的 turns 转换
+ * 只读 m.content / m._who / m.at —— 写成 text 会被整条滤掉，turns 变空）。
+ *
+ * 【2026-11-24 修·自造数据要按产品真实形状造】
+ *   小鲸（主声）落盘是 `{ _whale, _who, _card, _cardVoice }` 四件套；
+ *   别人并排插话落盘带 `_whaleSide: true`。
+ *   这里第三种人（小白曦）是**自建卡**，颜色必须来自 /api/agents —— 只有它才测得出
+ *   「颜色表回来后自己重渲染」这条，小鲸是 CSS 写死的蓝，测不了。
  */
 (async () => {
   let inst = null;
@@ -128,23 +155,14 @@ const INJECT = `
     if (c) { pass++; console.log('  OK   ' + m); }
     else { fail++; console.log('  [!!] ' + m + (extra ? '  → ' + extra : '')); }
   };
+  const allSame = (rows, want) => rows.filter((r) => r.color !== want);
+  const fmt = (rows) => rows.map((r) => r.who + ':' + r.color).join(' / ') || '(无)';
 
   const _isoPort = Number(process.env.XY_CHECK_PORT) || 8795;
   const _isoCdp = Number(process.env.XY_CHECK_CDP) || 9223;
   inst = await startIsolated({ appPort: _isoPort, cdpPort: _isoCdp });
   console.log('隔离实例: ' + inst.base + '   （/api/agents 延迟 ' + AGENTS_DELAY + 'ms）');
   try {
-    /* 会话从哪来？
-     * 【2026-11-11 健壮化·原来硬编码主人真实会话号】SID 写死 'smwa2p0lqyxjo'，
-     * 会话文件被删之后全量回归里这一项直接炸（exit 2），整条回归线被一颗探针拖死。
-     *
-     * 现在两档：
-     *   ① 真实会话文件还在（XY_WHALE_SID 可换号）→ 照旧只读复制 —— 保留「主人那 8 条
-     *      气泡」的原样复现能力；
-     *   ② 文件不在（现在的常态）→ **自造隔离会话**：造出等价的「assistant 带 _who:'小鲸'
-     *      署名的历史气泡」（服务端 select 出 turns 时 _who 透传成 who，前端据此上
-     *      mateColorOf 的色）。颜色逻辑验的是「历史小鲸署名气泡首拍/稳定态的颜色」，
-     *      跟气泡内容无关，造的数据一样打得准，而且永远可跑、不碰主人数据。 */
     const src = join(USER_DATA, '.state', 'sessions', SID + '.json');
     const dstDir = join(inst.dataDir, '.state', 'sessions');
     mkdirSync(dstDir, { recursive: true });
@@ -153,87 +171,111 @@ const INJECT = `
       console.log('已复制会话 ' + SID + '（只读副本）');
     } else {
       const _ts = Date.now();
-      /* 【字段名注意】会话文件里消息正文是 `content`（server.mjs select 的 turns 转换
-       * 只读 m.content / m._who / m.at —— 写成 text 会被整条滤掉，turns 变空）。 */
       const _rounds = [];
       for (let i = 1; i <= 4; i++) {
         _rounds.push({ role: 'user', content: '小鲸测试问题第' + i + '句，历史气泡颜色要用。', at: _ts + i * 1000 });
-        _rounds.push({ role: 'assistant', content: '小鲸测试回答第' + i + '句，署名必须是蓝色。', _who: '小鲸', at: _ts + i * 1000 + 500 });
+        _rounds.push({
+          role: 'assistant',
+          content: '小鲸测试回答第' + i + '句，署名必须是蓝色。',
+          _who: '小鲸', _whale: '小鲸', _card: 'xiaojing', _cardVoice: true,
+          at: _ts + i * 1000 + 500,
+        });
       }
-      /* 【2026-11-11 二补·小鱼并排说话者】模拟「小鲸排在前面、小鱼也插话」的场景：
-       * 服务端只把 `_whaleSide:true`（并排插话）的消息标成 whale → 前端走 MateBubble
-       * （见 server.mjs turns 输出的 whale 字段判据）。小鱼这时署名要用她内置的
-       * #f0a6a0（= rgb(240,166,160)），不能退回默认白。 */
-      _rounds.push({ role: 'user', content: '再来一句，小鱼也说说。', at: _ts + 6000 });
+      /* 自建卡：颜色走 /api/agents 的 colors['ag_qa_bx'] */
+      _rounds.push({ role: 'user', content: '让小白曦也说两句。', at: _ts + 6000 });
+      for (let i = 1; i <= 2; i++) {
+        _rounds.push({
+          role: 'assistant',
+          content: '小白曦测试插话第' + i + '句，署名用卡上的 #3377aa。',
+          _whaleSide: true, _whale: '小白曦', _who: '小白曦', at: _ts + 6000 + i * 500,
+        });
+      }
+      /* 小鱼：并排说话者，署名是她自己的 #f0a6a0（CSS 兜底，不走颜色表） */
+      _rounds.push({ role: 'user', content: '再来一句，小鱼也说说。', at: _ts + 8000 });
       _rounds.push({
         role: 'assistant', content: '小鱼测试插话一句，署名必须是 #f0a6a0 的粉橙。',
-        _whaleSide: true, _whale: '小鱼', _who: '小鱼', at: _ts + 6500,
+        _whaleSide: true, _whale: '小鱼', _who: '小鱼', at: _ts + 8500,
       });
-      const synth = {
-        id: SID,
-        title: '__qa_whale_color__',
-        createdAt: _ts,
-        updatedAt: _ts,
-        messages: _rounds,
-        rewinds: [],
-      };
-      const fs2 = await import('node:fs');
-      fs2.writeFileSync(join(dstDir, SID + '.json'), JSON.stringify(synth, null, 2), 'utf8');
-      console.log('真实会话 ' + SID + ' 不在（已删），改用自造隔离会话（4 轮 · assistant 带 _who:小鲸 署名）');
+      writeFileSync(join(dstDir, SID + '.json'), JSON.stringify({
+        id: SID, title: '__qa_whale_color__', createdAt: _ts, updatedAt: _ts,
+        messages: _rounds, rewinds: [],
+      }, null, 2), 'utf8');
+      console.log('真实会话 ' + SID + ' 不在（已删），改用自造隔离会话'
+        + '（4 轮小鲸 + 2 句小白曦 + 1 句小鱼）');
     }
+
+    /**
+     * 【2026-11-24 加·先验「服务端吃没吃下这份自造会话」】
+     *
+     * 踩过的坑：有一次屏幕上 0 条消息，而 `/api/sessions` 明明列着它 ——
+     * 这种「列表里有、画不出来」最难查。所以先把 select 的结果验一遍：
+     * 真吃了（turns>0）才往下走；没吃就直接报「服务端没接受这份夹具」，
+     * 不要让它伪装成一条配色断言失败。
+     *
+     * 顺带解释另一个坑：`startIsolated` 启动浏览器时**直接把 app 首页当启动页**，
+     * 所以浏览器会先自己加载一次（那时我们的会话文件还没写进去，它会 auto 建一个空会话）。
+     * 夹具就位的那个 load 可能在它之后、也可能夹在中间 —— 这就是为什么下面
+     * 允许「画不出来就再开一次」，而不是把一次时序当产品 bug。
+     */
+    const pre = await fetch(inst.base + '/api/sessions/select', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: SID }),
+    }).then((r) => r.json().catch(() => null));
+    const preTurns = (pre && pre.session && (pre.session.turns || pre.session.messages)) || [];
+    ok(preTurns.length > 0, '服务端吃下了自造会话（select 回 ' + preTurns.length + ' 个 turn）');
 
     const cdp = await connect({ port: inst.cdpPort, match: String(new URL(inst.base).port) });
     await cdp.send('Page.enable', {});
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: INJECT });
 
-    /* 带着会话 id 重新打开 —— 等价于「重启后点开这个会话」 */
+    /**
+     * 打开首页 = 「重启后点开这个会话」。
+     *
+     * 【2026-11-24 修】以前是 `?s=<sid>`，可那个参数全仓没人读，开出来是空会话。
+     * 现在靠 INJECT 里写的 localStorage（产品自己的「上次看的会话」），
+     * 所以这里只要导航一次首页。
+     *
+     * 导航超时误报的历史：满载机器上 DOMContentLoaded 会超过默认 15 秒，
+     * 所以时限 45 秒 + 失败重试一次（真坏了还是会连挂两次）。
+     */
     let visit = 0;
     const open = async (label) => {
       const url = new URL('/', inst.base);
-      url.searchParams.set('s', SID);
-      url.searchParams.set('qaVisit', String(++visit));
-      /**
-       * 【2026-11-21 修·导航超时误报】
-       *
-       * 症状：整个脚本卡在这一句，报「页面导航未完成：Page.navigate: 等待超时」
-       * 或「DOMContentLoaded: 等待超时」，失败的那一次**不固定**是第几次 open。
-       *
-       * 根因不是页面本身慢：同一份代码在空机器上连跑三次导航是 266ms / 72ms / 82ms。
-       * 那一轮恰好 gradle 在打 APK，CPU 被占满，浏览器起 DOMContentLoaded 超过
-       * 默认 15 秒就被判死。探针自己太脆 —— 一台满载的机器就能让它误报红。
-       *
-       * 修法：① 时限放宽到 45 秒，给满载留余量；② 失败重试一次（换个 qaVisit，
-       * 等于真重新导航，不是原地干等）。真坏了还是会连挂两次，不会掩盖问题。
-       */
       let last = '';
       for (let attempt = 1; attempt <= 2; attempt++) {
-        const u = new URL(url.href);
-        if (attempt > 1) u.searchParams.set('qaVisit', String(++visit));
-        if (await cdp.nav(u.href, { timeout: 45000, onFailure: (reason) => { last = reason; } })) return;
+        url.searchParams.set('qaVisit', String(++visit));
+        if (await cdp.nav(url.href, { timeout: 45000, onFailure: (reason) => { last = reason; } })) return;
         console.log('  （' + label + ' 第 ' + attempt + ' 次导航没走完：' + last + '）');
       }
       throw new Error('配色探针：' + label + '，页面导航未完成：' + last);
     };
+    /** 等画屏：轮询到 #log 里有消息为止（上限 8 秒），别用固定延时赌 */
+    const waitPainted = async (ms) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const n = await cdp.eval(`return document.querySelectorAll('#log .msg').length`).catch(() => 0);
+        if (n > 0) return n;
+        await sleep(250);
+      }
+      return 0;
+    };
+
     await open('初次加载');
-    await sleep(1500 + AGENTS_DELAY + 1200);
+    let painted = await waitPainted(8000);
+    if (!painted) {
+      /* 浏览器启动时先自己加载过一次首页（那时夹具还没就位）。
+       * 再开一次 = 主人手按一下刷新，属于正常操作，不是掩盖问题。 */
+      console.log('  （第一次加载没画出来，再开一次）');
+      await open('补一次加载');
+      painted = await waitPainted(8000);
+    }
+    await sleep(AGENTS_DELAY + 800);
 
     const out = await cdp.eval(READ);
     ok(out.total > 0, '屏幕上画出了历史（共 ' + out.total + ' 条带署名的消息）');
-    ok(out.filtered.length > 0, '.msg.assistant 里署名「小鲸」的有 ' + out.filtered.length + ' 条');
-    console.log('  __mateColors.size = ' + out.mapSize);
-    /* 【2026-11-11 二补·小鱼并排说话者】她的 MateBubble 署名不能白 */
-    ok(out.xiaoyu.length > 0, '.msg.mate 里署名「小鱼」的有 ' + out.xiaoyu.length + ' 条');
-    const xyuBad = out.xiaoyu.filter((r) => r.color !== 'rgb(240, 166, 160)');
-    ok(xyuBad.length === 0,
-      '小鱼署名全是她自己的 #f0a6a0（rgb(240,166,160)）（异色样本 ' + xyuBad.length + '/'
-        + out.xiaoyu.length + (xyuBad.length ? '：' + xyuBad[0].color : '') + '）');
-    ok(out.xiaoyu.every((r) => String(r.color) !== 'rgb(230, 230, 230)'),
-      '小鱼署名没有一条落在默认白 rgb(230,230,230)');
-    /* 【2026-11-11 三补·小鱼】正常加载（网络被拖慢）下小鱼的首拍也要即对 */
-    const xyuFirstBad = out.xiaoyuFirst.filter((x) => x.color !== 'rgb(240, 166, 160)');
-    ok(xyuFirstBad.length === 0,
-      '小鱼创建那一拍就是 #f0a6a0（异色样本 ' + xyuFirstBad.length + '/'
-        + out.xiaoyuFirst.length + (xyuFirstBad.length ? '：' + xyuFirstBad[0].color : '') + '）');
+    ok(out.whale.length > 0, '.msg.whale 里署名「小鲸」的有 ' + out.whale.length + ' 条',
+      '全屏 who 名单：' + out.rows.map((r) => r.cls + ':' + r.who).join(' | '));
+    console.log('  mateColorOf(\'小白曦\') = ' + out.colorProbe);
 
     console.log('  ── 稳定态：全部署名与颜色 ──');
     for (const r of out.rows) {
@@ -241,61 +283,64 @@ const INJECT = `
         + ' | inline=' + (r.inline || '空') + ' | --whoC=' + (r.whoC || '空'));
     }
 
-    console.log('  ── 节点刚被创建那一拍（MutationObserver，颜色表还没回来）──');
-    for (const x of out.firstFrames) {
-      console.log('     t=' + x.t + 'ms  ' + x.cls + ' 小鲸 → ' + x.color + '  (inline=' + (x.inline || '空') + ')');
-    }
-    const firstBad = out.firstFrames.filter((x) => !isBlue(x.color));
-    const stableBad = out.filtered.filter((r) => !isBlue(r.color));
+    /* A. 小鲸：CSS 写死的冷蓝，首拍就得对，不依赖颜色表 */
+    const whaleStableBad = allSame(out.whale, BLUE);
+    ok(whaleStableBad.length === 0,
+      '稳定态小鲸署名全是蓝的 ' + BLUE, fmt(whaleStableBad));
+    ok(out.whale.every((r) => r.color !== GRAY), '没有一条小鲸落在默认白 ' + GRAY);
+    ok(out.firstWhale.length > 0, '抓到 ' + out.firstWhale.length + ' 条小鲸「创建瞬间」样本');
+    const whaleFirstBad = allSame(out.firstWhale, BLUE);
+    ok(whaleFirstBad.length === 0,
+      '小鲸创建那一拍就是蓝色（白样本 ' + whaleFirstBad.length + '/' + out.firstWhale.length + '）',
+      fmt(whaleFirstBad));
 
-    ok(out.firstFrames.length > 0, '抓到 ' + out.firstFrames.length + ' 条「创建瞬间」样本');
-    ok(firstBad.length === 0,
-      '创建那一拍就是蓝色（白样本 ' + firstBad.length + '/'
-        + out.firstFrames.length + (firstBad.length ? '：' + firstBad[0].color : '') + '）');
-    ok(stableBad.length === 0,
-      '稳定态全部蓝色（白样本 ' + stableBad.length + '/'
-        + out.filtered.length + (stableBad.length ? '：' + stableBad[0].color : '') + '）');
-    ok(out.filtered.every((r) => String(r.color) !== 'rgb(230, 230, 230)'),
-      '没有一条落在默认白 rgb(230,230,230)');
+    /* B. 小鱼：并排说话者，自己的 #f0a6a0 */
+    ok(out.xiaoyu.length > 0, '.msg.mate 里署名「小鱼」的有 ' + out.xiaoyu.length + ' 条');
+    const xyuBad = allSame(out.xiaoyu, PINK);
+    ok(xyuBad.length === 0, '小鱼署名全是她自己的 #f0a6a0', fmt(xyuBad));
+    const xyuFirstBad = allSame(out.firstXiaoyu, PINK);
+    ok(xyuFirstBad.length === 0,
+      '小鱼创建那一拍就是 #f0a6a0（异色样本 ' + xyuFirstBad.length + '/' + out.firstXiaoyu.length + '）',
+      fmt(xyuFirstBad));
+
+    /* C. 自建卡：颜色来自 /api/agents */
+    ok(out.card.length > 0, '.msg.mate 里署名「小白曦」的有 ' + out.card.length + ' 条');
+    const cardBad = allSame(out.card, CARD0);
+    ok(cardBad.length === 0,
+      '小白曦稳定态用的是卡上的 #3377aa（颜色表回来之后）', fmt(cardBad));
 
     /**
-     * 【表回来了要能自己纠回来】内置表是兜底，真源仍是 /api/agents。
-     * 把卡色改掉 → 重新加载 → 数据回来后 React 必须自己重画成新色，
+     * 【表回来了要能自己纠回来】内置兜底是兜底，真源仍是 /api/agents。
+     * 把卡色改掉 → 重新加载 → 数据回来后必须自己重画成新色，
      * 不能靠谁去手工改 DOM（下一次渲染又会被覆盖回去）。
      */
     const agentsFile = join(inst.dataDir, '.state', 'agents.json');
+    ok(existsSync(agentsFile), '隔离实例里有 .state/agents.json（颜色真源存在）');
     if (existsSync(agentsFile)) {
       const raw = JSON.parse(readFileSync(agentsFile, 'utf8'));
       raw.colors = raw.colors && typeof raw.colors === 'object' ? raw.colors : {};
-      raw.colors.xiaojing = '#ff6b6b';
+      raw.colors.ag_qa_bx = '#ff6b6b';
       writeFileSync(agentsFile, JSON.stringify(raw, null, 2), 'utf8');
-      console.log('  （把卡色临时改成 #ff6b6b，验「数据回来后会不会自动重渲染」）');
+      console.log('  （把小白曦卡色临时改成 #ff6b6b，验「数据回来后会不会自动重渲染」）');
 
       await open('改色后加载');
-      await sleep(1200);
-      const mid = await cdp.eval(READ);
-      await sleep(AGENTS_DELAY + 1500);
+      await waitPainted(8000);
+      await sleep(AGENTS_DELAY + 1200);
       const later = await cdp.eval(READ);
-
-      const midColor = (mid.filtered[0] || {}).color;
-      const laterColor = (later.filtered[0] || {}).color;
-      console.log('  卡色改掉后：首拍=' + midColor + '  数据回来后=' + laterColor);
-      ok(String(laterColor) === 'rgb(255, 107, 107)',
-        '颜色表回来后变成新色',
-        '首拍=' + midColor + ' 最终=' + laterColor);
-
-      raw.colors.xiaojing = '#5b9bd5';
-      writeFileSync(agentsFile, JSON.stringify(raw, null, 2), 'utf8');
+      const laterCard = allSame(later.card, CARD1);
+      console.log('  卡色改掉后小白曦：' + fmt(later.card));
+      ok(later.card.length > 0 && laterCard.length === 0,
+        '颜色表回来后变成新色 ' + CARD1,
+        '首拍=' + fmt(later.firstCard) + ' 最终=' + fmt(later.card));
     }
 
     /**
      * 【最狠的一条：/api/agents 彻底拿不到】
-     *
-     * 这才是主人遇到的形态 —— 重启冷启动时那次请求不只是慢，还可能没回来
-     * （后端还在起、路由还没挂上）。index.html 的 mateColorOf 拿不到就只能吐默认白，
-     * 而它**没有任何重试**；屏幕于是白到下一次整屏重画。
-     *
-     * 内置表的意义就在这条：网络完全不可用的时候，小鲸的名字还是蓝的。
+     * 重启冷启动时那次请求不只是慢，还可能没回来（后端还在起、路由还没挂上）。
+     * 这时：
+     *   · 小鲸仍然必须蓝（CSS 写死，跟网络无关）；
+     *   · 小鱼仍然必须 #f0a6a0（同样 CSS 兜底）；
+     *   · 自建卡回落默认白 —— 已知降级，显式钉住，免得哪天悄悄变了没人知道。
      */
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `(function(){
@@ -313,60 +358,59 @@ const INJECT = `
 
     /**
      * 断网态要分两档看，判据不同：
-     *   ① 全新机器（本机没缓存过）→ 只能用内置表，必须是蓝的；
-     *   ② 已经缓存过主人改的颜色 → 必须用**缓存那个色**（这里是 #ff6b6b），
-     *      而且**不许闪**。这一档正是「内置表 vs 自定义色」冲突的最终验收。
+     *   ① 本机缓存过颜色（`localStorage['xy_mateColors.v1']`，由 src-ui/bridge.js 写）
+     *      → 必须用**缓存那个色**（这里 #ff6b6b），而且不许闪；
+     *   ② 全新机器（没缓存）→ 只剩内置表兜底：小鲸内置 #5b9bd5、小白曦内置灰。
+     *      小鲸屏幕上仍是 CSS 的 #7aa8e8 蓝（`.whale .role` 写死），所以「小鲸永远蓝」
+     *      这条跟有没有缓存无关。
      */
-    const runBlocked = async (label) => {
-      await open(label);
-      await sleep(3000);
-      const got = await cdp.eval(READ);
-      console.log('  ── ' + label + '：__mateColors.size=' + got.mapSize + ' ──');
-      for (const x of got.firstFrames) {
-        console.log('     t=' + x.t + 'ms  ' + x.cls + ' 小鲸 → ' + x.color + '  (inline=' + (x.inline || '空') + ')');
-      }
-      return got;
-    };
+    const CACHE_KEY = 'xy_mateColors.v1';
 
-    const blocked = await runBlocked('断网态·已有缓存（主人改过色）');
-    ok(blocked.filtered.length > 0, '断网态也画出了 .msg.assistant 的小鲸（' + blocked.filtered.length + ' 条）');
-    const bColors = [...new Set(blocked.filtered.map((r) => r.color))];
-    ok(bColors.length === 1 && bColors[0] === 'rgb(255, 107, 107)',
-      '断网时用的是主人改过的缓存色 ' + bColors.join('/') + '（不是内置蓝、也不是白）');
-    const bFirstBad = blocked.firstFrames.filter((x) => x.color !== 'rgb(255, 107, 107)');
-    ok(bFirstBad.length === 0,
-      '断网时创建那一拍就是缓存色，不闪（异色样本 ' + bFirstBad.length + '/'
-        + blocked.firstFrames.length + (bFirstBad.length ? '：' + bFirstBad[0].color : '') + '）');
-    /* 【2026-11-11 三补·小鱼】断网 + 缓存态：小鱼的 MateBubble 署名照旧 #f0a6a0 */
+    await open('断网态·已有缓存');
+    await waitPainted(8000);
+    await sleep(2000);
+    const blocked = await cdp.eval(READ);
+    ok(blocked.agentsBlocked === true, '断网档真的断了（/api/agents 被拦住）');
+    console.log('  ── 断网态·已有缓存：全部署名与颜色 ──');
+    for (const r of blocked.rows) console.log('     ' + r.cls + ' | ' + r.who + ' | ' + r.color);
+
+    ok(blocked.whale.length > 0, '断网态也画出了 .msg.whale 的小鲸（' + blocked.whale.length + ' 条）');
+    const bWhaleBad = allSame(blocked.whale, BLUE);
+    ok(bWhaleBad.length === 0, '断网态小鲸稳定态仍是蓝的 ' + BLUE, fmt(bWhaleBad));
+    const bWhaleFirstBad = allSame(blocked.firstWhale, BLUE);
+    ok(bWhaleFirstBad.length === 0,
+      '断网态小鲸创建那一拍就是蓝色（异色样本 ' + bWhaleFirstBad.length + '/' + blocked.firstWhale.length + '）',
+      fmt(bWhaleFirstBad));
     ok(blocked.xiaoyu.length > 0, '断网态也画出了 .msg.mate 的小鱼（' + blocked.xiaoyu.length + ' 条）');
-    const bXyuBad = blocked.xiaoyu.filter((r) => r.color !== 'rgb(240, 166, 160)');
-    ok(bXyuBad.length === 0,
-      '断网·缓存态小鱼署名仍是 #f0a6a0（异色样本 ' + bXyuBad.length + '/'
-        + blocked.xiaoyu.length + (bXyuBad.length ? '：' + bXyuBad[0].color : '') + '）');
+    const bXyuBad = allSame(blocked.xiaoyu, PINK);
+    ok(bXyuBad.length === 0, '断网态小鱼署名仍是 #f0a6a0', fmt(bXyuBad));
+    ok(blocked.card.length > 0, '断网态也画出了小白曦（' + blocked.card.length + ' 条）');
+    const bCardBad = allSame(blocked.card, CARD1);
+    ok(bCardBad.length === 0,
+      '断网态自建卡用的是本机缓存的 ' + CARD1 + '（不是内置灰、也不是白）', fmt(bCardBad));
+    const bCardFirstBad = allSame(blocked.firstCard, CARD1);
+    ok(bCardFirstBad.length === 0,
+      '断网 + 有缓存：自建卡创建那一拍就是缓存色，不闪（异色样本 '
+        + bCardFirstBad.length + '/' + blocked.firstCard.length + '）', fmt(bCardFirstBad));
 
-    /* 清掉缓存，验「全新机器」：这时候只能靠内置表 */
-    await cdp.eval(`try { localStorage.removeItem('xy_mateColors.v1'); } catch(e){} return 1;`);
-    const fresh = await runBlocked('断网态·全新机器（无缓存）');
-    const fFirstBad = fresh.firstFrames.filter((x) => !isBlue(x.color));
-    const fStableBad = fresh.filtered.filter((r) => !isBlue(r.color));
-    ok(fresh.filtered.length > 0, '全新机器断网也画出了小鲸（' + fresh.filtered.length + ' 条）');
-    ok(fFirstBad.length === 0,
-      '无缓存断网时创建那一拍仍是蓝色（白样本 ' + fFirstBad.length + '/'
-        + fresh.firstFrames.length + (fFirstBad.length ? '：' + fFirstBad[0].color : '') + '）');
-    ok(fStableBad.length === 0,
-      '无缓存断网时稳定态仍是蓝色（白样本 ' + fStableBad.length + '/'
-        + fresh.filtered.length + (fStableBad.length ? '：' + fStableBad[0].color : '') + '）');
-    /* 【2026-11-11 三补·小鱼】断网 + 全新机器（无缓存）：只剩内置表兜底，
-     * 小鱼首拍 + 稳定态都必须是 #f0a6a0，不许白（老病灶「白名」的镜像场景）。 */
-    ok(fresh.xiaoyu.length > 0, '全新机器断网也画出了小鱼（' + fresh.xiaoyu.length + ' 条）');
-    const fXyuFirstBad = fresh.xiaoyuFirst.filter((x) => x.color !== 'rgb(240, 166, 160)');
-    ok(fXyuFirstBad.length === 0,
-      '无缓存断网时小鱼创建那一拍就是 #f0a6a0（异色样本 ' + fXyuFirstBad.length + '/'
-        + fresh.xiaoyuFirst.length + (fXyuFirstBad.length ? '：' + fXyuFirstBad[0].color : '') + '）');
-    const fXyuStableBad = fresh.xiaoyu.filter((r) => r.color !== 'rgb(240, 166, 160)');
-    ok(fXyuStableBad.length === 0,
-      '无缓存断网时小鱼稳定态仍是 #f0a6a0（异色样本 ' + fXyuStableBad.length + '/'
-        + fresh.xiaoyu.length + (fXyuStableBad.length ? '：' + fXyuStableBad[0].color : '') + '）');
+    /* 清掉缓存，验「全新机器」：只剩内置表 */
+    await cdp.eval(`try { localStorage.removeItem(${JSON.stringify(CACHE_KEY)}); } catch(e){} return 1;`);
+    await open('断网态·全新机器');
+    await waitPainted(8000);
+    await sleep(2000);
+    const fresh = await cdp.eval(READ);
+    console.log('  ── 断网态·全新机器：全部署名与颜色 ──');
+    for (const r of fresh.rows) console.log('     ' + r.cls + ' | ' + r.who + ' | ' + r.color);
+
+    const fWhaleBad = allSame(fresh.whale, BLUE);
+    ok(fresh.whale.length > 0 && fWhaleBad.length === 0,
+      '无缓存断网：小鲸仍是 CSS 蓝 ' + BLUE, fmt(fWhaleBad));
+    const fXyuBad = allSame(fresh.xiaoyu, PINK);
+    ok(fresh.xiaoyu.length > 0 && fXyuBad.length === 0,
+      '无缓存断网：小鱼仍是 #f0a6a0', fmt(fXyuBad));
+    const fCardBad = allSame(fresh.card, GRAY);
+    ok(fresh.card.length > 0 && fCardBad.length === 0,
+      '无缓存断网：自建卡落在内置灰 ' + GRAY + '（已知降级，钉住不许变成别的怪色）', fmt(fCardBad));
 
     cdp.close();
   } finally {

@@ -96,8 +96,19 @@ t.ok('「只读命令也算」只在 run_command 真启用时才说',
 // ── 7. 预算 / 红线 ─────────────────────────────────────────────────
 /* 【2026-11-15 调·预算 7000→8000】并行规矩 WORK_STYLE_BLOCK、知识史书索引、说话档位、
    * 压缩规矩块（renderSelfCompressBlock）都是主人钦点的恒在块，没有可删的废块；
-   * 出厂快照实测 7713 字，7000 挡不住真账。8000 仍守住「别把上下文烧在提示词上」的本意。 */
-  t.ok('提示词在 8000 字预算内', prompt.length <= 8000, prompt.length + ' 字');
+   * 出厂快照实测 7713 字，7000 挡不住真账。8000 仍守住「别把上下文烧在提示词上」的本意。
+   *
+   * 【2026-11-24 调·预算 8000→8200】
+   *
+   * 主人当天钦点加了一整块【干活的速度】：信息够就动手、这一轮时间有限要用最快速度、
+   * **中途发现别的问题不深究不修、记一行干完再说**。
+   *
+   * 这块和原来的「信息够就动手」是同一件事的两半 —— 合并成一块写，把重复的字吃掉之后
+   * 仍净增约 240 字，8000 无论如何装不下。硬砍别的块不行：那些也是主人钦点的。
+   *
+   * 所以预算跟着真账走，跟 11-15 那次同一个理由。**8200 是有数的**：
+   * 现在实测 8034，留 166 字余量给下一两次小改；再涨就该先删废块，不许无节制放宽。 */
+  t.ok('提示词在 8200 字预算内', prompt.length <= 8200, prompt.length + ' 字');
 for (const k of ['SAFE_MODE_FALLBACK', 'PERSONA_WORD', 'safeMode', 'safeWord', 'loadPersona']) {
   t.ok('红线符号 ' + k + ' 没被动', src.includes(k));
 }
@@ -107,13 +118,29 @@ const xiaoyu = fs.readFileSync(path.join(ROOT, 'persona', 'xiaoyu.md'), 'utf8');
 t.ok('出厂人设是定稿（含「对主人的称呼」）', xiaoyu.includes('对主人的称呼：主人'));
 t.ok('出厂人设不含旧的 PERSONA_LOAD 头', !xiaoyu.includes('【PERSONA_LOAD】'));
 const { DEFAULT_SETTINGS } = await import('../src/settings.mjs');
-// 2026-11-16 晚·主人钦点改版：删掉【闲聊状态/工作状态】两块，底线重定成他给的六条。
-// 条数以 DEFAULT_SETTINGS 为唯一真相；再改条数就同步改这里，别让它变成「代码对了却回归红」。
-t.ok('出厂底线就是主人钦定的六条（当前 ' + DEFAULT_SETTINGS.bottomLines.length + ' 条）',
-  DEFAULT_SETTINGS.bottomLines.length === 6
-  && DEFAULT_SETTINGS.bottomLines.some((x) => String(x).startsWith('闲聊时：'))
-  && DEFAULT_SETTINGS.bottomLines.some((x) => String(x).startsWith('工作时：'))
-  && DEFAULT_SETTINGS.bottomLines.some((x) => String(x).startsWith('关于主人：')));
+/**
+ * 【2026-11-22 改·底线条数从六条变一条】
+ *
+ * 主人原话：「底线剩一条是我手动清的」。
+ * 所以断言也跟着变：① 就一条；② 就是那条隐私；③ 他新给的五条工作规矩
+ * **不在**底线里（那五条走 persona 的 OWNER_RULES_BLOCK，改不了清不掉）。
+ *
+ * 为什么不再钉「必须有闲聊时/工作时/关于主人」：那三条现在一个在
+ * OWNER_RULES_BLOCK（闲聊时/工作时），一个被并进那条隐私里。钉旧文案就是
+ * 「代码对了却回归红」。
+ */
+t.ok('出厂底线就是主人手清的那一条（当前 ' + DEFAULT_SETTINGS.bottomLines.length + ' 条）',
+  DEFAULT_SETTINGS.bottomLines.length === 1
+  && /泄露主人隐私/.test(String(DEFAULT_SETTINGS.bottomLines[0]))
+  && /只认主人的命令/.test(String(DEFAULT_SETTINGS.bottomLines[0])),
+  JSON.stringify(DEFAULT_SETTINGS.bottomLines));
+/* 五条工作规矩必须真的在提示词里，而且不许跑回底线去 */
+for (const k of ['闲聊时：说话必须加括号旁白', '工作前：必须先写好【清单】', '工作时：不寒暄、不铺垫',
+  '汇报时：尽可能精简挑重点说', '任务做完时：按任务范围选择跑哪个回归']) {
+  t.ok('主人的五条规矩在提示词里：' + k.slice(0, 6), prompt.includes(k));
+}
+t.ok('五条规矩没有混进 DEFAULT_SETTINGS.bottomLines',
+  !DEFAULT_SETTINGS.bottomLines.some((x) => String(x).startsWith('工作前：')));
 t.ok('旧的两块状态说明不再出现在出厂提示词里',
   !prompt.includes('【闲聊状态：') && !prompt.includes('【工作状态】'));
 

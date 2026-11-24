@@ -7,7 +7,7 @@
  * 只走对外 API —— recentFiles 之类内部函数不经测试脚本调用，
  * 这样测试不会因为内部重构而假失败，也不会反向锁死实现细节。
  */
-import { noteFileRead, restoreHint, forgetSession, _clearAll, _dump, _limits } from './read-track.mjs';
+import { noteFileRead, noteFileWrite, restoreHint, forgetSession, _clearAll, _dump, _limits } from './read-track.mjs';
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => {
@@ -70,6 +70,49 @@ for (let i = 1; i <= 8; i++) noteFileRead('s1', 'very/long/path/' + 'X'.repeat(2
 const hh = restoreHint('s1');
 check('总字数封顶 → 不超 10000+头部说明', hh.length < _limits.RESTORE_TOTAL + 300, '长度 ' + hh.length);
 check('总字数封顶 → 至少给了 1 份', hh.includes('- '), '一份都没给');
+
+/* ────── P1-4：写文件版本对账（2026-11-24）────── */
+
+// 11. 写文件能记成 write
+_clearAll();
+noteFileWrite('w1', 'src/x.mjs', 40);
+check('P1-4 写 → 记成 write', _dump('w1')[0].mode === 'write', JSON.stringify(_dump('w1')));
+check('P1-4 写 → 提示里说「改过」', restoreHint('w1').includes('改过'), restoreHint('w1'));
+
+// 12. 先读后写：同一条目升为 write，不新增
+noteFileRead('w1', 'src/x.mjs', 120);
+noteFileWrite('w1', 'src/x.mjs', 40);
+check('P1-4 先读后写 → 只留一条', _dump('w1').length === 1, '条目数 ' + _dump('w1').length);
+check('P1-4 先读后写 → 升为 write', _dump('w1')[0].mode === 'write', JSON.stringify(_dump('w1')));
+
+// 13. 先写后读：保持 write 不降级
+_clearAll();
+noteFileWrite('w2', 'src/y.mjs', 30);
+noteFileRead('w2', 'src/y.mjs', 100);
+check('P1-4 先写后读 → 不降级', _dump('w2')[0].mode === 'write', JSON.stringify(_dump('w2')));
+
+// 14. 改过的排前面（读的在后面）
+_clearAll();
+noteFileRead('w3', 'read-only.mjs', 10);
+noteFileWrite('w3', 'i-wrote-this.mjs', 20);
+const hint3 = restoreHint('w3');
+check('P1-4 改过的排前面', hint3.indexOf('i-wrote-this.mjs') < hint3.indexOf('read-only.mjs'), hint3);
+
+// 15. 没写过 → 不输出「改过」空段
+_clearAll();
+noteFileRead('w4', 'plain.mjs', 5);
+const hint4 = restoreHint('w4');
+check('P1-4 没写 → 无「改过」段', !hint4.includes('改过'), hint4);
+check('P1-4 没写 → 看过段还在', hint4.includes('plain.mjs'), hint4);
+
+// 16. RESTORE_TOTAL 封顶对两段共用
+_clearAll();
+noteFileWrite('w5', 'A' + 'P'.repeat(2500) + '.mjs', 1);
+noteFileWrite('w5', 'B' + 'P'.repeat(2500) + '.mjs', 1);
+noteFileWrite('w5', 'C' + 'P'.repeat(2500) + '.mjs', 1);
+noteFileWrite('w5', 'D' + 'P'.repeat(2500) + '.mjs', 1);
+const hint5 = restoreHint('w5');
+check('P1-4 两段共用封顶 → 不超上限', hint5.length < _limits.RESTORE_TOTAL + 300, '长度 ' + hint5.length);
 
 console.log('\n结果：' + pass + ' 过 / ' + fail + ' 败');
 if (fail > 0) process.exit(1);

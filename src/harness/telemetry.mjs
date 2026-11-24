@@ -84,14 +84,21 @@ export function createTurnMeter(sessionId) {
   let toolMs = 0;
   let lastUsage = null;
   let openAt = 0;
+  /* 【P1-6】run_command 自述描述的累计计数（本轮 runAgent 的所有圈加总） */
+  let descTotal = 0;
+  let descFilled = 0;
 
   return {
     startRound() { openAt = Date.now(); },
-    endRound({ modelMs: ms = 0, toolCount: n = 0, usage = null } = {}) {
+    endRound({ modelMs: ms = 0, toolCount: n = 0, usage = null, desc = null } = {}) {
       rounds++;
       modelMs += Number(ms) || 0;
       toolCount += Number(n) || 0;
       if (usage) lastUsage = usage;
+      if (desc && Number(desc.total) > 0) {
+        descTotal += Number(desc.total) || 0;
+        descFilled += Number(desc.withDesc) || 0;
+      }
       openAt = 0;
     },
     noteParallel(stats) {
@@ -107,6 +114,9 @@ export function createTurnMeter(sessionId) {
         parallelHitRate: toolCount ? Math.round((parallelCalls / toolCount) * 100) / 100 : 0,
         modelMs, toolMs, wallMs: Date.now() - t0,
         promptTokens: Number(lastUsage?.prompt_tokens) || 0,
+        /* 【P1-6】run_command 带自述描述的比例。没调过 run_command 就是 0，别误读 */
+        descFillRate: descTotal ? Math.round((descFilled / descTotal) * 100) / 100 : 0,
+        descCalls: descTotal,
       };
     },
     finish(extra = {}) {

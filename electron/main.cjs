@@ -523,9 +523,64 @@ function sweepOrphanWelcome() {
   }
 }
 
+/**
+ * 【2026-11-25 加·睡眠/休眠醒来后续跑】
+ *
+ * 主人原话：「我希望能给小鱼Agent加上电脑从睡眠或休眠状态恢复后续跑」。
+ *
+ * 为什么这件事只能主进程做：`powerMonitor` 是 Electron 的 API，纯 Node 的
+ * 服务端拿不到「系统刚睡醒」这个信号。
+ *
+ * 但判断和续跑不放在这儿 —— 这里只做两件事：
+ *   ① 把 suspend / resume 挂上，交给 src/wake-resume.mjs 的检测器；
+ *   ② 判定为真唤醒后，POST /api/wake/resume 通知服务端。
+ * 探活、退避、扫睡死的会话、走已有 resume 路径，全在服务端（那边才看得见
+ * runningTurns / liveLogs / resume.json）。主进程不掺和业务，出问题也好查。
+ *
+ * 【为什么要心跳 + 时间跳变二次确认】
+ * Windows 上锁屏解锁、显示器重新点亮也会来一发 'resume'，那不是睡过。
+ * 检测器里配了 5 秒心跳，醒来看 `now - lastBeat` 有没有超过 30 秒 ——
+ * 两条都满足才算真睡过，见 wake-resume.mjs 的 createWakeDetector。
+ */
+function notifyWake(info) {
+  const s = serverInfo;
+  if (!s || !s.url) {
+    console.log('[wake] 服务端还没起来，这次唤醒不通知');
+    return;
+  }
+  const gapMs = Number(info && info.gapMs) || 0;
+  fetch(`${s.url}/api/wake/resume`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ gapMs, at: Date.now() }),
+  })
+    .then((r) => r.json())
+    .then((r) => console.log('[wake] 服务端回话：', JSON.stringify(r)))
+    .catch((e) => console.warn('[wake] 通知服务端失败：', String(e && e.message ? e.message : e)));
+}
+
+/** 挂 powerMonitor 的睡眠/唤醒监听。失败只打一行日志，绝不影响启动。 */
+async function setupPowerWake() {
+  try {
+    const { powerMonitor } = require('electron');
+    const mod = await importSrc('src/wake-resume.mjs');
+    const det = mod.createWakeDetector({
+      onWake: (info) => notifyWake(info),
+      diagLog: (tag, msg) => console.log(`[wake] ${tag}${msg ? ' ' + msg : ''}`),
+    });
+    det.start();
+    powerMonitor.on('suspend', () => det.onSuspend());
+    powerMonitor.on('resume', () => det.onResume());
+    /* 留给排障：devtools 里 __xyWakeDetector.state() 能看到心跳基准 */
+    globalThis.__xyWakeDetector = det;
+    console.log('[wake] 睡眠/唤醒监听已挂上（心跳 ' + mod.WAKE_HEARTBEAT_MS + 'ms）');
+  } catch (e) {
+    console.warn('[wake] 睡眠监听挂不上（不影响使用）：', String(e && e.message ? e.message : e));
+  }
+}
+
 async function startServer() {
   const { startServer: run } = await importSrc('src/server.mjs');
-
   /**
    * 把「真·重启」注给服务端。
    *
@@ -1492,6 +1547,10 @@ if (!gotLock) {
      */
     setTimeout(sweepOrphanWelcome, 3000).unref?.();
     await createWindow(false);
+    /* 【2026-11-25 加】睡眠/唤醒监听：createWindow 里已经把服务端拉起来了，
+     * 这里挂上 powerMonitor。用 await 是因为要 import 检测器模块，很快；
+     * 挂不上也只打日志，不影响任何已有功能。 */
+    await setupPowerWake();
     // 自检结果回来之后，如果它说「需要重启才生效」，把界面重载一次就好，不再阻塞任何人。
     selfCheckDone.then((updated) => {
       if (!updated) return;

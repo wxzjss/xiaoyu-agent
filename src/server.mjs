@@ -55,6 +55,8 @@ import { steer, clearInbox, inboxCount, peekInbox, purgeStale as purgeStaleInbox
 import { initKnowledge } from './knowledge.mjs';
 // 崩溃后续跑：临死前记下「谁被打断了」，下次启动接着做（见 resume.mjs）
 import { markInterrupted, takeInterrupted, peekInterrupted, dropInterrupted, listInterrupted, markAllPlanned } from './resume.mjs';
+// 睡眠/休眠醒来后续跑：检测在 electron/main.cjs，判断与编排在这里（见 wake-resume.mjs）
+import { createWakeResumer, wakeStallMs } from './wake-resume.mjs';
 /**
  * 【QQ小鱼】2026-11-01 加。
  *
@@ -5598,6 +5600,34 @@ async function refreshProbe(baseURL) {
   return lastProbe;
 }
 
+/**
+ * 【2026-11-25 加·睡眠/休眠醒来后续跑】
+ *
+ * 检测在 electron/main.cjs（powerMonitor 的 suspend/resume + 5 秒心跳做时间跳变
+ * 二次确认），判定为真唤醒后 POST /api/wake/resume 打进来，这里负责：
+ *   ① 先探活（网没回来就 5s/15s/45s 退避，最多 3 次）；
+ *   ② 扫「标记 running 但超过 XY_WAKE_STALL_MS 没新事件、且没有活的流」的会话；
+ *   ③ 掐掉残骸、记一笔 resume.json，然后走**已有的** resumeInterruptedTurn 接回来。
+ *
+ * 为什么不另写一套续跑：开机续跑、退出续跑、崩溃续跑走的都是
+ * resumeInterruptedTurn（diag 里那条 resume-enter）。睡醒本质上就是
+ * 「这一轮被冻住了」的另一种断法，接回来该是同一套 —— 两套迟早会分叉。
+ */
+const wakeResumer = createWakeResumer({
+  runningTurns,
+  liveLogs,
+  getSession,
+  markInterrupted,
+  resumeInterruptedTurn,
+  refreshProbe,
+  activeEndpoint,
+  diagLog,
+  env: process.env,
+});
+/* 让门禁 / 排障能确认它真的被建起来了（没被 tree-shake 掉、阈值读得到）。 */
+globalThis.__xyWakeResumer = wakeResumer;
+globalThis.__xyWakeStallMs = () => wakeStallMs(process.env);
+
 function currentPort() {
   try {
     const a = server.address();
@@ -10665,6 +10695,23 @@ const server = createServer(async (req, res) => {
     // 不 await：那一轮可能要跑几分钟，接口先回，界面靠 /api/live 跟着看。
     resumeInterruptedTurn().catch((e) => console.warn('[resume] 手动续跑失败：', String(e?.message ?? e)));
     return json(res, 200, { ok: true, sessionId: info.sessionId });
+  }
+
+  // 睡眠/休眠醒来：POST /api/wake/resume
+  //
+  // 谁在调：electron/main.cjs 的 powerMonitor 'resume'（已做时间跳变二次确认）。
+  // 只收本机回环 —— 这是个「让服务端自己爬起来干活」的口子，不能从局域网捅进来。
+  //
+  // 不 await：探活退避 + 挨个续跑可能好几十秒，Electron 那边是发完就走。
+  if (req.method === 'POST' && url.pathname === '/api/wake/resume') {
+    if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: 'loopback only' });
+    let payload = {};
+    try { payload = await body(req); } catch { payload = {}; }
+    const gapMs = Number(payload && payload.gapMs) || 0;
+    try { diagLog('wake-http', '收到唤醒通知 gapMs=' + gapMs); } catch {}
+    wakeResumer.onWake({ gapMs })
+      .catch((e) => { try { diagLog('wake-http-fail', String(e && e.message ? e.message : e)); } catch {} });
+    return json(res, 202, { ok: true, accepted: true, gapMs });
   }
 
   // 退出前的收尾：POST /api/app/quitting

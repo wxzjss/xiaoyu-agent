@@ -81,13 +81,50 @@ async function openConnection(url) {
 
   return {
     send,
+    /**
+     * 【2026-11-24 加·CDP eval 超时自动重试一次】
+     *
+     * 现场：全量回归里 `check-reasoning-toggle` / `check-steer-and-models` 偶发
+     * `CDP eval 超时 30000ms`；**同一个脚本单跑又是 13/0 全过**。
+     * 断言本身没毛病，是浏览器那一侧偶发卡顿（Edge 热身、GC、渲染排队），
+     * 一次超时就把整条门禁判红 —— 这种「时红时绿」的门禁比没有更糟：
+     * 人会开始习惯性忽略它，真的回归混在里面也看不出来。
+     *
+     * 修法**只针对超时**重试一次（300ms 后再来），其它错误（表达式自身抛错、
+     * 连接已关闭）**立刻抛**，绝不用重试把真 bug 盖住。
+     */
     async eval(expr) {
-      const result = await send('Runtime.evaluate', {
-        expression: '(async () => { ' + expr + ' })()', awaitPromise: true, returnByValue: true,
-      }, EVAL_TIMEOUT_MS);
-      const error = result.exceptionDetails;
-      if (error) throw new Error(String(error.exception?.description || error.text).slice(0, 300));
-      return result.result?.value;
+      const once = async () => {
+        const result = await send('Runtime.evaluate', {
+          expression: '(async () => { ' + expr + ' })()', awaitPromise: true, returnByValue: true,
+        }, EVAL_TIMEOUT_MS);
+        const error = result.exceptionDetails;
+        if (error) throw new Error(String(error.exception?.description || error.text).slice(0, 300));
+        return result.result?.value;
+      };
+      try {
+        return await once();
+      } catch (e) {
+        const msg = String((e && e.message) || e || '');
+        /**
+         * 【2026-11-25 加·`Execution context was destroyed` 也要重试】
+         *
+         * 现场：`check-open-dir-ui` 偶发报这一句，重跑就好（17/17 → 偶发 4/6）。
+         *
+         * 它跟「超时」是同一类事：**页面在求值那一瞬间换了执行上下文**，
+         * 旧的 context 被销毁，这跟我们传进去的表达式没关系。
+         * 常见触发：页面在 boot 阶段自己 reload/导航、切换 about:blank、
+         * 或者别处的构建把 index.html 改了导致浏览器重新加载。
+         *
+         * 原来只重试 `/超时/`，于是这类偶发直接判死，看上去像产品 bug ——
+         * 其实是门禁自己的脆弱。凡是「上下文没了/被销毁/找不到 context」
+         * 都属于**可在新上下文里重跑一次**的情况。
+         */
+        const retriable = /超时|Execution context was destroyed|Cannot find context|Inspected target navigated/i.test(msg) && !closed;
+        if (!retriable) throw e;
+        await new Promise((r) => setTimeout(r, 300));
+        return await once();
+      }
     },
     async nav(url, { timeout = 15000, onFailure } = {}) {
       const ac = new AbortController();

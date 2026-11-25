@@ -92,3 +92,30 @@ export function workspaceFor(sessionId) {
 export function sessionsRoot() {
   return join(sharedWorkspace(), 'sessions');
 }
+
+/**
+ * 【2026-11-25 加·「打开工作目录」按钮该落到哪个目录】
+ *
+ * 主人问：「打开工作目录按钮打开的是整体的工作目录吗？如果是，能打开每个会话
+ * 自己的工作目录吗？」
+ *
+ * 查下来：按钮原来写死 `config.workspace` —— 打开的是**共享根**，
+ * 而界面右上角那句「工作目录」早就是会话目录（`/api/health?sid=` 算出来的）。
+ * 屏幕上写着 A 路径、点开是 B 目录，还堆着 37 个分不清归属的老文件。
+ *
+ * 这个函数只负责「算路径」，不碰 electron —— 这样门禁能直接调它验，
+ * 不用去启动一个真窗口。真正 `shell.openPath` 那一步在 electron/main.cjs。
+ *
+ * @param {string} [sessionId] 当前会话 id；空串/不合法 = 共享根
+ * @returns {{path:string, perSession:boolean, shared:string}}
+ *   path：点下去会打开的目录；perSession：是不是这个会话自己的（false = 共享根）
+ */
+export function openTargetFor(sessionId) {
+  const shared = sharedWorkspace();
+  const sid = String(sessionId ?? '').trim();
+  if (!sid) return { path: shared, perSession: false, shared };
+  const own = workspaceFor(sid);
+  /* workspaceFor 拿不到合法 id 时会退回共享区 —— 那就不是「会话自己的」，
+   * 这里如实报 false，别让调用方以为开对了。 */
+  return { path: own, perSession: own !== shared, shared };
+}

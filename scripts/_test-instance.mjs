@@ -154,6 +154,21 @@ function seedLocalFixtures(dataDir, modelBase) {
 }
 
 function startMockModel() {
+  /* 【2026-11-24 加·可选的「连着调工具」模式】
+   *
+   * 子Agent 的「定期催汇报」规矩要在第 40 轮才生效，真跑一趟要烧 40 次上游调用。
+   * 所以给夹具开一个开关：XY_TEST_TOOL_ROUNDS=N
+   *   · 子Agent 前 N 次请求 → 返回 note 调用（模拟闷头干活）
+   *   · 主轮 → 第一次返回一次 spawn_worker 调用，把派活链路打通
+   *   · 之后恢复正常收尾（让它有机会交汇报）
+   * 默认 0 = 老行为（一句正文就收尾），别的门禁完全不受影响。
+   *
+   * 主轮 / 子Agent 怎么分：**看 body.tools 里有没有 ask_subagent**（见下方注释）。
+   */
+  const toolRounds = Number(process.env.XY_TEST_TOOL_ROUNDS) > 0
+    ? Math.floor(Number(process.env.XY_TEST_TOOL_ROUNDS))
+    : 0;
+  const seen = new Map();   // 分组键 → 已经发过几次 tool_calls
   return createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       res.setHeader('Content-Type', 'application/json');
@@ -174,12 +189,75 @@ function startMockModel() {
       const parts = isEnhancement
         ? ['请梳理原需求，明确目标、约束和预期结果。']
         : ['这是本地回归模型的第一段回复。', '这是后续流式内容。', '回归回复结束。'];
+
+      /* 【XY_TEST_TOOL_ROUNDS】这一段决定「这次回 tool_calls 还是回正文」。 */
+      let useTools = false;
+      let toolName = 'note';
+      let toolArgs = '{"action":"view"}';
+      if (toolRounds > 0) {
+        try {
+          const toolNames = (body.tools || []).map((t) => String(t?.function?.name || ''));
+          /* 【怎么区分主轮和子Agent】
+           * 不能看 spawn_worker —— 子Agent 拿的是小鱼全套工具，这个它也有（防套娃靠深度闸）。
+           * 只能看 **ask_subagent**：subagent.mjs 的 DENIED_FOR_WHALE 把它硬扣掉了，
+           * 主轮有、子Agent 一定没有。实测工具数 83 vs 82，差的正是这一个。 */
+          const isMain = toolNames.includes('ask_subagent');
+          if (isMain) {
+            /* 主轮：只派一次活，派完就收尾 */
+            const key = 'MAIN|' + String((body.messages || []).find((m) => m.role === 'system')?.content || '').slice(0, 200);
+            if (!seen.has(key)) {
+              seen.set(key, 1);
+              useTools = true;
+              toolName = 'spawn_worker';
+              toolArgs = JSON.stringify({ task: '把这件事做完', name: '小鲸', background: false });
+            }
+          } else {
+            /* 子Agent：前 N 轮一直调工具（模拟闷头干活） */
+            /* key 必须**整趟不变**：messages[1] 第一轮是任务、后面会插信箱/补话，
+             * 用它会每轮换一个 key → 计数永远从 0 开始（实测就是这样：n 一直是 0/1）。
+             * 用 system 前 120 字，整趟不变。 */
+            const key = 'SUB|' + String((body.messages || []).find((m) => m.role === 'system')?.content || '').slice(0, 120);
+            const n = seen.get(key) || 0;
+            if (n < toolRounds) { useTools = true; seen.set(key, n + 1); }
+          }
+        } catch {}
+      }
+      /**
+       * 【2026-11-24 加·没给工具就不可能调工具】
+       *
+       * 子Agent 被催汇报的那一轮，subagent.mjs 会故意把工具收走（tools: []），
+       * 逼它开口说话。可这个假模型不看 body.tools，照样回 tool_calls ——
+       * 于是门禁验的就不是"真模型会怎么做"，而是夹具自己的 bug。
+       *
+       * 真模型手上没工具只能写字，这里对齐：body 里没工具就别回 tool_calls。
+       */
+      if (!(Array.isArray(body.tools) && body.tools.length)) useTools = false;
+
       if (!body.stream) {
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: parts.join('') }, finish_reason: 'stop' }] }));
+        const msg = useTools
+          ? {
+              role: 'assistant', content: '',
+              tool_calls: [{ id: 'qa_tc', type: 'function', function: { name: toolName, arguments: toolArgs } }],
+            }
+          : { role: 'assistant', content: parts.join('') };
+        res.end(JSON.stringify({ choices: [{ message: msg, finish_reason: useTools ? 'tool_calls' : 'stop' }] }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      if (useTools) {
+        /* 一整帧 tool_calls —— 跟真网关的形态一致（finish_reason: 'tool_calls'） */
+        res.write('data: ' + JSON.stringify({
+          id: 'qa-reply',
+          choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'qa_tc', type: 'function', function: { name: toolName, arguments: toolArgs } }] } }],
+        }) + '\n\n');
+        res.end('data: ' + JSON.stringify({
+          id: 'qa-reply',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+          usage: { prompt_tokens: 10, completion_tokens: 12, total_tokens: 22 },
+        }) + '\n\ndata: [DONE]\n\n');
+        return;
+      }
       for (const content of parts) {
         if (res.destroyed) return;
         res.write('data: ' + JSON.stringify({ id: 'qa-reply', choices: [{ index: 0, delta: { role: 'assistant', content } }] }) + '\n\n');
@@ -326,12 +404,71 @@ function killByPort(port) {
   }
 }
 
-/** 端口上还有没有人在听（清理后用它确认浏览器真走了） */
+/**
+ * 【2026-11-25 加·按 profile 路径精确杀掉守着它的 Edge】
+ *
+ * 病根：`killTree(edge)` 只顺着**父进程树**杀（taskkill /T）。但 Edge 的启动器
+ * 进程把活儿交给真正的浏览器进程后就自己退（0）了 —— 进程树从那一刻就断了。
+ * 于是 stop() 里 taskkill 打的是早就退掉的启动器，真正的 msedge.exe 主进程
+ * 和它下面一堆 renderer/gpu/utility **全活着**，继续攥着 profile 里的
+ * `Affiliation Database` 之类的文件句柄。
+ *
+ * 后果链（这次排查绕了三圈才串起来）：
+ *   ① 手上有句柄 → rmSync 抛 EBUSY；
+ *   ② 但那台机器的 shim 把 rmSync 换成了「丢回收站」，EBUSY 被掩盖成**静默成功**；
+ *   ③ 于是 pruneDir 以为删完了，实际目录还在 → 129 个临时目录攒了一整天。
+ * 关掉 shim（CODEBUDDY_SAFE_DELETE_ENABLED=0）才看见真正的 EBUSY。
+ *
+ * 所以杀进程不能靠进程树，要**按命令行里的 --user-data-dir 匹配**：
+ * 每个测试实例的 profile 是唯一路径，命中就是这一轮的，不会误杀别人的浏览器。
+ */
+function killByProfile(profileDir) {
+  if (!WINDOWS || !profileDir) return 0;
+  let killed = 0;
+  try {
+    /* WB 的 PowerShell 口径：查命令行里带这个 profile 路径的 msedge。
+     * 用 Get-CimInstance 而不是 wmic（后者在新机器上已被移除）。 */
+    const esc = String(profileDir).replace(/'/g, "''");
+    const ps = "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
+      + "Where-Object { $_.CommandLine -and $_.CommandLine.Contains('" + esc.replace(/\\/g, '\\\\') + "') } | "
+      + 'ForEach-Object { $_.ProcessId }';
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    for (const line of String(r.stdout || '').split(/\r?\n/)) {
+      const pid = Number(line.trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try { spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore', windowsHide: true, timeout: 6000 }); killed++; } catch {}
+      }
+    }
+  } catch { /* 杀不掉就往上报，由调用方核对目录还在不在 */ }
+  return killed;
+}
+
+/**
+ * 端口上还有没有人在**听**（清理后用它确认浏览器真走了）。
+ *
+ * 【2026-11-24 修·「浏览器没退干净」是假警报】
+ *
+ * 老写法只做 `netstat` 全文正则 `:端口\s` —— 于是**任何**涉及这个端口的条目都算「还活着」，
+ * 包括 **TIME_WAIT / CLOSE_WAIT**。浏览器进程其实早退了，只是 TCP 连接还在系统里挂
+ * 60~120 秒等回收，于是：
+ *   · 断言 16/16 全过，最后却抛「调试浏览器没退干净」；
+ *   · 临时目录被判「保留」不删 —— 每跑一次攒一个 Edge 用户目录（200~750MB）。
+ *
+ * 现在跟 `pidOnPort` 用同一把尺：**只认 LISTENING**。真进程在听一定抓得到；
+ * 只剩挂死的 TCP 连接时不再误报。
+ */
 function portAlive(port) {
   if (!WINDOWS || !Number.isInteger(Number(port)) || Number(port) <= 0) return false;
   try {
     const r = spawnSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
-    return new RegExp(':' + port + '\\s', 'm').test(String(r.stdout || ''));
+    for (const line of String(r.stdout || '').split(/\r?\n/)) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 4) continue;
+      if (!/LISTENING/i.test(cols[3])) continue;
+      if (new RegExp(':' + port + '$').test(cols[1])) return true;
+    }
+    return false;
   } catch { return false; }
 }
 
@@ -379,33 +516,63 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
   let browserPort = null;
   let stopping = null;
 
-  /* 【2026-11-23 加·临时目录要「一批一批」删，不能一次 rmSync 整棵】
+  /* 【2026-11-25 重写·上一版的「一批一批删」把自己拖死了】
    *
-   * 病根：这台机器上的删除走了 safe-delete 保护，它按**一次调用涉及的文件总数**
-   * 计数（阈值 50），而不是按目录数。一次 rmSync(recursive) 一个几百上千个文件的
-   * 测试目录，保护直接抛 SAFE_DELETE_BULK_CONFIRM_REQUIRED —— 于是整轮回归在
-   * finally 里炸掉，脚本打包出来的结果反而是「跑了 14 分钟然后崩了」。
+   * 上一版（2026-11-23）的假设是：这台机器有 safe-delete 保护，一次 rmSync
+   * 递归删超过 50 个文件会抛 SAFE_DELETE_BULK_CONFIRM_REQUIRED。于是改成
+   * 「逐个文件 rmSync」来压低每次调用的文件数。
    *
-   * 改成：先把子项列出来，一层一层删，每次调用涉及的文件数控制在很小，
-   * 天然落在阈值之下。删不完也不抛 —— 清理是**尽力而为**，它失败不该
-   * 把一次跑完的回归变成异常退出（临时文件留着顶多占点盘，另有人清）。
+   * 实测把这个假设推翻了，而且推翻得很彻底：
+   *   · 725 个文件的目录，一次 rmSync(recursive) = **583ms**，一次都没抛。
+   *   · 40 个文件单独删 = 8214ms，**平均 205ms/次**（这台机器每次 rmSync
+   *     调用有约 200ms 的固定开销 —— 杀毒/文件索引钩子那类东西）。
+   *
+   * 也就是说 pruning 的耗时**按调用次数计**，不按文件数计。一个带
+   * edge-profile 的测试目录 285 个文件 × 205ms ≈ 58 秒，实测 75 秒。
+   * 46 个目录没被清掉不是「删失败」，是**根本来不及删**：stop() 里那段
+   * 静默 catch 又把超时/异常吞了，于是没人知道。
+   *
+   * 现在：一次递归删（快），失败才降级分批（慢但能绕开锁），两步都失败
+   * 就打一行日志 —— 静默吞异常是这次排查多花两小时的直接原因。
    */
   const pruneDir = (dir) => {
+    if (!existsSync(dir)) return true;
+    /* 【2026-11-25 定稿·三次试错换来的结论，别再改了】
+     *
+     * 结论一：**耗时按调用次数计**。这台机器每次 `rmSync` 约 200ms 固定开销
+     *   （杀毒/索引钩子），跟删几个文件无关：725 文件一次递归 = 583ms，
+     *   40 文件逐个 = 8214ms。所以「分批降级」是个反向优化 —— 分批一次
+     *   就要 205ms，几百次就是几十秒，等了半天还在删。
+     *
+     * 结论二：**rmSync 返回成功 ≠ 目录真没了**。Edge 的 renderer/gpu 子进程
+     *   在主进程被杀后还会持着 profile 目录（当 cwd / 开着 log 句柄）一两秒，
+     *   这期间 rmSync 不抛错但目录会重建。证据：跑完立刻查，残留目录根的
+     *   mtime 比里面 edge-profile 的 mtime **早 90 秒**。
+     *
+     * 结论三：**手动 `rm -rf` 隔几秒一次就成功** —— 不是锁死，是没人等。
+     *
+     * 所以正确做法是「删一次 → 核对 → 等 → 再删」，别做分批。
+     */
     try {
-      if (!existsSync(dir)) return;
-      const kids = readdirSync(dir, { withFileTypes: true });
-      for (const k of kids) {
-        const p = join(dir, k.name);
-        try {
-          if (k.isDirectory()) {
-            remDirSmall(p);
-          } else {
-            rmSync(p, { force: true });
-          }
-        } catch { /* 单个删不掉就跳过，别连累后面的 */ }
-      }
       rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 120 });
-    } catch { /* 同上：清理失败不影响结果 */ }
+    } catch {}
+    return !existsSync(dir);
+  };
+
+  /** async 版：删一次，还在就等一会儿再删。stop() 里用这个。 */
+  const pruneDirAsync = async (dir) => {
+    if (!dir) return true;
+    for (let i = 0; i < 8; i++) {
+      if (pruneDir(dir)) return true;
+      await sleep(600);              /* 等 Edge 子进程放掉 profile 句柄 */
+    }
+    if (existsSync(dir)) {
+      /* 【关键】真没清掉必须说话，不许静默 —— 上一版就是一声不响，
+       * 129 个目录攒了一整天没人发现。 */
+      console.log('[test-instance] 临时目录没清干净（不影响结果，可手动删）：' + dir);
+      return false;
+    }
+    return true;
   };
 
   /** 递归删一个目录：先铺平到「只剩文件」，再整目录删。 */
@@ -431,7 +598,9 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
   const onExit = () => {
     killTree(edge);
     killTree(server);
-    pruneDir(dataDir);
+    /* 这里只能用同步版：'exit' 钩子里不能 await。尽力删一次，
+     * 删不掉就算了（正常路径走 stop() 里的 async 版，那儿有重试）。 */
+    try { pruneDir(dataDir); } catch {}
   };
   const signalHandlers = Object.entries(SIGNALS).map(([sig, code]) => [sig, () => process.exit(code)]);
   process.once('exit', onExit);
@@ -442,8 +611,26 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
     killByPort(browserPort);
     killTree(server);
     try { mock?.closeAllConnections?.(); mock?.close(); } catch {}
-    const deadline = Date.now() + 6000;
-    while ((!hasExited(edge) || !hasExited(server) || portAlive(browserPort)) && Date.now() < deadline) await sleep(50);
+    /**
+     * 【2026-11-24 修·Edge 是多进程，一次 taskkill /T 收不干净】
+     *
+     * 现场：断言 16/16 全过，收尾却抛「调试浏览器没退干净（端口 xxx 还在听）」。
+     * 手查那个端口：**几秒后它就自己没了** —— 不是 TIME_WAIT（那个上一版已排除），
+     * 是 Edge 的子进程（renderer/gpu/utility）在主进程被 kill 之后还在慢慢收尾，
+     * 甚至中途还会 fork 一个新的，占着端口不放。
+     *
+     * 一次 `killTree + killByPort` 打不死它们，得**在等待里反复补杀**：
+     * 每隔几轮重新按端口杀一次，把中途冒头的子进程一并收掉。
+     * 同时把总等待从 6 秒放宽到 12 秒 —— 这个时间不吃亏（真收干净了几十毫秒就退出），
+     * 换的是「不再因为一个正在退出的子进程把整条门禁判成 FAIL、还留下一个几百 MB 的目录」。
+     */
+    const deadline = Date.now() + 12000;
+    let tick = 0;
+    while ((!hasExited(edge) || !hasExited(server) || portAlive(browserPort)) && Date.now() < deadline) {
+      /* 每 400ms 补杀一次按端口命中的残留（幂等：没命中就什么都不做） */
+      if (tick++ % 8 === 0) { try { killByPort(browserPort); } catch {} }
+      await sleep(50);
+    }
     process.removeListener('exit', onExit);
     for (const [sig, fn] of signalHandlers) process.removeListener(sig, fn);
     if (!hasExited(server)) {
@@ -453,10 +640,18 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
     if (portAlive(browserPort)) {
       throw new Error('调试浏览器没退干净（端口 ' + browserPort + ' 还在听），临时目录保留：' + dataDir);
     }
-    /* 【2026-11-23 改】整目录一次 rmSync 会撞删除保护（它按文件总数算，阈值 50），
-     * 一个测试目录动辄上千个文件 —— 直接抛异常，整轮回归白跑。
-     * 走 pruneDir：先逐个删文件、再删空目录，每次调用的文件数很小。 */
-    pruneDir(dataDir);
+    /* 【2026-11-25 改】删之前先**按 profile 路径**把还攥着它的 Edge 杀干净。
+     * 这是本轮排查的真根因：killTree 顺着父进程树打，可 Edge 启动器早就退了、
+     * 树断了，真正的 msedge.exe + renderer/gpu 一直活着攥着 profile，
+     * 导致 rmSync 抛 EBUSY；而机器的 safe-delete shim 又把 EBUSY 掩盖成静默成功。
+     *
+     * 上面那一轮「等 12 秒 + 补杀端口」只保证**端口**没人听，不保证**文件**没人占。
+     * 这里按 --user-data-dir 精确匹配，命中就是本轮的（每个实例 profile 唯一）。 */
+    try { killByProfile(profile); } catch {}
+    await sleep(200);          /* 给 taskkill 一点时间真正放手 */
+    /* 【2026-11-25 改】删完核对存在性再重试。一次递归删 725 文件只要 583ms，
+     * 逐个删 40 文件反而要 8 秒 —— 「分批压阈值」是旧假设，已被实测推翻。 */
+    await pruneDirAsync(dataDir);
   })();
 
   try {
@@ -477,6 +672,20 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
       XY_TEST_INSTANCE_TOKEN: token,
       XY_TEST_DATA: dataDir,
       XY_REQUIRE_ISOLATED: '1',
+      /**
+       * 【2026-11-24 加·隔离实例假装自己是桌面版】
+       *
+       * `/api/app/restart` 有一道守卫：`process.env.XIAOYU_DESKTOP !== '1'` 就回 501
+       * 「这个窗口不是从桌面图标打开的，没法自己重启」—— 因为纯命令行起来没法自己拉起来。
+       *
+       * 于是 `check-restart-dedup-live` 在隔离实例里**注定红**：它测的正是「连打两次重启，
+       * 第二次要被 202 挡掉」，可第一发就先吃了 501，后面全歪。而且报错是 501 不是 202，
+       * 看上去像产品坏了。
+       *
+       * 隔离实例本来就是"测完就扔"的临时进程，不需要真能重启 —— 给它这个身份，
+       * 让「重启去重闸」这条闸本身能被测到。
+       */
+      XIAOYU_DESKTOP: '1',
       /* 复制清单传给子进程：检查脚本是独立 node 进程，拿不到父进程内存。
        * 逗号分隔就够 —— 文件名里不会有逗号，而且这只是自检元数据。 */
       XY_TEST_SEEDED: seeded.names.join(','),

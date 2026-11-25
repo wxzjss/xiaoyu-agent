@@ -1764,10 +1764,47 @@ ipcMain.handle('app:pick', async (e, opts = {}) => {
   }
 });
 
-ipcMain.handle('app:openWorkspace', async () => {
+/**
+ * 【2026-11-25 主人问·「打开工作目录」打开的是整体还是每个会话自己的】
+ *
+ * 原来这里写死 `config.workspace` —— 那是**共享根**，所有会话的文件都堆在它下面
+ * （实测主人机器上 37 个文件，全是不同会话不同时期的一次性脚本，谁也分不清哪条是哪条）。
+ *
+ * 可实际上工作区早就按会话分开了（`workspace.mjs` 的 `workspaceFor`，
+ * 每个会话就是 `<共享根>/sessions/<sid>`），界面上右上角那句「工作目录」也早就是会话目录。
+ * 只有这个按钮还指着根 —— 点开是 37 个陌生文件，跟屏幕上写的那个路径不是同一个地方。
+ *
+ * 现在：传 sid 就打开**那个会话自己的目录**，没传/不合法就退回共享根。
+ * 目录不存在会当场建出来（跟 workspaceFor 同一个懒创建口径），
+ * 免得「点开说路径不存在」。
+ *
+ * @param {string} [sessionId] 当前会话 id
+ * @returns {Promise<{ok:boolean, path:string, perSession:boolean, error?:string}>}
+ */
+ipcMain.handle('app:openWorkspace', async (_e, sessionId) => {
   const { config } = await importSrc('src/config.mjs');
-  const { error } = await shell.openPath(config.workspace);
-  if (error) dialog.showErrorBox('打开工作目录失败', error);
+  const { openTargetFor } = await importSrc('src/workspace.mjs');
+  const sid = String(sessionId || '').trim();
+  let target = '';
+  let perSession = false;
+  try {
+    const got = openTargetFor(sid);
+    target = got.path;
+    perSession = got.perSession;
+  } catch {
+    try { target = config.workspace; } catch { target = ''; }
+  }
+  if (!target) {
+    const msg = '拿不到工作目录路径';
+    try { dialog.showErrorBox('打开工作目录失败', msg); } catch {}
+    return { ok: false, path: '', perSession: false, error: msg };
+  }
+  const { error } = await shell.openPath(target);
+  if (error) {
+    try { dialog.showErrorBox('打开工作目录失败', error + '\n\n' + target); } catch {}
+    return { ok: false, path: target, perSession, error };
+  }
+  return { ok: true, path: target, perSession };
 });
 
 /* ---------------- 输入法跟着系统语言走 ---------------- */

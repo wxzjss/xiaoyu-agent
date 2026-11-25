@@ -8517,6 +8517,20 @@ function paintHealth(h) {
       meta.title = '工作目录: ' + h.workspace;
     }
   } catch {}
+  /**
+   * 【2026-11-25 加】「打开工作目录」按钮的悬停提示直接写**它真会打开的那个路径**，
+   * 而不是一句笼统的说明 —— 主人悬停就知道点下去会落到哪，不用点开才知道。
+   * 顺手把「右键开共享区」和共享区路径也写进去。
+   */
+  try {
+    const od = document.getElementById('openDir');
+    if (od && !od.hidden && h.workspace) {
+      od.title = '打开这个会话自己的工作目录：\n' + h.workspace
+        + (h.workspaceShared && h.workspaceShared !== h.workspace
+          ? '\n\n右键：打开共享区（老文件都在那儿）\n' + h.workspaceShared
+          : '');
+    }
+  } catch {}
   paintProbeBar(h.probe, h.baseURL);
 }
 
@@ -8599,7 +8613,27 @@ setTimeout(() => { if (sessionId) loadTopCfg(); }, 300);
 if (window.desktop) {
   const btn = document.getElementById('openDir');
   btn.hidden = false;
-  btn.onclick = () => window.desktop.openWorkspace();
+  /**
+   * 【2026-11-25 主人问·「打开的是整体还是每个会话自己的」】
+   *
+   * 以前这里写 `openWorkspace()`，一个参数都不传 —— 主进程写死 config.workspace，
+   * 也就是说**永远打开共享根**。可工作区早就按会话分了（`<共享根>/sessions/<sid>`），
+   * 右上角那句「工作目录」也早就是会话目录。于是屏幕上写着 A 路径、点开是 B 目录。
+   *
+   * 现在传当前会话 id：点开的就是她这会儿真正在用的那个目录。
+   * 右键（或按住 Shift）点它 → 打开共享根，老文件都在那边，需要时还能找回来。
+   */
+  const openDirNow = (wantShared) => {
+    const sid = (wantShared ? '' : String(sessionId || ''));
+    Promise.resolve(window.desktop.openWorkspace(sid)).then((r) => {
+      if (!r || r.ok) return;
+      console.warn('[openDir] 打开失败：', r && r.error, r && r.path);
+    }).catch(() => {});
+  };
+  btn.onclick = () => openDirNow(false);
+  /* 右键 = 共享区。在 Mac 上右键就是 ctrl+click，同一个事件。 */
+  btn.oncontextmenu = (e) => { e.preventDefault(); openDirNow(true); };
+  btn.title = '打开这个会话自己的工作目录（右键：打开共享区，老文件都在那儿）';
 }
 
 /**
@@ -20488,6 +20522,16 @@ async function loadTopCfg() {
   // 左上角那竖列「屋里的人」也是跟着会话走的
   try { refreshWhoRail(); } catch { /* 忽略 */ }
   if (!selectedId) return;
+  /**
+   * 【2026-11-25 加·切会话之后「打开工作目录」那个 title 还是上一条会话的路径】
+   *
+   * title 是 paintHealth 用 `/api/health?sid=…` 的 `workspace` 写的。
+   * 可切会话时只走了 loadTopCfg（它只拉 session-config），没人重拉 health ——
+   * 于是鼠标悬停看到的路径停在上一个会话，点开的却是新的那个。
+   *
+   * 这里补一次：不阻塞任何东西（不 await），失败了也不影响切会话。
+   */
+  try { syncHealth(); } catch { /* 忽略 */ }
   const r = await fetch(`/api/session-config?sessionId=${encodeURIComponent(selectedId)}`)
     .then((x) => x.json()).catch(() => null);
   if (!isCurrent() || !r || r.error) return;

@@ -722,6 +722,48 @@ function clipLinesEvenly(s, budget) {
    * 一条 5000 字的单行 minified JS 走这里就糟了 —— 它一行都抽不掉。 */
   const avg = str.length / Math.max(1, lines.length);
   if (lines.length < 8 || avg > 160) return { text: '', dropped: 0 };
+  /**
+   * ══ 【2026-11-26 修·源码按行抽 = 抽成残句】 ══
+   *
+   * 「≥8 行 + 均行 ≤160 字」这个判据对**源码**同样成立（1430 行、均行 33 字），
+   * 但源码的行**不是独立记录**：抽出来是
+   *     `/**` / `function slimLevelOf(text) {` / `* 实测…` / `return Promise.all(…`
+   * 十几行互不相连的碎片，比「掐头保尾」还难读。
+   * 实测 compact-core.mjs 自己：47495 字 → 582 字，留下 16 行全是残句。
+   *
+   * 而真正的列表（搜索结果 `path:line: text`、目录清单）每行都是一条完整记录，
+   * 抽样是对的 —— 而且正好解决「砍中间把发现砍没了」那个老问题。
+   *
+   * 所以要能分清这两类。**阈值不是猜的，是量出来的**（真实库 158 条 3KB~200KB 工具结果）：
+   *
+   *   信号「行尾是结构符号（{ } [ ] ; , ) ]）的行数占比」：
+   *     源码类     p10=0.258  中位=0.656  p90=0.898
+   *     搜索结果类 p90=0.050  ← 最高只有 5%
+   *   辅助信号「缩进行占比」：
+   *     源码类     p10=0.000  中位=0.478  p90=0.973
+   *     搜索结果类 p90=0.000
+   *
+   * 取 0.15 / 0.35 两道：搜索结果两个信号都远低于它，
+   * 源码 p10 就已经 0.258 超过上限。**判错的方向是想安全的那边**——
+   * 把列表误判成源码只是退回掐头保尾（老行为，能读），
+   * 把源码误判成列表却是抽出一堆残句（难读）。
+   */
+  {
+    let indented = 0;
+    let endStruct = 0;
+    let nonEmpty = 0;
+    for (const l of lines) {
+      if (!l.trim()) continue;
+      nonEmpty += 1;
+      if (/^[ \t]{2,}\S/.test(l)) indented += 1;
+      if (/[{}\[\];,)\]]\s*$/.test(l)) endStruct += 1;
+    }
+    if (nonEmpty >= 8) {
+      const endRatio = endStruct / nonEmpty;
+      const indentRatio = indented / nonEmpty;
+      if (endRatio >= 0.15 || indentRatio >= 0.35) return { text: '', dropped: 0 };
+    }
+  }
 
   const perLine = Math.max(40, Math.floor(budget / Math.min(lines.length, 40)));
   const keep = [];
@@ -1397,6 +1439,16 @@ export const __slimPolicy = {
    * 门禁必须能直接调这个函数验三种历史格式，否则判据收紧也没人发现。
    */
   pointerPath: slimPointerPath,
+  /**
+   * 【2026-11-26 加】等距抽样器也暴露出来。
+   *
+   * 它有两个相反方向的风险，都得钉住：
+   *   · 抽得太宽 → 把源码抽成一堆互不相连的残句（实测 47495 字 → 16 行碎片）
+   *   · 抽得太紧 → 真正的搜索结果列表退回掐头保尾，中间那几条发现又没了
+   * 判据是量出来的阈值（行尾结构符号占比 ≥0.15 或缩进占比 ≥0.35 就当源码），
+   * 阈值这种东西最容易被后人随手改，必须有门禁盯着。
+   */
+  clipLinesEvenly,
 };
 
 /**

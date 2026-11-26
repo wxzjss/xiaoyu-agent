@@ -402,7 +402,28 @@ function slimLevelOf(text) {
  * 宁可让它降档（少占地方），也不要写一句「要原文用 read_file 读它」骗下一个「我」。
  */
 function slimPointerPath(text) {
-  const m = /整份(?:在)?\s*([^，\]]+)/.exec(String(text || ''));
+  const s = String(text || '');
+  /**
+   * ══ 【2026-11-26 修·P0：首次匹配会把活指针判死，真丢内容】 ══
+   *
+   * 老写法是 `/整份(?:在)?\s*([^，\]]+)/.exec(s)` —— 没有 g，取的是**全文第一次**
+   * 出现「整份」的位置。而残骸正文里「整份」完全可能先出现在讲解文字里，
+   * 例如「整份写回去的时候要小心」。这时抓到的是半句中文而不是路径 →
+   * looksLikePath 判否 → 返回空 → isDeadPointer 的 `if (!p) return true` 判死 →
+   * **活指针被清成「原文已回收」，原文从此变成没人指得到的孤儿。**
+   *
+   * 实测规模：1758 条待清残骸里 **19 条的原文文件其实还在（误杀）**。
+   * 样本 smwj7l4twjoa7：第 107 位就命中「整份」，真指针在 260 字处的末尾。
+   *
+   * 修法：只认**最后一处标记内部**。标记永远贴在末尾（slimNote 就是这么写的），
+   * 所以从 `lastIndexOf(SLIM_MARK)` 往后看，既躲开了讲解文字，
+   * 又同时兼容老格式（`[已瘦身 N 字，整份在 …]`）和新格式（`[已瘦身·原文 N 字，整份 …]`）。
+   * 标记里没有「整份」= 压根没写路径（存盘失败 / 已回收），返回空才是对的。
+   */
+  const tail = s.length > 400 ? s.slice(-400) : s;
+  const at = tail.lastIndexOf(SLIM_MARK);
+  if (at < 0) return '';
+  const m = /整份(?:在)?\s*([^，\]]+)/.exec(tail.slice(at));
   if (!m) return '';
   const p = m[1].trim();
   if (!p || p.includes('存盘失败') || p.includes('已回收')) return '';

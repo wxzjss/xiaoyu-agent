@@ -241,6 +241,63 @@ const deadNote = (origLen, fakeIdx) =>
     /* ③ 普通讲解文字（带「整份」但不是路径）必须认不出 → 返回空 */
     const text = probe('[已瘦身·原文 100 字，整份 写回去；父目录不存在会自动建]');
     ok('⑨讲解文字不会被当成路径', text === '', JSON.stringify(text));
+
+    /* ── ⑩ 【2026-11-26 加·首次匹配会把活指针判死，真丢内容】 ──
+     *
+     * 老写法 `/整份(?:在)?\s*([^，\]]+)/.exec(s)` 没有 g，取的是**全文第一次**
+     * 出现「整份」的位置。残骸正文里「整份」完全可能先出现在讲解文字里
+     * （「整份写回去的时候要小心」），于是抓到的是半句中文 → looksLikePath 判否 →
+     * 返回空 → isDeadPointer 的 `if (!p) return true` 判死 →
+     * **活指针被清成「原文已回收」，原文变成没人指得到的孤儿。**
+     *
+     * 实测：真实库 1758 条待清残骸里 19 条的原文文件其实还在（误杀），
+     * 样本 smwj7l4twjoa7 第 107 位就命中「整份」，真指针在 260 字处的末尾。
+     *
+     * 判据必须钉住「讲解在前、真指针在后」这一种形状 ——
+     * 它同时穿过了 ⑨ 的两道判据（像路径 + 讲解不算路径），只有「取最后一处」才能过。
+     */
+    const realAbs = p3.replace(/\//g, '\\');
+    const mixed =
+      '整份写回去的时候要小心，父目录不存在会自动建。\n'
+      + '[已瘦身·原文 900 字，整份在 ' + realAbs + '，要原文用 read_file 读它]';
+    const got = probe(mixed);
+    ok('⑩讲解在前/真指针在后：必须解析出真指针', !!got && got.replace(/\\/g, '/').endsWith('0001-tool-1795000000000.txt'),
+      '解析出 ' + JSON.stringify(got) + '（空=活指针会被误杀，真丢内容）');
+
+    /* 混合形状下，sweep 也不许把这条清掉（端到端，不只是解析器） */
+    {
+      const msgs = [
+        { role: 'user', content: '开头' },
+        { role: 'tool', content: mixed },
+        { role: 'assistant', content: '结论一' },
+        { role: 'user', content: '再来' },
+        { role: 'tool', content: 'x'.repeat(40) },
+        { role: 'assistant', content: '结论二' },
+      ];
+      const before = msgs[1].content;
+      const r = sweepDeadPointers(msgs, { sessionId: '__ten__' });
+      ok('⑩混合形状的活指针，sweep 一条都不许清',
+        r.cleaned === 0 && msgs[1].content === before,
+        'cleaned=' + r.cleaned + ' 正文变了=' + (msgs[1].content !== before));
+    }
+
+    /* 反向：真死的还得清，不许因为修这个把清理整个废掉 */
+    {
+      const gone = join(process.env.MINI_AGENT_DATA, '.state', 'slim', '__ten__', 'gggg-tool-1795000000001.txt');
+      const deadText = '整份写回去要小心\n[已瘦身·原文 900 字，整份在 ' + gone.replace(/\//g, '\\') + '，要原文用 read_file 读它]';
+      const msgs = [
+        { role: 'user', content: '开头' },
+        { role: 'tool', content: deadText },
+        { role: 'assistant', content: '结论一' },
+        { role: 'user', content: '再来' },
+        { role: 'tool', content: 'x'.repeat(40) },
+        { role: 'assistant', content: '结论二' },
+      ];
+      const r = sweepDeadPointers(msgs, { sessionId: '__ten__' });
+      ok('⑩真死指针（原文不存在）照样清掉，清理没被废掉',
+        r.cleaned === 1 && msgs[1].content.includes('原文已回收'),
+        'cleaned=' + r.cleaned + ' 正文=' + JSON.stringify(msgs[1].content.slice(0, 60)));
+    }
   }
 }
 

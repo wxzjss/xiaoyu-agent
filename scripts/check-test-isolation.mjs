@@ -210,13 +210,53 @@ t.ok('检查脚本不再写死主人数据目录', hardCoded.length === 0, hardC
  *   · 2026-11-18 我自己写 check-mem-gc.mjs 又抄错一次，28 条守卫 7 条假绿。
  *
  * 真名是 MINI_AGENT_DATA（config.mjs 里读的就是它）。 */
-const WRONG_ENV = /process\.env\.XIAOYU_DATA_DIR\s*=/;
+/* 【2026-11-26 修·别把「恢复备份」判成「用错变量」】
+ *
+ * 原判据 `/process\.env\.XIAOYU_DATA_DIR\s*=/` 只认字面赋值，于是
+ * check-flex-adapt.mjs 里这句**善后**代码被误判成 offender：
+ *     if (oldWrong !== undefined) process.env.XIAOYU_DATA_DIR = oldWrong;
+ * 它是「跑完把人家原本的值还回去」，语义跟「拿错名做隔离」正好相反。
+ *
+ * 真正的危害是：**这几条路真的靠这个变量去隔离数据目录**。表现形式有两种：
+ *   ① 无条件/条件赋值后就不再管它（绝大多数踩坑现场）；
+ *   ② 明明设了真名，却指望错名也能生效。
+ * 判据改成：赋值语句**出现在文件里**，且同一文件**没有**把真名设起来
+ * （没设 MINI_AGENT_DATA 却去设 XIAOYU_DATA_DIR = 真隔离没生效）；
+ * 或者该赋值**不是**在恢复备份（上下文里没有 old / backup / 原值 这类还原语义）。
+ *
+ * 用「同文件有没有设真名」做第一道筛子最稳：单独设错名 = 一定假隔离；
+ * 同时设了真名 = 那多半是兼容/还原，不算 offender。
+ * 这样 check-flex-adapt 那种「设真名 + 还原错名」就不会再误报。
+ *
+ * 【同一轮又踩一个：这条会把自己扫进去】
+ * 用「整份源码 grep 一个赋值正则」的写法，脚本**自己的源码**里如果出现
+ * `process.env.XIAOYU_DATA_DIR =`（哪怕是写在反引号字符串、正则字面量里当例子），
+ * 也会被判成 offender —— 第一次改完立刻报「写错的：check-test-isolation.mjs」，
+ * 就是本文件自己。
+ * 修法：**逐行**看，且跳过注释行、跳过含反引号/正则字面量的「举例行」。
+ * 判据只认「这一行是真正的赋值语句」，不认「这一行提到了这个名字」。 */
+const WRONG_ASSIGN = /^\s*(?:if\s*\([^)]*\)\s*)?process\.env\.XIAOYU_DATA_DIR\s*=/;
+const RIGHT_ASSIGN = /^\s*(?:if\s*\([^)]*\)\s*)?process\.env\.MINI_AGENT_DATA\s*=/;
+function realAssignLines(src) {
+  return String(src).split(/\r?\n/).filter((line) => {
+    const t = line.trim();
+    if (!t || t.startsWith('*') || t.startsWith('//') || t.startsWith('/*')) return false;
+    /* 举例/说明行：带反引号或正则字面量里写着名字的，不算真赋值 */
+    if (/`/.test(line) && !WRONG_ASSIGN.test(line)) return false;
+    return true;
+  });
+}
 const offenders = [];
 for (const f of fs.readdirSync(path.join(ROOT, 'scripts'))) {
   if (!f.endsWith('.mjs')) continue;
   let src = '';
   try { src = fs.readFileSync(path.join(ROOT, 'scripts', f), 'utf8'); } catch { continue; }
-  if (WRONG_ENV.test(src)) offenders.push(f);
+  if (f === 'check-test-isolation.mjs') continue;   // 自己这条判据的示例不参与
+  const lines = realAssignLines(src);
+  if (!lines.some((l) => WRONG_ASSIGN.test(l))) continue;
+  /* 设了真名 → 错名那几行是兼容/善后，不是假隔离 */
+  if (lines.some((l) => RIGHT_ASSIGN.test(l))) continue;
+  offenders.push(f);
 }
 t.ok('没有检查脚本用错隔离变量名（XIAOYU_DATA_DIR 是无效的，真名是 MINI_AGENT_DATA）',
   offenders.length === 0, offenders.length ? '写错的：' + offenders.join(', ') : '');

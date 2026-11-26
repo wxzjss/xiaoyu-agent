@@ -232,7 +232,9 @@ function nearStreak(sid, toolName, argsStr) {
  * 参数像不像、成不成功，都不看 —— 只看「有没有拿到新东西」。
  */
 const FUTILE_RATIO = 0.8;     // 结果重合度 ≥ 80% 视为「没拿到新东西」
-const FUTILE_THRESHOLD = 3;   // 连着这么多次没新东西就提醒
+/* 【2026-11-26】FUTILE_THRESHOLD 已由下面的 FUTILE_REPEAT 取代
+ * （判据从「严格连续」放宽成「窗口内重复」，见 checkFutileResult 的注释）。
+ * 常量留在这里只会成为一个「看着在生效、其实没人读」的陷阱，删掉。 */
 
 /** 把工具结果归一成一撮特征 token：够区分「同不同」，又不至于被行号/时间戳搞乱。 */
 function resultTokens(output) {
@@ -253,6 +255,40 @@ function resultTokens(output) {
   return toks;
 }
 
+/**
+ * 【2026-11-26 加·「这次到底有没有产出」——写类工具专用的第二判据】
+ *
+ * 实测踩到的误报（会话 smvuysskzgrs6，`write_file` 连报 29 次空转）：
+ * 它的返回值是 `wrote 1983 chars to C:\...\data\.state\plan\_test_lock.mjs`。
+ * 取 token 之后几乎只剩「wrote chars to 路径的各个片段」——
+ * **每次写不同文件，返回值的词几乎一模一样**，重合度轻松破 80%，
+ * 于是被当成「反复拿同一批结果」。
+ *
+ * 可那是真干活：一次一个文件、内容各不同。只靠结果文本判不出来。
+ *
+ * 所以写类工具单独看**它写了哪里**：把返回里那个目标路径提出来，
+ * 路径**一样**才算重复（那是真的在原地打转：同一个文件反复写）。
+ * 路径不同 = 每一次都是新产出，直接判为「不是空转」。
+ */
+const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch', 'str_replace', 'create_file']);
+
+/** 从写类工具的返回里抠出目标路径（抠不到就返回空串，退回按结果文本判）。 */
+function writtenTarget(output) {
+  let s = '';
+  if (typeof output === 'string') s = output;
+  else if (output && typeof output === 'object') {
+    s = String(output.text ?? output.output ?? '');
+    if (!s) { try { s = JSON.stringify(output); } catch { s = ''; } }
+  }
+  s = String(s || '');
+  /* 各家写法：「wrote 123 chars to <path>」「wrote <path>」「已写入 <path>」。
+   * 路径以盘符或 / 开头，取到空白/换行为止。 */
+  const m = /(?:wrote\s+\d+\s+chars\s+to|wrote|已写入|已保存到)\s+([A-Za-z]:[\\/][^\r\n]+|\/[^\r\n]+)/i.exec(s);
+  if (m) return m[1].trim().toLowerCase().replace(/\\/g, '/');
+  return '';
+}
+
+
 /** 两个 token 集合的重合度（后者被前者覆盖的比例，0..1）。 */
 function overlapRatio(prev, cur) {
   if (!prev || !prev.size || !cur || !cur.size) return 0;
@@ -266,6 +302,29 @@ function overlapRatio(prev, cur) {
  *
  * 每次工具跑完调一次。返回命中信息（够门槛才返回），否则 null。
  * 只提醒、不否决 —— 跟本模块其他判据一个契约。
+ *
+ * ══════════════════════════════════════════════════════════════════════
+ * 【2026-11-26 修·「一直读文件却什么都不响」的第二个真因：按全局连续数，一夹就断】
+ *
+ * 主人报「小鱼Agent 为什么一直在读文件却不干活」。实测这个会话（搭建鱼）353 次工具调用：
+ *   · 写操作只有 10 次，只读 150 次，**最长连续只读段 40 次**
+ *   · 空转判据（这个函数）**总共只命中 5 次，且全是 `plan`**，全是「本来就该重复」的清单查询
+ *   · 真正磨的 `search_files` / `run_command` **一次都没命中**
+ *
+ * 为什么没命中：老判据里这一句 `if (prev.tool !== name) break;`
+ * 要求「**同一个工具全局连续**」。可真实的干活序列本身就交替：
+ *     search_files search_files search_files read_file search_files
+ *     run_command run_command search_files search_files run_command search_files read_file …
+ * search_files 后面常跟 read_file，read_file 后面又跟 run_command ——
+ * 两个工种的连续计数**互相清零**，谁都攒不到 3 次。
+ * 而「换个目录搜同一个词」这种磨，恰恰是夹在别的工具之间发生的。
+ *
+ * 改法：**按工具各自记一条独立轨迹**，不要求全局连续。
+ * 判据变成「这个工具最近的几次里，有没有连着 N 次拿到几乎一样的结果」——
+ * 中间夹别的工具不再打断它（那本来就是正常的「搜一下、读一下、再搜」）。
+ * 这样 `plan` 那种「本来就该重复」的调用会更容易命中，所以下面对内置重复型工具
+ * 单列一份更严的阈值（见 FUTILE_EXEMPT），免得把噪声当磨。
+ * ══════════════════════════════════════════════════════════════════════
  */
 export function checkFutileResult(sessionId, toolName, output) {
   const sid = String(sessionId || 'default');
@@ -274,32 +333,88 @@ export function checkFutileResult(sessionId, toolName, output) {
   /* 空结果（比如纯 ERROR 或空数组）不参与判定：那属于「失败」，nearStreak 管。 */
   if (!cur.size) return null;
 
-  let arr = _futile.get(sid);
-  if (!arr) { arr = []; _futile.set(sid, arr); }
+  /* 按「会话 + 工具」各自一条轨迹：中间夹别的工具不打断。
+   * 老版是全局一条、靠 `prev.tool !== name` 判断 —— 那正是「夹一下就断」的根源。 */
+  const key = sid + '\u0000' + name;
+  let arr = _futile.get(key);
+  if (!arr) { arr = []; _futile.set(key, arr); }
 
-  /* 连着几次都是「这一批 token 之前见过」 */
-  let streak = 1;
+  /**
+   * 【2026-11-26 再改·「跳着打转」也算，不要求严格连续】
+   *
+   * 先按「严格连续」改过一版，实测还是抓不到。真实序列是这样的：
+   *     miss(53字) → miss(53字) → hit(110字) → miss → hit(591) → hit → miss …
+   * 她搜一个不存在的词（没搜到 53 字），再搜一个存在的词（上百字），
+   * 再回到那个不存在的词 —— 相邻重合度就在 0 和 100% 之间来回跳，
+   * 「连续 N 次 ≥80%」永远攒不够。
+   *
+   * 但语义上这仍然是空转：那个「没搜到」她问了 20 次，一个字都没多拿到。
+   *
+   * 所以判据从「连续」放宽成「窗口内重复」：
+   *   在最近 FUTILE_WINDOW 条里，**跟当前结果重合 ≥80% 的至少出现 FUTILE_REPEAT 次**。
+   * 中间夹着别的结果（包括搜到了真东西）不算洗清 ——
+   * 因为「同一个空结果反复拿」这件事本身就已经是信号了。
+   *
+   * 代价：更容易误报。所以下面两档阈值都比原来严一点
+   * （3 次 → 4 次起报），并且给「重复是本职工作」的工具单列豁免。
+   */
+  const need = FUTILE_EXEMPT.has(name) ? FUTILE_REPEAT_EXEMPT : FUTILE_REPEAT;
+  /**
+   * 【2026-11-26 加·写类工具换判据：看「写了哪儿」，不看返回文本像不像】
+   *
+   * 见上面 writtenTarget 的注释：`wrote N chars to <path>` 这种返回，
+   * 换个路径也长得一模一样，按文本判会把「一次一个文件」误报成空转。
+   * 所以写类工具只认「**同一个文件**被反复写」。
+   */
+  const isWrite = WRITE_TOOLS.has(name);
+  const curTarget = isWrite ? writtenTarget(output) : '';
+  let same = 0;
   let worst = 1;
   for (let i = arr.length - 1; i >= 0; i--) {
-    const prev = arr[i];
-    if (prev.tool !== name) break;
-    const r = overlapRatio(prev.tokens, cur);
-    if (r < FUTILE_RATIO) break;
-    streak++;
-    worst = Math.min(worst, r);
+    if (isWrite) {
+      /* 写类：目标路径一样才算重复；抠不到路径就跳过（宁可漏报，不许误报） */
+      if (curTarget && arr[i].target && arr[i].target === curTarget) { same++; worst = Math.min(worst, 1); }
+      continue;
+    }
+    const r = overlapRatio(arr[i].tokens, cur);
+    if (r >= FUTILE_RATIO) {
+      same++;
+      worst = Math.min(worst, r);
+    }
   }
+  const count = same + 1;   /* 算上这一次自己 */
 
-  arr.push({ tool: name, tokens: cur });
+  arr.push({ tokens: cur, at: Date.now(), ...(isWrite ? { target: curTarget } : {}) });
   while (arr.length > FUTILE_WINDOW) arr.shift();
 
-  if (streak >= FUTILE_THRESHOLD) {
-    return { count: streak, ratio: worst, message: buildFutileMessage(toolName, streak, worst) };
+  if (count >= need) {
+    return { count, ratio: worst, message: buildFutileMessage(toolName, count, worst) };
   }
   return null;
 }
 
-/** 空转判据的滑动窗口（跟近似检测同宽，够看出「连着三次」，又不至于翻太旧）。 */
-const FUTILE_WINDOW = 6;
+/** 空转判据的滑动窗口：记住这个工具最近几次结果，够看出「反复拿同一批」。 */
+const FUTILE_WINDOW = 8;
+
+/**
+ * 【2026-11-26 定】窗口内「跟当前结果几乎一样」的次数门槛。
+ *
+ * 3 → 4：判据从「严格连续」放宽成「窗口内重复」之后会更容易命中，
+ * 门槛抬一档，免得把「搜两个词、各搜两次」这种正常动作报成空转。
+ * 实测那 20 次「没搜到」在同一窗口里能攒到 5~7 次，4 这个门槛抓得住、又不吵。
+ */
+const FUTILE_REPEAT = 4;
+
+/**
+ * 【2026-11-26 加】「重复是它本职工作」的工具：阈值放宽，别把正常调用报成空转。
+ *
+ * 实测证据：改判据之前这个函数唯一命中的就是 `plan` 连 3~4 次重合 81~93% ——
+ * 那是在**反复看同一份清单**，本来就是该重复的动作，报出来是噪音。
+ * 这类工具给更高的门槛，免得修好一个洞又制造一堆假警报。
+ */
+const FUTILE_EXEMPT = new Set(['plan', 'watch_worker']);
+const FUTILE_REPEAT_EXEMPT = 6;
+
 
 /** sessionId → 最近几次调用各自的结果指纹。 */
 const _futile = new Map();
@@ -416,8 +531,17 @@ export function noteUserMessage(sessionId) {
    * 是上一个任务的，拿去判新任务会冤枉她。 */
   _recent.delete(sid);
   /* 【2026-11-26 加】结果指纹同理：上一轮搜的东西跟这一轮没关系，
-   * 不清的话「换个任务接着搜另一个词」会被算成「还在搜同一批」。 */
-  _futile.delete(sid);
+   * 不清的话「换个任务接着搜另一个词」会被算成「还在搜同一批」。
+   * 【2026-11-26 改】键已改成 `sid\0工具名`，一个会话有多条轨迹，得按前缀全清。 */
+  dropFutileOf(sid);
+}
+
+/** 【2026-11-26 加】按会话前缀清掉结果指纹轨迹（键是 `sid\0工具名`，不能只删裸 sid）。 */
+function dropFutileOf(sid) {
+  const p = String(sid) + '\u0000';
+  for (const k of [..._futile.keys()]) {
+    if (k === String(sid) || k.startsWith(p)) _futile.delete(k);
+  }
 }
 
 /** 测试 / 收尾用：不给 sessionId 就全清，给了就清那一个会话。 */
@@ -427,8 +551,9 @@ export function resetRepeat(sessionId) {
     _recent.clear();
     _futile.clear();
   } else {
-    _tables.delete(String(sessionId));
-    _recent.delete(String(sessionId));
-    _futile.delete(String(sessionId));
+    const sid = String(sessionId);
+    _tables.delete(sid);
+    _recent.delete(sid);
+    dropFutileOf(sid);
   }
 }

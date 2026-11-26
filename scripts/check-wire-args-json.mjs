@@ -110,17 +110,60 @@ head('四、一批里混着好的坏的 → 各管各的，互不牵连');
   ok('④坏参数被换掉了', !args.some((a) => a.args === BROKEN));
 }
 
-head('五、源码硬约束');
+head('五、【关键】绝不许改动入参（内存里的历史 / 磁盘上的会话）');
+{
+  /* 这一条是 2026-11-26 差点闯的大祸：
+   * 第一版直接改 m.tool_calls[i].function.arguments —— 而 wireMessage 只做浅拷贝，
+   * tool_calls 数组和里面的对象全是共享引用。改它 = 改主人的会话文件。
+   * 实测：改完 JSON.stringify(入参) 变了。 */
+  const list = [
+    { role: 'assistant', content: '', tool_calls: [
+      { id: 'k1', type: 'function', function: { name: 'write_file', arguments: BROKEN } },
+      { id: 'k2', type: 'function', function: { name: 'read_file', arguments: '{"path":"b.md"}' } },
+    ] },
+    { role: 'tool', tool_call_id: 'k1', content: 'a' },
+    { role: 'tool', tool_call_id: 'k2', content: 'b' },
+  ];
+  const snapshot = JSON.stringify(list);
+  normalizeToolPairing(list);
+  ok('⑤入参一个字都没被改（逐字节比对）', JSON.stringify(list) === snapshot,
+    '被改了就是「改主人的会话文件」');
+  ok('⑤入参里那条坏参数还在（只是发出去时替换）', list[0].tool_calls[0].function.arguments === BROKEN);
+
+  /* 同一条消息里，不需要改的那些小对象应当原样复用（别整批深拷贝，白费内存） */
+  const list2 = [
+    { role: 'assistant', content: '', tool_calls: [
+      { id: 'k3', type: 'function', function: { name: 'a', arguments: '{"x":1}' } },
+      { id: 'k4', type: 'function', function: { name: 'b', arguments: BROKEN } },
+    ] },
+    { role: 'tool', tool_call_id: 'k3', content: 'a' },
+    { role: 'tool', tool_call_id: 'k4', content: 'b' },
+  ];
+  const out2 = normalizeToolPairing(list2);
+  const sent = out2.find((x) => Array.isArray(x.tool_calls));
+  ok('⑤好的那条原样复用（没被无谓深拷贝）', sent && sent.tool_calls[0] === list2[0].tool_calls[0]);
+  ok('⑤坏的那条换成了新对象', sent && sent.tool_calls[1] !== list2[0].tool_calls[1]);
+}
+
+head('六、源码硬约束');
 {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const { fileURLToPath } = await import('node:url');
   const here = path.dirname(fileURLToPath(import.meta.url));
   const src = fs.readFileSync(path.join(here, '..', 'src', 'llm.mjs'), 'utf8');
-  ok('⑤normalizeToolPairing 里有 JSON.parse 校验', /normalizeToolPairing[\s\S]{0,3000}JSON\.parse\(fn\.arguments\)/.test(src),
+  ok('⑥normalizeToolPairing 里有 JSON.parse 校验', /normalizeToolPairing[\s\S]{0,4000}JSON\.parse\(fn\.arguments\)/.test(src),
     '没校验就等于没修');
-  ok('⑤替换用的占位是 JSON.stringify 出来的合法串', /fn\.arguments = JSON\.stringify\(/.test(src));
-  ok('⑤不合法时留了日志（不许静默）', /\[wire\] 发现非法 tool_calls\.arguments/.test(src));
+  ok('⑥替换用的占位是 JSON.stringify 出来的合法串', /nextArgs = JSON\.stringify\(/.test(src));
+  ok('⑥不合法时留了日志（不许静默）', /\[wire\] 发现非法 tool_calls\.arguments/.test(src));
+  /* 关键：不许出现「直接改原对象」的写法。
+   * 只认真正的赋值语句 `fn.arguments = ` / `fn.arguments=`，
+   * 别把 `typeof fn.arguments !== 'string'` 这种读取误判成写入。 */
+  const assignRe = /\bfn\.arguments\s*=(?!=)/g;
+  const hits = src.match(assignRe) || [];
+  ok('⑥不许直接写 fn.arguments =（会污染入参）', hits.length === 0,
+    'grep 到 ' + hits.length + ' 处直接赋值 —— 必须改成克隆后写副本');
+  ok('⑥用 slice 克隆数组再换元素', /m\.tool_calls\.slice\(\)/.test(src));
 }
 
 console.log('\n' + (fail ? '\u2718 ' + fail + ' 项没过' : '\u2714 全部通过') + '（' + pass + ' 过 / ' + fail + ' 挂）');

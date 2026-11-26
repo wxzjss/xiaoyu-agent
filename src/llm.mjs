@@ -550,25 +550,50 @@ export function normalizeToolPairing(list) {
        *
        * 修法：出门前逐条验，不合法的换成合法占位 JSON。宁可让模型看到
        * 「参数已被压缩」这句实话，也不能让它整个会话变成哑巴。
-       * 注意到这里只改**发出去的这份副本**，内存里的 messages 和磁盘上的会话都不动。
+       *
+       * ══ 【2026-11-26 修·差点把内存里的历史改坏】 ══
+       *
+       * 第一版直接改 `m.tool_calls[i].function.arguments` —— 错的。
+       * `wireMessage` 只做**浅拷贝**（顶层键复制），`tool_calls` 数组和里面的
+       * 对象全是**共享引用**。改它就等于改内存里的 messages。
+       *
+       * 实测确认（这个门禁现在会验）：改完之后 `JSON.stringify(入参)` 变了。
+       * 后果不是理论上的：
+       *   ① 下一轮这些消息被原样写给磁盘 → **主人的会话文件被改**；
+       *   ② 界面上工具参数变成一句占位符，看着像「工具没跑」；
+       *   ③ 原本能靠 offset/limit 翻回原文的调用记录，指针被抹掉了。
+       *
+       * 所以必须**先克隆再改**：tool_calls 数组新开一份，里面的小对象也新开。
+       * 这跟 normalizeToolPairing 一直以来的约定一致 ——「只动发出去的这一份」。
        */
-      for (const c of m.tool_calls) {
+      let patched = null;
+      for (let i = 0; i < m.tool_calls.length; i += 1) {
+        const c = m.tool_calls[i];
         const fn = c && c.function;
         if (!fn || typeof fn.arguments !== 'string') continue;
-        if (fn.arguments === '') { fn.arguments = '{}'; continue; }
-        let ok = true;
-        try { JSON.parse(fn.arguments); } catch { ok = false; }
-        if (!ok) {
-          /* 记一笔，别静默 —— 出现说明有人在往历史里写坏参数 */
-          try {
-            console.warn('[wire] 发现非法 tool_calls.arguments（' + (fn.name || '?')
-              + '，' + fn.arguments.length + ' 字），已替换成合法占位');
-          } catch {}
-          fn.arguments = JSON.stringify({
-            _note: '这条工具参数在历史压缩时被截断了，原文已不可用（不是工具本身失败）',
-          });
+        let nextArgs = null;
+        if (fn.arguments === '') {
+          nextArgs = '{}';
+        } else {
+          let ok = true;
+          try { JSON.parse(fn.arguments); } catch { ok = false; }
+          if (!ok) {
+            /* 记一笔，别静默 —— 出现说明有人在往历史里写坏参数 */
+            try {
+              console.warn('[wire] 发现非法 tool_calls.arguments（' + (fn.name || '?')
+                + '，' + fn.arguments.length + ' 字），已替换成合法占位');
+            } catch {}
+            nextArgs = JSON.stringify({
+              _note: '这条工具参数在历史压缩时被截断了，原文已不可用（不是工具本身失败）',
+            });
+          }
         }
+        if (nextArgs === null) continue;
+        /* 延迟克隆：只有真要改的那一条才复制，不变量就别动 */
+        if (!patched) patched = m.tool_calls.slice();
+        patched[i] = Object.assign({}, c, { function: Object.assign({}, fn, { arguments: nextArgs }) });
       }
+      if (patched) m.tool_calls = patched;
       // 上一组还没闭合就来了新的一组：把上一组补齐
       closeOpen();
       open = { ids: new Set(m.tool_calls.map((c) => c && c.id).filter(Boolean)) };

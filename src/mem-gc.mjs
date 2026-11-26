@@ -25,9 +25,23 @@ import { config } from './config.mjs';
  *      这三样都是「对话的衍生内容」—— 史书、压缩存档、她亲手写的笔记。
  *      万一哪天主人想翻某个删掉的会话，从 .gz 里还能捞出来。
  *
- *   ② 直删类（不打包）：slim / tool-out
- *      这两个是**工具输出的副本**，会话 json 里本来就有截断版，工具重跑也能重生。
- *      打包它们等于把垃圾再存一份，纯浪费。
+ *   ② 打包类（先 gz 再删，随时能还原）：chronicle / folded / selfnote / slim / tool-out
+ *      这五样都是**唯一副本**：
+ *        · chronicle / folded / selfnote 是「对话的衍生内容」—— 史书、压缩存档、她亲手写的笔记。
+ *        · slim 是「工具输出的瘦身原文」。占位行里写着「整份 .state/slim/x/0007-tool.txt，
+ *          要原文用 read_file 读它」—— **那就是唯一的一份**。实测全局 12400 个真原文、
+ *          26MB，除了 slim 目录哪儿都没有。
+ *        · tool-out 是「工具输出的完整原文」，同样是唯一一份。实测 1356 个文件 42.9MB，
+ *          在会话正文里抽样 60 个，**一个都找不到全文**。
+ *
+ * 【2026-11-26 修·不能直删】原来 slim / tool-out 是 mode:'drop'，理由写着
+ * 「这两个是工具输出的副本，会话 json 里本来就有截断版，工具重跑也能重生」——
+ * **两条理由都是假的**：
+ *   ① 会话 json 里只有**占位行/截断版**，不是原文。抽样验证：slim 那 300 个文件里
+ *      198/200 在会话正文里找不到；tool-out 60/60 找不到。
+ *   ② 「重跑能重生」对已经跑过的旧会话不成立 —— 命令的输出本身就不是确定性的
+ *      （时间戳、文件状态、git hash 全在变），重跑得到的是另一个东西。
+ * 主人的规矩是「不删，只压缩」。既然它俩是唯一副本，就必须打包，不许直删。
  *
  *   ③ 绝不碰：memory/
  *      那是主人的记忆本。**哪怕会话没了，记忆本也可能是唯一的一份**。
@@ -53,6 +67,20 @@ const KINDS = [
     skip: /^(index|manifest)/,
   },
   {
+    /* 【2026-11-26 加·128MB 的纯垃圾】
+     * 史书倒排索引 chronicle/index/<会话>.json，跟 docs 一一对应。
+     * 实测 6011 个文件 128.3MB，其中 **5929 个是孤儿 117.4MB** —— 占了整个 .state 的
+     * 差不多一半，而 KINDS 原来只写了 `chronicle/docs`，index 一个都没人管。
+     *
+     * 为什么敢收：index 是**纯派生数据**，chronicle.mjs 的 buildChronicle 会按 docs
+     * 重新算出来（force 模式全量重建）。丢了不是丢数据，是丢「省下来的重建时间」。
+     * 而且 `default.json`（界面用的那本）和 `manifest.json` 必须留着 —— skip 掉。 */
+    rel: 'chronicle/index',
+    match: /^(.+)\.json$/,
+    mode: 'pack',
+    skip: /^(default|manifest|_last)$/,
+  },
+  {
     /* 压缩存档：<会话>.md 或 <会话>/ 目录 */
     rel: 'folded',
     match: /^(.+)\.md$/,
@@ -65,16 +93,18 @@ const KINDS = [
     mode: 'pack',
   },
   {
-    /* 工具输出瘦身副本：<会话>/ 目录 */
+    /* 工具输出瘦身原文：<会话>/ 目录
+     * 【2026-11-26 改·drop → pack】这是唯一副本，不是副本的副本（见文件头）。 */
     rel: 'slim',
     dirMode: true,
-    mode: 'drop',
+    mode: 'pack',
   },
   {
-    /* 工具输出原始件：<会话>/ 目录 */
+    /* 工具输出原始件：<会话>/ 目录
+     * 【2026-11-26 改·drop → pack】同上，会话正文里找不到全文。 */
     rel: 'tool-out',
     dirMode: true,
-    mode: 'drop',
+    mode: 'pack',
   },
 ];
 
@@ -110,15 +140,49 @@ function liveSessions() {
     try { list = fs.readdirSync(dir); } catch { continue; }
     for (const f of list) {
       const m = /^(.+)\.json$/.exec(f);
-      if (m) set.add(m[1]);
+      /* 【2026-11-26 修·trash 里的文件名带时间戳，剥掉后缀才是会话 id】
+       * 实测 sessions/.trash 的 33 个 json 全叫 `<id>-<13位毫秒>.json`。
+       * 原来直接把 m[1] 塞进 set，得到的是 'smwukm7jvqpoz-1795517427541' 这整串，
+       * 后面 live.has('smwukm7jvqpoz') 永远查不到 —— 于是「回收站里还能还原的会话」
+       * 的 chronicle/folded 被当成孤儿打包清掉。上面注释写着「也认 .trash 里能还原的会话」，
+       * 但那行代码从这里诞生起就没生效过。
+       * 实测：32 个会话 id 被漏，连带 21 个 chronicle/docs 文件误判孤儿。 */
+      if (m) set.add(m[1].replace(/-\d{10,}$/, ''));
       /* .trash 里可能被改成 <id>.json.bak 之类，宽松一点也认 */
       else if (!f.startsWith('.') && !f.startsWith('_')) {
         const m2 = /^([A-Za-z0-9_-]{6,})/.exec(f);
-        if (m2) set.add(m2[1]);
+        if (m2) set.add(m2[1].replace(/-\d{10,}$/, ''));
       }
     }
   }
   return set;
+}
+
+/**
+ * 把一个待回收项展开成「文件清单」。
+ *
+ * 【2026-11-26 加·目录形态也要打包】slim / tool-out 是 `<会话id>/` 目录，
+ * 里面几百上千个小文件。原来 packToGz 只认文件，目录项既没被打包、
+ * 也没被删（runGc 的直删分支已经拆掉了）—— 等于白扫一遍。
+ * 现在统一展开：目录递归取文件，每个文件的相对路径一起记进包里。
+ *
+ * @returns {Array<{path:string, name:string, rel:string}>}
+ */
+function expandToFiles(item) {
+  if (!item.isDir) return [{ path: item.path, name: item.name, rel: item.name }];
+  const out = [];
+  const walk = (dir, prefix) => {
+    let list = [];
+    try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of list) {
+      const fp = join(dir, e.name);
+      const rel = prefix ? prefix + '/' + e.name : e.name;
+      if (e.isDirectory()) walk(fp, rel);
+      else if (e.isFile()) out.push({ path: fp, name: item.name + '/' + rel, rel });
+    }
+  };
+  walk(item.path, '');
+  return out;
 }
 
 /** 打包一批文件成 .jsonl.gz（每行 {name, path, text}），成功才删 */
@@ -126,7 +190,11 @@ function packToGz(files, outPath) {
   if (!files.length) return { packed: 0, bytes: 0 };
   const base = stateDir();
   const lines = [];
-  for (const f of files) {
+  /* 展开目录，把所有真实文件摊平 */
+  const flat = [];
+  for (const f of files) for (const x of expandToFiles(f)) flat.push(x);
+  if (!flat.length) return { packed: 0, bytes: 0 };
+  for (const f of flat) {
     try {
       lines.push(JSON.stringify({
         name: f.name,
@@ -142,8 +210,13 @@ function packToGz(files, outPath) {
   fs.writeFileSync(tmp, gz);
   fs.renameSync(tmp, outPath);      // 先落稳再删原件，绝不留半个包
   let packed = 0;
-  for (const f of files) {
+  for (const f of flat) {
     try { fs.unlinkSync(f.path); packed++; } catch {}
+  }
+  /* 目录形态的壳子：里面清空了，把空目录也收掉（收不掉不算失败，下次再试） */
+  for (const f of files) {
+    if (!f.isDir) continue;
+    try { rmDirSafe(f.path); } catch {}
   }
   return { packed, bytes: gz.length };
 }
@@ -261,23 +334,34 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
   let freed = 0;
 
   /* 打包类：按 kind 分组，每组打一个包（顺序处理，别把事件循环堵死） */
-  for (const rel of ['chronicle/docs', 'folded', 'selfnote']) {
-    const files = scan.items.filter((f) => f.kind === rel && !f.isDir);
+  /* 【2026-11-26 改】原来这里写死了三个 rel 且带 `&& !f.isDir`，
+   * 于是 slim / tool-out 的目录项**从来没被打包过**。现在改成「凡是 mode==='pack'
+   * 的 KINDS 都走这条路」，目录项也一起展开打包。 */
+  for (const k of KINDS) {
+    if (k.mode !== 'pack') continue;
+    const files = scan.items.filter((f) => f.kind === k.rel);
     if (!files.length) continue;
-    const out = join(stateDir(), '_gc', rel.replace(/\//g, path.sep), 'gc-' + tag + '.jsonl.gz');
+    const out = join(stateDir(), '_gc', k.rel.replace(/\//g, path.sep), 'gc-' + tag + '.jsonl.gz');
     /* 同一天跑两次 → 加序号，绝不覆盖（跟 mem-rotate 的教训一致） */
     let target = out;
     for (let i = 2; fs.existsSync(target) && i < 1000; i++) {
       target = out.replace(/\.jsonl\.gz$/, '-' + i + '.jsonl.gz');
     }
     const r = packToGz(files, target);
+    if (!r.packed) {
+      /* 【不许静默】一个都没打进去 = 一个都没删。必须留痕，别让人以为清干净了。 */
+      try { console.warn('[mem-gc] ' + k.rel + ' 什么都没打进包（' + files.length + ' 项），一个都没删'); } catch {}
+      continue;
+    }
     packed += r.packed;
     freed += files.reduce((s, f) => s + f.size, 0);
     outDirs.push(target);
-    if (onProgress) { try { onProgress({ step: 'pack', kind: rel, packed: r.packed, file: target }); } catch {} }
+    if (onProgress) { try { onProgress({ step: 'pack', kind: k.rel, packed: r.packed, file: target }); } catch {} }
   }
 
-  /* 直删类：slim / tool-out 的目录形态 */
+  /* 直删类：只剩 mode==='drop' 的（当前 KINDS 里已经没有条目用它了）。
+   * 留着这条分支是为了以后真出现「副本的副本」时不用重写；但**不许有新条目随便进来**，
+   * 进之前先证明「会话正文里有逐字全文」—— 2026-11-26 就是这么发现 slim/tool-out 被冤枉的。 */
   for (const f of scan.items) {
     if (f.mode !== 'drop') continue;
     if (rmDirSafe(f.path)) { dropped++; freed += f.size; }

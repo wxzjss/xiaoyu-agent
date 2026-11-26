@@ -55,7 +55,13 @@ console.log('一、准备一个隔离场景');
   /* 活着的会话 liveA（很旧，但不能动）+ 回收站里的 trashB */
   mkSession('liveA');
   fs.mkdirSync(S('sessions', '.trash'), { recursive: true });
+  /* 【2026-11-26 修·门禁的假场景放过了真 bug】
+   * 原来这里只造 `trashB.json`（纯 id 命名），可**真实回收站里全是**
+   * `<id>-<13位毫秒>.json`。于是 P0-1 那个 bug（liveSessions 把整串当 id）
+   * 在这套门禁下面跑了几个月都是绿的，真实数据里 32 个会话被漏判成孤儿。
+   * 现在两种命名都造：trashB 验纯 id，trashC 验带时间戳。 */
   fs.writeFileSync(S('sessions', '.trash', 'trashB.json'), '{}', 'utf8');
+  fs.writeFileSync(S('sessions', '.trash', 'trashC-1795517427541.json'), '{}', 'utf8');
 
   /* 各种孤儿，全部弄成 30 天前 */
   const t1 = w('chronicle/docs/orphanOld.jsonl', '{"i":0}\n{"i":1}\n');
@@ -72,22 +78,53 @@ console.log('一、准备一个隔离场景');
   /* 回收站里的会话，也很旧 —— 关键反例 */
   const b1 = w('chronicle/docs/trashB.jsonl', '{"i":0}\n');
   age(b1, 30);
+  /* 带时间戳命名的回收站会话 —— 2026-11-26 补，专门盯 P0-1 那个 bug */
+  const b2 = w('chronicle/docs/trashC.jsonl', '{"i":0}\n');
+  const b3 = w('folded/trashC.md', '# 带时间戳的回收站会话');
+  const b4 = w('selfnote/trashC.txt', '带时间戳的回收站本子');
+  age(b2, 30); age(b3, 30); age(b4, 30);
 
   /* memory/ 里全是孤儿 —— 硬约束反例 */
   const m1 = w('memory/orphanOld.md', '# 记忆本，绝不许动');
   age(m1, 365);
 
-  /* slim / tool-out 的目录形态 */
+  /* slim / tool-out 的目录形态
+   * 【2026-11-26 加·这是唯一副本】slim 和 tool-out 存的是工具输出的**完整原文**，
+   * 会话正文里只有占位行/截断版。所以它们必须打包，不许直删 —— 下面第五节验还原。 */
   const d1 = S('slim', 'orphanOld');
   fs.mkdirSync(d1, { recursive: true });
   fs.writeFileSync(path.join(d1, 'a.txt'), 'x'.repeat(500), 'utf8');
+  fs.writeFileSync(path.join(d1, 'b.txt'), 'y'.repeat(300), 'utf8');
   age(path.join(d1, 'a.txt'), 30);
+  age(path.join(d1, 'b.txt'), 30);
   age(d1, 30);
+
+  const d2 = S('tool-out', 'orphanOld');
+  fs.mkdirSync(d2, { recursive: true });
+  fs.writeFileSync(path.join(d2, 'big-tool.txt'), 'Z'.repeat(1200), 'utf8');
+  age(path.join(d2, 'big-tool.txt'), 30);
+  age(d2, 30);
+
+  /* 活会话的 slim 目录 —— 关键反例（目录形态的 live 判定） */
+  const d3 = S('slim', 'liveA');
+  fs.mkdirSync(d3, { recursive: true });
+  fs.writeFileSync(path.join(d3, 'keep.txt'), 'k'.repeat(200), 'utf8');
+  age(path.join(d3, 'keep.txt'), 30);
+  age(d3, 30);
 
   /* 索引伴生文件（不能当孤儿删） */
   w('chronicle/docs/manifest.json', '{"v":1}');
   fs.mkdirSync(S('chronicle/docs/index'), { recursive: true });
   fs.writeFileSync(S('chronicle/docs/index', 'a.idx'), 'idx', 'utf8');
+
+  /* 【2026-11-26 加·chronicle/index 128MB 的孤儿】
+   * 倒排索引跟 docs 一一对应，KINDS 原来只写了 docs，index 一个都没人管。
+   * 这里造三样：孤儿索引（该收）、default.json（绝不许动）、活会话的索引（不许动）。 */
+  const i1 = w('chronicle/index/orphanOld.json', '{"postings":{}}');
+  age(i1, 30);
+  w('chronicle/index/default.json', '{"postings":{"界面用的":[]}}');
+  const i3 = w('chronicle/index/liveA.json', '{"postings":{}}');
+  age(i3, 30);
 
   /* 测试残留（今天的，不等 14 天） */
   const p1 = w('selfnote/__probe_abc.txt', 'probe');
@@ -106,11 +143,25 @@ const gc = await import(pathToFileURL(path.join(ROOT, 'src', 'mem-gc.mjs')).href
   ok('认出了旧孤儿（folded）', names.includes('orphanOld.md'));
   ok('认出了旧孤儿（selfnote）', names.includes('orphanOld.txt'));
   ok('认出了 slim 的孤儿目录', r.items.some((x) => x.kind === 'slim' && x.isDir && x.name === 'orphanOld'));
+  ok('认出了 tool-out 的孤儿目录', r.items.some((x) => x.kind === 'tool-out' && x.isDir && x.name === 'orphanOld'));
+  ok('【关键】活会话的 slim 目录没被当成孤儿', !r.items.some((x) => x.kind === 'slim' && x.name === 'liveA'));
+  /* 【2026-11-26 加】slim / tool-out 必须是 pack 模式，不许直删（唯一副本） */
+  ok('【关键】slim 是打包模式不是直删', r.items.find((x) => x.kind === 'slim')?.mode === 'pack',
+    '实际 ' + r.items.find((x) => x.kind === 'slim')?.mode);
+  ok('【关键】tool-out 是打包模式不是直删', r.items.find((x) => x.kind === 'tool-out')?.mode === 'pack',
+    '实际 ' + r.items.find((x) => x.kind === 'tool-out')?.mode);
 
   ok('【关键】活会话的 chronicle 没被当成孤儿', !names.includes('liveA.jsonl'));
   ok('【关键】活会话的 folded 没被当成孤儿', !names.includes('liveA.md'));
   ok('【关键】活会话的 selfnote 没被当成孤儿', !names.includes('liveA.txt'));
   ok('【关键】回收站里的会话也算活着', !names.includes('trashB.jsonl'));
+  /* 【2026-11-26 加·这一条就是 P0-1 的守卫】
+   * 真实回收站的文件名是 `<id>-<13位毫秒>.json`。liveSessions 必须剥掉后缀
+   * 才能认出会话 id，否则这里会红。 */
+  ok('【关键】带时间戳命名的回收站会话也算活着（chronicle）', !names.includes('trashC.jsonl'),
+    names.includes('trashC.jsonl') ? '被当成孤儿了 —— liveSessions 没剥时间戳后缀' : '');
+  ok('【关键】带时间戳命名的回收站会话也算活着（folded）', !names.includes('trashC.md'));
+  ok('【关键】带时间戳命名的回收站会话也算活着（selfnote）', !names.includes('trashC.txt'));
 
   ok('【硬约束】memory/ 里的东西一个都没进清单',
     !r.items.some((x) => String(x.kind).startsWith('memory') || String(x.path).includes('memory')));
@@ -118,6 +169,11 @@ const gc = await import(pathToFileURL(path.join(ROOT, 'src', 'mem-gc.mjs')).href
 
   ok('索引伴生文件没被当成孤儿', !names.includes('manifest.json'));
   ok('index 目录没被当成孤儿', !r.items.some((x) => x.name === 'index'));
+
+  /* 【2026-11-26 加·chronicle/index】 */
+  ok('认出了 chronicle/index 的孤儿索引', names.includes('orphanOld.json') && r.items.some((x) => x.kind === 'chronicle/index'));
+  ok('【关键】index/default.json 绝不许动', !r.items.some((x) => x.kind === 'chronicle/index' && x.name === 'default.json'));
+  ok('【关键】活会话的索引不许动', !r.items.some((x) => x.kind === 'chronicle/index' && x.name === 'liveA.json'));
 
   ok('测试残留不等 14 天就收', names.includes('__probe_abc.txt'));
   ok('统计里区分出测试残留', r.testN >= 1, 'testN=' + r.testN);
@@ -131,12 +187,20 @@ console.log('\n三、真跑回收：文件真的走了，但能还原');
   ok('chronicle 孤儿被收走', !fs.existsSync(S('chronicle/docs/orphanOld.jsonl')));
   ok('folded 孤儿被收走', !fs.existsSync(S('folded/orphanOld.md')));
   ok('selfnote 孤儿被收走', !fs.existsSync(S('selfnote/orphanOld.txt')));
-  ok('slim 孤儿目录被删', !fs.existsSync(S('slim/orphanOld')));
+  ok('slim 孤儿目录被收走（目录壳子也没了）', !fs.existsSync(S('slim/orphanOld')));
+  ok('tool-out 孤儿目录被收走', !fs.existsSync(S('tool-out/orphanOld')));
 
   ok('【关键】活会话的档案还在', fs.existsSync(S('chronicle/docs/liveA.jsonl')) && fs.existsSync(S('folded/liveA.md')));
+  ok('【关键】活会话的 slim 目录还在（一个字没动）',
+    fs.existsSync(S('slim/liveA/keep.txt')) && fs.readFileSync(S('slim/liveA/keep.txt'), 'utf8') === 'k'.repeat(200));
   ok('【关键】回收站会话的档案还在', fs.existsSync(S('chronicle/docs/trashB.jsonl')));
+  ok('【关键】带时间戳命名的回收站会话档案还在',
+    fs.existsSync(S('chronicle/docs/trashC.jsonl')) && fs.existsSync(S('folded/trashC.md')) && fs.existsSync(S('selfnote/trashC.txt')));
   ok('【硬约束】memory/ 一个字没动', fs.existsSync(S('memory/orphanOld.md')));
   ok('索引伴生文件还在', fs.existsSync(S('chronicle/docs/manifest.json')) && fs.existsSync(S('chronicle/docs/index/a.idx')));
+  ok('chronicle/index 的孤儿索引被收走', !fs.existsSync(S('chronicle/index/orphanOld.json')));
+  ok('【关键】index/default.json 还在', fs.existsSync(S('chronicle/index/default.json')));
+  ok('【关键】活会话的索引还在', fs.existsSync(S('chronicle/index/liveA.json')));
 
   /* 还原验证：包里能捞出原文 */
   const zlib = await import('node:zlib');
@@ -151,6 +215,39 @@ console.log('\n三、真跑回收：文件真的走了，但能还原');
   }
 
   ok('回收真的释放了空间', r.freed > 0, (r.freed / 1024).toFixed(1) + 'KB');
+
+  /* 【2026-11-26 加·唯一副本的还原验证】
+   * slim / tool-out 存的是工具输出的完整原文，会话正文里没有第二份。
+   * 所以「打包」这件事必须真的能逐字还原 —— 这是它敢删的前提。
+   * 少一个字节都算丢数据。 */
+  const findPkg = (kind) => (r.files || []).find((f) => String(f).replace(/\\/g, '/').includes('/' + kind + '/'));
+  const readPkg = (p) => {
+    const raw = zlib.gunzipSync(fs.readFileSync(p)).toString('utf8');
+    return raw.split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  };
+
+  const slimPkg = findPkg('slim');
+  ok('slim 的包生成了', !!slimPkg, (r.files || []).join(', '));
+  if (slimPkg) {
+    const rec = readPkg(slimPkg);
+    const a = rec.find((x) => String(x.name).endsWith('/a.txt') || x.name === 'a.txt');
+    const b = rec.find((x) => String(x.name).endsWith('/b.txt') || x.name === 'b.txt');
+    ok('【关键】slim 包里的 a.txt 逐字一致', a && a.text === 'x'.repeat(500),
+      a ? 'len=' + a.text.length : '没找到');
+    ok('【关键】slim 包里的 b.txt 逐字一致', b && b.text === 'y'.repeat(300),
+      b ? 'len=' + b.text.length : '没找到');
+    ok('slim 包里带着会话 id（目录层级没丢）', rec.length === 2 && rec.every((x) => String(x.name).startsWith('orphanOld/')),
+      rec.map((x) => x.name).join(' | '));
+  }
+
+  const toPkg = findPkg('tool-out');
+  ok('tool-out 的包生成了', !!toPkg, (r.files || []).join(', '));
+  if (toPkg) {
+    const rec = readPkg(toPkg);
+    const z = rec.find((x) => String(x.name).endsWith('big-tool.txt'));
+    ok('【关键】tool-out 包里的原文逐字一致（1200 字一个不少）', z && z.text === 'Z'.repeat(1200),
+      z ? 'len=' + z.text.length : '没找到');
+  }
 }
 
 console.log('\n四、dryRun 不动手');

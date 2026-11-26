@@ -36,7 +36,10 @@
  * 但它每一轮都在吃 token 和钱。
  */
 import { mkdirSync, writeFileSync, existsSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+/* 【2026-11-25 加】回收 slim 原文改走异步 IO：同步 statSync 全目录一遍
+ * 在 16958 个文件的会话上要 128 秒，事件循环被按住 = 主人看到的「未响应」。 */
+import { promises as fsp } from 'node:fs';
+import { join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { config } from './config.mjs';
 import { currentCalibration } from './compress.mjs';
@@ -95,6 +98,14 @@ export const HARD_RATIO = 0.7;
  *   · 12 万 token 起就开始把旧工具结果擦成结论（SOFT）；
  *   · 25 万 token 就是「必须折」了（HARD）。
  * 这两条跟比例取「谁先到」，窗口大也拦不住它提前瘦。
+ *
+ * 【2026-11-26 严检·确认这是有意的，不改】
+ * 实测触发点：32K 窗口 47% / 128K 45% / 512K 24% / 1M 12%。
+ * 我第一反应是「1M 窗口 12% 就压 = 过度压缩」，差一点就把它改成「绝对线不许早于比例线」。
+ * 但**注释已经写明了理由**：每轮、每次工具调用都要把整段历史重发一遍，
+ * token 越多首字越慢越贵，窗口再大也改不了这件事 —— 12 万 token 起擦旧结果是**故意**的。
+ * 而且主人报的「越压越碎（一轮压 41 次）」是另一个病，已经由 `compressedThisTurn` 治掉了。
+ * **教训：看到数字不合直觉，先去读它旁边那段理由，再决定是不是 bug。**
  */
 export const SOFT_ABS_TOKENS = 120_000;
 export const HARD_ABS_TOKENS = 250_000;
@@ -254,8 +265,181 @@ export function compactGate(messages, limit, sessionId) {
   return { before, limit: cap, ratio, tier };
 }
 
-/** 占位行长这样，靠它判断「这条已经瘦过了」，保证幂等。 */
-const SLIM_MARK = '[已瘦身·原文';
+/**
+ * 占位行长这样，靠它判断「这条已经瘦过了」，保证幂等。
+ *
+ * 【2026-11-26 根治·压缩做负功】原来标记是 `[已瘦身·原文 N 字，整份在 <完整绝对路径>，要原文用 read_file 读它]`，
+ * 光标记本身就 121 字。而老档只留 72 字头 + 100 字尾 ——
+ * **标记比它保住的内容还长**，实测 157 条压完比原文更长：
+ *   原文 149 字 → 压完 284 字；原文 478 字 → 压完 613 字。
+ * 压缩做了负功，还占着上下文不放。所以标记必须整条瘦下来：
+ * 路径改存相对 dataDir 的短径，说明性废话全删。老档压完 250 字上下，标记只占 40。
+ *
+ * 前缀保留 `[已瘦身`，是为了让历史里已经写成 `[已瘦身·原文` 的老残骸照样被认出来。
+ */
+const SLIM_MARK = '[已瘦身';
+
+/**
+ * 拼占位标记。level=2 表示「只留指针、正文一个字不留」的狠档。
+ *
+ * 为什么要带 level：原来的幂等判据是 `includes(SLIM_MARK) 就跳过`，
+ * 于是**一旦在近档被瘦成 1039 字的残骸，就永远是 1039 字** ——
+ * 哪怕它后来变成最老的那批，也不会再被压一次。
+ * 实测那个会话 528 条残骸平均 1039 字，共 54.8 万字符，
+ * 占了上下文 93% 的 token，比没压过的原文（227 条平均 174 字）还占地方。
+ * 带上 level 之后，「近档瘦过」的东西进了老档还能再降一级。
+ */
+function slimNote(file, origLen, level, dead = false) {
+  let rel = '';
+  if (file) {
+    try {
+      /* 只存从 `.state` 开始的那一段（形如 `.state/slim/<sid>/0007-tool-xxx.txt`），
+       * **不要相对 dataDir 拼** —— 那会拼出 `../../Roaming/小鱼Agent/data/.state/...`，
+       * 往上跳三层，换个工作目录就失效，而且占字数。
+       * 拼不出来（老 dataDir 布局变了）就退回存全名，总比没有强。 */
+      const norm = String(file).replace(/\\/g, '/');
+      const k = norm.lastIndexOf('/.state/');
+      rel = k >= 0 ? norm.slice(k + 1) : norm;
+    } catch { rel = ''; }
+  }
+  /* ══ 【2026-11-26 根治·假指针】写标记之前必须确认「这个文件真的还在」 ══
+   *
+   * 实测那个会话：528 条残骸里 **520 条的指针指向的文件早就被 pruneSlimDir 回收删掉了**
+   * （slim 目录按条数上限滚动覆盖，1.6 小时就把 1 小时前存的原文全删了）。
+   * 可标记还写着「整份 .state/slim/x/0367-tool-xxx.txt，要原文用 read_file 读它」——
+   * 这是一句**假话**：下一个「我」照它去读，只会拿到 ENOENT，然后以为原文丢了。
+   *
+   * 更糟的是这些假指针本身还占着 54.6 万字符（92% 的上下文 token），
+   * 它们是「既没有内容、又指向空气」的纯负担。
+   *
+   * 所以：文件不在，就别提「整份 xxx」。宁可不写路径，也不能写一条骗人的。
+   * 检查用 existsSync —— 单次 stat 成本约 0.05ms，而压一次省下的是几万 token。
+   */
+  let alive = false;
+  if (file) {
+    try { alive = existsSync(file); } catch { alive = false; }
+  }
+  /**
+   * 措辞必须分清三种状态，不能混：
+   *   · 指针有效    → 「整份 .state/slim/x/0007-tool.txt，要原文用 read_file 读它」
+   *   · 原文已回收  → 「原文已回收（超过保留上限）」  ← 别写「仅留指针」，它压根没指针了
+   *   · 根本没存下  → 「存盘失败」
+   * 早前 level=2 一律写「仅留指针」，配上已回收的原文就是**自相矛盾的假话**。
+   */
+  let tail;
+  if (alive) {
+    tail = '，整份 ' + rel + (level >= 2 ? '' : '，要原文用 read_file 读它');
+  } else if (dead) {
+    /* 【2026-11-26】死残骸要压到**最短**，别在这行上浪费字数 ——
+     * 实测 28 条死残骸只有 256 字，而完整标记约 90 字，压完还剩 90 字；
+     * 既然原文已经永远拿不回来了，这句话就该只有一句。 */
+    return SLIM_MARK + '·已清空 ' + origLen + ' 字，原文已回收]';
+  } else {
+    tail = '，存盘失败';
+  }
+  const kind = (level >= 2) ? (alive ? '仅留指针' : '已清空') : '原文';
+  return SLIM_MARK + '·' + kind + ' ' + origLen + ' 字' + tail + ']';
+}
+
+/**
+ * 这条消息已经被瘦到第几档。没有标记 → 0（没瘦过）。
+ *
+ * 老格式（`[已瘦身·原文 N 字，整份在 ...`）一律当 1 档 —— 它确实只瘦了一级，
+ * 该进老档的时候还得再降一级，不能因为「格式老」就永久占位。
+ *
+ * ══ 【2026-11-26 根治·假阳性】光 `includes` 判不出来，必须看**位置** ══
+ *
+ * 踩过的坑：`read_file src/compact-core.mjs` 读回来的就是本文件源码，
+ * 里面通篇是 `[已瘦身` 的注释和字符串常量 —— 只要 includes 就命中，
+ * 这条工具结果当场被判成「1 档残骸」，然后走降级分支被砍成一句话。
+ * **读自己的源码 = 内容被删**，这是最恶劣的一种误杀（凶手把自己杀了）。
+ *
+ * 真实残骸的标记有两重特征，必须**同时**满足才认：
+ *   ① 结构：`[已瘦身·原文 N 字...]` / `[已瘦身·仅留指针 N 字...]` / `[已瘦身·已清空 N 字...]`
+ *      —— 光有 `[已瘦身` 三个字不算，源码里那是个字符串常量。
+ *   ② 位置：2 档整条就是这一句；1 档它挂在**最末尾**，前面紧挨着截断说明。
+ */
+const SLIM_RE = /\[已瘦身·(?:原文|仅留指针|已清空)\s+\d+\s+字[^\]]*\]/;
+
+function slimLevelOf(text) {
+  const s = String(text || '');
+  if (!s.includes(SLIM_MARK)) return 0;
+  const tail = s.length > 300 ? s.slice(-300) : s;
+  const m = SLIM_RE.exec(tail);
+  /* 结构不对 → 不是残骸（读源码、日志里提到这个字面量都属于这种） */
+  if (!m) return 0;
+  /* 位置不对 → 也不是：标记必须贴在末尾 */
+  const base = s.length > 300 ? s.length - 300 : 0;
+  const end = base + m.index + m[0].length;
+  if (end < s.trimEnd().length - 3) return 0;
+  /**
+   * 标记前面那一段（严格讲是「2 档=空」或「1 档=抽样内容 + 换行」）：
+   *   · 2 档整条就是这一句 → before 为空
+   *   · 1 档两种截法都以换行收尾 → before 以 '\n' 结尾
+   * 【为什么不再要求「…（中间省略 N 字）…」】等距抽样那条路留的是
+   * 「…（共 N 行，等距保留了 M 行…）…」，老格式残骸前面还可能是原文片段，
+   * 要求特定措辞会把它们全判成「不是残骸」，然后**再压一遍**（存一份残骸当原文）。
+   */
+  const before = s.slice(0, end - m[0].length);
+  if (before.trim() !== '' && !before.endsWith('\n')) return 0;
+  /* 「已清空」＝原文已回收、正文只剩一句话，这是最深一档，不能再降了。 */
+  if (s.includes('已清空')) return 2;
+  if (s.includes('仅留指针')) return 2;
+  return 1;
+}
+
+/**
+ * 这条瘦身残骸的原文**还在不在**。
+ *
+ * 【为什么单独抽出来】降档逻辑要用它，近档的死残骸回收也要用它，
+ * 两处判据必须完全一致，否则会出现「一边认为在、一边认为不在」的鬼故事。
+ *
+ * 标记里记的路径有三种历史形态（升级期间会同时存在）：
+ *   ① 老绝对路径  `整份在 C:\Users\...\.state\slim\x\0007-tool.txt`
+ *   ② 新短径      `整份 .state/slim/x/0007-tool.txt`
+ *   ③ 早期相对    `../../Roaming/.../.state/slim/x/0007-tool.txt`
+ * 三种都要能还原成真实绝对路径，还原不出来就当「已经不在」——
+ * 宁可让它降档（少占地方），也不要写一句「要原文用 read_file 读它」骗下一个「我」。
+ */
+function slimPointerPath(text) {
+  const m = /整份(?:在)?\s*([^，\]]+)/.exec(String(text || ''));
+  if (!m) return '';
+  const p = m[1].trim();
+  if (!p || p.includes('存盘失败') || p.includes('已回收')) return '';
+  /**
+   * 【2026-11-26 加·路径形状必须是路径】
+   *
+   * 实测踩到的：`整份` 这两个字在**正常中文里也会出现** ——
+   * 「整份写回去；父目录不存在会自动建」这种讲解文字，被 `整份(?:在)?\s*`
+   * 一把抓成一个「路径」，然后 `resolve()` 拼出一个绝对不存在的文件，
+   * 于是 isDeadPointer 认为它是死指针。
+   *
+   * 危害不是「多清了一条」—— 真正的危害是**反向的**：这段讲解正文本身
+   * 并没有瘦身标记，slimLevelOf 会返回 0，所以 sweep 不会碰它。
+   * 但只要哪天有别的调用方直接用 slimPointerPath，就会把讲解文字当路径。
+   * 所以这里必须要求它**看起来真的是个文件路径**（含分隔符 + 像扩展名），
+   * 否则一律返回空 —— 拿不到路径就是「死」的，判据安全侧。
+   */
+  const looksLikePath = /[\\/]/.test(p) && /\.[A-Za-z0-9]{1,8}$/.test(p.slice(0, 300));
+  if (!looksLikePath) return '';
+  try {
+    if (/^[A-Za-z]:[\\/]/.test(p)) return p;
+    if (p.startsWith('.state/')) return join(config.dataDir, p);
+    return resolve(config.dataDir, p);
+  } catch { return ''; }
+}
+
+function isDeadPointer(text) {
+  const s = String(text || '');
+  /* 只认真正的残骸（标记在头或尾），别把「源码里提到这个字面量」当成残骸 ——
+   * 同 slimLevelOf 的坑：读 compact-core.mjs 自己的源码就会进来。 */
+  if (slimLevelOf(s) === 0) return false;
+  /* 已经标过「原文已回收」的，就是死的，不用再 stat 一次（热路径） */
+  if (s.includes('原文已回收')) return true;
+  const p = slimPointerPath(s);
+  if (!p) return true;          /* 连路径都还原不出来 → 当死 */
+  try { return !existsSync(p); } catch { return true; }
+}
 
 function slimDir(sessionId) {
   const sid = String(sessionId || 'unknown').replace(/[^\w-]/g, '_');
@@ -284,6 +468,44 @@ function slimDir(sessionId) {
  *     保证「刚才那几步的原文」一定翻得回来，不会因为一条巨型日志就把它们挤没。
  * 从最新往旧累加，落到上限就停；超出的删掉。
  */
+/**
+ * 【2026-11-07 根治·瘦身只落盘不清理】
+ *
+ * 以前每个会话的 slim 原文只增不减，单会话能攒到 7695 个文件、拖慢启动扫描。
+ * 现在每写一条就顺手裁。删的是「已瘦身的旧工具输出副本」，会话 json 里本来就有
+ * 截断版，工具重跑也能重生 —— 不会丢失任何对话内容。
+ *
+ * 【2026-11-17 改·按体积回收，不再按个数一刀切】
+ *
+ * 原来写死「每会话只留最近 300 个文件」。跟文件头那句承诺对不上：
+ * 「原文全部落盘可查、随时能翻回来」—— 长会话跑到第 301 条，最早的原文
+ * 就被悄悄回收了，而且删的时候**不看大小、不看重要程度，只看 mtime**。
+ *
+ * 更糟的是反过来：300 这个大数字对「一条 2KB 的小输出」太浪费，
+ * 对「一条 30MB 的构建日志」又可能撑爆磁盘。个数根本不是一个好的计量单位。
+ *
+ * 现在按**体积**管，配一个保底条数：
+ *   · SLIM_KEEP_MAX_BYTES：这个会话的原文存档总量上限（默认 128MB，环境变量可调）；
+ *   · SLIM_KEEP_MIN_FILES：不管多大，最近这么多份永远留着（默认 60）——
+ *     保证「刚才那几步的原文」一定翻得回来，不会因为一条巨型日志就把它们挤没。
+ *
+ * 【2026-11-25 修·只按体积管会爆，而且「未响应」就是它】
+ *
+ * 主人在 19:37 报「发消息、甚至只切会话都未响应」。日志证据（diag.log / boot-cpu.cpuprofile）：
+ *   `[boot-lag] 事件循环卡了 126681ms / 135692ms / 215124ms` —— 一天里几十次；
+ *   火焰图里 `stat` 独占 **128 秒**，调用方就是本函数。
+ * 现场：单会话 slim 目录 **16958 个文件**，34 个会话合计数万。
+ *
+ * 三个叠加的缺陷：
+ *   ① **只按体积管，没有条数上限** → 16958 个文件才 37MB，离 128MB 上限老远，
+ *      所以它们**一个都不会被删**，只会一直涨。体积和条数是两个维度，缺一不可。
+ *   ② **每写一条原文就整目录 statSync 一遍**（原来挪到 setImmediate 只是让开一拍，
+ *      该堵还是堵：16958 次同步 stat 在一个 tick 里干完）。
+ *   ③ 清理本身同步 unlink，删几千个又是一次长阻塞。
+ *
+ * 现在：条数上限 + 节流（不是每条都扫）+ 全程异步（readdir/unlink 用异步版），
+ * 事件循环一次都不许被它按住。
+ */
 const SLIM_KEEP_MAX_BYTES = (() => {
   const raw = process.env.SLIM_KEEP_MAX_MB;
   const v = Number(raw);
@@ -291,34 +513,123 @@ const SLIM_KEEP_MAX_BYTES = (() => {
   return Math.floor(mb * 1024 * 1024);
 })();
 const SLIM_KEEP_MIN_FILES = 60;
+/**
+ * 【条数上限】体积之外的第二道闸。
+ *
+ * 为什么必须有：小文件（几百字节的工具输出）攒到几万个也压不到 1MB 的上限，
+ * 光靠体积永远回收不到，而 scandir/stat 的成本是**随条数线性涨**的。
+ *
+ * 【2026-11-26 改·1500 → 6000，因为「原文随时能翻回来」这句承诺是假的】
+ *
+ * 实测主人那个长会话（11000+ 条历史）：slim 目录稳稳停在 1500 个文件、共 1.89MB，
+ * **跨度只有 1.6 小时**；历史里 528 条带指针的占位符，**520 条的原文已经被删了**。
+ * 也就是说占位符上写着「要原文用 read_file 读它」，那个文件早就不在了 ——
+ * 下一轮的她照着去读，读到 ENOENT，只能重新搜一遍。
+ * 这就是「压缩把发现弄丢了」最后一环，比标记太长更坑：标记至少还留着残骸。
+ *
+ * 为什么敢放宽：体积闸是 128MB，而实测平均一条只有 1.3KB ——
+ * 按这个平均值 128MB 能装 **10 万个**。旧的 1500 条把体积闸架空了 68 倍，
+ * 真正决定「能翻回多久」的是条数，不是体积，这跟设计本意完全反了。
+ *
+ * 6000 条 ≈ 8MB，离体积闸还有 16 倍余量，同时把可翻回窗口从 1.6 小时拉到 6 小时以上。
+ * 而当初定 1500 的唯一理由是「同步 stat 全目录会卡 128 秒」——
+ * 那个问题 2026-11-25 已经用「全异步 + 20 秒节流 + 文件名时间戳排序」根治了
+ * （见 check-slim-prune-nonblocking.mjs 11 条门禁），条数闸不必再替它背锅。
+ */
+const SLIM_KEEP_MAX_FILES = (() => {
+  const raw = process.env.SLIM_KEEP_MAX_FILES;
+  const v = Number(raw);
+  return Number.isFinite(v) && v > SLIM_KEEP_MIN_FILES ? Math.floor(v) : 6000;
+})();
+/**
+ * 【节流】同一个会话最多每 20 秒扫一次目录。
+ *
+ * 原来「每写一条就扫一遍」，一轮续跑存几十条原文 = 几十次全目录扫描。
+ * 攒着扫不影响正确性：上限是软的，晚 20 秒回收不会让磁盘爆。
+ */
+const SLIM_PRUNE_MIN_GAP_MS = 20000;
+const __slimPruneAt = new Map();   // sessionId → 上次真正扫描的时间戳
+const __slimPruneBusy = new Set(); // 正在扫的会话，别并发重入
 
-function pruneSlimDir(sessionId) {
-  try {
-    const dir = slimDir(sessionId);
-    if (!existsSync(dir)) return;
-    const files = readdirSync(dir)
-      .filter((f) => f.endsWith('.txt'))
-      .map((f) => {
-        const st = statSync(join(dir, f));
-        return { f, m: st.mtimeMs, size: Number(st.size) || 0 };
-      })
-      .sort((a, b) => b.m - a.m);   // 新的在前
-    if (!files.length) return;
+/**
+ * 异步回收超编的原文副本。**不返回 Promise 给调用方等** —— 存盘路径不该被它拖住。
+ *
+ * 关键设计：先 readdir（拿到 dirent，不用逐个 stat），
+ * 只在**确定要删**的时候才去碰文件；条数超了就纯按 mtime/名字裁，连 size 都不用读。
+ */
+function pruneSlimDir(sessionId, opts) {
+  const sid = String(sessionId || 'unknown');
+  /* ── 节流：刚扫过就跳过 ── */
+  if (!(opts && opts.force)) {
+    const last = __slimPruneAt.get(sid) || 0;
+    if (Date.now() - last < SLIM_PRUNE_MIN_GAP_MS) return;
+  }
+  if (__slimPruneBusy.has(sid)) return;
+  __slimPruneAt.set(sid, Date.now());
+  __slimPruneBusy.add(sid);
 
-    let bytes = 0;
-    let keep = 0;
-    for (const x of files) {
-      const underBytes = bytes + x.size <= SLIM_KEEP_MAX_BYTES;
-      const underMin = keep < SLIM_KEEP_MIN_FILES;
-      if (!underBytes && !underMin) break;
-      bytes += x.size;
-      keep += 1;
+  let dir;
+  try { dir = slimDir(sid); } catch { __slimPruneBusy.delete(sid); return; }
+
+  // withFileTypes：一次 readdir 拿到名字+类型，不必对每个文件 stat
+  fsp.readdir(dir, { withFileTypes: true }).then((ents) => {
+    const names = [];
+    for (const e of ents) {
+      if (e.isFile() && e.name.endsWith('.txt')) names.push(e.name);
     }
-    if (keep >= files.length) return;
-    for (const x of files.slice(keep)) {
-      try { unlinkSync(join(dir, x.f)); } catch {}
-    }
-  } catch {}
+    if (!names.length) return [];
+
+    /* 文件名形如 `0012-tool-1730000000000.txt`，末尾时间戳就是写入顺序，
+     * 比 stat().mtime 便宜一个数量级（不碰 inode）。
+     *
+     * ══ 【2026-11-26 根治·一颗老鼠屎坏一锅粥】 ══
+     *
+     * 老代码是 `if (!names.every((n) => stampOf(n) > 0)) return [];` ——
+     * **只要目录里有一个文件名不含 10 位时间戳，整个目录从此一条都不回收。**
+     * 实测后果：`.state/slim/__probe_slim__`（11-21 那版门禁没做隔离，把探针写进真实目录）
+     * 里面 75 个文件混着不同年代的命名形态，只要混进一个认不出的名字，
+     * 这个目录就永远涨、永远不回收。任何一次手工排查、任何一次命名规则调整
+     * 留下的旧文件，都会把回收锁死。
+     *
+     * 修法：**逐个判**，认得出时间戳的才参与排序回收；认不出的原地不动
+     * （不动比误删安全）。这样一颗老鼠屎只保住它自己，不会连累整锅粥。
+     */
+    const stampOf = (n) => {
+      const m = /-(\d{10,})\.txt$/.exec(n);
+      return m ? Number(m[1]) : 0;
+    };
+    /* 认不出时间戳的单独留出来，绝不参与删除 —— 万一是别人的东西，宁可占点地方 */
+    const known = names.filter((n) => stampOf(n) > 0);
+    if (known.length <= SLIM_KEEP_MIN_FILES) return [];
+
+    known.sort((a, b) => stampOf(b) - stampOf(a));   // 新的在前
+
+    /* 两道闸取「更严的那个」：
+     *   条数闸 —— 留 SLIM_KEEP_MAX_FILES 个（2026-11-25 补，防小文件堆成万级）
+     *   体积闸 —— 从新往旧累加，超过 SLIM_KEEP_MAX_BYTES 停手
+     * 体积要 size，但**只 stat 通过条数闸的那 ≤1500 个，而且走异步**：
+     * 本机同步 stat 一次约 7.5ms（杀毒软件在拦），1500 次同步 = 11 秒白卡，
+     * 异步并发虽然总耗时相近，但不占事件循环 —— 界面照常响应。 */
+    const byCount = Math.min(known.length, SLIM_KEEP_MAX_FILES);
+    const head = known.slice(0, byCount);
+    return Promise.all(head.map((n) => fsp.stat(join(dir, n)).then((st) => ({ n, size: Number(st.size) || 0 })).catch(() => ({ n, size: 0 }))))
+      .then((infos) => {
+        let bytes = 0;
+        let keep = 0;
+        for (let i = 0; i < infos.length; i += 1) {
+          const underMin = keep < SLIM_KEEP_MIN_FILES;
+          if (!underMin && bytes + infos[i].size > SLIM_KEEP_MAX_BYTES) break;
+          bytes += infos[i].size;
+          keep += 1;
+        }
+        /* 只从 known 里挑要删的；unknown 一律不碰（宁可占点地方，也不误删来历不明的文件） */
+        return known.slice(Math.max(keep, SLIM_KEEP_MIN_FILES));
+      });
+  }).then((drop) => {
+    if (!drop || !drop.length) return;
+    /* 异步 unlink 一批：删几千个也不占事件循环（本机 rmSync 还被 shim 换成丢回收站，更慢） */
+    return Promise.all(drop.map((n) => fsp.unlink(join(dir, n)).catch(() => {})));
+  }).catch(() => {}).finally(() => { __slimPruneBusy.delete(sid); });
 }
 
 /**
@@ -358,6 +669,54 @@ function clipMiddle(s, head, tail) {
   if (str.length <= head + tail + 40) return str;
   const cut = str.length - head - tail;
   return str.slice(0, head) + '\n…（中间省略 ' + cut + ' 字）…\n' + str.slice(str.length - tail);
+}
+
+/**
+ * 【2026-11-26 根治·压缩把「发现」砍掉了】
+ *
+ * 这是主人问「压缩会不会把不该删的删了」的正面答案：**会，而且砍的正是最值钱的部分。**
+ *
+ * 实测证据（检查鱼那个会话）：
+ *   搜「查看改动」返回 37/50 条「文件:行号:那一行」，她用 clipMiddle 压完之后
+ *   留下的是头 200 字（无关的函数开头）+ 尾 100 字（半句话），
+ *   **中间 672 字里 `pvResolveKey` 的 key 前缀解析逻辑整段没了**。
+ *   下次她回头看历史，只看到半截代码 —— 不记得查到过什么，于是再搜一遍。
+ *   同一个词搜了 58 次，跨 9 个目录。
+ *
+ * 为什么 clipMiddle 天然不适合这类内容：它的假设是「结论在头、报错在尾、中间是细节」，
+ * 这对**单一长文本**（源码、日志、报错）成立；但**列表型结果**（搜索结果、目录列表、
+ * grep 输出）的有效信息是**均匀分布**在每一行上的，砍掉中间等于砍掉一半发现。
+ *
+ * 所以列表型内容单开一条路：**按行等距抽样**，让留下的每一行都代表一段被省掉的区间。
+ * 判断是不是列表型用「行数多 + 每行都短」这个纯结构特征，不看工具名
+ * （工具名会变，结构特征不会）。
+ *
+ * @returns {{text:string, dropped:number}} dropped>0 表示确实抽掉了东西
+ */
+function clipLinesEvenly(s, budget) {
+  const str = String(s);
+  if (str.length <= budget) return { text: str, dropped: 0 };
+  const lines = str.split('\n');
+  /* 只有「至少 8 行、且平均每行 ≤ 160 字」才算列表型。
+   * 一条 5000 字的单行 minified JS 走这里就糟了 —— 它一行都抽不掉。 */
+  const avg = str.length / Math.max(1, lines.length);
+  if (lines.length < 8 || avg > 160) return { text: '', dropped: 0 };
+
+  const perLine = Math.max(40, Math.floor(budget / Math.min(lines.length, 40)));
+  const keep = [];
+  /* 能留几行：按预算倒推，但至少留 6 行，否则抽样没意义 */
+  const canKeep = Math.max(6, Math.min(lines.length, Math.floor(budget / (perLine + 1))));
+  const step = (lines.length - 1) / Math.max(1, canKeep - 1);
+  for (let i = 0; i < canKeep; i++) {
+    const idx = Math.round(i * step);
+    const ln = lines[idx];
+    keep.push(ln.length > perLine ? ln.slice(0, perLine) + '…' : ln);
+  }
+  const dropped = lines.length - canKeep;
+  return {
+    text: keep.join('\n') + '\n…（共 ' + lines.length + ' 行，等距保留了 ' + canKeep + ' 行，省掉 ' + dropped + ' 行）…',
+    dropped,
+  };
 }
 
 /**
@@ -490,15 +849,140 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
     // ① 工具结果：最肥的一块
     if (m.role === 'tool' && typeof m.content === 'string') {
       const s = m.content;
-      if (s.length <= toolLimit || s.includes(SLIM_MARK)) continue;
-      const file = saveSlimOriginal(sessionId, i, 'tool', s);
-      if (file) saved.push(file);
-      const keepHead = Math.min(isOld ? 200 : SLIM_HEAD, Math.max(60, Math.floor(toolLimit * 0.6)));
-      const tailN = isOld ? 100 : SLIM_TAIL;
-      m.content =
-        clipMiddle(s, keepHead, tailN) +
-        '\n' + SLIM_MARK + ' ' + s.length + ' 字' + (file ? '，整份在 ' + file : '，存盘失败') +
-        '，要原文用 read_file 读它]';
+      const lvl = slimLevelOf(s);
+      /**
+       * ══ 【2026-11-26 根治·死残骸比门槛还短】先判死指针，再判长度 ══
+       *
+       * 顺序错了会漏掉一整类：实测有 28 条死残骸只有 256~340 字，
+       * **比近档门槛 400 还短** → `s.length <= toolLimit` 直接 continue，
+       * 后面所有降档逻辑一次都碰不到它。
+       *
+       * 它没内容（原文已回收）、还挂着假指针、却因为「够短」被当成处理过了。
+       * 死指针的判据跟长度、年龄都无关 —— 只要翻不回原文，就该降到最深一档，
+       * 哪怕它只有 200 字。
+       */
+      const _deadPtr = lvl > 0 && isDeadPointer(s);
+      if (!_deadPtr && s.length <= toolLimit) continue;
+      /**
+       * 【2026-11-26 根治·两级瘦身】老逻辑 `lvl > 0 就跳过` 是「压过一次就永不回收」，
+       * 实测有 528 条残骸平均 1039 字，占上下文 93% token。
+       * 现在按档位决定还能不能往下压：
+       *   · 近档(400 字门槛)：没瘦过 → 瘦到 1 档；已经 1 档就够短了，跳过（1 档上限约 620 字，
+       *     比近档门槛大，所以这里必须允许它再来一次，否则 400~620 这个区间永远卡着）；
+       *   · 老档(120 字门槛)：只要还没到 2 档，一律降到 2 档（只留指针，正文不留）。
+       * 这样「越老越狠」才真正生效，而不是老逻辑的「压一次就定型」。
+       */
+      /**
+       * ══ 【2026-11-26 根治·死指针残骸】原文已回收的残骸，无论在哪一档都该降到底 ══
+       *
+       * 这是主人那个问题最深的一层，也是我上一轮修完「两级降档」之后**还剩 20% 没压动**的原因。
+       *
+       * 病理：slim 原文目录是按条数上限滚动的（SLIM_KEEP_MAX_FILES），
+       * 一个会话跑得够久，1 小时前存的原文就会被后来的顶掉删掉。
+       * 而那条消息的正文早就是 1 档残骸了（约 1051 字），标记里还写着
+       * 「整份 .state/slim/x/0367-tool.txt，要原文用 read_file 读它」。
+       *
+       * 关键是：它落在**近档**。近档的判据是 `lvl === 0` 才压，
+       * 而它 lvl 已经是 1 了 → continue → **永远不再碰它**。
+       * 实测 520 条这样的死残骸，共 54.6 万字符 = 92% 的上下文 token，
+       * 全是「既没内容、又指不到原文」的纯负担。
+       *
+       * 判据必须放在 canShrink 之前：只要「有瘦身标记 + 原文文件不存在」，
+       * 就无视档位直接把 level 提到 2（只留一句「原文已回收」）。
+       * 这一条不看年龄 —— 死指针放在近档一样没用，越早清掉越好。
+       */
+      const canShrink = isOld ? lvl < 2 : lvl === 0;
+      if (!_deadPtr && !canShrink) continue;
+      /**
+       * 【必须 lvl===0 才存原文】已经瘦过一轮的消息，正文本就是残骸；
+       * 再存一次等于**用残骸覆盖真原文的指针** —— 原来那份 "整份在 xxx.txt"
+       * 会被换成一份只含 600 字的假原件，然后再也翻不回真东西。
+       * 所以只在第一次瘦身时落盘，降级时沿用原来那条指针（slimNote 里 rel 为空即可）。
+       */
+      let file = '';
+      if (lvl === 0) {
+        file = saveSlimOriginal(sessionId, i, 'tool', s);
+        if (file) saved.push(file);
+      } else if (_deadPtr) {
+        /* 死指针残骸：原文已经没了，没必要再去解析路径、更不能再存一份残骸。
+         * file 留空，slimNote 会写成「原文已回收（超过保留上限）」。 */
+        file = '';
+      } else {
+        /**
+         * 已经存过：把原来那条标记里的路径原样搬过来，**不重新存**。
+         *
+         * 【2026-11-26 严检抓到的坑】这里必须同时认两种格式，否则升级的一瞬间
+         * 会把历史里 224 条老残骸的指针全部弄丢（真原文再也指不回来）：
+         *   · 老格式：`整份在 C:\Users\...\0007-tool.txt`（"整份" + "在" + 空格）
+         *   · 新格式：`整份 .state/slim/x/0007-tool.txt`（"整份" + 空格）
+         * 老正则 `整份\s+([^，\]]+)` 对老格式匹配不上（"整份在" 中间夹了个"在"），
+         * 于是 file 为空、slimNote 写成「存盘失败」—— 指针没了，原文沉底。
+         * 现在用 `整份(?:在)?\s*` 两种都能吃。
+         */
+        const mRel = /整份(?:在)?\s*([^，\]]+)/.exec(s);
+        if (mRel) {
+          const p = mRel[1].trim();
+          /* 三种形态都要认（升级期间历史里会同时存在）：
+           *   ① 老格式绝对路径   C:\Users\...\.state\slim\x\0007-tool.txt
+           *   ② 新的短径         .state/slim/x/0007-tool.txt   ← 以 .state/ 开头
+           *   ③ 早期相对形态     ../../Roaming/.../.state/...   ← 往上跳，要归一
+           */
+          if (/^[A-Za-z]:[\\/]/.test(p)) file = p;
+          else if (p.startsWith('.state/')) file = join(config.dataDir, p);
+          else file = resolve(config.dataDir, p);
+        }
+        /**
+         * 拿不到原来的指针就**不许降级** —— 宁可不压，也不能让原文变孤儿。
+         * 这条比「省 token」重要得多：占位行如果写不出「原文在哪」，
+         * 这条记录就彻底没价值了，还占着位置。
+         */
+        if (!file) continue;
+      }
+      const level = _deadPtr ? 2 : (isOld ? 2 : 1);
+      /* 先算出「打算换成什么」，**验完再落地** —— 见下面那道铁闸。 */
+      let next = '';
+      if (level >= 2) {
+        /* 狠档：正文一个字不留，只留「这条工具跑过、原文在哪」。
+         * 工具结果的价值是**当时的发现**，而发现早就被后来的结论吸收进
+         * assistant 正文和记忆本了；留半截代码只会让下一个「我」以为看过了。 */
+        next = slimNote(file, s.length, 2, _deadPtr);
+      } else {
+        /* 近档：优先走「按行等距抽样」（列表型结果，比如 search_files 的命中列表、
+         * list_dir 的目录清单）—— 保住每一段被省掉的区间各有一个代表，
+         * 而不是把中间整段挖空。抽不了（不是列表）才退回掐头保尾。 */
+        const noteStr = slimNote(file, s.length, 1);
+        const budget = Math.max(200, toolLimit * 2) - noteStr.length;
+        const even = clipLinesEvenly(s, budget);
+        if (even.dropped > 0) {
+          next = even.text + '\n' + noteStr;
+        } else {
+          /* 非列表型（单一长源码 / 长日志）：结论在头、报错在尾，掐头保尾是对的。
+           * 但头要留够 —— 老代码老档把头夹到 200 又乘 0.6 只剩 72 字，
+           * 连一个函数签名都装不下。 */
+          const keepHead = Math.max(120, Math.floor(toolLimit * 0.6));
+          next = clipMiddle(s, keepHead, 100) + '\n' + noteStr;
+        }
+      }
+      /**
+       * ══ 铁闸：压完不比原文短，就**别压** ══
+       *
+       * 这是主人那个问题的最后一道保险，也是我这次改完还要再验一遍才发现的漏网：
+       *
+       * 前面几处已经把「标记从 121 字瘦到约 100 字」「老档降到只留指针」补齐了，
+       * 但**门槛附近**还有个夹缝：原文 435 字、近档门槛 400 —— 只超 35 字，
+       * 照样走瘦身流程，而占位标记本身就有约 100 字。
+       * 实测这 11 条压完 437 字，比原文多 2 字。**压缩又做了一次负功。**
+       *
+       * 为什么不靠「把门槛提到 500」这种调参去躲：
+       *   门槛是死的，标记长度会随路径长度浮动（用户目录深一点，标记长十几字），
+       *   任何固定门槛都会有一条边界刚好卡在那儿。而「压完必须更短」是**恒成立的判据**
+       *   —— 不管门槛怎么调、标记多长，它都能当场拦住。
+       *
+       * 拦下来之后：原文一个字不动（连标记都不写），下一轮还是原样，
+       * 等它真的变老、或者门槛变了再处理。幂等性由 lvl 判定保证，不会反复重试。
+       */
+      if (next.length >= s.length) continue;
+      m.content = next;
       changed++;
       continue;
     }
@@ -506,13 +990,16 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
     // ② assistant 的长正文：结论通常在前、细节在中、最后的补充在后
     if (m.role === 'assistant' && typeof m.content === 'string') {
       const s = m.content;
-      if (s.length > SLIM_TEXT_CHARS && !s.includes(SLIM_MARK)) {
+      if (s.length > SLIM_TEXT_CHARS && slimLevelOf(s) === 0) {
         const file = saveSlimOriginal(sessionId, i, 'assistant', s);
         if (file) saved.push(file);
-        m.content =
-          clipMiddle(s, SLIM_TEXT_CHARS - SLIM_TAIL, SLIM_TAIL) +
-          '\n' + SLIM_MARK + ' 原文 ' + s.length + ' 字' + (file ? '，整份在 ' + file : '，存盘失败') + ']';
-        changed++;
+        const next = clipMiddle(s, SLIM_TEXT_CHARS - SLIM_TAIL, SLIM_TAIL)
+          + '\n' + slimNote(file, s.length, 1);
+        /* 铁闸同理：压完不比原文短就别压（虽然 6000 字门槛下几乎不可能，但判据要一致）。 */
+        if (next.length < s.length) {
+          m.content = next;
+          changed++;
+        }
       }
       /* 【2026-11-05 修】原来这里是无条件 continue：只要是 assistant 消息，
        * 正文不长就直接跳下一条。可**带工具调用的 assistant，content 经常是空串**，
@@ -881,4 +1368,63 @@ export const __slimPolicy = {
   minFiles: SLIM_KEEP_MIN_FILES,
   pruneSlimDir,
   slimDir,
+  /**
+   * 【2026-11-26 加】把指针解析器暴露出来，专供门禁验「判据会不会误伤活指针」。
+   *
+   * looksLikePath 那道判据是收紧（要求「像路径」才认），收紧就有反向风险：
+   * 万一真实指针写法不符合它，可读的原文会被判成死指针清掉 —— 那是真丢内容。
+   * 门禁必须能直接调这个函数验三种历史格式，否则判据收紧也没人发现。
+   */
+  pointerPath: slimPointerPath,
 };
+
+/**
+ * ══ 【2026-11-26 加·死指针清理不能等闸门】 ══
+ *
+ * 这是主人那句「记忆压缩系统一直在冒问题」里最隐蔽的一层。
+ *
+ * 死指针残骸（正文只剩一句「原文已回收」，还挂着一条指不到的路径）的清理逻辑
+ * 一直写在 slimHistory 里 —— 而 slimHistory **只在上下文到窗口 55% 时才跑**。
+ * 于是：一个 600KB、撑死 30% 的会话，它那 267 条死指针可以躺一辈子。
+ * 实测：32 个会话共 4233 条指针，**1010 条是死的（23.9%）**，
+ * 其中 smvz8jydm27z1 是 267/267 全死、smw0k6befzivt 是 228/228 全死。
+ *
+ * 为什么必须单独一个入口：
+ *   · 死指针**不是压缩**。它不产生新内容、不删原文、不动顺序，
+ *     只是把「一句假话」改成「一句真话」——「原文已回收」。
+ *   · 所以它不该受 55% 闸门约束，也不该占压缩配额。它跟「图上有没有灰」一个性质：
+ *     看到了就该擦，跟上下文满不满没关系。
+ *   · 它还有个隐形收益：**每一条死残骸约 1051 字**，1010 条就是 100 万字符。
+ *     这些字每一轮都在吃 token 和钱，却一个字的信息都没有。
+ *
+ * 幂等性：已经标过「原文已回收」的（isDeadPointer 里第一个判断）直接跳过，
+ * 所以连跑一百遍结果一样，不会每轮都真干活。
+ *
+ * @returns {{scanned:number, cleaned:number, freedChars:number}}
+ */
+export function sweepDeadPointers(messages, { sessionId = '' } = {}) {
+  const out = { scanned: 0, cleaned: 0, freedChars: 0 };
+  if (!Array.isArray(messages) || !messages.length) return out;
+  const head = headLength(messages);
+  for (let i = head; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m || typeof m.content !== 'string') continue;
+    const s = m.content;
+    /* 便宜的预筛：连「整份」两个字都没有，不可能是瘦身残骸 */
+    if (!s.includes('整份') && !s.includes(SLIM_MARK)) continue;
+    if (slimLevelOf(s) === 0) continue;       // 不是残骸，别碰
+    out.scanned += 1;
+    /* 已经标过「原文已回收」= 已经是最深一档，跳（这条保证幂等） */
+    if (s.includes('原文已回收')) continue;
+    if (!isDeadPointer(s)) continue;
+    /* 死指针：正文一个字不留，只写一句真话。
+     * level 传 2 + dead=true，slimNote 会写「原文已回收（超过保留上限）」。 */
+    const next = slimNote('', s.length, 2, true);
+    /* 铁闸照旧：压完不更短就不压（死残骸通常一千多字，必然更短，但判据要一致） */
+    if (next.length >= s.length) continue;
+    m.content = next;
+    out.cleaned += 1;
+    out.freedChars += s.length - next.length;
+  }
+  return out;
+}

@@ -75,7 +75,7 @@ import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate, clearSe
 // 【2026-11 全面重做压缩】内核：到线就动手，不再等我看见提示才想起来压。
 // 老的那套 `thinHistory`（trim-tools.mjs）不再用了 —— 它只在「这一轮的工具过程」里擦，
 // 历史里几百条旧工具结果碰都不碰，而后者才是大头。slimHistory 是它的超集。
-import { planTurnCompact, slimHistory, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages } from './compact-core.mjs';
+import { planTurnCompact, slimHistory, sweepDeadPointers, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages } from './compact-core.mjs';
 import { currentSegId } from './folded.mjs';
 import { projectDocsBlock } from './harness/project-docs.mjs';
 // 清单：压缩记忆里要带「做到第几步」，所以得把清单读进来。
@@ -1195,6 +1195,27 @@ for (let round = 0; round < config.maxRounds; round++) {
       }
     } catch (e) {
       console.warn('[compact] 图片落盘没做全（不影响这一轮）：', e && e.message ? e.message : e);
+    }
+
+    /**
+     * 【2026-11-26 加·死指针清理不能等 55% 闸门】
+     *
+     * 死指针残骸的清理原先只写在 slimHistory 里，而 slimHistory 只在上下文到 55%
+     * 才跑 —— 于是 30% 的会话里那几百条「原文已回收还挂着假路径」的残骸能躺一辈子。
+     * 实测 4233 条指针里 1010 条是死的（23.9%），光 smvz8jydm27z1 一个会话就 267/267 全死。
+     *
+     * 为什么放这儿、跟 stripImages 挨着：两者性质一样 ——
+     * **不是压缩，是擦灰**。不产生新内容、不删原文、不动顺序，只把一句假话改成真话。
+     * 所以它不该等闸门，也不该占压缩配额。
+     */
+    try {
+      const _dp = sweepDeadPointers(messages, { sessionId });
+      if (_dp.cleaned > 0) {
+        console.log('[compact] 死指针清理 ' + _dp.cleaned + ' 条（扫了 ' + _dp.scanned
+          + ' 条残骸，省 ' + _dp.freedChars + ' 字）');
+      }
+    } catch (e) {
+      console.warn('[compact] 死指针清理没做全（不影响这一轮）：', e && e.message ? e.message : e);
     }
 
     let _gate = { tier: 'none', before: 0, limit: 0, ratio: 0 };

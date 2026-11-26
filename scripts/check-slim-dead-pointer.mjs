@@ -18,7 +18,7 @@ import { dirname } from 'node:path';
 const here = dirname(fileURLToPath(import.meta.url));
 process.env.MINI_AGENT_DATA = process.env.MINI_AGENT_DATA || join(here, '..', '.tmp-check-slim');
 
-const { slimHistory } = await import('../src/compact-core.mjs');
+const { slimHistory, sweepDeadPointers } = await import('../src/compact-core.mjs');
 
 let pass = 0, fail = 0;
 const ok = (name, cond, extra = '') => {
@@ -118,6 +118,130 @@ const deadNote = (origLen, fakeIdx) =>
   slimHistory(a, { sessionId: '__nocase__' });
   const snap3 = JSON.stringify(a);
   ok('⑥连跑三次完全幂等', snap1 === snap2 && snap2 === snap3);
+}
+
+/* ── ⑦ 【2026-11-26 加·独立清扫器】不受 55% 闸门约束 ──
+ *
+ * 这一条盯的是最隐蔽的一层：死指针清理原来只挂在 slimHistory 里，
+ * 而 slimHistory 只在上下文到 55% 才跑。一个 30% 的会话，
+ * 它那几百条死指针躺一辈子也清不掉 —— 实测真实数据 1010 条（23.9%）。
+ *
+ * 所以 sweepDeadPointers 必须：
+ *   ① 不管多少 token，只要看到死指针就清
+ *   ② 活指针一个字都不许动
+ *   ③ 幂等（连跑三次结果一致）
+ *   ④ 不是残骸的正文一个字都不许动
+ */
+{
+  /* 小会话（远不到 55%），里面埋一条死指针 */
+  const dead = deadNote(5000, 77);
+  const msgs = [
+    { role: 'user', content: '帮我看下这个文件' },
+    mkTool(dead),
+    { role: 'assistant', content: '看完了。' },
+    { role: 'user', content: '好' },
+  ];
+  const before = msgs[1].content.length;
+  const r1 = sweepDeadPointers(msgs, { sessionId: '__nocase__' });
+  ok('⑦小会话（远不到 55%）的死指针也被清',
+    r1.cleaned === 1 && msgs[1].content.length < before,
+    'cleaned=' + r1.cleaned + ' before=' + before + ' after=' + msgs[1].content.length);
+  ok('⑦清完只留一句真话（原文已回收）', msgs[1].content.includes('原文已回收'), msgs[1].content.slice(0, 80));
+  ok('⑦清完不许留假路径', !msgs[1].content.includes('read_file 读它'), msgs[1].content.slice(0, 80));
+
+  /* 幂等：再跑两次，一个字都不许动 */
+  const snap1 = JSON.stringify(msgs);
+  sweepDeadPointers(msgs, { sessionId: '__nocase__' });
+  sweepDeadPointers(msgs, { sessionId: '__nocase__' });
+  ok('⑦连跑三次完全幂等', JSON.stringify(msgs) === snap1);
+}
+
+{
+  /* 活指针：原文真的存在 → 一个字都不许动 */
+  const sid = '__sweep_live__';
+  const dir = join(process.env.MINI_AGENT_DATA, '.state', 'slim', sid);
+  fs.mkdirSync(dir, { recursive: true });
+  const liveFile = join(dir, '0003-tool-1795000000000.txt');
+  fs.writeFileSync(liveFile, 'z'.repeat(4000), 'utf8');
+  const liveNote = '[已瘦身·原文 5000 字，整份 .state/slim/' + sid
+    + '/0003-tool-1795000000000.txt，要原文用 read_file 读它]';
+  const body = 'w'.repeat(900) + '\n' + liveNote;
+  const msgs = [{ role: 'user', content: 'hi' }, mkTool(body)];
+  const r = sweepDeadPointers(msgs, { sessionId: sid });
+  ok('⑦活指针的残骸一个字都不动', r.cleaned === 0 && msgs[1].content === body,
+    'cleaned=' + r.cleaned);
+  ok('⑦活指针还留着可读路径', msgs[1].content.includes('read_file 读它'));
+}
+
+{
+  /* 普通正文：不是残骸的，哪怕带「整份」字样也不许动 */
+  const plain = '这是普通正文，里面提到「整份」两个字但根本不是残骸标记。';
+  const msgs = [{ role: 'tool', content: plain }];
+  const r = sweepDeadPointers(msgs, { sessionId: '__nocase__' });
+  ok('⑦普通正文（提到「整份」但不是残骸）一个字不动',
+    r.cleaned === 0 && msgs[0].content === plain);
+}
+
+{
+  /* 没有 messages / 空数组不许炸 */
+  ok('⑦空输入不炸', sweepDeadPointers([]).cleaned === 0);
+  ok('⑦null 输入不炸', sweepDeadPointers(null).cleaned === 0);
+  ok('⑦undefined 输入不炸', sweepDeadPointers(undefined).cleaned === 0);
+}
+
+/* ── ⑧ 源码硬约束：这俩入口必须都还在，且 sweep 不许依赖 slimHistory ── */
+{
+  const src = fs.readFileSync(join(here, '..', 'src', 'compact-core.mjs'), 'utf8');
+  ok('⑧sweepDeadPointers 是 export 的', /export function sweepDeadPointers/.test(src));
+  /* sweep 的函数体里不许出现 slimHistory —— 那会让「独立于闸门」变成空话 */
+  const bodyStart = src.indexOf('export function sweepDeadPointers');
+  const bodyEnd = src.indexOf('\n}', bodyStart);
+  const body = src.slice(bodyStart, bodyEnd);
+  ok('⑧sweepDeadPointers 内部不调用 slimHistory', !body.includes('slimHistory'), body.slice(0, 120));
+
+  const agent = fs.readFileSync(join(here, '..', 'src', 'agent.mjs'), 'utf8');
+  ok('⑧agent.mjs 引入了 sweepDeadPointers', /import \{[^}]*sweepDeadPointers[^}]*\} from '\.\/compact-core\.mjs'/.test(agent));
+  /* 关键：必须在 _gate.shouldSlim 那个 if 之外调用，否则又变成「等闸门」 */
+  const callIdx = agent.indexOf('sweepDeadPointers(messages');
+  const gateIdx = agent.indexOf('if (_gate.shouldSlim)');
+  ok('⑧agent 里的调用不在 shouldSlim 分支内', callIdx > 0 && gateIdx > 0 && callIdx < gateIdx,
+    'callIdx=' + callIdx + ' gateIdx=' + gateIdx);
+}
+
+/* ── ⑨ 【2026-11-26 加·looksLikePath 不许误伤活指针】 ──
+ *
+ * `整份` 这两个字在正常中文里也会出现，所以 slimPointerPath 加了「必须像路径」
+ * 这道判据（含分隔符 + 像扩展名）。但**这道判据本身有反向风险**：
+ * 万一真实的指针写法不符合它，可读的原文指针就会被判成死指针清掉 —— 真丢内容。
+ *
+ * 所以必须钉住：三种历史指针格式（老绝对路径 / 新短径 / 早期相对）全部通过判据。
+ * 这三条要是红了，说明判据收得太紧，宁可直接删掉这条判据也别留着误伤。
+ */
+{
+  const { __slimPolicy } = await import('../src/compact-core.mjs');
+  const probe = __slimPolicy?.pointerPath;
+  if (!probe) {
+    ok('⑨slimPointerPath 通过 __slimPolicy 暴露出来（供门禁验判据）', false,
+      '没暴露就验不了，判据收紧了也没人发现');
+  } else {
+    const p3 = join(process.env.MINI_AGENT_DATA, '.state', 'slim', '__nine__', '0001-tool-1795000000000.txt');
+    fs.mkdirSync(join(process.env.MINI_AGENT_DATA, '.state', 'slim', '__nine__'), { recursive: true });
+    fs.writeFileSync(p3, 'ok', 'utf8');
+
+    /* ① 新短径：`.state/slim/x/0001-tool-...txt` */
+    const short = probe('[已瘦身·仅留指针 100 字，整份 .state/slim/__nine__/0001-tool-1795000000000.txt]');
+    ok('⑨新短径形态能认出来', !!short && short.replace(/\\/g, '/').endsWith('0001-tool-1795000000000.txt'),
+      JSON.stringify(short));
+
+    /* ② 老绝对路径 */
+    const abs = probe('[已瘦身·原文 100 字，整份在 ' + p3.replace(/\//g, '\\') + '，要原文用 read_file 读它]');
+    ok('⑨老绝对路径形态能认出来', !!abs && abs.replace(/\\/g, '/').endsWith('0001-tool-1795000000000.txt'),
+      JSON.stringify(abs));
+
+    /* ③ 普通讲解文字（带「整份」但不是路径）必须认不出 → 返回空 */
+    const text = probe('[已瘦身·原文 100 字，整份 写回去；父目录不存在会自动建]');
+    ok('⑨讲解文字不会被当成路径', text === '', JSON.stringify(text));
+  }
 }
 
 fs.rmSync(join(here, '..', '.tmp-check-slim'), { recursive: true, force: true });

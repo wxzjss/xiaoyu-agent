@@ -15806,7 +15806,9 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
 
 
   /* 【2026-11-13 修·重启慢】boot-lag 实锤主进程事件循环被同步卡 11.3s（+2.7→+14s），
-   * 但探针只能在事后喊疼，指不出卡在哪个函数。装 CPU 剖析器：启动后自动采 25 秒，
+   * 但探针只能在事后喊疼，指不出卡在哪个函数。装 CPU 剖析器：启动后自动采 60 秒
+   * （2026-11-25 从 25 秒拉长：实测大卡顿全在 34–46.4 秒，25 秒窗口根本够不着，
+   * 采出来的火焰图 21 秒是 idle，白白误导一整轮排查），
    * 存 .state/boot-cpu.cpuprofile —— 卡在哪一行，火焰图数据自己说话。 */
   try {
     import('node:inspector').then((inspector) => {
@@ -15816,7 +15818,13 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       return post('Profiler.enable')
         .then(() => post('Profiler.setSamplingInterval', { interval: 1000 }))   // 1ms 采样，定位毫秒级热点
         .then(() => post('Profiler.start'))
-        .then(() => new Promise((r) => setTimeout(r, 25000)))
+        /* 【2026-11-25 修·剖析窗口够不着真卡顿】原来只采 25 秒，可 boot-lag 三次实测
+         * 卡顿都落在启动第 36–41 秒（36744ms / 40928ms / 41013ms），剖析早就停了，
+         * 存下来的 cpuprofile 里 21 秒是 idle —— 于是「剖析说没热点、探针说卡 10 秒」
+         * 互相打脸，白查一整轮。全量翻 diag.log，大卡顿全落在启动第 34–46 秒
+         * （34006ms/3643ms、36744ms/6188ms、40928ms/9916ms、41013ms/10379ms、
+         *  46443ms/15955ms），最晚一处在 46.4 秒。窗口跟探针同寿（60 秒）才兜得住。 */
+        .then(() => new Promise((r) => setTimeout(r, 60000)))
         .then(async () => {
           try {
             const r = await post('Profiler.stop');

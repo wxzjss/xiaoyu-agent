@@ -62,6 +62,8 @@
       "scripts/make-pptx.mjs",
       "scripts/make-xlsx.mjs",
       "scripts/screen-off.ps1",
+      "scripts/mem-gc.mjs",
+      "scripts/maint.mjs",
       "package.json",
       "!**/*.bak",
       "!**/*.bak-*",

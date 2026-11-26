@@ -341,7 +341,12 @@ import { qrSvg, pairingUrl } from './qrcode.mjs';
 import { startHealthWatch, pruneOrphans, pruneWorkerFiles } from './state-sweep.mjs';
 import { ensureAgentPresets } from './agent-presets.mjs';
 import { workersSnapshot } from './task-mode.mjs';
-import { rotateArchive, compactTrash } from './mem-rotate.mjs';
+/* rotateArchive / compactTrash 现在由维护子进程调（scripts/maint.mjs），
+ * 主进程不再直接用它们 —— 保留 import 会让人误以为启动路径还在跑同步 IO。 */
+/* 【2026-11-26 加】维护批处理的调度层：只拉起 detached 子进程，不在主进程干活。
+ * 原来这里是直接调 compactTrash/rotateArchive（同步 IO），11-08 被 if(false) 停用，
+ * 之后一直没人补 —— 回收站就这样攒了 11898 个文件。 */
+import { scheduleMaintenance } from './maint-schedule.mjs';
 import {
   isSessionId,
   newSessionId,
@@ -16667,38 +16672,26 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       }
       /* 【2026-11-03 记忆系统严检】归档轮转 + 回收站压缩：一天最多跑一次。
        * 不是删，是打包成 .jsonl.gz —— 要翻还能翻，占的地方小一个量级。
-       * 回收站超过 7 天、归档超过 30 天才压，阈值给得够宽。 */
+       * 回收站超过 2 天、归档超过 30 天才压，阈值给得够宽。 */
+      /* 【2026-11-26 修·把 11-08 停用掉的那块真正补上】
+       *
+       * 11-08 的结论是对的（维护批处理不该跑在主进程里），但当时只写了注释
+       * 「要跑就单独起脚本/子进程」，**脚本一直没建**。于是从 11-03 到 11-26，
+       * 回收站一个文件都没被清过：11898 个 / 60MB（memory 5992 + sessions 5906
+       * + oversize 3），最老的 11-01。
+       *
+       * 「先 if(false) 停掉、之后再做」= 永远不做。这里补上缺的那一环：
+       * scheduleMaintenance() 只做一件轻活 —— 判断该不该跑，该就
+       * **拉起一个 detached 子进程然后立刻撒手**，不扫目录、不 stat、不 gzip。
+       * 真正的活全在 scripts/maint.mjs 里（src/maintenance.mjs 的异步内核）。
+       *
+       * 子进程那边还顺手关了 safe-delete：本机 shim 把 unlinkSync 换成
+       * 「丢 Windows 回收站」，每个文件 322ms（原生 1ms）。回收站里再套一层
+       * 回收站毫无意义 —— 可恢复性由我们自己打的 .jsonl.gz 保证。 */
       try {
-        const mark = join(config.dataDir, '.state', '.last-rotate');
-        let last = 0;
-        try { last = Number(__rotRead(mark, 'utf8')) || 0; } catch {}
-        if (Date.now() - last > 86400000) {
-          /* 【2026-11-05 加·延后 15 秒再跑】
-           * 主人报「双击图标启动那么慢」。这段原来是 listen 回调里**同步**跑的，
-           * 阈值改 2 天之后要压 2335 个文件，直接把事件循环堵死 —— 端口通了但界面点不动。
-           * 现在延后 15 秒：先把界面服务出来，打包在后面慢慢做。 */
-          /* 【2026-11-08 停用】这三段延后任务仍然全是同步 IO，
-           * 启动后 6 秒 / 15 秒接连连跑，跟 BOM 清扫一起把主进程堵成「未响应」。
-           * 「延后」只是把卡顿挪到窗口露面之后，并没有解决堵死。
-           * 维护类批处理不该跑在 Electron 主进程里 —— 要跑就单独起脚本/子进程。 */
-          if (false) {
-          /* 【2026-11-05 改·7 天 → 2 天】
-           *
-           * 回收站已经堆到 73MB / 2974 个文件：今天 565 个、1-7 天 2382 个、
-           * 7 天以上只有 24 个。也就是说 7 天这条线几乎不起作用 ——
-           * 该压的早就压完了，剩下的全是「一周内删的」，一直压不动、一直涨。
-           *
-           * 回收站的本意是「手滑删了还能捞回来」，给两天够用了；
-           * 而且压缩是打包成 .tar.gz，不是删除，真要翻还是能翻。
-           */
-          const t = compactTrash({ days: 2 });
-          const a = rotateArchive({ days: 30 });
-          const n = t.reduce((s, x) => s + x.packed, 0) + a.packed;
-          if (n) console.log('[rotate] 打包回收 ' + n + ' 个老文件（回收站 7 天 / 归档 30 天）');
-          __rotWrite(mark, String(Date.now()), 'utf8');
-          }
-        }
-      } catch (e) { /* 轮转挂了不能拖累服务 */ }
+        const r = scheduleMaintenance();
+        if (r && r.started) { /* 已在 scheduleMaintenance 里打过日志 */ }
+      } catch (e) { /* 维护拉起失败不能拖累服务 */ }
       /* 【2026-11-05 改·清理也挪到启动之后】
        *
        * 主人报启动十几秒，主因是轮转（已延后）。这三个虽然量小，

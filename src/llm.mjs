@@ -533,6 +533,42 @@ export function normalizeToolPairing(list) {
     if (!m || typeof m !== 'object') continue;
 
     if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      /* 【2026-11-26 加·撕断的 arguments 会让整个会话永久 400】
+       *
+       * 病理：老版本的瘦身代码（`slimArgsKeepingJson` 上线之前）直接对
+       * tool_calls.function.arguments 整段做 `clipMiddle`，留下一串**未闭合的 JSON**：
+       *     {"content": "【压缩记忆...（中间省略 12000 字）…xyz[已瘦身·参数原文 N 字...]
+       * 而此刻这条 assistant 消息是原样透传发给上游的（WIRE_KEYS 是顶层白名单，
+       * tool_calls 数组内部一个字段都不动）。
+       *
+       * 实测存量：真实数据里 **1267 条**这样的坏参数，覆盖 run_command(1003) /
+       * spawn_worker(75) / edit_file(60) 等 13 种工具。补后缀一条都修不好 ——
+       * clipMiddle 是从中间砍的，中间那段永远没了。
+       *
+       * 危害：校验严格的网关见到非法 arguments 会 400，而这条消息在历史里，
+       * **每一轮都会重发**，于是那个会话从此一句话都发不出去。
+       *
+       * 修法：出门前逐条验，不合法的换成合法占位 JSON。宁可让模型看到
+       * 「参数已被压缩」这句实话，也不能让它整个会话变成哑巴。
+       * 注意到这里只改**发出去的这份副本**，内存里的 messages 和磁盘上的会话都不动。
+       */
+      for (const c of m.tool_calls) {
+        const fn = c && c.function;
+        if (!fn || typeof fn.arguments !== 'string') continue;
+        if (fn.arguments === '') { fn.arguments = '{}'; continue; }
+        let ok = true;
+        try { JSON.parse(fn.arguments); } catch { ok = false; }
+        if (!ok) {
+          /* 记一笔，别静默 —— 出现说明有人在往历史里写坏参数 */
+          try {
+            console.warn('[wire] 发现非法 tool_calls.arguments（' + (fn.name || '?')
+              + '，' + fn.arguments.length + ' 字），已替换成合法占位');
+          } catch {}
+          fn.arguments = JSON.stringify({
+            _note: '这条工具参数在历史压缩时被截断了，原文已不可用（不是工具本身失败）',
+          });
+        }
+      }
       // 上一组还没闭合就来了新的一组：把上一组补齐
       closeOpen();
       open = { ids: new Set(m.tool_calls.map((c) => c && c.id).filter(Boolean)) };

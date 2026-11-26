@@ -58,6 +58,18 @@ export const CORE_TOOLS = new Set([
 ]);
 
 /**
+ * 【2026-11-26 加·外部工具（MCP）不进存根化】
+ * 存根化是拿「第一次多跳一轮」换「每轮省参数说明体积」。90 个内置工具这笔账划算；
+ * MCP 工具是主人显式配进来的、本来就没几个，再让它先展开一轮纯属白跑。
+ */
+export function registerCoreToolNames(names) {
+  for (const n of Array.isArray(names) ? names : []) {
+    const s = String(n || '').trim();
+    if (s) CORE_TOOLS.add(s);
+  }
+}
+
+/**
  * 常驻工具表本身也要改：加一个 expand_tools。
  * 它必须在 CORE 里 —— 模型得先能调它，才能把别的工具展开。
  */

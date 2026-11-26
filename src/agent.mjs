@@ -77,6 +77,7 @@ import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate, clearSe
 // 历史里几百条旧工具结果碰都不碰，而后者才是大头。slimHistory 是它的超集。
 import { planTurnCompact, slimHistory, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages } from './compact-core.mjs';
 import { currentSegId } from './folded.mjs';
+import { projectDocsBlock } from './harness/project-docs.mjs';
 // 清单：压缩记忆里要带「做到第几步」，所以得把清单读进来。
 import { planTextFor, formatPlan, markToolTouched, resetToolTouched, planEmptyHint, progressBlock } from './plan.mjs';
 // 我自己的长期记忆本：插在那条「user 版规则」末尾，跟着人设一起走。
@@ -535,7 +536,16 @@ export function contextMessage(sessionId = 'default', opts = {}) {
     } catch {}
     _now = _lines.join('\n');
   } catch { _now = ''; }
-  return [_head, _tail, _silent, _plan, _now].filter(Boolean).join('\n\n');
+  /* 【2026-11-26 加·项目说明（AGENTS.md 分层）】放在 _plan 之后、_now 之前：
+   * _now（时钟/电量）每轮都变，必须留在最后；项目说明很少变，放它前面能多保住一截前缀缓存。
+   * 没有文件时返回空串 → filter(Boolean) 滤掉，未配置的项目前缀一个字节都不变。 */
+  let _docs = '';
+  try { _docs = projectDocsBlock({ sessionId }); } catch (e) {
+    console.warn('[project-docs] 项目说明读失败，按没有处理：' + String((e && e.message) || e));
+    _docs = '';
+  }
+
+  return [_head, _tail, _silent, _plan, _docs, _now].filter(Boolean).join('\n\n');
 }
 
 /**

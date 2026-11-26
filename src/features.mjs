@@ -1188,10 +1188,31 @@ export function metaToolNames() {
 }
 
 /** 现在能用的工具名。给了 sessionId 就按会话算，没给退回全局。 */
+/**
+ * 【2026-11-26 加·外部工具（MCP）永不掉线】
+ * 功能开关表是主人手动配的，MCP 工具运行时才出现，不可能在里面；而 isToolEnabled 对查不到
+ * 归属的工具 return false（不是 true）。不开这扇门，MCP 工具会「注册了但模型永远看不见」。
+ * 只改内存、不落盘：重启后由 mcp.mjs 重新登记，避免「上次开过的工具」变成幽灵。
+ */
+const ALWAYS_ON_TOOLS = new Set();
+
+export function registerAlwaysOnToolNames(names) {
+  for (const n of Array.isArray(names) ? names : []) {
+    const s = String(n || '').trim();
+    if (s) ALWAYS_ON_TOOLS.add(s);
+  }
+}
+
+export function isAlwaysOnTool(name) {
+  return ALWAYS_ON_TOOLS.has(String(name ?? ''));
+}
+
 export function enabledToolNames(sessionId = '') {
   const list = getFeatures(sessionId).enabledTools;
-  const miss = [...META_TOOLS].filter((n) => !list.includes(n));
-  return miss.length ? [...list, ...miss] : list;
+  const miss = [...META_TOOLS].filter((n) => !list.includes(n) && !ALWAYS_ON_TOOLS.has(n));
+  /* 外部工具追加在最后：既有工具顺序一个字节都不变（前缀缓存不能因为接了个 MCP 就全废）。 */
+  const extra = [...ALWAYS_ON_TOOLS].filter((n) => !list.includes(n));
+  return [...list, ...(miss.length ? miss : []), ...extra];
 }
 
 /** 这个工具现在能不能用；不认识的工具一律当不能用。 */
@@ -1200,6 +1221,8 @@ export function isToolEnabled(name, sessionId = '') {
   const sid = String(sessionId || '');
   /* 【2026-11-21】元工具永远可用，理由见上面 META_TOOLS 那段。 */
   if (META_TOOLS.has(key)) return true;
+  /* 【2026-11-26】运行时登记的外部工具（MCP）同样永远可用 —— 它们没有功能归属可查。 */
+  if (ALWAYS_ON_TOOLS.has(key)) return true;
   /* 【2026-11-03】一个工具可能被好几个功能声明（spawn_worker 同时属于办事模式和智能体）。
    * 只要**任意一个**声明它的功能开着，这个工具就该能用 —— 不然关掉一个功能会把
    * 另一个功能悄悄弄死。没有 TOOL_OWNERS 记录的（老工具）退回单功能判断。

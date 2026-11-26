@@ -42,6 +42,8 @@ function decodeCmdOutput(v) {
 import { planAction, noteAction } from './plan.mjs';
 import { isToolEnabled, featureOnFor, featureNameOfTool, enabledToolNames } from './features.mjs';
 import { snapshotBeforeWrite } from './rewind.mjs';
+import { validateArgs, formatArgError, argValidateEnabled } from './harness/tool-args.mjs';
+import { riskNoteFor, applyRiskNote } from './harness/exec-policy.mjs';
 import { webSearch, formatResults } from './search.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
 import { borrowedToolDefs } from './borrowed-tools-defs.mjs';
@@ -3545,6 +3547,37 @@ export const toolSchemas = tools.map((t) => ({
   function: { name: t.name, description: t.description, parameters: t.parameters },
 }));
 
+/**
+ * 【2026-11-26 加·外部工具（MCP）注册口】
+ *
+ * 为什么需要这个函数而不是让 mcp.mjs 自己 push：tools 与 toolSchemas 必须是同一时刻同一份
+ * （模型看到的 schema 与可执行表不能漂）。toolSchemas 是启动时 map 出来的静态数组，
+ * 后加的工具得同时补进两边，否则「拿得到 schema 却调不动」或「调得动但看不见」。
+ *
+ * 安全：同名工具直接跳过（内置工具永远优先，外部 server 不能覆盖 write_file 这类）。
+ * 失败：任何异常都不抛 —— 外部工具接不上是小事，启动不能因为它挂。
+ */
+export function registerExternalTools(list) {
+  const added = [];
+  try {
+    const seen = new Set(tools.map((t) => String(t.name || '')));
+    for (const t of Array.isArray(list) ? list : []) {
+      if (!t || !t.name || seen.has(t.name)) continue;
+      if (typeof t.run !== 'function') continue;
+      tools.push(t);
+      toolSchemas.push({
+        type: 'function',
+        function: { name: t.name, description: t.description, parameters: t.parameters },
+      });
+      seen.add(t.name);
+      added.push(t.name);
+    }
+  } catch (e) {
+    console.warn('[mcp] 外部工具注册失败：' + String((e && e.message) || e));
+  }
+  return added;
+}
+
 /** 只把【功能】面板里开着的工具交出去。关掉的功能，模型连看都看不到。 */
 export function enabledToolSchemas(sessionId = '') {
   /* 【2026-11-10 按会话】给了 sessionId 就只交这个会话开着的工具 ——
@@ -3752,10 +3785,32 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
  * 实现上借 runWithToolContext：它会把 override 合并进当前链路那份上下文，
  * ctxNow() 读到的就是新信号，**不碰全局 CTX**，并发会话也不会串。
  */
+/**
+ * 【2026-11-26 加·命令策略分类的消费点】
+ * 只给成功的 run_command 追加一句提示（不弹窗、不拦截）。放在出口而不是 run_command 内部：
+ * 那个工具有七八个 return 分支，逐个加必漏；出口只有一处，且能同时覆盖字符串/对象两种结果。
+ */
+function _noteCommandRisk(name, r, rawArgs) {
+  if (name !== 'run_command' || !r || r.ok === false) return r;
+  try {
+    const args = typeof rawArgs === 'string' ? (rawArgs.trim() ? JSON.parse(rawArgs) : {}) : (rawArgs || {});
+    const cmd = String((args && args.command) || '');
+    if (!cmd) return r;
+    const note = riskNoteFor(cmd);
+    if (!note) return r;
+    try { console.warn('[exec-policy] ' + note + ' :: ' + cmd.slice(0, 120)); } catch { /* 日志失败不影响结果 */ }
+    return applyRiskNote(r, cmd);
+  } catch (e) {
+    console.warn('[exec-policy] 分类失败，按无风险处理：' + String((e && e.message) || e));
+    return r;
+  }
+}
+
 export async function runTool(name, rawArgs, sessionId, overrideSignal) {
   const run = async () => {
     const r = await runToolInner(name, rawArgs, sessionId);
-    return await clipToolResult(name, r, sessionId, rawArgs);
+    const clipped = await clipToolResult(name, r, sessionId, rawArgs);
+    return _noteCommandRisk(name, clipped, rawArgs);
   };
   // 【2026-11-08 严检补】sessionId 可能是空的（会话外跑、启动自检）。空的时候别往 ctx 里塞
   // 一个 undefined —— runWithToolContext 里是 { ...CTX, ...ctx }，塞进去会把全局那份好值盖成空。
@@ -3830,6 +3885,21 @@ async function runToolInner(name, rawArgs, sessionId) {
   } catch {
     return { ok: false, output: `invalid JSON arguments for ${name}` };
   }
+  /* 【2026-11-26 加·工具参数校验】插在 JSON.parse 之后、动作之前 —— 再往后就有副作用了。
+   * 只硬错 required/type/enum；schema 里没声明的字段只 warning 不改；校验器自己崩了必须放行。 */
+  try {
+    if (argValidateEnabled()) {
+      const _va = validateArgs(tool.parameters, args);
+      if (_va && _va.ok === false) {
+        /* 字段名必须是 _errCode —— agent 解构的就是它；叫 errorCode 会被静默丢掉。 */
+        return { ok: false, output: formatArgError(name, _va.errors || []), _errCode: 'INVALID_ARGS' };
+      }
+      if (_va && _va.coerced && _va.coerced !== args) args = _va.coerced;
+    }
+  } catch (e) {
+    console.warn('[tool-args] 校验层自己出错，按放行处理：' + String((e && e.message) || e));
+  }
+
   // 写类工具动手前先留个底，回退时靠它把文件还原回去。
   /* 【2026-10-30】原来是 CTX.snap（模块模板，永远空），回退快照可能一直没留上。改成本轮上下文。 */
   const _snapNow = (() => { try { return ctxNow()?.snap; } catch { return null; } })();

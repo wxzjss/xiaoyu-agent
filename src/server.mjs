@@ -1,4 +1,4 @@
-﻿// Minimal web server: static UI + one SSE endpoint that runs the agent.
+// Minimal web server: static UI + one SSE endpoint that runs the agent.
 
 import { createServer } from 'node:http';
 import { readFile, open as pvOpen } from 'node:fs/promises';
@@ -16554,6 +16554,21 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
        * 2026-11-14 那轮把打印弄丢了，正则永远匹配不到 → startIsolated 必抛错 → 全量回归一启动就红。
        */
       console.log('running: ' + url);
+
+      /* 【2026-11-26 加·MCP 外部工具接入】不 await：外部 server 要 spawn + 握手，
+       * 而上一行 running: 是隔离实例判「服务起来了」的唯一凭据，await 会让全量回归变慢/误判超时。
+       * 放在服务端而不是 electron/main.cjs：node src/server.mjs 与回归实例都不经过 Electron。 */
+      try {
+        import('./mcp.mjs')
+          .then((m) => m.loadAndRegisterMcpTools())
+          .then((r) => {
+            if (r && r.tools && r.tools.length) {
+              const ok = (r.servers || []).filter((s) => s && s.ok).map((s) => s.id);
+              console.log('[mcp] 已接入外部工具 ' + r.tools.length + ' 个' + (ok.length ? '（server: ' + ok.join(', ') + '）' : ''));
+            }
+          })
+          .catch(() => { /* 接不上绝不影响启动 */ });
+      } catch { /* 同上 */ }
       /**
        * 【2026-11-11 加·「干活中途退出重启后，我很早以前发过的消息跑到聊天最底下」】
        *

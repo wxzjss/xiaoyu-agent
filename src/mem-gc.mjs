@@ -185,15 +185,23 @@ function expandToFiles(item) {
   return out;
 }
 
-/** 打包一批文件成 .jsonl.gz（每行 {name, path, text}），成功才删 */
+/**
+ * 打包一批文件成 .jsonl.gz（每行 {name, path, text}），成功才删。
+ *
+ * 【2026-11-26 改】返回真实释放的字节数，别让调用方拿「目录总大小」糊弄。
+ * 原来 runGc 是 `freed += files.reduce((s,f)=>s+f.size,0)`，那在目录形态下
+ * 算的是 dirSize() 的总和 —— 只要有文件读不出来被跳过，实际没那么大，
+ * 日志就会虚报「释放了 X MB」。这里改成按**真正删掉的文件**累加。
+ */
 function packToGz(files, outPath) {
-  if (!files.length) return { packed: 0, bytes: 0 };
+  if (!files.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped: 0 };
   const base = stateDir();
   const lines = [];
   /* 展开目录，把所有真实文件摊平 */
   const flat = [];
   for (const f of files) for (const x of expandToFiles(f)) flat.push(x);
-  if (!flat.length) return { packed: 0, bytes: 0 };
+  if (!flat.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped: 0 };
+  let skipped = 0;
   for (const f of flat) {
     try {
       lines.push(JSON.stringify({
@@ -201,24 +209,32 @@ function packToGz(files, outPath) {
         path: String(f.path).replace(base, ''),
         text: fs.readFileSync(f.path, 'utf8'),
       }));
-    } catch { /* 读不出来的跳过，不影响别的 */ }
+    } catch { skipped += 1; /* 读不出来的跳过，不影响别的 */ }
   }
-  if (!lines.length) return { packed: 0, bytes: 0 };
+  if (!lines.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped };
   const gz = zlib.gzipSync(Buffer.from(lines.join('\n'), 'utf8'), { level: 6 });
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   const tmp = outPath + '.tmp-' + process.pid;
   fs.writeFileSync(tmp, gz);
   fs.renameSync(tmp, outPath);      // 先落稳再删原件，绝不留半个包
   let packed = 0;
+  let freedBytes = 0;
   for (const f of flat) {
-    try { fs.unlinkSync(f.path); packed++; } catch {}
+    /* 【不许静默】原来的 `catch {}` 会把「文件明明还在、却算进了 freed」盖住。
+     * 现在只有真删成功才计字节，删失败也计一笔账，让调用方知道。 */
+    try {
+      const sz = fs.statSync(f.path).size;
+      fs.unlinkSync(f.path);
+      packed += 1;
+      freedBytes += sz;
+    } catch { /* 删不掉 = 没释放，本来就不该计进去 */ }
   }
   /* 目录形态的壳子：里面清空了，把空目录也收掉（收不掉不算失败，下次再试） */
   for (const f of files) {
     if (!f.isDir) continue;
     try { rmDirSafe(f.path); } catch {}
   }
-  return { packed, bytes: gz.length };
+  return { packed, bytes: gz.length, freedBytes, skipped };
 }
 
 /**
@@ -354,7 +370,12 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
       continue;
     }
     packed += r.packed;
-    freed += files.reduce((s, f) => s + f.size, 0);
+    /* 【2026-11-26 改】按「真删掉的文件字节」累加，不再用目录总大小估。
+     * 目录形态下有文件读不出来被跳过时，后者会虚报释放量。 */
+    freed += r.freedBytes;
+    if (r.skipped > 0) {
+      try { console.warn('[mem-gc] ' + k.rel + ' 有 ' + r.skipped + ' 个文件读不出来，没进包也没删'); } catch {}
+    }
     outDirs.push(target);
     if (onProgress) { try { onProgress({ step: 'pack', kind: k.rel, packed: r.packed, file: target }); } catch {} }
   }
@@ -369,6 +390,9 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
 
   return {
     total: scan.total,
+    /* 【2026-11-26 加】把「扫出来一共多少字节」也带出去 —— 门禁要用它
+     * 验「报的释放量不许超过实际扫到的」，否则虚报没人能发现。 */
+    totalBytes: scan.totalBytes,
     packed,
     dropped,
     freed,

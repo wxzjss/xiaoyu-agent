@@ -3071,7 +3071,36 @@ function appendLiveItem(items, ev) {
     const _st = String(ev.text || '').trim();
     if (_st && (ev.kind === 'step' || ev.kind === 'start' || ev.kind === 'mail')) {
       it.steps.push({ kind: String(ev.kind || 'step'), t: _st });
-      if (it.steps.length > 40) it.steps.splice(0, it.steps.length - 40);
+      /* 【2026-11-23 主人钦点·前端可见条数不设限】原来只留最后 40 步，
+       * 子Agent 卡点开就是一小截。现在跟名册同口径（2000 是防爆上限，不是显示上限）。 */
+      if (it.steps.length > 2000) it.steps.splice(0, it.steps.length - 2000);
+    }
+    /**
+     * 【2026-11-26 加·主人报「子Agent 柜子里的工具调用不能展开」】
+     *
+     * 原来这里**只认 step / start / mail 三种带 text 的**，结构化那一步（toolstep）
+     * 因为没有 text 直接被丢掉 —— 前端只剩纯文本流水，一个抽屉都点不开。
+     *
+     * 现在单开一支：推一个带 meta 的 step。字段名跟 task-mode 的 workersSnapshot
+     * 完全一致（t/tool/title/args/output/ok/ms），历史与直播两条路渲染同一个组件。
+     *
+     * 为什么不再往 text 里塞一个字：几个 MB 的 output 塞进 `t` 会让
+     * 「纯文本流水」那条路（日志 / watch_worker）跟着变肥，那是另一条职责。
+     */
+    if (ev.kind === 'toolstep' && ev.meta && typeof ev.meta === 'object') {
+      const m = ev.meta;
+      it.steps.push({
+        kind: 'toolstep',
+        t: String(m.title || m.name || ''),
+        tool: String(m.name || ''),
+        title: String(m.title || ''),
+        args: String(m.args || ''),
+        output: String(m.output || ''),
+        ok: m.ok !== false,
+        ms: Number(m.ms) || 0,
+        round: Number(m.round) || 0,
+      });
+      if (it.steps.length > 2000) it.steps.splice(0, it.steps.length - 2000);
     }
   }
   /* 【2026-11-10 D7·file/sentfile 合成】由上面「收编（A2）」那个分支承担

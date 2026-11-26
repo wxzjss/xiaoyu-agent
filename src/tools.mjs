@@ -3060,6 +3060,14 @@ export const tools = [
             try { noteWorkerProgress(sid, __tid, line); } catch {}
             __wPush('step', line);
           },
+          /* 【2026-11-26 加·主人报「子Agent 柜子里的工具调用不能展开」】
+           * 结构化的一步（参数 / 完整输出 / 成败 / 耗时）单独推一条 toolstep 事件，
+           * 前端把它渲染成能点开的抽屉。纯文本那条 onProgress 照旧走，
+           * 日志 / watch_worker / 主智能体的文字视图都还在吃它，谁都不影响。 */
+          onToolStep: (st) => {
+            try { noteWorkerProgress(sid, __tid, String(st && st.title || ''), st); } catch {}
+            __wPush('toolstep', '', st);
+          },
           /* 【2026-11-16 实时轮次】这条路（单派一个 worker）原来完全没传 onBeat，
            * 一次心跳都没打过，所以 watch_worker 只能看到收尾时那一次写入。 */
           onBeat: (info) => {
@@ -3230,6 +3238,12 @@ export const tools = [
             onProgress: (line) => {
               try { noteWorkerProgress(sid, p.id, line); } catch {}
               __wPush('step', line);
+            },
+            /* 【2026-11-26 加·同批量那条】结构化的一步单独走 toolstep，
+             * 前端渲染成可点开的抽屉。 */
+            onToolStep: (st) => {
+              try { noteWorkerProgress(sid, p.id, String(st && st.title || ''), st); } catch {}
+              __wPush('toolstep', '', st);
             },
             /* 【2026-11-16 实时轮次】不传这个的话 watch_worker 永远显示 0 轮 0 工具，
              * 因为 rounds/tools 只在 finishWorker 收尾时写一次。心跳顺带把轮次打进去。 */

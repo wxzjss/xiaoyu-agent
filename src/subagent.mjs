@@ -357,6 +357,7 @@ const SUB_IDLE_MS = Number(process.env.SUB_IDLE_TIMEOUT_MS) > 0
  * @param {boolean} [opts.allowWrite] 允许它写文件 / 跑命令
  * @param {string} [opts.model]       指定模型（不传就跟主人当前用的那个）
  * @param {(msg:string)=>void} [opts.onProgress] 进度回调（主智能体看不到，日志用）
+ * @param {(step:object)=>void} [opts.onToolStep] 结构化的工具步回调（step 见下方 onToolStep 注释）
  */
 /**
  * 程序本体所在目录（electron / src / public 那一层的父目录）。
@@ -443,6 +444,17 @@ export async function runSubagent({
   model = '',
   sessionId = '',
   onProgress = () => {},
+  /* 【2026-11-26 加·主人报「子Agent柜子里的工具调用不能展开」】
+   *
+   * 原来她干活的每一步只走 onProgress 一句话：`跑命令 ✓ EXIT=1 …`
+   * 输出在**拼这句话的时候**就被截到 110 字了，参数更是只剩「人最关心的那个值」。
+   * 前端拿到的是纯文本，所以柜子里只能是一整段 <pre>，点不出任何抽屉 ——
+   * 想看完整命令和完整输出，一个字都找不回来。
+   *
+   * 现在多加一条结构化通道：一步一个对象，带 args / output（各有上限）/ ok / ms。
+   * onProgress 那条老路**保留不动**（日志、watch_worker 的纯文本视图都还在吃它），
+   * 两条并行，谁都不破坏谁。 */
+  onToolStep = null,
   /**
    * 【2026-11-16 心跳】每跑完一个工具、每进一轮都调一次（只管「还活着」，不传内容）。
    *
@@ -1277,6 +1289,7 @@ export async function runSubagent({
         onProgress(`${label}${__argHint}`);
 
         let out;
+        const __tStart = Date.now();
         if (!allowed.has(tc.name)) {
           out = { ok: false, output: `「${tc.name}」不在你这个子智能体的权限里（只能查、不能改）。` };
         } else {
@@ -1296,6 +1309,21 @@ export async function runSubagent({
           const __first = (__o.split('\n').find((x) => x.trim()) || '').trim();
           try { if (onBeat) onBeat({ round, tool: String(tc.name || '') }); } catch {}
           onProgress(`${label} ${out.ok ? '✓' : '✗'} ${__first.slice(0, 110)}${__o.length > 110 ? ' …' : ''}`);
+          /* 【2026-11-26 加】结构化那一路：带上完整参数与完整输出（各自有上限，
+           * 免得一趟读大文件就把台账撑爆）。前端柜子里的抽屉就靠这一份。 */
+          try {
+            if (typeof onToolStep === 'function') {
+              onToolStep({
+                name: String(tc.name || ''),
+                title: String(label || ''),
+                args: String(tc.arguments || ''),
+                output: __o,
+                ok: Boolean(out.ok),
+                ms: Date.now() - __tStart,
+                round: Number(round) || 0,
+              });
+            }
+          } catch { /* 结构化失败绝不影响她干活 */ }
         }
         toolCount += 1;
 

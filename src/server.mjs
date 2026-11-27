@@ -13773,6 +13773,37 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
             for (const _k of ['reasoning', 'text']) {
               if (_opAcc[_k] && _opAcc[_k].length) { send({ type: _k, text: _opAcc[_k] }); _opAcc[_k] = ''; }
             }
+            /**
+             * 【2026-11-27 修·短句被内联图收集器扣住 → 工具卡跑到开场白前面】
+             *
+             * 内联图收集器在 idle 态**恒定扣住末尾 24 字**（IDLE_HOLD，为了能剥掉
+             * 被切碎的 `<img src="` 前缀）。这本来只是几十毫秒的事，
+             * 但工具事件一到，上面只冲了 _opAcc，被收集器扣住的那 24 字还在里面压着 ——
+             * 于是「我看看这个文件。」这种十几字的开场白整句发不出去，
+             * 屏幕上先弹出工具卡，那句话要等到这一轮结束才补出来，顺序整个反了。
+             *
+             * 实测：全库 2209 段 assistant 正文里 246 段（11.1%）短于 24 字，
+             * 这些段在实时屏幕上会**整段消失**。
+             *
+             * 这里用 drainIdle 而不是 flush：只吐文字、绝不动正在收的图
+             * （flush 会把半张图提前存下来，后面真正的 base64 块就漏成乱码了）。
+             */
+            try {
+              const _dg = _imgSink.drainIdle();
+              if (_dg) {
+                draftText += _dg;
+                if (reg.draft) reg.draft.text = draftText;
+                send({ type: 'text', text: _dg });
+                if (shouldDraft(draftText.length)) {
+                  saveDraft(sessionId, {
+                    text: draftText,
+                    reasoning: draftReasoning,
+                    toolCalls: draftTools,
+                    startedAt: draftStartedAt,
+                  });
+                }
+              }
+            } catch { /* 吐不出来就照旧，别把工具卡耽误了 */ }
             /* 【2026-11-11 加】ts 跟着转发：前端实时流的工具卡也算耗时 */
             if (ev.type === 'tool_start') send({ type: 'tool_start', id: ev.id, name: ev.name, args: ev.args, ts: ev.ts });
             else send({ type: 'tool_end', id: ev.id, name: ev.name, ok: ev.ok, output: ev.output, images: ev.images || 0 });
@@ -13797,6 +13828,37 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       try {
         for (const _k of ['reasoning', 'text']) {
           if (_opAcc[_k] && _opAcc[_k].length) { send({ type: _k, text: _opAcc[_k] }); _opAcc[_k] = ''; }
+        }
+      } catch {}
+      /**
+       * 【2026-11-27 修·这 24 字以前真的发不出去】
+       *
+       * 上面那个收尾 flush 只冲了 `_opAcc`（碎片合并那层），**没冲 `_imgSink`**
+       * —— 而内联图收集器 idle 态恒定扣住末尾 24 字（IDLE_HOLD）。
+       *
+       * 那原本不是问题：13708 行有个 `done` 分支会 flush 收集器。
+       * 可 **`done` 是服务端自己 send 的**（14595 行），
+       * 压根不经过 agent 的 onEvent（`grep "type: 'done'" src/agent.mjs` 是空的）
+       * —— 那条分支永远不执行。而 `flush_draft` 只在断流时发。
+       *
+       * 结果：正常跑完一轮，最后 24 字永远烂在收集器里，屏幕比历史少一截，
+       * 刷新页面（前端从历史重画）才回来。实测 34 字的句子只上屏 10 字，
+       * 丢的是「数据很干净，没有异常。然后她抬起头，说了句晚安。」
+       *
+       * 这里用 flush 而不是 drainIdle：这是**真收尾**，
+       * 还在 b64 态的半张图也该尽力存下来，否则图就永久丢了。
+       */
+      try {
+        const _f = _imgSink.flush();
+        if (_f.images.length) {
+          for (const im of _f.images) {
+            try { sentFiles.push({ path: im.path, kind: 'image' }); } catch {}
+          }
+        }
+        if (_f.text) {
+          draftText += _f.text;
+          if (reg.draft) reg.draft.text = draftText;
+          send({ type: 'text', text: _f.text });
         }
       } catch {}
       commitWireBack();
@@ -13899,6 +13961,13 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
             for (const _k2 of ['reasoning', 'text']) {
               if (_opAcc[_k2] && _opAcc[_k2].length) { send({ type: _k2, text: _opAcc[_k2] }); _opAcc[_k2] = ''; }
             }
+            /* 【2026-11-27 加】出错时也要把内联图收集器压着的尾巴放出去 ——
+             * 否则「话说一半就没了」这个老毛病换个地方再犯一次。 */
+            const _fErr = _imgSink.flush();
+            if (_fErr.images.length) {
+              for (const im of _fErr.images) { try { sentFiles.push({ path: im.path, kind: 'image' }); } catch {} }
+            }
+            if (_fErr.text) { draftText += _fErr.text; send({ type: 'text', text: _fErr.text }); }
           } catch {}
         }
       /**

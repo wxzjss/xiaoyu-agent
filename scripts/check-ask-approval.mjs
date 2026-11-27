@@ -271,16 +271,30 @@ async function cdpWaitDialogAndClick(cdp, wantClickOk) {
     /* 2026-11-14 诊断：每 10 轮（4 秒）dump 一次页面状态 */
     if (i % 10 === 0) {
       try {
+        /**
+         * 【2026-11-28 修·这两个字段一直在骗人】
+         *
+         * 原来写的是 `turns: (window.turns||[]).length` 和
+         * `busy: String(window._curInFlight)` —— 可页面上**根本没有这两个变量**
+         * （`grep -c` 都是 0）。于是 dump 永远打印 `turns:0` / `busy:"undefined"`，
+         * 看着像「这一轮压根没开」，实际上只是探针在读不存在的名字。
+         * 我上一轮就是被这两行带偏，跑到定价逻辑里去翻了一整天。
+         *
+         * 现在换成页面上真实存在的量：
+         *   · 发送按钮是不是禁用（busy 的直接体现）
+         *   · 消息气泡数（有没有新气泡长出来）
+         *   · 最后一条消息的尾巴（贴出弹窗标题/错误原文）
+         */
         const st = await cdpTry(cdp, `return JSON.stringify({
           dlgOpen: !!(document.getElementById('confirmDlg') || {}).open,
           dlgExists: !!document.getElementById('confirmDlg'),
           title: ((document.getElementById('confirmTitle')||{}).textContent||'').slice(0,80),
           msgs: document.querySelectorAll('.msg').length,
-          lastMsg: ((document.querySelector('.msg:last-child')||{}).textContent||'').slice(0,120),
+          lastMsg: ((document.querySelector('.msg:last-child')||{}).textContent||'').slice(0,160),
           hidden: document.hidden,
-          sid: String(window.sessionId||''),
-          turns: (window.turns||[]).length,
-          busy: String(window._curInFlight),
+          sid: String((window.__logState && window.__logState.sid) || ''),
+          sendDisabled: !!(document.getElementById('send') || {}).disabled,
+          inFlightRemembered: !!(window.__xyLiveStartAt),
         })`);
         fsAppend(DIALOG_LOG, 'i=' + i + ' ' + st);
       } catch (e) {}
@@ -360,6 +374,28 @@ async function waitTurnEnd(base, sid, maxMs = 150000) {
 
 const _isoPort = Number(process.env.XY_CHECK_PORT) || 8795;
 const _isoCdp = Number(process.env.XY_CHECK_CDP) || 9223;
+
+/**
+ * 【2026-11-28 修·这条检查以前在全量里是「必红且要等 833 秒」】
+ *
+ * 病根不在审批链路，在**它前面那一步要靠模型自己想起来调工具**。
+ * 夹具默认只回文字，于是 ui_observe/ui_key 一步都不会发生 → 弹窗永远不出现
+ * → 只能干等到超时（225 轮 × 400ms 还要重试两轮）。
+ *
+ * 原来的处理是塞进 run-all-checks 的 liveModelChecks 里 SKIP —— 等于没测。
+ * 2026-11-23 那次把那个名单清空之后，这条就一直红着。
+ *
+ * 现在改成：给夹具一段**确定性工具序列**（ui_observe → ui_key），
+ * 她「会不会自己选工具」不再是这条检查的前提，而审批链路本身照旧真跑。
+ * 靶子窗口的 hwnd 得等起来才知道，所以脚本在 spawnTargetWindow 之后才注入。
+ */
+function installToolScript(hwnd) {
+  process.env.XY_TEST_TOOL_SCRIPT = JSON.stringify([
+    { name: 'ui_observe', arguments: { hwnd: Number(hwnd), why: '回归：动手前先看一眼' } },
+    { name: 'ui_key', arguments: { keys: 'ctrl+delete', why: '回归：这条键会删东西，该问一声' } },
+  ]);
+}
+
 const iso = await startIsolated({ appPort: _isoPort, cdpPort: _isoCdp });
 let np = null;
 try {
@@ -383,6 +419,8 @@ try {
   np = await spawnTargetWindow();
   if (!np) throw new Error('靶子窗口没起来（拉起的那条路没回传 hwnd）');
   console.log('靶子窗口：pid=' + np.pid + ' hwnd=' + np.hwnd);
+  /* 拿到 hwnd 才编得出工具序列 —— 必须赶在第一次请求之前装好 */
+  installToolScript(np.hwnd);
 
   await sleep(1500);
   const cdp = await cdpConnect({ port: iso.cdpPort, match: iso.base });

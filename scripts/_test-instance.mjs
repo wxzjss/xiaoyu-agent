@@ -169,6 +169,31 @@ function startMockModel() {
     ? Math.floor(Number(process.env.XY_TEST_TOOL_ROUNDS))
     : 0;
   const seen = new Map();   // 分组键 → 已经发过几次 tool_calls
+
+  /* 【2026-11-28 加·可编排的工具序列：让「模型愿不愿意调工具」不再是测不出来的事】
+   *
+   * 病根：check-ask-approval 要验的是「危险动作 → 弹窗 → 点允许/不许」，
+   * 可它前面卡着一步「模型得自己想起来先调 ui_observe 再调 ui_key」。
+   * 夹具默认只回文字、永远不调工具 → 那条链路一步都走不到，
+   * 检查只能干等到超时再判红（实测 833 秒）。
+   *
+   * 以前的办法是把它塞进 liveModelChecks 直接 SKIP —— 等于没测。
+   * 现在给夹具一个**确定性脚本**：XY_TEST_TOOL_SCRIPT='[{"name":"ui_observe","arguments":{...}}, ...]'
+   * 按「本轮已经调过几个工具」取下一步，取完就正常收尾。
+   *
+   * 轮次怎么算：数「最后一条 user 之后有几个 tool 消息」—— 这正好等于本轮已经发生的工具调用次数。
+   * 不靠模块级计数器，所以新的一句话会自动从第 0 步重来（check-ask-approval 要跑两轮）。
+   */
+  /* 每次请求现读，不在这里固化 —— 检查脚本要等靶子窗口起来才知道 hwnd，
+   * 那是在 startIsolated 之后。固化了就永远读不到（第一版栽在这）。 */
+  const readToolScript = () => {
+    const raw = String(process.env.XY_TEST_TOOL_SCRIPT || '').trim();
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr.filter((s) => s && s.name) : [];
+    } catch { return []; }
+  };
   return createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       res.setHeader('Content-Type', 'application/json');
@@ -194,7 +219,25 @@ function startMockModel() {
       let useTools = false;
       let toolName = 'note';
       let toolArgs = '{"action":"view"}';
-      if (toolRounds > 0) {
+      /* 【XY_TEST_TOOL_SCRIPT】优先级最高：只要配了脚本，就只按脚本走。
+       * 数的是「最后一条 user 之后已经出现过几个 tool 消息」= 本轮第几步。 */
+      const toolScript = readToolScript();
+      if (toolScript.length) {
+        let step = 0;
+        const msgs = Array.isArray(body.messages) ? body.messages : [];
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          if (msgs[i] && msgs[i].role === 'user') break;
+          if (msgs[i] && msgs[i].role === 'tool') step += 1;
+        }
+        const next = toolScript[step];
+        if (next) {
+          useTools = true;
+          toolName = String(next.name);
+          toolArgs = typeof next.arguments === 'string'
+            ? next.arguments
+            : JSON.stringify(next.arguments || {});
+        }
+      } else if (toolRounds > 0) {
         try {
           const toolNames = (body.tools || []).map((t) => String(t?.function?.name || ''));
           /* 【怎么区分主轮和子Agent】

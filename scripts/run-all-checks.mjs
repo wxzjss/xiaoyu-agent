@@ -83,9 +83,17 @@ if (onlyArg !== undefined) {
   console.log('分片跑：--only=' + keys.join(',') + ' → ' + scripts.length + ' 个脚本');
 }
 
-// This live desktop probe expects the model to select native tools. The
-// offline fixture replies with text only, so report the untested probe explicitly.
-const liveModelChecks = new Set();
+/* 【2026-11-28 改·这个名单现在只剩「真的没法离线跑」的检查】
+ *
+ * 原来这里有 `check-ask-approval.mjs`，理由写的是「夹具只回文字，模型不会选原生工具」。
+ * 那个理由本身没错，可对着的药是「让夹具能按脚本调工具」（_test-instance 的
+ * XY_TEST_TOOL_SCRIPT），不是「把它跳过」。2026-11-23 那次把名单清空，
+ * 于是这条检查在全量里每次都要干等到超时（实测 833 秒）再判红 —— 白烧 14 分钟。
+ *
+ * 现在它走确定性工具序列，离线就能真跑。**别再把检查往这个名单里塞**：
+ * 塞进去等于假装测过。真遇到「必须真模型」的，先问「夹具能不能造出这个场景」。
+ */
+const liveModelChecks = new Set([]);
 if (process.env.XY_TEST_LOCAL_MODEL !== '0') {
   const skipped = scripts.filter((file) => liveModelChecks.has(file));
   if (onlyArg !== undefined && skipped.length === scripts.length) {

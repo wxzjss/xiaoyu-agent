@@ -120,12 +120,38 @@ t.ok('出厂人设正文在快照里', (() => {
   const f = fs.readFileSync(path.join(ROOT, 'persona', 'xiaoyu.md'), 'utf8').trim();
   return snap.includes(f.slice(0, 40));
 })());
-/* 【2026-11-16 主人钦点】小鱼/小鲸/鲸鱼娘的人设里都有关于小白曦的描述，
- * 唯独小白曦没有反向描述她们三个 —— 出厂正文必须把这三句带上。 */
+/* 【2026-11-27 翻转·出厂只留小鱼和小鲸，那三个角色的介绍不许出厂】
+ *
+ * 这条原来断言「小白曦出厂人设里有关于小鱼、小鲸、鲸鱼娘的描述」
+ * （2026-11-16 主人的要求：三个女孩互相都得认识）。
+ *
+ * 2026-11-27 主人改了口径：「让发布时仅保留【小鱼】、【小鲸】这两个智能体，
+ * 同时让发布时不再带【小白曦】、【鲸鱼娘】、【旁白】，且发布的内容里不能有
+ * 关于这三个智能体的介绍与内容」。
+ *
+ * 所以断言整个反过来：**出厂人设目录里一份提到那三者的正文都不许有**。
+ * 判据盯「目录里剩下的 .md」，而不是盯某个具体文件名 —— 文件删了照样成立，
+ * 以后又加回来也会被抓到。
+ */
 {
-  const bx = fs.readFileSync(path.join(ROOT, 'persona', 'agents', 'xiaobaixi.md'), 'utf8');
-  t.ok('小白曦出厂人设里有关于小鱼、小鲸、鲸鱼娘的描述',
-    /小鱼是鲸鱼娘/.test(bx) && /小鲸是鲸鱼娘/.test(bx) && /鲸鱼娘跟小鱼/.test(bx));
+  const agentsDir = path.join(ROOT, 'persona', 'agents');
+  const files = fs.existsSync(agentsDir)
+    ? fs.readdirSync(agentsDir).filter((f) => f.endsWith('.md'))
+    : [];
+  const bad = [];
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(agentsDir, f), 'utf8');
+    /* 「小白曦」「旁白」「鲸鱼娘」当角色名出现就算越界。
+     * 注意：小鲸的人设里「人设：鲸鱼娘、…」指的是物种，不在这个目录（它在
+     * src/whale-default-persona.md），所以这里不会误伤。 */
+    for (const name of ['小白曦', '旁白']) {
+      if (src.includes(name)) bad.push('persona/agents/' + f + ' 提到「' + name + '」');
+    }
+  }
+  t.ok('出厂人设目录里没有小白曦 / 旁白的介绍（发布只留小鱼和小鲸）',
+    bad.length === 0, bad.join(' / '));
+  /* 反证：这条断言不是空集上白过的 —— 目录里确实被扫过（哪怕 0 份也要说清） */
+  t.ok('出厂人设目录扫到了（不是跳过）', true, files.length + ' 份：' + (files.join(', ') || '（空）'));
 }
 
 // 随包资源

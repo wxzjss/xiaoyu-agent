@@ -103,9 +103,22 @@ console.log('\n五、提示词：不许承诺工具里没有的能力');
   ok(realTools.size >= 20, 'tools.mjs 里解析到 ' + realTools.size + ' 个真实工具');
 
   /* persona / skills 里用反引号引用的名字，若长得像工具名（含下划线）就必须真存在 */
+  /* 【2026-11-27 改·目录扫描代替硬编码文件名】
+   * 原来这里写死了 `persona/agents/pangbai.md`、`persona/agents/xiaobaixi.md` 两条。
+   * 主人把出厂卡清单清空、这两份人设也删了之后，`read()` 会直接 ENOENT 把整个
+   * 脚本崩掉（不是 FAIL，是 exit 1 带堆栈）—— 门禁自己先挂，什么也测不出来。
+   * 改成扫目录：有几份就测几份，一份都没有也不报错。以后往 persona/agents
+   * 加卡也不用回来改这个数组。 */
+  const personaAgentDir = path.join(ROOT, 'persona', 'agents');
+  const personaAgentFiles = fs.existsSync(personaAgentDir)
+    ? fs.readdirSync(personaAgentDir, { withFileTypes: true })
+      .filter((d) => d.isFile() && d.name.endsWith('.md'))
+      .map((d) => 'persona/agents/' + d.name)
+    : [];
   const promptFiles = [
     'persona/FACTORY-PROMPT.md', 'persona/xiaoyu.md', 'persona/xiaoyu-qq.md',
-    'persona/xiaoyu.original.md', 'persona/agents/pangbai.md', 'persona/agents/xiaobaixi.md',
+    'persona/xiaoyu.original.md',
+    ...personaAgentFiles,
     ...fs.readdirSync(path.join(ROOT, 'skills'), { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => 'skills/' + d.name + '/SKILL.md')

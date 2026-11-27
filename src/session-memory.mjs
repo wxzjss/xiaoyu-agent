@@ -43,6 +43,16 @@ const isId = (id) => typeof id === 'string' && ID_RE.test(id);
 /**
  * 【2026-11-03 记忆系统严检】原子写：先写 .tmp 再 rename 覆盖。
  * 理由同 my-memory.mjs 的 writeMemAtomic：整份 writeFileSync 写一半挂了就全废。
+ *
+ * 【2026-11-27 修·P0 递归爆栈】
+ * 原来 rename 失败时走的是 `writeMemAtomic(file, text)` —— **又调自己一遍**。
+ * 而它进函数第一件事还是「写 tmp + rename」，rename 要是被占着（杀毒扫描锁文件
+ * 在 Windows 上很常见），就会无限自调用直到 RangeError: Maximum call stack size exceeded，
+ * 而且**每次递归都在 tmp 目录里多留一个垃圾文件**。会话记忆最怕的就是这个：
+ * 平时不发作，一发作就是「本子彻底写不进去 + 栈溢出把整轮弄崩」。
+ *
+ * 现在照 my-memory.mjs 那条已经跑了两年的路子：失败就**退回直接整份写**。
+ * 姿势没有内容重要 —— 半截 tmp 换不来一份真记忆。
  */
 function writeMemAtomic(file, text) {
   const tmp = String(file).replace(/[^\\/]+$/, '.tmp-mem-' + process.pid + '-' + Math.random().toString(36).slice(2, 8));
@@ -52,7 +62,7 @@ function writeMemAtomic(file, text) {
     return 'rename';
   } catch (e) {
     try { unlinkSync(tmp); } catch {}
-    try { writeMemAtomic(file, text); return 'direct'; } catch (e2) {
+    try { writeFileSync(file, text, 'utf8'); return 'direct'; } catch (e2) {
       try { console.warn('[session-memory] 记忆写失败 ' + file + ': ' + (e2 && e2.message)); } catch {}
       throw e2;
     }

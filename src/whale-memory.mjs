@@ -60,7 +60,11 @@ function writeMemAtomic(file, text) {
     return 'rename';
   } catch (e) {
     try { rmSync(tmp, { force: true }); } catch {}
-    try { writeMemAtomic(file, text); return 'direct'; } catch (e2) {
+    /* 【2026-11-27 修·P0 递归爆栈】原来这里写的是 `writeMemAtomic(file, text)` —— 自己调自己。
+     * rename 被占（Windows 上杀毒扫描锁文件是常事）时就会无限自调用，最后
+     * RangeError: Maximum call stack size exceeded，而且每次递归还多留一个 tmp 垃圾。
+     * 照 my-memory.mjs 那条跑了两年的路子：退回直接整份写，内容比姿势重要。 */
+    try { writeFileSync(file, text, 'utf8'); return 'direct'; } catch (e2) {
       try { console.warn('[whale-memory] 记忆写失败 ' + file + ': ' + (e2 && e2.message)); } catch {}
       throw e2;
     }

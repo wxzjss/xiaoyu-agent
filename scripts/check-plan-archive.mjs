@@ -15,12 +15,19 @@
  *   ⑤ 刚好 10 条（没超过）→ 一条不动
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { makeChecker } from './_harness_util.mjs';
 
 const t = makeChecker('清单超十条归档');
 const ROOT = path.resolve(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 const KEY = '__gate_archive_' + Date.now();
+/*
+ * 【2026-11-27 加·隔离】以前不设 MINI_AGENT_DATA：cfg.dataDir 就是**主人的真实 data**，
+ * 这个门禁会往真实 plan 目录写探针；跑到一半被掐（重启/打断）就留残骸，历史上攒过 140 份。
+ * 现在一律先指到临时目录，再 import plan/config —— 跑多少次都不碰主人数据。
+ */
+process.env.MINI_AGENT_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-plan-archive-'));
 
 const plan = await import('file:///' + ROOT.replace(/\\/g, '/') + '/src/plan.mjs?t=' + Date.now());
 const cfg = await import('file:///' + ROOT.replace(/\\/g, '/') + '/src/config.mjs?t=' + Date.now());

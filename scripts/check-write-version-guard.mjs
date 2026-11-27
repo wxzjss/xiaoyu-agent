@@ -21,12 +21,19 @@
  * 跑法：node scripts/check-write-version-guard.mjs
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { makeChecker } from './_harness_util.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const t = makeChecker('工具 / 写文件覆盖前对账（P1-2）');
+/*
+ * 【2026-11-27 加·隔离】以前 runTool 用的是真实 config.dataDir → workspaceFor(SID) 落在
+ * 主人真实 .state/sessions/<SID>/ 里（还带 go 的 p12-target.txt 探针）。虽然 finally 会清，
+ * 但中途被掐就会留一份假会话。现在先指到临时目录再 import 工具链。
+ */
+process.env.MINI_AGENT_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-write-guard-'));
 
 /* 源码级断言 */
 const toolsSrc = fs.readFileSync(path.join(ROOT, 'src', 'tools.mjs'), 'utf8');

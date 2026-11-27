@@ -365,6 +365,34 @@ function slimNote(file, origLen, level, dead = false) {
 }
 
 /**
+ * 只算「整份在哪」那半句 —— 给**参数分支**用（2026-11-28 加）。
+ *
+ * 为什么单独抽出来而不是让参数分支也调 slimNote：
+ * 参数那条标记的措辞不一样（`[已瘦身·参数原文 N 字，整份 ...]`，
+ * 没有「原文/仅留指针」那两档的概念），但**下半句的判据必须一模一样**：
+ * 短路径（不能把本机用户名/盘符写进上下文）+ existsSync（文件没了就不许写路径）。
+ *
+ * 上一版参数分支自己拼 `'，整份在 ' + file`，两个判据一个都没有 —— 实测会产出
+ * 指着已回收文件的假指针，而且带绝对路径。同一件事只许有一份实现。
+ *
+ * @returns {string} 形如 `，整份 .state/slim/x/0007-args-xxx.txt，要原文用 read_file 读它`
+ *                   或 `，原文已回收` 或 `，存盘失败`
+ */
+function slimNoteTail(file) {
+  if (!file) return '，存盘失败';
+  let rel = '';
+  try {
+    const norm = String(file).replace(/\\/g, '/');
+    const k = norm.lastIndexOf('/.state/');
+    rel = k >= 0 ? norm.slice(k + 1) : norm;
+  } catch { return '，存盘失败'; }
+  let alive = false;
+  try { alive = existsSync(file); } catch { alive = false; }
+  if (!alive) return '，原文已回收';
+  return '，整份 ' + rel + '，要原文用 read_file 读它';
+}
+
+/**
  * 这条消息已经被瘦到第几档。没有标记 → 0（没瘦过）。
  *
  * 老格式（`[已瘦身·原文 N 字，整份在 ...`）一律当 1 档 —— 它确实只瘦了一级，
@@ -382,7 +410,7 @@ function slimNote(file, origLen, level, dead = false) {
  *      —— 光有 `[已瘦身` 三个字不算，源码里那是个字符串常量。
  *   ② 位置：2 档整条就是这一句；1 档它挂在**最末尾**，前面紧挨着截断说明。
  */
-const SLIM_RE = /\[已瘦身·(?:原文|仅留指针|已清空)\s+\d+\s+字[^\]]*\]/;
+const SLIM_RE = /\[已瘦身·(?:(?:参数)?原文|仅留指针|已清空)\s+\d+\s+字[^\]]*\]/;
 
 function slimLevelOf(text) {
   const s = String(text || '');
@@ -404,7 +432,23 @@ function slimLevelOf(text) {
    * 要求特定措辞会把它们全判成「不是残骸」，然后**再压一遍**（存一份残骸当原文）。
    */
   const before = s.slice(0, end - m[0].length);
-  if (before.trim() !== '' && !before.endsWith('\n')) return 0;
+  /**
+   * ══ 【2026-11-28 修·参数分支的换行是「字面 \n」不是真换行】══
+   *
+   * tool / assistant 正文是真字符串，`clipMiddle(...) + '\n' + slimNote(...)`
+   * 拼出来的是**真换行（码点 10）**，`endsWith('\n')` 一下就中。
+   *
+   * 可 tool_calls 的 `f.arguments` 里装的是 **JSON 源码**，换行被转义成
+   * `\\n`（两字节：92 + 110）。实测码点：`...88,88,92,110`。
+   * 于是同一个判据在参数这条路上永远失败 → slimLevelOf 返回 0 →
+   *   · 参数残骸不算残骸，永远不会被降档；
+   *   · isDeadPointer 第一行就 `return false`，**死指针清理永远轮不到参数**。
+   *
+   * 这就是探针实测到的「原文删光、标记纹丝不动」的真因。
+   * 判据放宽成「真换行 或 字面 \n」——两边都是「上一段结束了」的同一个语义。
+   */
+  const beforeEndsLine = before.endsWith('\n') || before.endsWith('\\n');
+  if (before.trim() !== '' && !beforeEndsLine) return 0;
   /* 「已清空」＝原文已回收、正文只剩一句话，这是最深一档，不能再降了。 */
   if (s.includes('已清空')) return 2;
   if (s.includes('仅留指针')) return 2;
@@ -1188,15 +1232,63 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
       for (const tc of m.tool_calls) {
         const f = tc && tc.function;
         if (!f || typeof f.arguments !== 'string') continue;
-        if (f.arguments.length <= argsLimit || f.arguments.includes(SLIM_MARK)) continue;
+        /**
+         * ══ 【2026-11-28 修·参数分支原来**没有**死指针清理这条路】══
+         *
+         * 原来这一行是 `if (f.arguments.length <= argsLimit || f.arguments.includes(SLIM_MARK)) continue;`
+         * —— 只要带上标记就直接跳过。于是 tool / assistant 正文那条路有的
+         * 「原文被回收了就把残骸压到最短、别再写假路径」，参数这条路**一步都没有**。
+         *
+         * 实测（探针跑过）：20029 字参数瘦到 435 字 → 删掉原文文件 → 再瘦一遍，
+         * 标记**纹丝不动**，照旧写着「整份 .state/slim/argx/0001-args-xxx.txt，
+         * 要原文用 read_file 读它」。下一个「我」照着读只会 ENOENT。
+         * 而且这比正文那条更隐蔽：参数里塞的是完整文件内容，「看起来像有原文」。
+         *
+         * 现在拆成两条：
+         *   · 没瘦过 → 正常瘦（走下面的逻辑）；
+         *   · 瘦过但成了**死指针** → 压到最短，绝不留路径。
+         * 已经是残骸且指针还活着 → continue（幂等，不反复重压）。
+         */
+        const _argsHadMark = f.arguments.includes(SLIM_MARK);
+        if (_argsHadMark) {
+          if (!isDeadPointer(f.arguments)) continue;   // 活指针：不重复处理
+          /* 死指针：压成一句「原文已回收」。
+           * 注意字数要报**原始参数**的大小，不是上次残骸的大小 ——
+           * 从旧标记里把 `N 字` 抠出来（`参数原文 20029 字`），抠不到才退回当前长度。
+           * 报残骸长度会写成「已清空 参数原文 435 字」，下一个「我」会以为
+           * 这条参数本来就只有 435 字，从而低估丢掉的东西有多大。 */
+          const mOrig = /参数原文\s+(\d+)\s*字/.exec(f.arguments);
+          const origLen = mOrig ? Number(mOrig[1]) : f.arguments.length;
+          /* **先算再判**，压完不更短就不动（MEMORY 第 11 条：门槛是死的，边界永远存在）。 */
+          const dead = SLIM_MARK + '·已清空 参数原文 ' + origLen + ' 字，原文已回收]';
+          if (dead.length < f.arguments.length) { f.arguments = dead; changed++; }
+          continue;
+        }
+        if (f.arguments.length <= argsLimit) continue;
         const orig = f.arguments;
         const file = saveSlimOriginal(sessionId, i, 'args', orig);
         if (file) saved.push(file);
         const keepHead = isOld ? 200 : SLIM_ARGS_NEAR - 400;
-        // 【2026-11-05 修】走 slimArgsKeepingJson：先解析再截大字段，
-        // 保证瘦完之后仍然是一段合法 JSON。
-        const argsNote = SLIM_MARK + ' 参数原文 ' + orig.length + ' 字'
-          + (file ? '，整份在 ' + file : '') + ']';
+        /**
+         * ══ 【2026-11-28 修·参数分支也会写假指针】══
+         *
+         * 原来这里自己拼一句：
+         *     `[已瘦身 参数原文 N 字，整份在 C:\Users\<本机用户名>\AppData\...\0001-args-xxx.txt]`
+         * 两个问题，全被实测证实（探针跑过）：
+         *   ① **绝对路径**。tool / assistant 那条路走 slimNote，会把路径压成
+         *      `.state/slim/<sid>/...`；这里没走，于是把本机用户名、盘符一起写进了
+         *      上下文 —— 别的机器上照着读必然读不到，还白占字数。
+         *   ② **不检查文件还在不在**。slim 目录是滚动回收的（SLIM_KEEP_MAX_FILES），
+         *      1 小时前的原文就被 pruneSlimDir 删了，可标记还写着「整份在 xxx」——
+         *      下一个「我」照它 read_file 只会拿到 ENOENT，然后以为原文丢了。
+         *      实测：存盘 → 删文件 → 历史里的标记纹丝不动，照旧写着那个路径。
+         *
+         * 这正是 MEMORY 第 16 条（假指针）换了个分支复发。修法不是再写一遍三种状态，
+         * 而是**直接复用 slimNote** —— 那里已经做对了：短路径 + existsSync + 三态措辞。
+         * 同一件事只许有一份实现（计划书第 17 轮那条教训）。
+         */
+        const argsNote = SLIM_MARK + '·参数原文 ' + orig.length + ' 字'
+          + slimNoteTail(file) + ']';
         f.arguments = slimArgsKeepingJson(orig, {
           head: keepHead,
           tail: isOld ? 100 : 400,

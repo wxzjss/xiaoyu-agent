@@ -423,6 +423,11 @@ export function setHistory(sid, turns) {
   st.turns = Array.isArray(turns) ? turns : [];
   /* 【2026-11-12 修】原来这里无条件 st.live = null（换屏清直播）。清还是要清，
    * 但「切回一个正在跑的会话」时先用本会话上一份快照垫住那一拍 —— 见 liveCache 注释。 */
+  /* 【2026-11-27 恢复·同屏 + 不 running → 清 live】
+   * 同屏时历史才是真源：一轮跑完收尾之后，那份 live 快照已经过时，
+   * 留着会让屏幕上多一份「还在跑」的壳。
+   * 只在「不 running」时清 —— 正在跑的时候清掉会闪一下空白。 */
+  if (!changedScreen && st.live && st.live.running !== true) st.live = null;
   if (changedScreen) {
     const _pad = restoreLiveFor(_sid || effectiveSid());
     st.live = _pad;

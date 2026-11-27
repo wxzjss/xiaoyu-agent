@@ -2813,10 +2813,12 @@ function appendLiveItem(items, ev) {
   /* 排队轮会复用现有清单。轮末用不可枚举属性封口，避免跨轮拼接正文；
    * rate_limited 属于同一轮的重试，照常接着写。 */
   if (ev.type === 'done' || ev.type === 'aborted' || ev.type === 'error') {
+    /* 【2026-11-27 恢复】封口要钉在**最近那条正文**上，别只钉「最后一条」。
+     * 以前最后一条不是 text（比如收尾前还想了两句 → think）就 break，等于没封 ——
+     * 下一轮开头那句话于是并进了上一轮的收尾里（跨轮粘连）。 */
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i];
-      if (!it) continue;
-      if (it.k !== 'text') break;          // 最后一条不是正文，本来就已经断开
+      if (!it || it.k !== 'text') continue;
       try { Object.defineProperty(it, '__segEnd', { value: true, enumerable: false, configurable: true }); } catch { it.__segEnd = true; }
       break;
     }
@@ -2827,14 +2829,18 @@ function appendLiveItem(items, ev) {
   if (ev.type === 'text') {
     const t = String(ev.text || '');
     if (ev.notice) { if (t) items.push({ k: 'note', t }); return; }
+    /* 【2026-11-27 恢复·think 里有空行 = 断开】她一句思考里出现空行，代表「这段想完了」，
+     * 后面这句是新段落 —— 不许并回前一段（不然屏幕上就是「（A）（B）」粘成一条）。 */
+    const _break = items.__break === true;
+    if (_break) items.__break = false;
     const p = last();
-    if (p && p.k === 'text' && !p.__segEnd) { p.t += t; return; }
+    if (p && p.k === 'text' && !p.__segEnd && !_break) { p.t += t; return; }
     /* 【2026-11-14 修·正文被思考切成两段】last() 是 think 时，
      * 说明这段话被思考块隔开了 → 往前找那条 text 并把新字**并回去**。
      * 规则：**只有 think 透明** —— 遇到别的（工具卡 / note / worker / whale）就停，
      * 那是真的分段线，不许跨过去合并。
      * （原来这里直接 push 一条新 text → 屏幕上同一句话变成两个气泡。） */
-    if (p && p.k === 'think' && !p.__segEnd) {
+    if (p && p.k === 'think' && !p.__segEnd && !_break) {
       for (let i = items.length - 2; i >= 0; i--) {
         const x = items[i];
         if (!x) break;
@@ -2855,6 +2861,8 @@ function appendLiveItem(items, ev) {
     const p = last();
     if (p && p.k === 'think') p.t += t;
     else items.push({ k: 'think', t });
+    /* 【2026-11-27 恢复】思考里出现空行 → 下一段正文另起一条（判据就在这里，别删）。 */
+    if (/\n\s*\n/.test(t)) items.__break = true;
   } else if (ev.type === 'tool_start') {
     /* 【2026-11-11 加】startedAt 从事件上读（agent 发 tool_start 时带 ts）——
      * 前端工具卡「正在跑 · Xs」的动态耗时靠它。旧事件没带就是 0，前端不画耗时。 */

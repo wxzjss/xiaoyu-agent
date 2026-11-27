@@ -634,36 +634,44 @@ function pruneSaveArchives() {
 
 function archiveFinishedSteps(key, state) {
   try {
-    const steps = Array.isArray(state.steps) ? state.steps : [];
-    const finished = steps.filter((st) => st && (st.status === 'done' || st.status === 'skipped'));
-    if (finished.length <= ARCHIVE_KEEP_DONE) return 0;
-
-    // 按在清单里出现的先后排（不按 id：老清单删过步，id 会有空洞）
-    const ranked = finished
-      .map((st) => ({ st, idx: steps.indexOf(st) }))
-      .sort((a, b) => a.idx - b.idx);
-
-    // 【2026-11-08 修】原来这里一次只收 10 条、然后循环。
-    // 循环会把「最新做完的那几条」也当成最老的收走，而且收完还重编号，
-    // 外面拿着的 stepId 全错位 —— 打勾会改到别的步骤上。
-    //
-    // 现在：只收一批，收「最老的 10 条」，剩下的（包括最新的）一条不动；
-    // 收完绝对不重编号 —— id 就是身份证，动了就没人认得出谁是谁。
-    const take = ranked.slice(0, finished.length - ARCHIVE_KEEP_DONE).map((x) => x.st);
-    const takeSet = new Set(take);
-
-    // 【2026-11-15 主人新规矩】只要打勾的 done 超 10 条就清最旧的，只留 10 条；
-    // pinned 也不例外 —— 归档里有底，不算丢。
-    const movable = take;
-    if (!movable.length) return 0;
-    const movableSet = new Set(movable);
-
-    // 先单独存一份档：只放这批，别把没做完的也写进去
-    archivePlan(key, { ...state, steps: movable, notes: [] }, 'done-over');
-
-    // 从当前清单摘掉（id 原样保留，绝不重编号）
-    state.steps = steps.filter((st) => !movableSet.has(st));
-    return movable.length;
+    const archivedFrom = Array.isArray(state.steps) ? state.steps.length : 0;
+    let total = 0;
+    /**
+     * 【2026-11-27 恢复·摘完要再数一遍】
+     *
+     * 以前只搬一刀就返回：清单里 done 一旦攒到 30 条，这一次搬完剩 20 条，
+     * 而下一轮打勾只新增 1 条 → 每次都「搬 11 条/剩 10 条」，看着对，实则每次都在搬；
+     * 更糟的是某些路径（一次改多步、导入、批量勾）一下多出十几条 done，
+     * 一刀搬不完，剩下的就永远超着 —— 主人问过「清单怎么还有 40 多条」。
+     *
+     * 现在：搬一批 → **再数一遍还剩多少** → 还超就接着搬，直到 ≤ ARCHIVE_KEEP_DONE。
+     * guard 上限防死循环（正常 1~2 轮就收工）。
+     * id 原样保留，绝不重编号（id 是身份证，动了外面拿着的 stepId 就打错勾）。
+     */
+    for (let guard = 0; guard < 40; guard += 1) {
+      const left = (Array.isArray(state.steps) ? state.steps : [])
+        .filter((st) => st && (st.status === 'done' || st.status === 'skipped'));
+      if (left.length <= ARCHIVE_KEEP_DONE) break;
+      // 按在清单里出现的先后排（不按 id：老清单删过步，id 会有空洞）
+      const ranked = left
+        .map((st) => ({ st, idx: state.steps.indexOf(st) }))
+        .sort((a, b) => a.idx - b.idx);
+      const take = ranked.slice(0, left.length - ARCHIVE_KEEP_DONE).map((x) => x.st);
+      if (!take.length) break;
+      const takeSet = new Set(take);
+      /* 只存这批，别把没做完的也写进去；这三个字段让读档的人一眼认出「这不是完整清单」。 */
+      archivePlan(key, {
+        ...state,
+        steps: take,
+        notes: [],
+        partial: true,
+        archivedCount: take.length,
+        archivedFrom: archivedFrom,
+      }, 'done-over');
+      state.steps = state.steps.filter((st) => !takeSet.has(st));
+      total += take.length;
+    }
+    return total;
   } catch {
     return 0;
   }

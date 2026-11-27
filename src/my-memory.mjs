@@ -696,7 +696,27 @@ export function composeMemory(maxChars = MAX_CHARS) {
 
   const totalRoll = roll.length;
   // 【2026-11-05】注入只给最近 INJECT_ROLL 条，其余留在本子里等她查
-  let keptRoll = roll.slice(-INJECT_ROLL);
+  /**
+   * 【2026-11-27 修·P0「净蒸发 58 条」】
+   *
+   * 原来这里算的是「注入用的 keptRoll = 最近 22 条」，然后下面写回文件时
+   * **直接拿 keptRoll 当整本的滚动区**（`roll: keptRoll`）——
+   * 可 keptRoll 从头就只有 22 条，最前面 80-22=58 条压根不在里面，
+   * 也不在 evicted 里（evicted 只从 keptRoll 里往外丢）。
+   *
+   * 结果：只要这一轮超字数触发一次写回，R1~R58 就**既没留在文件里、
+   * 也没进归档**，彻底蒸发。实测 80 条的库调用一次 composeMemory：
+   * 蒸发 67 条、归档救回 9 条、**永久丢失正好 58 条**。
+   *
+   * 修法：分清「给模型看的」和「库里存的」。
+   *   · injectFrom = 只注入最近 INJECT_ROLL 条的起点
+   *   · keptRoll   = 注入的那一段（被挤时会缩短）
+   *   · 写回文件   = roll.slice(0, injectFrom) 这 58 条（从没被碰过，必须留）
+   *                  + keptRoll（没被挤掉的）
+   * 被挤掉的照旧进归档，一条都不许凭空消失。
+   */
+  const injectFrom = Math.max(0, roll.length - INJECT_ROLL);
+  let keptRoll = roll.slice(injectFrom);
   let keptDetail = detailLines.slice(-DETAIL_LIMIT);
   let keptFixed = fixed;
   let keptArchive = archive;
@@ -771,21 +791,37 @@ export function composeMemory(maxChars = MAX_CHARS) {
    * 把这次因为字数挤出去的滚动条真正落盘归档。
    * 只读函数里做写入是没办法的事 —— 不写就等于丢掉，宁可多一个副作用也不让记录蒸发。
    * 归档失败也不能影响记忆本本身的输出，所以整块包在 try 里。
+   *
+   * 【2026-11-27 修·P0】写回的滚动区 = 「从没碰过的那段」+「还留着的这段」。
+   * 只写 keptRoll 就是上面说的净蒸发 58 条的根源 —— 那段不在 keptRoll 里，
+   * 也没机会进 evicted，一写就没了。
    */
   if (evicted.length) {
     try {
       const day = new Date().toISOString().slice(0, 10);
       const hook = archiveOverflow(evicted, day);
-      if (hook) {
-        // 索引写回文件（下次 read 才看得到「归档里有这几条」）
-        const nextArchive = mergeArchiveIndex(archive, hook);
-        writeFileSync(
-          activeFile(),
-          renderMemory({ fixed, roll: keptRoll, detail: keptDetail, archive: nextArchive }),
-          'utf8',
-        );
+      /**
+       * 【2026-11-27 修·hook 为空时也必须写回】
+       *
+       * 上面存档失败会返回 null。老代码只有 `if (hook)` 才写文件 ——
+       * 也就是说**存档失败的时候，那批记录既不在归档里、也不在文件里**，
+       * 消失得比原来还彻底。现在改成：不管存没存成，写回都做，
+       * 只是归档索引那一行有没有的区别。
+       */
+      const nextArchive = hook ? mergeArchiveIndex(archive, hook) : archive;
+      const untouched = injectFrom > 0 ? roll.slice(0, injectFrom) : [];
+      writeMemAtomic(
+        activeFile(),
+        renderMemory({ fixed, roll: [...untouched, ...keptRoll], detail: keptDetail, archive: nextArchive }),
+      );
+      if (!hook) {
+        try { console.warn('[my-memory] 超字数那 ' + evicted.length + ' 条没存进归档（本子已写回，但这批只能从 memory_search 找不到）'); } catch {}
       }
-    } catch {}
+    } catch (e) {
+      /* 【2026-11-27 修·不许静默】原来这里是空的 catch {}。
+       * 归档写不进去 = 这批记录真的要没了，必须留一行日志，否则没人会知道。 */
+      try { console.warn('[my-memory] 超字数归档没做成（这批记录可能丢）：' + String((e && e.message) || e)); } catch {}
+    }
   }
 
   return { text, keptRoll: keptRoll.length, totalRoll, evicted: evicted.length };

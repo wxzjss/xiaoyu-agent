@@ -1436,6 +1436,29 @@ export function buildRescueNote(messages, { planText = '', segId = '' } = {}) {
  * 老代码里 agent 先探一次线、再自己决定要不要塞提醒、再决定要不要真压，
  * 三处判断各写一遍，任何一处写错就出现「压了没效果」或者「不该压的时候乱压」。
  */
+/**
+ * 【2026-11-27 加·C-1 第二半：把「到线判据」映射成自动档三态】
+ *
+ * 同一件事现在有两套说法：
+ *   · decideCompact：cap(=窗口 70%) 的 0.45 / 0.70，或绝对 12 万 / 25 万 → none/slim/hard；
+ *   · autoRatioVerdict：窗口的 30% / 45% → comfortable/critical/act。
+ * 两套其实在说同一件事（0.45×0.7≈0.315、0.70×0.7≈0.49），只差了 1.5~4 个百分点。
+ *
+ * 这个桥用**同一份判据**（decideCompact）算三态，让压缩路径可以按开关切过来；
+ * 默认关 —— 先靠 COMPACT_DUAL 的双跑日志量化分歧，攒够样本再切（C-1 的纪律：先看数再动）。
+ *
+ * 已知分歧带：[0.45, 0.49)×窗口 —— 旧判据说 act（该压），新判据说 critical（问小鲸）。
+ * 这不是 bug，是两套阈值的历史差；切换前必须知道它有多宽（门禁会钉死这一点）。
+ */
+export function autoVerdictFromCompact(input) {
+  const o = input && typeof input === 'object' ? input : {};
+  const win = Number(o.window) || 0;
+  const before = Number(o.absTokens) || 0;
+  const cap = win > 0 ? Math.max(1, Math.floor(win * 0.7)) : 0;
+  const d = decideCompact({ ratio: cap > 0 ? before / cap : 0, absTokens: before });
+  const verdict = d.tier === 'hard' ? 'act' : d.tier === 'slim' ? 'critical' : 'comfortable';
+  return { ratio: win > 0 ? before / win : 0, window: win, verdict, tier: d.tier, reason: d.reason };
+}
 export function planTurnCompact(messages, limit, sessionId) {
   const gate = compactGate(messages, limit, sessionId);
   return {

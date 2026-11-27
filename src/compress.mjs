@@ -14,6 +14,8 @@ import { effectiveContextLimit } from './settings.mjs';
 // 删它们要动不少行，而留着不可能再出错，就先留着。
 // 自动档的「拿不准」地带交给小鲸判断（带冷却，不每轮花钱）
 import { autoRatioVerdict, contextWindowOf } from './rates.mjs';
+/* 【2026-11-27 加·C-1 第二半】统一判据的桥（默认关，COMPACT_UNIFIED=1 才切）。 */
+import { autoVerdictFromCompact } from './compact-core.mjs';
 import { askWhaleCompress } from './whale-judge.mjs';
 // 折掉的原文存盘（见 folded.mjs 顶部）。存盘失败不影响压缩，只是少一层保险。
 import { saveSegment, currentSegId } from './folded.mjs';
@@ -801,12 +803,30 @@ export async function compressHistory({
   } else if (Math.abs(cap - Math.floor(contextWindowOf(model) * 0.7)) <= 1) {
     // 自动档：按比例判断
     const autoVerdict = autoRatioVerdict(model, before);
+    /**
+     * 【2026-11-27 加·C-1 第二半：统一判据（默认关）】
+     *
+     * 两套判据现在并排算：autoVerdict（窗口 30%/45%）与 unified（cap 0.45/0.70，走 decideCompact）。
+     *   · COMPACT_DUAL=1 → 把三态结论并排记下来（不一致时打一行，带窗口与比例）；
+     *   · COMPACT_UNIFIED=1 → 真的改用统一判据（默认**关**，先靠双跑日志攒样本再切）。
+     * 已知分歧带：窗口 45%~49% —— 旧判据 act、新判据 critical（问小鲸）。
+     */
+    const _unified = autoVerdictFromCompact({ absTokens: before, window: autoVerdict.window });
+    if (process.env.COMPACT_DUAL && _unified.verdict !== autoVerdict.verdict) {
+      try {
+        console.warn('[compact-unify] 三态分歧：旧=' + autoVerdict.verdict + ' 新=' + _unified.verdict
+          + '（窗口 ' + autoVerdict.window + '，占 ' + Math.round(autoVerdict.ratio * 1000) / 10 + '%，'
+          + ' 新判据档=' + _unified.tier + '/' + _unified.reason + '）');
+      } catch { /* 日志失败不影响判断 */ }
+    }
+    const _unifiedOn = String(process.env.COMPACT_UNIFIED ?? '') === '1';
+    const _verdict = _unifiedOn ? _unified.verdict : autoVerdict.verdict;
     trigger = Math.floor(autoVerdict.window * 0.3); // 低于舒适线就一定不压
     judgeLine = trigger; // 判定基准：舒适线（不受下面 trigger=0 影响）
     // 压完想落到多大：按窗口的 15%。小鲸说「压」只代表允许动手，
     // 不代表要压到只剩零头 —— 这一点必须和下面的 trigger 分开记（见 targetAfter）。
     targetAfter = Math.floor(autoVerdict.window * 0.15);
-    if (autoVerdict.verdict === 'critical') {
+    if (_verdict === 'critical') {
       // 拿不准 —— 问小鲸。冷却期内沿用上次结论，不重复花钱。
       const judge = await askWhaleCompress({
         sessionId,
@@ -827,7 +847,7 @@ export async function compressHistory({
         };
       }
       trigger = 0; // 她说压 —— 直接压
-    } else if (autoVerdict.verdict === 'comfortable') {
+    } else if (_verdict === 'comfortable') {
       trigger = Math.floor(cap); // 等价于「别压」
     }
     // verdict === 'act'：trigger 保持 30% 线，before 早已超过，会往下压

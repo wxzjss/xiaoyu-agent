@@ -64,6 +64,9 @@ import {
   executeBatch,
   createTurnMeter,
   noteCompaction,
+  checkRepeat,
+  noteToolResult,
+  noteUserMessage,
   DEADLINES,
 } from './harness/index.mjs';
 import {
@@ -816,6 +819,8 @@ const _truncIds = new Map();
    * usageTotal 是累加值（这一轮一共灌进去多少），lastUsage 是最后那一次
    * （当前上下文多大）。两个数意思不同，都得留着 —— 界面上要分开写清楚。
    */
+  /* 【2026-11-27 恢复】主人发了新话：重复计数从 0 开始（同一轮内的重试才累加）。 */
+  try { noteUserMessage(sessionId); } catch { /* 记账失败不影响干活 */ }
   let lastUsage = null;
 
   setToolContext(sessionId, snap, signal);
@@ -2312,7 +2317,16 @@ for (let round = 0; round < config.maxRounds; round++) {
       }
       /* 【2026-11-15 修·只有署名的空消息】正文是空的就一律不落 —— 她这一句只写了
        * 压缩记忆（已被闸门剪走），界面上不该出现任何气泡，历史里也不该留空壳。 */
-      if (String(text || '').trim() && !isFillerReply(text)) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId) });
+      /* 【2026-11-27 恢复·P2-7】无工具收尾这条也要带 model（最容易漏的一条）。
+       * _at 是这条落盘时刻：跟 assistantMsg 的 at 一样只给人看，不发上游。 */
+      if (String(text || '').trim() && !isFillerReply(text)) {
+        messages.push({
+          role: 'assistant',
+          content: _narratorize(scrubNarration(text), sessionId),
+          _at: Date.now(),
+          model: turnModel,
+        });
+      }
       /**
        * 【2026-11-04 修「压缩死循环」的最后一环 · 写进去】
        *
@@ -2348,6 +2362,10 @@ for (let round = 0; round < config.maxRounds; round++) {
     // （原来这里还有一道「连着 40 轮不出声就停」的闸，2026-10-29 按主人要求删掉了）
     const assistantMsg = {
       role: 'assistant',
+      /* 【2026-11-27 恢复·P2-7】这条回复是哪家模型说的。
+       * 为什么记：同一会话里切过模型时，事后看历史能分清哪段是谁说的；
+       * 落盘只给人/指标看，wireMessage 的白名单里没有它，不会发给上游。 */
+      model: turnModel,
       // 【2026-11-05】记下这条是什么时候说的，界面要显示时间（沿用项目已有的 at）
       at: Date.now(),
       /* 【2026-11-13 修】content: text || null → ''。null 是 OpenAI 协议合法形态，
@@ -2456,6 +2474,17 @@ for (let round = 0; round < config.maxRounds; round++) {
       .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id))))
       .filter((layer) => layer.length > 1)
       .map((layer) => [layer[0], layer]));
+
+    /**
+     * 【2026-11-27 恢复·P1-3】数一遍本批调用：有没有同一组「工具 + 参数」在反复重来。
+     * 只收集提示，**绝不否决**任何调用 —— 下面工具一个都不少跑（本模块硬契约）。
+     * 提示不在这里 push：等这批跑完、下一轮请求之前再塞。
+     */
+    const _repeatHits = [];
+    for (const _c of assistantMsg.tool_calls) {
+      const _r = checkRepeat(sessionId, _c.function.name, _c.function.arguments);
+      if (_r && _r.hit && _r.message) _repeatHits.push(_r.message);
+    }
 
     for (const call of assistantMsg.tool_calls) {
       const layer = parallelLayers.get(call);
@@ -2691,6 +2720,8 @@ for (let round = 0; round < config.maxRounds; round++) {
         ...(_durMs ? { _durMs } : {}),
       });
       onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot, ms: _durMs });
+      /* 【2026-11-27 恢复】把这次成败记进重复检测：近似循环的判据是「失败之后改一点点再试」。 */
+      try { noteToolResult(sessionId, call.function.name, Boolean(ok)); } catch { /* 记账失败不影响干活 */ }
       /**
        * 一个工具跑完就检查一次「是不是被叫停了」。
        *
@@ -2845,6 +2876,20 @@ for (let round = 0; round < config.maxRounds; round++) {
       if (signal?.aborted) {
         onEvent({ type: 'aborted' });
         return { text, usage: usageTotal, aborted: true, files: outbox };
+      }
+    }
+    /**
+     * 【2026-11-27 恢复·P1-3】重复调用的提示在这里塞（工具已经全跑完，不影响执行）。
+     * 一次性形制：先摘上一批 _dropRetryHint，再 push 本批；提示自带 _internal + _dropRetryHint。
+     */
+    if (_repeatHits.length) {
+      try {
+        for (let _i = messages.length - 1; _i >= 0; _i -= 1) {
+          if (messages[_i] && messages[_i]._dropRetryHint) messages.splice(_i, 1);
+        }
+      } catch { /* 摘旧提示失败不影响这一轮 */ }
+      for (const _m of _repeatHits) {
+        messages.push({ role: 'user', content: String(_m.content || ''), _internal: true, _dropRetryHint: true, context: true });
       }
     }
   }

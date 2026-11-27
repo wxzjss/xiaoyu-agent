@@ -19,3 +19,5 @@ export * from './context-budget.mjs';
 export * from './telemetry.mjs';
 export * from './exec-shell.mjs';
 export * from './turn-watchdog.mjs';
+/* 【2026-11-27 恢复】重复调用检测（只建议不否决）—— agent 主循环要调它。 */
+export * from './repeat-guard.mjs';

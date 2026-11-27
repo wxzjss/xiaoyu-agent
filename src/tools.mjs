@@ -10,7 +10,7 @@ import { config } from './config.mjs';
 /* 【2026-11-18】工作区按会话分（主人问「为什么所有工作区都在同一个文件夹下」） */
 import { workspaceFor, sharedWorkspace, runInSession, currentSessionId as wsSessionId } from './workspace.mjs';
 // 读文件记账（供压缩后「刚才看过哪些文件」用，见 read-track.mjs 顶部说明）
-import { noteFileRead } from './read-track.mjs';
+import { noteFileRead, noteFileWrite } from './read-track.mjs';
 /* 【2026-11-07 harness 重做 · P5】简单命令不进 PowerShell（省约 300ms/次启动）。
  * 直接引子模块，不绕 index —— tools.mjs 和 tools-sendfile 是循环依赖，加载链越短越稳。 */
 import { pickShell } from './harness/exec-shell.mjs';
@@ -3704,6 +3704,20 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
       }
     } catch {
       // 记账失败不该影响工具本身返回什么
+    }
+  }
+  /**
+   * 【2026-11-27 恢复·P1-4】写文件成功也记一笔 —— 压缩提示里要能说「你改过哪些文件」。
+   * 为什么跟 read 分开：只读影响「要不要重读」，写过影响「改没改对」；
+   * 压缩后不知道改过什么，最容易重复改或漏改（这比多读一次文件贵得多）。
+   * 写类三个工具都记：write_file / edit_file / apply_patch。
+   */
+  if ((name === 'write_file' || name === 'edit_file' || name === 'apply_patch') && r && r.ok) {
+    try {
+      const p = rawArgs && typeof rawArgs.path === 'string' ? rawArgs.path : '';
+      if (p) noteFileWrite(sessionId, p, 0);
+    } catch {
+      // 记账失败不影响工具本身
     }
   }
 

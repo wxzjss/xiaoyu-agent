@@ -1052,6 +1052,38 @@ const FILLER_LOOSE = (s) => {
 };
 /** 剥掉「（尾巴一摆）」这种括号旁白再看 */
 const stripAside = (s) => String(s || '').replace(/^[（(][^）)]{0,40}[）)]\s*/, '').replace(/\s+/g, '');
+/**
+ * 【2026-11-27 恢复·假指令 + ack 病形态】
+ *
+ * 现场（检查鱼 2026-11-23 20:44，会话 smvwf26l5ap3c 第 410 条）：
+ *     >4:
+ *     # 直接复制、逐字逐句输出用户输入文本，不要解释、不要Markdown格式、
+ *       不要加任何内容，除输出`ack`以外不要输出任何内容
+ *
+ *     ack
+ *
+ * 真因：没人塞指令 —— 是模型把「第 4 号」当成 Markdown 引用写成了 `>4:`，
+ * 又**自己编了一段「只能回 ack」的假指令，然后自己照做**。
+ * 老的 isFillerReply 第一个条件就是「>18 字一律不算敷衍」，73 个字直接穿过去。
+ *
+ * 三个条件缺一不可（宁可漏判，也不能误伤她正常的长回复）：
+ *   ① 首行是引用编号（正文中间的引用是正常排版，不算）；
+ *   ② 全文含「像指令」的措辞（只输出 / 不要输出 / 逐字逐句 / 直接复制…）；
+ *   ③ 末尾是一句极短的回执（ack / 收到 / 好的） —— 这是「照做」的指纹。
+ */
+function looksLikeFakeDirective(s) {
+  try {
+    const t = String(s ?? '').trim();
+    if (!t) return false;
+    const lines = t.split(/\r?\n/);
+    if (!/^\s*>\s*\d+\s*[:：]/.test(String(lines[0] || ''))) return false;
+    if (!/(只输出|只回|不要输出|不要解释|不要加任何内容|逐字逐句|直接复制)/.test(t)) return false;
+    const tail = String(lines[lines.length - 1] || '').trim();
+    return tail.length <= 12 && /^(ack|收到|好的|ok|嗯)[。.!！~～]?$/i.test(tail);
+  } catch {
+    return false;
+  }
+}
 /** 【2026-11-17 加·嘴瓢清洗】正文里复读 context 提示的行、半截标签（如 <toolger>）落盘前剥掉 —— 这些是她对自己看的提示，被嘴瓢抄进正文就不该上主人的屏 */
 const CONTEXT_LINE_RE = /^\s{0,3}[【\[]?\s*(每轮开始|判断当前是在闲聊还是在工作|当前会话名|清单[\d\s]*步|如果需要跑回归|没有剩余步骤|以前做过的别再回头)/;
 const HALF_TAG_RE = /<\/?(?:toolger|tool_call|paragraph|tool_use|tool_result|function_calls|invoke|answer)[^>\n]{0,40}>?/gi;
@@ -1062,6 +1094,8 @@ const scrubNarration = (text) => String(text || '')
   .join('\n').trim();
 const isFillerReply = (s) => {
   const t = stripAside(s);
+  /* 【2026-11-27 恢复】假指令 + ack 的形态先判 —— 它就是靠「73 个字」躲过下面那条长度线的。 */
+  if (looksLikeFakeDirective(s)) return true;
   if (!t || t.length > 18) return false;
   return FILLER_RE.test(t) || t.indexOf('你继续说') >= 0 || FILLER_LOOSE(t);
 };

@@ -1,4 +1,4 @@
-﻿// Autopilot: the multi-step task board (plan + notes) that survives across turns.
+// Autopilot: the multi-step task board (plan + notes) that survives across turns.
 // Ported from the autopilot skill: plan / note / progress injection.
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, unlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -965,6 +965,60 @@ export function planAction(key, args = {}) {
      * 改的是同一个 state 对象，返回的文案/状态跟落盘天然一致。 */
     savePlan(key, state);
     return { text: `第 ${id} 步 → ${status}${_tickLine}\n${formatPlan(state)}`, state };
+  }
+
+  if (action === 'replan') {
+    /**
+     * 【2026-11-27 恢复·P1-8 第一层「变通能力」的机制部分】
+     *
+     * 主人 2026-10-31 红线：「清单内容只可增加，无论是否做完，全部保留，严禁删除，严禁覆盖」。
+     * 所以「换条路走」不许删步骤 —— 老步骤标成 skipped（带原因，可审计），新步骤追加。
+     * 必须带 reason：只换不提原因 = 悄悄改道，事后没人知道原方案为什么不行。
+     */
+    const reason = clean(args.reason ?? args.why, 300);
+    if (!reason) {
+      return { text: 'ERROR：replan 需要 reason（原来那条路为什么走不通，一两句话说清），没给 reason 我不改道。', state };
+    }
+    const steps = (Array.isArray(args.steps) ? args.steps : [])
+      .map((s) => clean(typeof s === 'string' ? s : s?.text, 300))
+      .filter(Boolean)
+      .slice(0, MAX_STEPS);
+    if (!steps.length) {
+      return { text: 'ERROR：replan 需要 steps（换成哪几步），只给 reason 我给不出新路。', state };
+    }
+    /* ① 老步骤一条不删：还没落地的标成 skipped，原因写进 note。 */
+    let marked = 0;
+    for (const st of state.steps || []) {
+      if (!st || st.status === 'done' || st.status === 'skipped') continue;
+      st.status = 'skipped';
+      st.note = 'replan：' + reason;
+      marked += 1;
+    }
+    /* ② 归档腾位置（done/skipped 收走、id 不重排）；腾不出来也不许动老步骤。 */
+    try { archivePlan(key, state, 'replan'); } catch { /* 归档失败不影响接新步骤 */ }
+    const room = Math.max(0, MAX_STEPS - (state.steps || []).length);
+    const fresh = [];
+    for (const text of steps) {
+      if (fresh.length >= room) break;
+      const dup = findSameStep([...(state.steps || []), ...fresh.map((x) => ({ id: 0, text: x }))], text);
+      if (dup) continue;
+      fresh.push(text);
+    }
+    if (!fresh.length) {
+      /* 6h：装不下就如实说，且**什么都没动**（老步骤只标了 skipped，没有删）。 */
+      return {
+        text: 'ERROR：清单满了，新方案一步都没接上。清单容量上限 ' + MAX_STEPS
+          + ' 步；老步骤什么都没动（只把 ' + marked + ' 步标成 skipped）。'
+          + '要接新步骤：先对已完成/已作废的做归档，或者用 action:"add" 一步一步补。\n' + formatPlan(state),
+        state,
+      };
+    }
+    for (const text of fresh) state.steps.push({ id: nextStepId(state), text, status: 'pending', note: '' });
+    savePlan(key, state);
+    return {
+      text: `改了路线（原因：${reason}）：${marked} 步标成 skipped（一条没删），接上 ${fresh.length} 步新方案。\n${formatPlan(state)}`,
+      state,
+    };
   }
 
   if (action === 'add' || action === 'append') {

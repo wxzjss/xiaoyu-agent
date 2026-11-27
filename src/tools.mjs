@@ -1738,7 +1738,8 @@ export const tools = [
       properties: {
         action: {
           type: 'string',
-          enum: ['create', 'update', 'add', 'view', 'clear'],
+          /* 【2026-11-27 恢复】replan = 换条路走：老步骤标 skipped（不删），新步骤追加，必须带 reason。 */
+      enum: ['create', 'update', 'add', 'view', 'clear', 'replan'],
           description:
       '维护这次任务的分步清单：create 往清单后面接新步骤（**不是推倒重来**：老的一步不删，重复的自动跳过），update 改某一步的状态，add 追加一步，view 看当前清单，clear 清空。'
       + '【别重复列】要改状态/补备注用 update，别为了"重建"再 create 一遍 —— 换个说法再列一次会被当成近似重复挡掉，回报里会告诉你撞的是第几步。'
@@ -1758,6 +1759,8 @@ export const tools = [
         },
         note: { type: 'string', description: '这一步的一句话结果备注（仅 update）' },
         text: { type: 'string', description: '新增那一步写什么（仅 add）' },
+        /* 【2026-11-27 恢复】replan 必须说明「原来那条路为什么走不通」。 */
+        reason: { type: 'string', description: 'replan 专用：原方案为什么不行（一两句话）。不给 reason 会被拒，不许悄悄改道。' },
         pin: {
           type: 'boolean',
           description: '钉死：这一步永不因为「新建清单/清空」而消失（仅 update / add）。旧账、主人交代的长期任务要钉死',
@@ -3882,9 +3885,51 @@ export async function runTool(name, rawArgs, sessionId, overrideSignal) {
   return run();
 }
 
+/**
+ * 【2026-11-27 恢复·P1-8】编辑距离（Levenshtein）。
+ * 为什么要它：工具名拼错（read_fil / run_comman）时只回一句 unknown tool，
+ * 模型只会换个名字再试一次，来回烧好几轮；给候选它一次就能改对。
+ * 名字都很短（<40 字符），O(n*m) 直接算，不需要优化。
+ */
+function _editDistance(a, b) {
+  const s = String(a == null ? '' : a);
+  const t = String(b == null ? '' : b);
+  if (s === t) return 0;
+  if (!s.length) return t.length;
+  if (!t.length) return s.length;
+  let prev = new Array(t.length + 1);
+  for (let j = 0; j <= t.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= s.length; i += 1) {
+    const cur = new Array(t.length + 1);
+    cur[0] = i;
+    for (let j = 1; j <= t.length; j += 1) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = cur;
+  }
+  return prev[t.length];
+}
+
 async function runToolInner(name, rawArgs, sessionId) {
   const tool = tools.find((t) => t.name === name);
-  if (!tool) return { ok: false, output: `unknown tool: ${name}` };
+  if (!tool) {
+    /* 【2026-11-27 恢复】拼错了就给候选：编辑距离算出来的，不是硬编的对照表。 */
+    const _names = tools.map((t) => String(t.name || '')).filter(Boolean);
+    const _lower = String(name || '').toLowerCase();
+    const _cands = _names
+      .map((n) => ({ n, d: _editDistance(_lower, n.toLowerCase()) }))
+      .filter((x) => x.d <= Math.max(2, Math.floor(x.n.length / 3)))
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 3)
+      .map((x) => x.n);
+    return {
+      ok: false,
+      output: `unknown tool: ${name}` + (_cands.length
+        ? '。你是不是想用：' + _cands.join(' / ') + '？'
+        : '。这个工具不存在；可用工具见系统提示里的工具列表，别自己编名字。'),
+    };
+  }
   if (!isToolEnabled(name, sessionId)) {
     const feat = featureNameOfTool(name) || name;
     return { ok: false, output: `「${feat}」现在是关着的，用不了这个工具。要用的话先在顶部【功能】里打开。` };

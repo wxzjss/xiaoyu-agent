@@ -9,6 +9,8 @@ import { config } from './config.mjs';
 import { createArchiveWork } from './archive-work.mjs';
 /* 【2026-11-08 加·整轮空闲看门狗】以前只有「等模型」那层有超时，卡在别处没人管 */
 import { createTurnWatchdog } from './harness/turn-watchdog.mjs';
+/* 【2026-11-27 加·B1-4】首字延迟 / 整轮耗时打点（只写指标文件，不进对话、不上屏）。 */
+import { noteTurnLatency } from './harness/telemetry.mjs';
 import { TURN_IDLE_MAX_MS, TOOL_MAX_MS, LLM_IDLE_MS } from './deadline.mjs';
 // 小鲸在场的开关。必须在顶层导入：以前写在接口分支里用 await import，
 // 出了分支 whaleOn 就没了，而每轮收尾那句 if (whaleOn()) 还在 —— 每轮都崩。
@@ -2593,6 +2595,32 @@ const TURN_MODE_HINT = '【判断当前是在闲聊还是在工作，然后再�
 
 function appendLiveCache(live, ev) {
   const out = appendLiveCacheRaw(live, ev);
+  /**
+   * 【2026-11-27 加·B1-4 首字延迟 / 整轮耗时】
+   *
+   * 这里是**所有**直播事件的唯一漏斗，所以量在最准：
+   *   · firstTextMs：本轮开工（live.startedAt）→ 第一段有字的正文，主人感受到的「她在想」就是这段；
+   *   · totalMs：开工 → 轮末（done/aborted/error），整轮多久；
+   *   · 一条轮只记一次（_latencyLogged 防重复）。
+   * 只写 .state/harness-metrics.jsonl，不产生任何界面事件（静默不变）。
+   */
+  try {
+    if (live && ev) {
+      const _t0 = Number(live.startedAt) || 0;
+      if (!live.firstTextMs && ev.type === 'text' && String(ev.text || '').trim() && _t0 > 0) {
+        live.firstTextMs = Math.max(0, Date.now() - _t0);
+      }
+      if (!live._latencyLogged && (ev.type === 'done' || ev.type === 'aborted' || ev.type === 'error') && _t0 > 0) {
+        live._latencyLogged = true;
+        noteTurnLatency({
+          sessionId: String(live.sessionId || ''),
+          firstTextMs: Number(live.firstTextMs) || 0,
+          totalMs: Math.max(0, Date.now() - _t0),
+          outcome: String(ev.type),
+        });
+      }
+    }
+  } catch { /* 打点失败绝不影响直播推流 */ }
   try {
     if (out && live && live.sessionId) journalLiveEvent(live.sessionId, live, out);
   } catch { /* 落盘不影响这条事件本身 */ }

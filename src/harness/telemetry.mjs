@@ -103,6 +103,31 @@ export function noteCompaction(rec) {
     try { console.warn('[telemetry] 压缩指标没记上：' + String((e && e.message) || e)); } catch (e2) {}
   }
 }
+/**
+ * 【2026-11-27 加·首字延迟 / 整轮耗时（B1-4 的后端一半）】
+ *
+ * 为什么先量这个：主人对「慢」的感受几乎全部来自**第一句正文出现之前**的那段等待。
+ * 以前只有 modelMs（模型整轮耗时）—— 而首字延迟对「体感」更接近真相：
+ *   首字慢 = 她在想；整轮慢 = 活多。两者混在一个数里，优化就无从下手。
+ *
+ * 只写指标文件，不产生任何界面事件（静默不变）。
+ * rec: { sessionId, firstTextMs, totalMs, outcome }
+ * 开关：XIAOYU_LATENCY_METRICS=0 关闭（函数内现读，门禁改 env 才有效）。
+ */
+export function noteTurnLatency(rec) {
+  try {
+    const v = String(process.env.XIAOYU_LATENCY_METRICS ?? '').trim().toLowerCase();
+    if (v === '0' || v === 'false' || v === 'off' || v === 'no') return;
+    const r = rec && typeof rec === 'object' ? rec : {};
+    const row = { t: 'turn-latency', at: Date.now() };
+    for (const k of ['sessionId', 'firstTextMs', 'totalMs', 'outcome']) {
+      if (r[k] !== undefined && r[k] !== null) row[k] = r[k];
+    }
+    appendMetrics(row);
+  } catch (e) {
+    try { console.warn('[telemetry] 延迟指标没记上：' + String((e && e.message) || e)); } catch (e2) {}
+  }
+}
 export function noteMemoryInjection(rec) {
   try {
     if (String(process.env.XIAOYU_MEM_METRICS ?? '').trim() === '0') return;

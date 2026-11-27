@@ -922,6 +922,21 @@ export async function compressHistory({
   // 【回填 before】截断改了 messages 的内容，before 还是原来的数。
   // 不重算的话，后面 log 和返回值全是假的 —— 实测就出现过
   // before=729631 而实际已经降到 599425，看着像「压了个寂寞」。
+  /* 【2026-11-27 加·双跑比对（只记不改）】
+   * v1.2 CP-01：gate 用 win 判该不该折，这里用 cap/trigger 再判一次，两套互不知情。
+   * 先不动行为，只把两套结论并排记下来（COMPACT_DUAL=1 才写日志），攒够样本再谈合并。 */
+  if (process.env.COMPACT_DUAL) {
+    try {
+      const { decideCompact } = await import('./compact-core.mjs');
+      const _d = decideCompact({ ratio: cap > 0 ? before / cap : 0, absTokens: before });
+      const _wouldTrigger = before > trigger;
+      if ((_d.tier !== 'none') !== _wouldTrigger) {
+        console.warn('[compress] 判据分歧：decideCompact=' + _d.tier + '（' + _d.reason + '）'
+          + ' 但本路径 wouldTrigger=' + _wouldTrigger
+          + '（before=' + before + ' trigger=' + trigger + ' cap=' + cap + '）');
+      }
+    } catch { /* 比对失败不影响压缩 */ }
+  }
   const beforeAfterTrim = estimateTokens(messages, sessionId);
   if (beforeAfterTrim < before) {
     if (process.env.COMPRESS_DEBUG) {

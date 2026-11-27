@@ -253,16 +253,38 @@ export function headLength(messages) {
  *
  * @returns {{before:number, limit:number, ratio:number, tier:'none'|'slim'|'hard'}}
  */
+/**
+ * 【2026-11-27 加·判据收敛成一份纯函数】
+ *
+ * 为什么：v1.2 的 CP-01/CP-10 指出「到线判据有两套、注释还写错数字」。
+ * 这里把「比例 + 绝对量取谁先到」抽成纯函数：compactGate 调它，门禁直接枚举边界值钉死它。
+ * 语义与改造前逐字等价：
+ *   · ratio >= 0.70 或 abs >= 250,000  → hard（要 L3 折叠）
+ *   · ratio >= 0.45 或 abs >= 120,000  → slim（只做 L2 瘦身）
+ *   · 其余 → none
+ * cap<=0（不限）时 ratio 记 0、只剩绝对量两条线 —— 既有行为，别改。
+ *
+ * @param {{ratio?:number, absTokens?:number}} [input]
+ * @returns {{tier:string, reason:string, ratio:number, absTokens:number}}
+ */
+export function decideCompact(input) {
+  const o = input && typeof input === 'object' ? input : {};
+  const ratio = Number.isFinite(Number(o.ratio)) ? Number(o.ratio) : 0;
+  const absTokens = Number.isFinite(Number(o.absTokens)) ? Number(o.absTokens) : 0;
+  if (ratio >= HARD_RATIO) return { tier: 'hard', reason: 'ratio', ratio, absTokens };
+  if (absTokens >= HARD_ABS_TOKENS) return { tier: 'hard', reason: 'abs', ratio, absTokens };
+  if (ratio >= SOFT_RATIO) return { tier: 'slim', reason: 'ratio', ratio, absTokens };
+  if (absTokens >= SOFT_ABS_TOKENS) return { tier: 'slim', reason: 'abs', ratio, absTokens };
+  return { tier: 'none', reason: 'none', ratio, absTokens };
+}
+
 export function compactGate(messages, limit, sessionId) {
   const before = estTokens(messages, sessionId);
   const cap = Number(limit) || 0;
   const ratio = cap > 0 ? before / cap : 0;
-  let tier = 'none';
-  /* 【2026-11-07】比例和绝对量取「谁先到」——
-   * 窗口 1M 的时候比例永远到不了，靠的就是下面那两条绝对线（见常量注释）。 */
-  if (ratio >= HARD_RATIO || before >= HARD_ABS_TOKENS) tier = 'hard';
-  else if (ratio >= SOFT_RATIO || before >= SOFT_ABS_TOKENS) tier = 'slim';
-  return { before, limit: cap, ratio, tier };
+  /* 【2026-11-27】判据只在 decideCompact 里写一份；这里只负责「量」。 */
+  const d = decideCompact({ ratio, absTokens: before });
+  return { before, limit: cap, ratio, tier: d.tier, tierReason: d.reason };
 }
 
 /**

@@ -302,12 +302,22 @@ export function thinkingFormatOf(ep) {
 /** 会话选择器只列出已确认的档位。自动是本地策略，始终可选。 */
 const modelCapabilityCache = new Map();
 
-export async function detectSessionLevels(ep, fetchModel = fetch) {
+/**
+ * 【2026-11-27 恢复·wait:false 快路径】
+ *
+ * 病根（2026-11-25 实测）：切会话时 /api/session-config 会 await 这里去问上游 `/models`，
+ * 超时 1.5 秒、两层循环串行 —— 最坏卡好几秒；切到正在跑的会话更明显（顶栏图要 882~1804ms）。
+ *
+ * 约定：`opts.wait === false` = 调用方**不许等上游**：
+ *   · 立刻返回本地能算出来的档位（已配置的 / 默认的）；
+ *   · 探测照旧在后台跑（同一个 cache entry），跑完下次调用就能用上 —— 不能白探。
+ */
+export async function detectSessionLevels(ep, fetchModel = fetch, opts = {}) {
   if (Array.isArray(ep?.thinkingLevels) || !ep?.model || !ep?.baseURL) return sessionLevelsFor(ep);
   const key = createHash('sha256').update(JSON.stringify([ep.baseURL, ep.model, ep.apiKey])).digest('hex');
   let entry = modelCapabilityCache.get(key);
   if (!entry || entry.until <= Date.now()) {
-    entry = { until: Date.now() + 60_000 };
+    entry = { until: Date.now() + 60_000, done: false, value: undefined };
     entry.result = (async () => {
       try {
         const url = new URL(ep.baseURL);
@@ -340,9 +350,15 @@ export async function detectSessionLevels(ep, fetchModel = fetch) {
         entry.until = Date.now() + 600_000;
         return levels.map((level) => level === 'none' ? 'off' : level);
       } catch { return undefined; }
-    })();
+    })().then((v) => { entry.done = true; entry.value = v; return v; });
     modelCapabilityCache.set(key, entry);
     if (modelCapabilityCache.size > 128) modelCapabilityCache.delete(modelCapabilityCache.keys().next().value);
+  }
+  /* 【2026-11-27】快路径：不 await。
+   *   · 后台已经探完了（entry.done）→ 用探到的结果（否则「白探」，下次还得再问一遍）；
+   *   · 还在探 → 先给本地保底档位，绝不卡在这里等上游。 */
+  if (opts && opts.wait === false) {
+    return sessionLevelsFor(entry.done ? { ...ep, thinkingLevels: entry.value } : ep);
   }
   return sessionLevelsFor({ ...ep, thinkingLevels: await entry.result });
 }

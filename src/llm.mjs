@@ -1565,7 +1565,14 @@ export function createThinkStripper() {
     let guard = 0;
     while (s && guard++ < 200) {
       if (!inThink) {
-        const m = s.match(OPEN_RE);
+        /* 【2026-11-27 恢复·孤立结束标签】
+         * 逐块剥的残渣经常只剩一个孤零零的 `</thinking>`：它在 !inThink 分支里，
+         * 旧逻辑只找起始标签 → 结束标签原样当正文吐出去 → 屏幕上出现「</thinking>」或空气泡。
+         * 现在把两种标签一起找，谁先到处理谁；孤立的结束标签直接丢掉（它不是正文）。 */
+        const om0 = s.match(OPEN_RE);
+        const cm = s.match(CLOSE_RE);
+        /* 只有「结束标签在前」才当残渣剥掉；起始标签在前就交给下面的 inThink 分支。 */
+        const m = (cm && (!om0 || cm.index < om0.index)) ? cm : om0;
         if (!m) {
           const keep = partialLen(s);
           out += keep ? s.slice(0, s.length - keep) : s;
@@ -1573,6 +1580,10 @@ export function createThinkStripper() {
           break;
         }
         out += s.slice(0, m.index);
+        if (cm && m === cm) {
+          s = s.slice(m.index + m[0].length);   // 孤立结束标签：剥掉，继续扫后面
+          continue;
+        }
         const gt = s.indexOf('>', m.index);
         if (gt < 0) { buf = s.slice(m.index); break; }   // 起始标签还没写完
         s = s.slice(gt + 1);

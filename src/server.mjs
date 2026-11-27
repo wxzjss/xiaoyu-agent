@@ -9633,7 +9633,8 @@ const server = createServer(async (req, res) => {
       isModelCustom: Boolean(picked),
       isLevelCustom: Boolean(level) && String(level) !== NEW_SESSION_DEFAULT_LEVEL,
       models: listModels().models.map((m) => ({ id: m.id, name: m.name || m.model, active: m.id === ep.id })),
-      levels: await detectSessionLevels(ep),
+      /* 【2026-11-27 恢复·切会话不许等上游】wait:false：立刻给本地档位，探测在后台跑，下次就有准信。 */
+      levels: await detectSessionLevels(ep, fetch, { wait: false }),
       defaultLevelName: LEVELS.find((l) => l.id === defaultLevel)?.name || '默认',
     };
   }

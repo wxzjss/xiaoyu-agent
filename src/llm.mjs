@@ -7,8 +7,17 @@ import { endpointFor } from './models.mjs';
 import { getOverride } from './session-overrides.mjs';
 import { withTimeout, stallGuard, guardedStream, LLM_IDLE_MS } from './deadline.mjs';
 import { join } from 'node:path';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, existsSync } from 'node:fs';
 import { config } from './config.mjs';
+/**
+ * 【2026-11-28 加】从撕断的 arguments 里捞瘦身原文指针。
+ *
+ * 静态导入是安全的：`compact-core.mjs` 只依赖 config / compress，
+ * **不反向依赖 llm**（已核对它的 import 清单），不构成环。
+ * 判据**不在本文件重写** —— 直接用 compact-core 那份（含 looksLikePath 收紧），
+ * 「同一件事只许有一份实现」是本轮最大的教训。
+ */
+import { __slimPolicy } from './compact-core.mjs';
 
 /**
  * 这个错误是不是「连接被中途掐断」。
@@ -583,9 +592,28 @@ export function normalizeToolPairing(list) {
               console.warn('[wire] 发现非法 tool_calls.arguments（' + (fn.name || '?')
                 + '，' + fn.arguments.length + ' 字），已替换成合法占位');
             } catch {}
-            nextArgs = JSON.stringify({
-              _note: '这条工具参数在历史压缩时被截断了，原文已不可用（不是工具本身失败）',
-            });
+            /**
+             * ══ 【2026-11-28 修·兜底那句话本身在撒谎】══
+             *
+             * 原来无论原文还在不在，都写死一句「原文已不可用」。
+             * 实测存量 1279 条非法参数残骸里 **1227 条的原文就好端端躺在盘上** ——
+             * 它们是老版本瘦身时把 JSON 撕断留下的，指针（`.state/slim/...`）完好，
+             * read_file 一下就能拿回来。对着这种说「已不可用」，就是 MEMORY 第 16 条
+             * 那种假指针倒过来犯：**能读的说读不到**，下一个「我」只能重跑工具。
+             *
+             * 现在：能解析出指针且文件还在 → 把**真路径**写进占位，让模型自己读；
+             * 真拿不到才说「已不可用」。判据复用 compact-core 的 pointerPath
+             * （含 existsSync 与 looksLikePath 两道闸），不在出门路径上另写一套。
+             */
+            let note = '这条工具参数在历史压缩时被截断了，原文已不可用（不是工具本身失败）';
+            try {
+              const p = __slimPolicy.pointerPath(fn.arguments);
+              if (p && existsSync(p)) {
+                note = '这条工具参数在历史压缩时被截断了。完整原文仍在：' + p
+                  + '（不是工具本身失败；要看原文用 read_file 读它）';
+              }
+            } catch { /* 判不出来就退回原来那句保守说法 */ }
+            nextArgs = JSON.stringify({ _note: note });
           }
         }
         if (nextArgs === null) continue;

@@ -175,4 +175,297 @@ function wipeSlim(sid) {
     msgs[1].content.length + ' 字');
 }
 
+/* ══ ⑦ 清扫器必须也扫参数（slimHistory 之外的第二条路）══
+ *
+ * 现场：`sweepDeadPointers` 原来只扫 `m.content`，`tool_calls` 的参数一个字不看。
+ * 后果：slimHistory 那条路修好了只解决「以后新产生的」，**历史里存量的参数死指针
+ * 一份都没人管** —— 它们不进任何闸门、不占压缩配额，静静躺着骗下一个读它的「我」。
+ * 这一组**故意不调 slimHistory**，只调清扫器：那才是历史上那些残骸走的路。 */
+{
+  const { msgs, origLen } = buildCase('t7');
+  CC.slimHistory(msgs, { sessionId: 't7', keepTail: 4 });
+  const alive = argsOf(msgs);
+  /* 先钉死前提：样本真的是带标记的残骸，且真的是活指针 —— 否则下面全是假绿 */
+  t.ok('⑦ 前置：样本是带标记的参数残骸', alive.includes('[已瘦身') && alive.length < origLen / 2,
+    origLen + ' → ' + alive.length);
+  t.ok('⑦ 前置：此刻指针还活着（不许拿死指针测清扫）',
+    !alive.includes('原文已回收') && alive.includes('.state/slim'));
+
+  const wiped = wipeSlim('t7');
+  t.ok('⑦ 前置：原文确实被回收了', wiped > 0, wiped + ' 个文件');
+
+  /* 只调清扫器，不调 slimHistory */
+  const r = CC.sweepDeadPointers(msgs, { sessionId: 't7' });
+  const dead = argsOf(msgs);
+  t.ok('⑦ 清扫器扫到了参数残骸（scanned > 0 —— 说明它真在看 tool_calls）',
+    r.scanned > 0, 'scanned=' + r.scanned);
+  t.ok('⑦ 参数里的死指针被擦掉了（不再写着那个已不存在的路径）',
+    !dead.includes('.state/slim'), alive.length + ' → ' + dead.length);
+  t.ok('⑦ 擦完明确说「原文已回收」', dead.includes('原文已回收'), dead.slice(-70));
+  t.ok('⑦ 报的是**原始参数**大小，不是残骸大小',
+    new RegExp('参数原文\\s+' + origLen + '\\s*字').test(dead),
+    '期望 ' + origLen + '，实际：' + dead.slice(-70));
+  t.ok('⑦ 确实更短了', dead.length < alive.length, alive.length + ' → ' + dead.length);
+
+  /* 幂等：连跑三遍，第二、三遍不许再动 */
+  const r2 = CC.sweepDeadPointers(msgs, { sessionId: 't7' });
+  const r3 = CC.sweepDeadPointers(msgs, { sessionId: 't7' });
+  t.ok('⑦ 幂等：第二遍之后不再重复擦', argsOf(msgs) === dead && r2.cleaned === 0 && r3.cleaned === 0,
+    'cleaned=' + r2.cleaned + '/' + r3.cleaned);
+}
+
+/* ══ ⑧ 参数里出现 `[已瘦身` 字面量，不许被当成「已经瘦过」 ══
+ *
+ * 上一版判据是 `f.arguments.includes(SLIM_MARK)` —— 只要参数里出现这四个字，
+ * 就直接 continue，**一个字都不压**。MEMORY 第 17 条的同一个坑，这是第五次。
+ *
+ * 实测：把 `compact-core.mjs` 自己的源码当 write_file 参数（53444 字，
+ * 通篇是 SLIM_MARK 的注释和字符串常量）→ 瘦身后仍然是 53444 字。
+ * 这不是极端个例：改压缩系统的代码、改计划书、改这个门禁，**通篇都是这个字面量**，
+ * 而这恰好是最该被瘦身的那种长参数。 */
+{
+  const src = 'export function slimNote(){ const SLIM_MARK = "[已瘦身"; if (s.includes("[已瘦身")) {} }\n'.repeat(600);
+  const big = JSON.stringify({ path: 'src/compact-core.mjs', content: src });
+  const msgs = [
+    { role: 'user', content: '改一下压缩' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'write_file', arguments: big } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+  ];
+  for (let i = 0; i < 30; i++) { msgs.push({ role: 'user', content: 'u' + i }); msgs.push({ role: 'assistant', content: 'a' + i }); }
+  t.ok('⑧ 前置：样本参数里确实含 [已瘦身 字面量', big.includes('[已瘦身'), '（否则这个用例什么都没测）');
+  CC.slimHistory(msgs, { sessionId: 't8', keepTail: 4 });
+  const after = argsOf(msgs);
+  t.ok('⑧ 含字面量的参数照样被瘦身（不许因为字面量就跳过）',
+    after.length < big.length / 2, big.length + ' → ' + after.length);
+  t.ok('⑧ 瘦完是标准残骸形态', /\[已瘦身·参数原文 \d+ 字/.test(after), after.slice(-80));
+}
+
+/* ══ ⑨ 瘦完必须还是**合法 JSON**（这条最要命：坏了会话永久 400）══
+ *
+ * `slimArgsKeepingJson` 名字里写着 keepingJson，可上一版的兜底分支是
+ * `clipMiddle(orig) + mark` —— 对整段 JSON 源码做字符串截断再拼标记，
+ * **必然产出非法 JSON**。而触发条件「没命中 BIG_ARG_KEYS」覆盖了绝大多数真实工具：
+ *   · run_command → command（不在名单里）
+ *   · plan        → steps（数组，walk 只递归对象，压根不走数组）
+ *
+ * 实测（66 个真实会话、6980 条参数，瘦身前逐条 JSON.parse 对比）：
+ * **937 条本来合法的参数被改成非法，0 条被改好。**
+ * 这跟 llm.mjs 里「撕断的 arguments 会让整个会话永久 400」是同一个病 ——
+ * 我以为早修了，其实只是把触发面从「所有参数」缩小到「不命中白名单的参数」。
+ *
+ * 所以这一组**逐个工具名铺开测**，不许只测 write_file（content 恰好在名单里，
+ * 只测它永远测不出这个洞）。 */
+{
+  const longCmd = 'cd D:\\x; Select-String -Path a.html -Pattern \'y\' | ForEach-Object { $_.Line }\n'.repeat(80);
+  const cases = [
+    /* 键不在 BIG_ARG_KEYS 里 —— 上一版必挂 */
+    ['run_command', JSON.stringify({ command: longCmd })],
+    /* 数组承载内容 —— 上一版的 walk 根本不进数组 */
+    ['plan', JSON.stringify({ action: 'create', goal: 'g', steps: Array.from({ length: 60 }, (_, i) => '步骤 ' + i + ' ' + 'X'.repeat(60)) })],
+    /* 嵌套数组里的对象 */
+    ['edit_file', JSON.stringify({ path: 'a.js', edits: Array.from({ length: 40 }, (_, i) => ({ old_string: 'a' + i + 'X'.repeat(80), new_string: 'b' + i })) })],
+    /* 命中白名单的老路径，不许被这次改动搞坏 */
+    ['write_file', JSON.stringify({ path: 'a.txt', content: 'Y'.repeat(20000) })],
+  ];
+  for (const [name, big] of cases) {
+    const msgs = [
+      { role: 'user', content: '干活' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name, arguments: big } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+    ];
+    for (let i = 0; i < 30; i++) { msgs.push({ role: 'user', content: 'u' + i }); msgs.push({ role: 'assistant', content: 'a' + i }); }
+    CC.slimHistory(msgs, { sessionId: 't9-' + name, keepTail: 4 });
+    const after = msgs[1].tool_calls[0].function.arguments;
+    let legal = true;
+    try { JSON.parse(after); } catch { legal = false; }
+    t.ok('⑨ ' + name + ' 瘦完仍是合法 JSON', legal, big.length + ' → ' + after.length + (legal ? '' : ' ← 非法！'));
+    t.ok('⑨ ' + name + ' 确实被压短了（没压的话上一行是假绿）', after.length < big.length,
+      big.length + ' → ' + after.length);
+  }
+}
+
+/* ══ ⑩ 铁闸：不许压完反而变长（MEMORY 第 11 条，这里又中了一次）══
+ *
+ * 标记本身就一百多字（短路径 + 「要原文用 read_file 读它」），
+ * 近档 keepHead 是 `SLIM_ARGS_NEAR - 400 = 100`，头尾加起来还没标记长。
+ * 实测：**241 字压成 331 字、200 字压成 290 字** —— 压缩做负功。
+ *
+ * 这一组专门拿「刚好过门槛一点」的参数测，那是负功最容易发生的地带。 */
+{
+  const sizes = [151, 200, 241, 300, 420, 499];
+  let grew = 0;
+  for (const n of sizes) {
+    const big = JSON.stringify({ command: 'C'.repeat(n) });
+    const msgs = [
+      { role: 'user', content: '跑' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'run_command', arguments: big } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+    ];
+    for (let i = 0; i < 30; i++) { msgs.push({ role: 'user', content: 'u' + i }); msgs.push({ role: 'assistant', content: 'a' + i }); }
+    CC.slimHistory(msgs, { sessionId: 't10-' + n, keepTail: 4 });
+    const after = msgs[1].tool_calls[0].function.arguments;
+    if (after.length > big.length) { grew += 1; t.ok('⑩ ' + n + ' 字参数压完不许变长', false, big.length + ' → ' + after.length); }
+    /* 不动也要合法 —— 「原样留着」必须是完好的原文，不能是半截 */
+    let legal = true;
+    try { JSON.parse(after); } catch { legal = false; }
+    t.ok('⑩ ' + n + ' 字参数处理完仍合法', legal, after.length + ' 字');
+  }
+  t.ok('⑩ 边界地带一条都没膨账', grew === 0, '膨胀 ' + grew + ' 条 / 共 ' + sizes.length + ' 条');
+}
+
+/* ══ ⑪ 没有「长字段」也没有「大数组」的参数，兜底不许破坏 JSON ══
+ *
+ * 上一组 ⑨ 只覆盖了「有东西可截」的情况，于是 `touched === 0` 那条兜底
+ * 哪怕退化成 `clipMiddle(orig) + mark` 也照样全绿 —— **反向验证把它抓出来了**。
+ *
+ * 真实场景：几十个字段、每个几十字、总长过万的参数（一个宽配置对象、
+ * 一串小对象数组）。它没有单个长字段可截，兜底一退化就产出半截 JSON。
+ * 这种参数正确行为是**原样不动**（压不动就不压），不是硬砍。 */
+{
+  const wide = JSON.stringify(Object.fromEntries(
+    Array.from({ length: 120 }, (_, i) => ['k' + i, 'v' + i + 'x'.repeat(50)]),
+  ));
+  const msgs = [
+    { role: 'user', content: '配一下' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'configure', arguments: wide } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+  ];
+  for (let i = 0; i < 30; i++) { msgs.push({ role: 'user', content: 'u' + i }); msgs.push({ role: 'assistant', content: 'a' + i }); }
+  CC.slimHistory(msgs, { sessionId: 't11', keepTail: 4 });
+  const after = msgs[1].tool_calls[0].function.arguments;
+  let legal = true;
+  try { JSON.parse(after); } catch { legal = false; }
+  t.ok('⑪ 前置：这条参数确实没有可截的长字段（否则测不到兜底）',
+    !Object.values(JSON.parse(wide)).some((v) => v.length > 500), '最长的字段 ' + Math.max(...Object.values(JSON.parse(wide)).map((v) => v.length)) + ' 字');
+  t.ok('⑪ 压不动的参数兜底后仍是合法 JSON', legal, wide.length + ' → ' + after.length + (legal ? '' : ' ← 半截 JSON！'));
+  t.ok('⑪ 压不动就原样留着，不许硬砍', after === wide, wide.length + ' → ' + after.length);
+}
+
+/* ══ ⑫ 「已清空」这条路必须产出**合法 JSON** ══
+ *
+ * 上一版两处（slimHistory 与 sweepDeadPointers）写的都是裸标记：
+ *     f.arguments = '[已瘦身·已清空 参数原文 N 字，原文已回收]'
+ * ——以 `[` 开头、没闭合的裸文本，JSON.parse 必挂。
+ * 于是「清理死指针」这件事本身在制造新的坏参数：实测清扫器处理 1614 条，
+ * 清扫后仍非法 **1282 条**（比清扫前 1279 还多 3 条）。
+ * 更讽刺的是 llm.mjs 出门前会把所有非法参数无差别换成同一句占位 ——
+ * 我费劲写进去的「原文 N 字 / 已回收」，**模型一个字都看不到**。
+ */
+{
+  const { msgs, origLen } = buildCase('t12');
+  CC.slimHistory(msgs, { sessionId: 't12', keepTail: 4 });
+  const wiped = wipeSlim('t12');
+  t.ok('⑫ 前置：原文已回收', wiped > 0, wiped + ' 个文件');
+  CC.slimHistory(msgs, { sessionId: 't12', keepTail: 4 });
+  const after = argsOf(msgs);
+  let legal = true;
+  try { JSON.parse(after); } catch { legal = false; }
+  t.ok('⑫ 死指针压成「已清空」之后仍是合法 JSON', legal, after.length + ' 字：' + after);
+  t.ok('⑫ 那句话没丢（模型得能读到「原文已回收」这个事实）',
+    after.includes('原文已回收'), after.slice(0, 120));
+  t.ok('⑫ 报的仍是原始参数大小，不是残骸大小',
+    new RegExp('参数原文\\s*' + origLen + '\\s*字').test(after), '期望 ' + origLen);
+
+  /* 清扫器那条路也要验 —— 同一个病在两处 */
+  const { msgs: m2 } = buildCase('t12b');
+  CC.slimHistory(m2, { sessionId: 't12b', keepTail: 4 });
+  wipeSlim('t12b');
+  CC.sweepDeadPointers(m2, { sessionId: 't12b' });
+  const viaSweep = argsOf(m2);
+  let legal2 = true;
+  try { JSON.parse(viaSweep); } catch { legal2 = false; }
+  t.ok('⑫ 清扫器那条路产出也必须是合法 JSON', legal2, viaSweep.length + ' 字：' + viaSweep);
+}
+
+/* ══ ⑬ 存量旧格式残骸必须能被认出来（`·原文 参数原文 N 字`）══
+ *
+ * 真实数据里 1279 条非法参数残骸，标记长这样：
+ *     [已瘦身·原文 参数原文 4987 字，整份在 C:\...\1343-args-....txt]
+ * 两个「原文」叠在一起，是旧版模板拼出来的。而 SLIM_RE 当时只认 `·原文 N 字`，
+ * 中间多一层「参数原文」就匹配不上 → slimLevelOf 返回 0 → 既不降档也不清死指针，
+ * 这批残骸在历史里躺了一个多月没人管。
+ *
+ * 教训：**正则只认自己这一版写出来的格式，就是旧数据永远清不掉的根因。** */
+{
+  const BT = String.fromCharCode(92);
+  const oldFormArg = '[已瘦身·原文 参数原文 4987 字，整份在 C:' + BT + 'Users' + BT + 'x' + BT + 'a.txt]';
+  const oldFormBody = '[已瘦身·原文 4987 字，整份在 C:' + BT + 'Users' + BT + 'x' + BT + 'a.txt]';
+  const newForm = '[已瘦身·参数原文 4987 字，整份 .state/slim/x/a.txt]';
+  t.ok('⑬ 旧格式「·原文 参数原文 N 字」认得出来',
+    CC.__slimPolicy.levelOf(oldFormArg) > 0, oldFormArg.slice(0, 40));
+  t.ok('⑬ 旧格式正文版本也认得出来',
+    CC.__slimPolicy.levelOf(oldFormBody) > 0, oldFormBody.slice(0, 40));
+  t.ok('⑬ 新格式仍然认得出来（没被改坏）',
+    CC.__slimPolicy.levelOf(newForm) > 0, newForm.slice(0, 40));
+  t.ok('⑬ 源码里的字面量仍然不认（第 17 条那个坑不许复发）',
+    CC.__slimPolicy.levelOf('const SLIM_MARK = "[已瘦身"; // 提到 [已瘦身') === 0);
+}
+
+/* ══ ⑭ 出口兜底不许撒谎：原文还在就必须说出真路径 ══
+ *
+ * `llm.mjs` 的 `normalizeToolPairing` 会把所有非法 arguments 换成一句占位。
+ * 上一版写死了「原文已不可用」—— 可实测存量 1279 条非法残骸里
+ * **1227 条的原文好端端躺在盘上**（老版本撕断 JSON 时留下的，指针完好，
+ * read_file 一下就能拿回来）。对着这种说「已不可用」，就是 MEMORY 第 16 条
+ * 假指针倒过来犯：**能读的说读不到**，下一个「我」只能重跑工具。
+ *
+ * 这一组造两种场景，两句话各归各位：
+ *   · 原文还在 → 占位里必须出现**那条真实路径**，且路径 existsSync 为真；
+ *   · 原文已删 → 才许说「不可用」。 */
+{
+  const LLM = await import('../src/llm.mjs');
+
+  /* 场景 A：原文还在 */
+  const { msgs } = buildCase('t14');
+  CC.slimHistory(msgs, { sessionId: 't14', keepTail: 4 });
+  /* 把参数弄成非法（模拟老版本撕断），但保留瘦身标记与指针 */
+  const broken = argsOf(msgs).slice(0, -3);
+  msgs[1].tool_calls[0].function.arguments = broken;
+  const preP = CC.__slimPolicy.pointerPath(broken);
+  t.ok('⑭ 前置：原文文件确实还在盘上（不然测不到「说真话」）',
+    !!(preP && existsSync(preP)), String(preP));
+  const outA = LLM.normalizeToolPairing(JSON.parse(JSON.stringify(msgs)));
+  const noteA = (() => {
+    const m = outA.find((x) => x && Array.isArray(x.tool_calls));
+    try { return JSON.parse(m.tool_calls[0].function.arguments)._note || ''; } catch { return ''; }
+  })();
+  t.ok('⑭ 原文还在时，占位里写出了那条真实路径', !!preP && noteA.includes(preP), noteA.slice(0, 130));
+  t.ok('⑭ 并且没有撒谎说「已不可用」', !noteA.includes('原文已不可用'), noteA.slice(0, 130));
+
+  /* 场景 B：原文已删 —— 这时才该说不可用 */
+  const { msgs: m2 } = buildCase('t14b');
+  CC.slimHistory(m2, { sessionId: 't14b', keepTail: 4 });
+  const brokenB = argsOf(m2).slice(0, -3);
+  m2[1].tool_calls[0].function.arguments = brokenB;
+  wipeSlim('t14b');
+  const outB = LLM.normalizeToolPairing(JSON.parse(JSON.stringify(m2)));
+  const noteB = (() => {
+    const m = outB.find((x) => x && Array.isArray(x.tool_calls));
+    try { return JSON.parse(m.tool_calls[0].function.arguments)._note || ''; } catch { return ''; }
+  })();
+  t.ok('⑭ 原文确实没了时才说「已不可用」', noteB.includes('原文已不可用'), noteB.slice(0, 130));
+
+  /* 出口出来的东西一律合法 —— 这是这条兜底存在的全部意义 */
+  for (const [tag, out] of [['A', outA], ['B', outB]]) {
+    let bad = 0;
+    for (const m of out) {
+      if (!m || !Array.isArray(m.tool_calls)) continue;
+      for (const tc of m.tool_calls) {
+        const fn = tc && tc.function;
+        if (!fn || typeof fn.arguments !== 'string') continue;
+        try { JSON.parse(fn.arguments); } catch { bad += 1; }
+      }
+    }
+    t.ok('⑭ 场景' + tag + ' 出门后参数全部合法', bad === 0, bad + ' 条非法');
+  }
+
+  /* 不许改内存里的历史（llm.mjs 那段「差点把历史改坏」的教训） */
+  const { msgs: m3 } = buildCase('t14c');
+  CC.slimHistory(m3, { sessionId: 't14c', keepTail: 4 });
+  m3[1].tool_calls[0].function.arguments = argsOf(m3).slice(0, -3);
+  const snapshot = JSON.stringify(m3);
+  LLM.normalizeToolPairing(m3);
+  t.ok('⑭ 出口兜底没改内存里的历史（只动发出去那一份）', JSON.stringify(m3) === snapshot);
+}
+
 t.done();

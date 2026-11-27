@@ -410,7 +410,7 @@ function slimNoteTail(file) {
  *      —— 光有 `[已瘦身` 三个字不算，源码里那是个字符串常量。
  *   ② 位置：2 档整条就是这一句；1 档它挂在**最末尾**，前面紧挨着截断说明。
  */
-const SLIM_RE = /\[已瘦身·(?:(?:参数)?原文|仅留指针|已清空)\s+\d+\s+字[^\]]*\]/;
+const SLIM_RE = /\[已瘦身·(?:(?:参数)?原文|仅留指针|已清空)\s*(?:(?:参数)?原文\s*)?\d+\s*字[^\]]*\]/;
 
 function slimLevelOf(text) {
   const s = String(text || '');
@@ -939,6 +939,41 @@ function clipLinesEvenly(s, budget) {
 }
 
 /**
+ * 参数残骸的死指针：压成一句话，**但必须是合法 JSON**。
+ *
+ * ══ 【2026-11-28 再修·「已清空」写成裸标记 = 又一种非法 JSON】══
+ *
+ * 上一版两处（slimHistory 与 sweepDeadPointers）写的都是：
+ *     f.arguments = '[已瘦身·已清空 参数原文 N 字，原文已回收]'
+ * ——**一段以 `[` 开头、没有闭合括号的裸文本**。JSON.parse 必挂。
+ *
+ * 于是「死指针清理」这件事本身在制造新的坏参数：实测清扫器处理 1614 条，
+ * 清扫后仍有 **1282 条非法**（比清扫前的 1279 还多 3 条）。
+ * 而 llm.mjs 出门前会把所有非法参数**无差别换成同一句占位**，
+ * 也就是说我费劲写进去的「参数原文 N 字 / 原文已回收」那句话，
+ * **模型一个字都看不到** —— 全被兜底吞了。
+ *
+ * 正确形态：合法 JSON 对象，把这句话放进 `_note`。
+ * 这样既不 400，模型也真的能读到「这份参数原文没了、原来多大」。
+ * 数字照旧报**原始参数**大小（从旧标记里抠），不是残骸长度。
+ *
+ * @param {string} prevArgs 当前（已经不可能再变短的）残骸
+ * @returns {string|null} 更短的合法 JSON；压不动返回 null（调用方保持原文不动）
+ */
+function deadArgsNote(prevArgs) {
+  const s = String(prevArgs || '');
+  const mOrig = /参数原文\s*(\d+)\s*字/.exec(s);
+  const origLen = mOrig ? Number(mOrig[1]) : s.length;
+  const next = JSON.stringify({
+    _note: SLIM_MARK.slice(1) + '·已清空 参数原文 ' + origLen + ' 字，原文已回收]',
+  });
+  /* 铁闸：压完不更短就别压（MEMORY 第 11 条）。短残骸本来就没多少油水，
+   * 硬换成一个更长的合法 JSON 反而亏。 */
+  if (next.length >= s.length) return null;
+  return next;
+}
+
+/**
  * 【2026-11-05 修·会把整个会话钉死的那条】
  *
  * tool_calls 的 arguments 本来是**一整段 JSON 字符串**。以前直接对它做 clipMiddle，
@@ -949,43 +984,110 @@ function clipLinesEvenly(s, budget) {
  *     会话从此发不出话；
  *   · 不校验的模型：读到自己"参数被撕断"的调用记录，照着编下去。
  *
- * 现在：先 JSON.parse，只截那几个可能超长的字段（content / old_string …），
- * 再 stringify 回去 —— 参数仍然合法，被截的地方带标记，原文还在盘上。
- * 解析不了（本来就不是 JSON）才退回字符串截断，那种情况本来也没有 JSON 可破坏。
+ * 现在：先 JSON.parse，只截长字段，再 stringify 回去 —— 参数仍然合法。
+ *
+ * ══ 【2026-11-28 再修·「只截白名单字段」等于大部分工具压根没得截】══
+ *
+ * 上一版的 `touched === 0` 分支是 `clipMiddle(orig) + mark` —— **对整段 JSON 源码
+ * 做字符串截断再拼标记**。也就是说：只要没有命中 BIG_ARG_KEYS，产出的就**必然是非法 JSON**。
+ * 而 BIG_ARG_KEYS 里只有 content / old_string / text 那几个，真实的参数键长这样：
+ *   · `run_command` → `command`（不在名单里）
+ *   · `plan`        → `steps`（数组，walk 只递归对象、根本不走数组）
+ *   · `edit_file`   → `edits`（数组）
+ * 实测（拿 66 个真实会话跑一遍 slimHistory 前后逐条 JSON.parse）：
+ * **937 条本来合法的参数被这一个分支改成了非法 JSON，0 条被改好。**
+ * 这正是 llm.mjs 里那段「撕断的 arguments 会让整个会话永久 400」的病理 ——
+ * 我以为早修了，其实只是把触发条件从「所有参数」缩小到了「不命中白名单的参数」。
+ *
+ * 修法两条，缺一不可：
+ *   ① **不设白名单**：递归进数组和对象，任何长度的字符串字段都可以截。
+ *      长度门槛自己会保护短字段（`head + tail + 40`），不需要名单帮忙。
+ *   ② **兜底不许破坏 JSON**：没有可截的字段就**原样返回**，
+ *      绝不退回「字符串截断 + 拼接」。名字叫 keepingJson，就不许有不 keeping 的分支。
+ *
+ * 还有第三个洞（同一轮实测发现）：241 字的参数被压成 331 字 —— 压缩做负功。
+ * 那属于调用方的铁闸（压完不更短就不压），见 slimHistory 里那段。
  */
 const BIG_ARG_KEYS = new Set([
   'content', 'old_string', 'new_string', 'text', 'body', 'patch',
   'data', 'value', 'code', 'script', 'prompt', 'html', 'json',
 ]);
 
+/**
+ * 截长字段，**保证返回的仍是合法 JSON**。
+ *
+ * @returns {string} 压短了的合法 JSON；压不动就原样返回 `orig`（绝不返回半截 JSON）
+ */
 function slimArgsKeepingJson(orig, { head, tail, note }) {
   const mark = '\n' + note;
   let obj = null;
   try { obj = JSON.parse(orig); } catch { obj = null; }
-  if (!obj || typeof obj !== 'object') return clipMiddle(orig, head, tail) + mark;
+  /* 本来就不是 JSON —— 别碰。这种参数 llm.mjs 出门前会换成合法占位，
+   * 在这里再砍一刀只会让「它到底是什么」更难还原。 */
+  if (!obj || typeof obj !== 'object') return orig;
 
+  const cut = (v) => clipMiddle(v, head, tail) + mark;
+  const minLen = head + tail + 40;
   let touched = 0;
   const walk = (o, depth) => {
-    if (!o || typeof o !== 'object' || depth > 4) return;
+    if (!o || typeof o !== 'object' || depth > 6) return;
+    if (Array.isArray(o)) {
+      for (let i = 0; i < o.length; i += 1) {
+        const v = o[i];
+        if (typeof v === 'string') {
+          if (v.length > minLen) { o[i] = cut(v); touched += 1; }
+        } else if (v && typeof v === 'object') {
+          walk(v, depth + 1);
+        }
+      }
+      return;
+    }
     for (const k of Object.keys(o)) {
       const v = o[k];
-      if (typeof v === 'string' && BIG_ARG_KEYS.has(k) && v.length > head + tail + 40) {
-        // 截完必须留标记：模型得知道自己看到的是残的，不然会拿半截内容当真
-        o[k] = clipMiddle(v, head, tail) + mark;
-        touched++;
+      if (typeof v === 'string') {
+        if (v.length > minLen) { o[k] = cut(v); touched += 1; }
       } else if (v && typeof v === 'object') {
         walk(v, depth + 1);
       }
     }
   };
   walk(obj, 0);
-  // 没有可截的大字段（比如超长内容塞在别的键名里）→ 退回字符串截断
-  if (!touched) return clipMiddle(orig, head, tail) + mark;
-  try {
-    return JSON.stringify(obj);
-  } catch {
-    return clipMiddle(orig, head, tail) + mark;
+
+  /* 没有够长的字符串字段，但整体还是很长 —— 多半是「一大串短元素」的数组
+   * （plan 的 steps、edit_file 的 edits）。砍中间几项、留一句标记，
+   * **仍然是一个合法 JSON 数组**。不砍的话这类参数永远压不动。 */
+  if (!touched) {
+    let biggest = null;
+    const find = (o, depth) => {
+      if (!o || typeof o !== 'object' || depth > 6) return;
+      if (Array.isArray(o)) {
+        if (o.length > 6 && (!biggest || o.length > biggest.length)) biggest = o;
+        for (const v of o) if (v && typeof v === 'object') find(v, depth + 1);
+        return;
+      }
+      for (const k of Object.keys(o)) {
+        const v = o[k];
+        if (v && typeof v === 'object') find(v, depth + 1);
+      }
+    };
+    find(obj, 0);
+    if (biggest) {
+      const keepN = 3;
+      const headPart = biggest.slice(0, keepN);
+      const tailPart = biggest.slice(-keepN);
+      const dropped = biggest.length - keepN * 2;
+      if (dropped > 0) {
+        const marker = '\n' + note;
+        const nextArr = [...headPart, marker, ...tailPart];
+        biggest.length = 0;
+        biggest.push(...nextArr);
+        touched += 1;
+      }
+    }
   }
+
+  if (!touched) return orig;                 // 压不动就原样还回去（不是半截 JSON）
+  try { return JSON.stringify(obj); } catch { return orig; }
 }
 
 /**
@@ -1249,19 +1351,29 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
          *   · 瘦过但成了**死指针** → 压到最短，绝不留路径。
          * 已经是残骸且指针还活着 → continue（幂等，不反复重压）。
          */
-        const _argsHadMark = f.arguments.includes(SLIM_MARK);
-        if (_argsHadMark) {
+        /**
+         * ══ 【2026-11-28 再修·判「压过没有」不许只看字面量】（MEMORY 第 17 条第五次）══
+         *
+         * 上一版写的是 `f.arguments.includes(SLIM_MARK)` —— 只要参数里出现
+         * `[已瘦身` 四个字，就直接被当成「已经是残骸」，**一个字都不压**。
+         *
+         * 实测（探针跑过）：把 `compact-core.mjs` 自己的源码当 write_file 参数，
+         * 53444 字里全是 `SLIM_MARK` 的注释和字符串常量 → 瘦身后**仍然是 53444 字**。
+         * 这不是极端个例，而是「改压缩系统的代码 / 改计划书 / 改这个门禁」时必中，
+         * 而这恰好是最需要瘦身的长参数。
+         *
+         * 正确判据跟正文那条一样：**结构 + 位置**（slimLevelOf 要求标记贴末尾、
+         * 前面以换行收尾）。`includes` 只留作便宜的预筛 —— 不含标记的一定没瘦过，
+         * 但含了的不一定瘦过，这个方向不能反。
+         */
+        const _argsLvl = f.arguments.includes(SLIM_MARK) ? slimLevelOf(f.arguments) : 0;
+        if (_argsLvl > 0) {
           if (!isDeadPointer(f.arguments)) continue;   // 活指针：不重复处理
-          /* 死指针：压成一句「原文已回收」。
-           * 注意字数要报**原始参数**的大小，不是上次残骸的大小 ——
-           * 从旧标记里把 `N 字` 抠出来（`参数原文 20029 字`），抠不到才退回当前长度。
-           * 报残骸长度会写成「已清空 参数原文 435 字」，下一个「我」会以为
-           * 这条参数本来就只有 435 字，从而低估丢掉的东西有多大。 */
-          const mOrig = /参数原文\s+(\d+)\s*字/.exec(f.arguments);
-          const origLen = mOrig ? Number(mOrig[1]) : f.arguments.length;
-          /* **先算再判**，压完不更短就不动（MEMORY 第 11 条：门槛是死的，边界永远存在）。 */
-          const dead = SLIM_MARK + '·已清空 参数原文 ' + origLen + ' 字，原文已回收]';
-          if (dead.length < f.arguments.length) { f.arguments = dead; changed++; }
+          /* 死指针：压成一句「原文已回收」。**必须是合法 JSON** —— 写成裸标记
+           * 会产出半截 `[...`，llm.mjs 出门前无差别兜底，那句话模型一个字都看不到。
+           * 详见 deadArgsNote 上面那段注释。 */
+          const dead = deadArgsNote(f.arguments);
+          if (dead) { f.arguments = dead; changed++; }
           continue;
         }
         if (f.arguments.length <= argsLimit) continue;
@@ -1289,11 +1401,26 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
          */
         const argsNote = SLIM_MARK + '·参数原文 ' + orig.length + ' 字'
           + slimNoteTail(file) + ']';
-        f.arguments = slimArgsKeepingJson(orig, {
+        const nextArgs = slimArgsKeepingJson(orig, {
           head: keepHead,
           tail: isOld ? 100 : 400,
           note: argsNote,
         });
+        /**
+         * ══ 【2026-11-28 加·铁闸：压完不更短就不压】══
+         *
+         * MEMORY 第 11 条的通用教训，这里又中了一次，而且形状更丢人：
+         * `note` 里那句标记本身就有一百多字（含短路径 + 「要原文用 read_file 读它」），
+         * keepHead 在近档是 `SLIM_ARGS_NEAR - 400 = 100`，头尾加起来还没标记长。
+         * 实测：**241 字的参数压成 331 字**，200 字压成 290 字 —— 压缩做负功。
+         *
+         * 修法不是「把门槛提到比标记长」：门槛是死的，标记长度随路径浮动，
+         * 永远有一条边界卡在中间（实测原文 300 字 / 门槛 250 的夹缝照样膨胀）。
+         * 唯一恒成立的判据是：**压完不更短就别压，原文一个字不动**。
+         * 代价是这些短参数不产生残骸 —— 那本来也不需要残骸，它自己就够短。
+         */
+        if (nextArgs.length >= orig.length) continue;
+        f.arguments = nextArgs;
         changed++;
       }
     }
@@ -1667,6 +1794,16 @@ export const __slimPolicy = {
    */
   pointerPath: slimPointerPath,
   /**
+   * 【2026-11-28 加】残骸档位判据也暴露出来。
+   *
+   * 这条判据已经踩过两次「只认自己这一版写出去的格式」：
+   *   · 参数里换行是字面 `\n`，真换行判据判不出来；
+   *   · 旧格式 `·原文 参数原文 N 字` 两个原文叠着，正则匹配不上。
+   * 两次的后果都是同一句：**旧残骸永远判不成残骸，于是永远清不掉。**
+   * 门禁必须能直接喂各种历史格式给它，否则下一次改正则还是没人发现。
+   */
+  levelOf: slimLevelOf,
+  /**
    * 【2026-11-26 加】等距抽样器也暴露出来。
    *
    * 它有两个相反方向的风险，都得钉住：
@@ -1753,7 +1890,40 @@ export function sweepDeadPointers(messages, { sessionId = '' } = {}) {
 
   for (let i = from; i < messages.length; i += 1) {
     const m = messages[i];
-    if (!m || typeof m.content !== 'string') continue;
+    if (!m) continue;
+    /**
+     * ══ 【2026-11-28 补·这个清扫器原来只看 content，不看 tool_calls 参数】══
+     *
+     * 现场：`slimHistory` 早就把参数也瘦了（第 ③ 条），可擦灰这套只扫 `m.content`。
+     * 于是「参数里的原文被回收了、标记还指着空气」这一类，**历史里存量一份都没人管** ——
+     * 它们不占压不压缩的配额，也不进任何闸门，就静静躺着骗下一个读它的「我」。
+     *
+     * 实测（见 check-args-pointer）：原文删掉后参数标记 433 字纹丝不动。
+     * 修完 slimHistory 那条路只解决「以后新产生的」，**存量得靠这里擦**。
+     *
+     * 判据跟正文那条完全一样（slimLevelOf / isDeadPointer / 铁闸），不另写一套 ——
+     * 这正是本轮三层缺陷的共同形状：同一件事有两条实现，修了一条忘了另一条。
+     */
+    if (Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        const f = tc && tc.function;
+        if (!f || typeof f.arguments !== 'string') continue;
+        const a = f.arguments;
+        if (!a.includes('整份') && !a.includes(SLIM_MARK)) continue;
+        if (slimLevelOf(a) === 0) continue;
+        out.scanned += 1;
+        if (a.includes('原文已回收')) continue;
+        if (!isDeadPointer(a)) continue;
+        /* 字数报原始参数大小（从旧标记里抠），不是当前残骸长度 —— 理由同 slimHistory。
+         * 产出必须是**合法 JSON**，理由见 deadArgsNote。 */
+        const nextArgs = deadArgsNote(a);
+        if (!nextArgs) continue;
+        f.arguments = nextArgs;
+        out.cleaned += 1;
+        out.freedChars += a.length - nextArgs.length;
+      }
+    }
+    if (typeof m.content !== 'string') continue;
     const s = m.content;
     /* 便宜的预筛：连「整份」两个字都没有，不可能是瘦身残骸 */
     if (!s.includes('整份') && !s.includes(SLIM_MARK)) continue;

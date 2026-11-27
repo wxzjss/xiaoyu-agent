@@ -722,6 +722,82 @@ function clipMiddle(s, head, tail) {
 }
 
 /**
+ * ══ 【2026-11-28 修·技能正文被当成列表抽成残句】 ══
+ *
+ * 上面那条「按行等距抽样」修好的是**列表型**结果（搜索结果 / 目录清单），
+ * 但快照里还有第二类东西长得很像列表、含义完全相反：**有顺序的步骤文档**。
+ * 最典型的就是 `use_skill` 读进来的技能正文 —— 它一行一句、行多行短、
+ * 不缩进也不以 `{` `;` 结尾，`clipLinesEvenly` 的三个结构特征全都击中。
+ *
+ * 实测（真实技能 coding-discipline，5858 字 / 169 行，走真实 slimHistory）：
+ *
+ *   老档：5858 → **82 字**（只剩一句占位），7 个章节标题 **0/7** 保住
+ *   近档：5858 → **603 字**，7 个章节标题 **1/7**，代码围栏 **0/2**（配不成对）
+ *
+ * 这比「没读到」更糟：历史里明明有一次 `use_skill` 的调用记录，
+ * 她以为自己读过这门手艺，实际拿到的是一堆互不相连的碎片 ——
+ * 于是照着碎片瞎做，或者（更常见的）再 `use_skill` 一遍，白烧一轮上下文。
+ *
+ * 「列表」和「步骤文」的区别不在长短，而在**行的可交换性**：
+ *   · 搜索结果第 3 条和第 7 条互换，信息一点不少 → 抽样是对的
+ *   · 步骤文档「第二步」和「第四步」互换，顺序就废了 → 抽样等于毁掉它
+ *
+ * 纯结构怎么分出来？不看工具名（工具名会变），看三件事：
+ *   ① 有没有 Markdown 标题（`## ` 开头）—— 步骤文的骨架
+ *   ② 有没有代码围栏（```）—— 列表不会用
+ *   ③ 行的长度是否**参差**：步骤文有一句话一行、也有整段解释；
+ *      列表型（`path:line: text`、目录项）的每行长度高度接近
+ *
+ * 判据的偏向：**认错方向要偏向「不动它」**。
+ * 把列表误判成步骤文 → 走掐头保尾（老行为，能读，只是丢中间）；
+ * 把步骤文误判成列表 → 抽出残句（难读，且看起来像读过）。后者危害大得多。
+ *
+ * @returns {boolean} true = 这份东西是「有顺序的文档」，不该按行抽样
+ */
+function looksOrderedDoc(lines, str) {
+  if (lines.length < 8) return false;
+
+  /* ① 有 Markdown 标题：步骤文的强信号。列表型结果里几乎不会出现 `## xxx`。 */
+  let headings = 0;
+  /* ② 有代码围栏 */
+  let fences = 0;
+  /* ③ 行长方差：参差 = 文档，接近 = 列表 */
+  const lens = [];
+  for (const l of lines) {
+    if (/^#{1,6}\s+\S/.test(l)) headings += 1;
+    if (/^\s*```/.test(l)) fences += 1;
+    const t = l.trim();
+    if (t) lens.push(t.length);
+  }
+
+  /* 标题 ≥2 个基本可以断定是有结构的文档（一个标题可能是巧合） */
+  if (headings >= 2) return true;
+  /* 有代码围栏的，按行抽必然把块抽碎 */
+  if (fences >= 2) return true;
+
+  /* 方差判据：有内容的行，长度分布有多散。
+   * 列表型 `a/b/c.js:12: xxx` 每行都差不多长 → 变异系数低；
+   * 文档型「一句话」「一整段解释」混排 → 变异系数高。
+   * 阈值 0.85 是量出来的：真实技能 1.15~1.6，真实搜索结果 0.2~0.6。 */
+  if (lens.length >= 8) {
+    const mean = lens.reduce((a, b) => a + b, 0) / lens.length;
+    if (mean > 0) {
+      const varc = lens.reduce((a, b) => a + (b - mean) * (b - mean), 0) / lens.length;
+      const cv = Math.sqrt(varc) / mean;
+      if (cv >= 0.85) return true;
+    }
+  }
+
+  /* ④ 兜底：单行平均长度两极化也不像列表 —— 列表型的均行长度通常落在 20~120 之间，
+   * 文档型要么很短（一行一句话）要么有超长行（整段解释）。 */
+  const avg = str.length / Math.max(1, lines.length);
+  const longest = lens.length ? Math.max(...lens) : 0;
+  if (longest > avg * 6 && avg < 40) return true;
+
+  return false;
+}
+
+/**
  * 【2026-11-26 根治·压缩把「发现」砍掉了】
  *
  * 这是主人问「压缩会不会把不该删的删了」的正面答案：**会，而且砍的正是最值钱的部分。**
@@ -793,6 +869,13 @@ function clipLinesEvenly(s, budget) {
       if (endRatio >= 0.15 || indentRatio >= 0.35) return { text: '', dropped: 0 };
     }
   }
+
+  /* 【2026-11-28 修·技能正文被当列表抽成残句】
+   * 上面两道只把「源码」挡在外面，挡不住「有顺序的步骤文档」——
+   * 它以短句为主、不缩进、行尾不带结构符，恰好长得像列表。
+   * 但它的行是**有顺序**的，抽掉「第二步」等于毁掉整份手艺。
+   * 判据见 looksOrderedDoc 的注释。返回空 → 调用方退回掐头保尾。 */
+  if (looksOrderedDoc(lines, str)) return { text: '', dropped: 0 };
 
   const perLine = Math.max(40, Math.floor(budget / Math.min(lines.length, 40)));
   const keep = [];

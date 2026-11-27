@@ -32,8 +32,14 @@ console.log('\n递话即时可见：\n');
 /* ── ① tools.mjs ── */
 ok('CTX 有 peerDeliver 槽位', /peerDeliver:\s*null,/.test(tools));
 ok('setPeerDeliver 注入口', /export function setPeerDeliver\(fn\)\s*\{\s*\n\s*CTX\.peerDeliver = typeof fn === 'function' \? fn : null;/.test(tools));
-ok('ask_peer 默认走即时递送（不再要显式 wake 传参）',
-  /const r = postMail\(\{ from: me, to: String\(to\), text, fromTitle: title \}\);[\s\S]{0,300}const deliver = ctxNow\(\)\.peerDeliver;/.test(tools));
+/* 【2026-11-27 修·判据别罚注释长度】原来要求「postMail 之后 300 字内出现 deliver」——
+ * 有人在这两条之间加了一段 700 字的主人钦定说明（为什么递话要静默），门禁就红了。
+ * 那只是注释变长，行为一点没变。判据改成**看顺序**：postMail 在前、deliver 在后就行。 */
+ok('ask_peer 默认走即时递送（不再要显式 wake 传参）', (() => {
+  const iPost = tools.indexOf('const r = postMail({ from: me, to: String(to), text, fromTitle: title });');
+  const iDeliv = tools.indexOf('const deliver = ctxNow().peerDeliver;', Math.max(0, iPost));
+  return iPost > 0 && iDeliv > iPost;
+})());
 ok('递送成功/失败都有人话回执（信不丢）',
   /已即时递到/.test(tools) && /信留在信箱里，她下次说话时会看到/.test(tools));
 

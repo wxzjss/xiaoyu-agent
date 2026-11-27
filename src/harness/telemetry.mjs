@@ -167,6 +167,11 @@ export function createTurnMeter(sessionId) {
   /* 【P1-6】run_command 自述描述的累计计数（本轮 runAgent 的所有圈加总） */
   let descTotal = 0;
   let descFilled = 0;
+  /* 【2026-11-27 恢复·P2-1/P2-2】前缀稳定性断点数 + 工具 schema 的每轮固定开销 */
+  let prefixBreaks = 0;
+  const prefixBrokeParts = [];
+  let schemaTokens = 0;
+  let schemaCalls = 0;
 
   return {
     startRound() { openAt = Date.now(); },
@@ -180,6 +185,28 @@ export function createTurnMeter(sessionId) {
         descFilled += Number(desc.withDesc) || 0;
       }
       openAt = 0;
+    },
+    /**
+     * 【P2-2】前缀稳定性：只在**真变了**时累加；首轮不算断（没有上一轮可比）。
+     * 为什么这么严：开局那一下必然「没有上一轮」，把它记成断点会让看板天天报假红。
+     */
+    notePrefix(info) {
+      const o = info && typeof info === 'object' ? info : {};
+      if (o.first === true) return;
+      if (o.changed !== true) return;
+      prefixBreaks += 1;
+      const broke = Array.isArray(o.broke) ? o.broke : [];
+      for (const k of broke) {
+        const key = String(k || '');
+        if (key && !prefixBrokeParts.includes(key)) prefixBrokeParts.push(key);
+      }
+    },
+    /** 【P2-1】工具 schema 每轮固定要付的 token（粗估）。只保留最近一次的值。 */
+    noteSchemaTokens(n) {
+      const v = Number(n);
+      if (!Number.isFinite(v) || v < 0) return;
+      schemaTokens = v;
+      schemaCalls += 1;
     },
     noteParallel(stats) {
       if (!stats) return;
@@ -197,6 +224,34 @@ export function createTurnMeter(sessionId) {
         /* 【P1-6】run_command 带自述描述的比例。没调过 run_command 就是 0，别误读 */
         descFillRate: descTotal ? Math.round((descFilled / descTotal) * 100) / 100 : 0,
         descCalls: descTotal,
+        /* 【P2-2】这一轮前缀断了几次、断在哪些块（看板据此判断缓存命中率为什么掉） */
+        prefixBreaks,
+        prefixBrokeParts: prefixBrokeParts.slice(),
+        /* 【P2-1】工具 schema 的固定 token 开销（粗估）与量过几圈 */
+        toolSchemaTokens: schemaTokens,
+        schemaCalls,
+        /* schema 占本轮 prompt 的比例：回答「是不是工具太多把上下文挤爆了」 */
+        toolSchemaRatio: (() => {
+          try {
+            const p = Number(lastUsage?.prompt_tokens) || 0;
+            if (!p || !schemaTokens) return 0;
+            return Math.min(1, Math.max(0, Math.round((schemaTokens / p) * 1000) / 1000));
+          } catch { return 0; }
+        })(),
+        /* 真缓存命中率（用上游给的 hit/miss 算，不编「98%」那种估值）。
+         * 只报了 hit 的网关：miss 用 prompt - hit 推；完全没有 usage 就是 0。 */
+        promptCacheHitRate: (() => {
+          try {
+            const u = lastUsage || {};
+            const p = Number(u.prompt_tokens) || 0;
+            const hit = Number(u.prompt_cache_hit_tokens ?? u.cached_tokens ?? 0) || 0;
+            let miss = Number(u.prompt_cache_miss_tokens);
+            if (!Number.isFinite(miss) || miss < 0) miss = Math.max(0, p - hit);
+            const total = hit + miss;
+            if (!total) return 0;
+            return Math.min(1, Math.max(0, Math.round((hit / total) * 1000) / 1000));
+          } catch { return 0; }
+        })(),
       };
     },
     finish(extra = {}) {

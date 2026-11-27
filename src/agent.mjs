@@ -67,6 +67,8 @@ import {
   checkRepeat,
   noteToolResult,
   noteUserMessage,
+  auditPrefix,
+  roughSchemaTokens,
   DEADLINES,
 } from './harness/index.mjs';
 import {
@@ -1144,6 +1146,23 @@ _toolCallCount = 0;
 _turnToolChars = 0;
 
 for (let round = 0; round < config.maxRounds; round++) {
+    /**
+     * 【2026-11-27 恢复·P2-1/P2-2】每圈量一次：
+     *   · 前缀三块（system / context / tools）的指纹变没变 —— 变了就是缓存断点；
+     *   · 本圈工具 schema 的固定 token 开销（每圈都要重发，这是纯固定成本）。
+     * 只记指标，不改任何行为；失败绝不影响干活。
+     */
+    try {
+      const _schemas = toolsForTurn(sessionId);
+      const _sysMsg = messages.find((m) => m && m.role === 'system');
+      const _ctxMsg = messages.find((m) => m && m.context);
+      _meter.notePrefix(auditPrefix(sessionId, {
+        system: String((_sysMsg && _sysMsg.content) || ''),
+        context: String((_ctxMsg && _ctxMsg.content) || ''),
+        tools: _schemas,
+      }));
+      _meter.noteSchemaTokens(roughSchemaTokens(_schemas));
+    } catch { /* 指标失败不影响干活 */ }
     /**
      * 【2026-11-08 修·「点了停止，她还要再说一句」】
      *

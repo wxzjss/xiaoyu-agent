@@ -415,6 +415,22 @@
     .assistant.aside .avatar, .assistant.aside .role { opacity: .7; }
     /* 【2026-11-01】她一段一个气泡之后，相邻气泡之间要有一点缝，不然像一大段 */
     .msg .bubble + .bubble { margin-top: 6px; }
+    /**
+     * 【2026-11-26 加·「同一轮续接段」之间的空隙】
+     *
+     * 一轮里「说一句 → 跑工具 → 再说一句」的**紧挨着的两段正文**（中间没工具），
+     * 以前是合并进同一条 .msg 里的两个 .bubble（间距 6px）。
+     * 现在为了让工具卡留在各自位置，它们拆成了两条独立 .msg ——
+     * 而 .msg 自带 padding-bottom: 26px（给左下角编辑/回退/分支那排按钮让的高度）。
+     * 续接段不挂那排按钮，这 26px 就变成一段一个的大坑，比原来更散。
+     *
+     * 所以：只把「紧邻的续接段」之间的空隙压回 6px，其余不动。
+     * 只认 .contNext（items.js 打的标记：下一条也是同轮续接），
+     * 中间隔着工具柜时不加这个类，柜子照旧有自己的间距。
+     */
+    .msg.assistant.contNext { padding-bottom: 6px; }
+    /* 续接段本身不再需要给左下角按钮留位（它们一个都不挂，见 AssistantBubble 的 if (it.cont) return） */
+    .msg.assistant.cont { padding-bottom: 6px; }
 
 /**
  * 小鲸的气泡。

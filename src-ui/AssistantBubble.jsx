@@ -169,7 +169,20 @@ export default function AssistantBubble({ it, ask, streaming }) {
 
   const editing = (() => { try { const e = getEdit(); return !!e && e.key === it.key; } catch (e) { return false; } })();
   const color = who !== '小鱼' ? mateColorOf(who) : '';
-  const cls = 'msg assistant' + (it.cont ? ' cont' : '') + (it.edited ? ' edited' : '') + (editing ? ' editing' : '') + (it.aside ? ' aside' : '');
+  /* 【2026-11-26】cont = 同一轮里「接在后面说的那段」。
+   * 它跟第一条属于同一次回复，所以：不重复画署名（roleHidden）、
+   * 不重挂编辑/回退/分支那排按钮（下面 useEffect 里的 if (it.cont) return）。
+   * 但**位置不许挪**——正文、工具卡、下一段正文要按事件原顺序排，
+   * 这样工具卡才不会全被挤到轮末（见 items.js 里 2026-11-26 那段说明）。 */
+  const contCls = it.cont ? ' cont' : '';
+  /* 署名只在「这一轮第一段」画。roleHidden 是 items.js 打的标记；
+   * 兜底再认一次 cont —— 老数据/别的路径漏打标记时行为也一致。 */
+  const hideRole = it.roleHidden === true || (it.cont === true && it.roleHidden !== false);
+  /* 【2026-11-26】contNext = 紧挨着的下一段也是「同一轮续接」。
+   * 那种情况下两段之间的 26px（.msg 的 padding-bottom，本来是给按钮让位的）
+   * 就成了纯空隙；用 CSS 压回 6px，读起来仍是一段话。（见 items.js 2026-11-26 注释） */
+  const contNextCls = it.contNext ? ' contNext' : '';
+  const cls = 'msg assistant' + contCls + contNextCls + (it.edited ? ' edited' : '') + (editing ? ' editing' : '') + (it.aside ? ' aside' : '');
 
   return (
     <div
@@ -179,9 +192,11 @@ export default function AssistantBubble({ it, ask, streaming }) {
       data-rewind-id={it.rewindId == null ? undefined : String(it.rewindId)}
       data-at={it.rewindId == null ? undefined : String(it.rewindId)}
     >
-      <div className="role" style={color ? { color } : undefined}>
-        {who}
-      </div>
+      {hideRole ? null : (
+        <div className="role" style={color ? { color } : undefined}>
+          {who}
+        </div>
+      )}
       {editing ? (
         <EditArea text={bubbles.join('\n\n')} at={it.rewindId} msgAt={it.ts} />
       ) : (

@@ -10,11 +10,14 @@
  * 这条回归把「正确算法」和「错误算法」都跑一遍，钉死差异。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
+/* 【2026-11-27 加·隔离】planAction 会真写 .state/plan —— 不隔离就往主人真实目录里塞 __check_planleft__。 */
+process.env.MINI_AGENT_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-planleft-'));
 const planMod = await import('file:///' + path.join(root, 'src/plan.mjs').replace(/\\/g, '/'));
 const { loadPlan, planAction, planHasOpenSteps } = planMod;
 
@@ -76,3 +79,4 @@ console.log('──────');
 console.log('断言：' + ok + '/' + (ok + bad));
 if (bad) { console.log('FAIL 有断言没过'); process.exit(1); }
 console.log('PASS 全部通过');
+try { fs.rmSync(process.env.MINI_AGENT_DATA, { recursive: true, force: true }); } catch {}

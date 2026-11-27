@@ -113,5 +113,7 @@ for (const k of [KEY, KEY2, KEY3]) {
 try {
   for (const f of fs.readdirSync(HIST)) if (f.startsWith(KEY)) fs.unlinkSync(path.join(HIST, f));
 } catch {}
+/* 隔离目录用完就删（check-tmp-hygiene 会盯「建了临时目录却不删」）。 */
+try { fs.rmSync(process.env.MINI_AGENT_DATA, { recursive: true, force: true }); } catch {}
 
 t.done();

@@ -11,6 +11,7 @@
  * 而那种退化**没有任何报错**，只能靠这条盯住。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -25,6 +26,8 @@ function ok(cond, name, detail) {
 }
 function note(t) { console.log('  ·  ' + t); }
 
+/* 【2026-11-27 加·隔离】planAction 会真写 .state/plan —— 不隔离就往主人真实目录里塞 __chk_doing_*。 */
+process.env.MINI_AGENT_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-plan-doing-'));
 const plan = await mod('src/plan.mjs');
 const agent = await mod('src/agent.mjs');
 
@@ -98,8 +101,13 @@ console.log('\n三、防退化：别把今天这两条改回去');
   /* 【2026-11-18 判据更新】后来产品在末尾又追加了 `_now`（当前时间那段），
      清单仍然是靠前于它的稳定块；这里只要求 plan 紧跟 silent 之后、排在任何时间块之前即可。
      别退回去卡死字面量 [`_head,_tail,_silent,_plan`]。 */
-  ok(/_plan\b/.test(agentSrc) && /\[_head,\s*_tail,\s*_silent,\s*_plan(?:,\s*_now)?\]/.test(agentSrc.replace(/\s+/g, ' ')),
-    '拼接顺序是 head → tail → silent → plan（清单在静默规则之后，时间块可跟在末尾）');
+  /* 【2026-11-26 改·加可选的项目说明段】
+   * 原来只允许 [_head,_tail,_silent,_plan,(,_now)]。本轮在 plan 与 now 之间插入
+   * _docs（AGENTS.md 项目说明）—— 插入位置是刻意的：now（时钟/电量）必须留在最后，
+   * 因为它是唯一每轮都变的块；项目说明很少变，放在 now 之前能多保住一截前缀缓存。
+   * 断言本身的不变量没变：head 在最前、plan 在 silent 之后、now 若存在必须在最后。 */
+  ok(/_plan\b/.test(agentSrc) && /\[_head,\s*_tail,\s*_silent,\s*_plan(?:,\s*_docs)?(?:,\s*_now)?\]/.test(agentSrc.replace(/\s+/g, ' ')),
+    '拼接顺序是 head → tail → silent → plan → （可选项目说明）→ （可选时间块在最后）');
 
   const planSrc = fs.readFileSync(path.join(ROOT, 'src', 'plan.mjs'), 'utf8');
   ok(/同时只能有一个 doing/.test(planSrc), '唯一 doing 的约束还在');
@@ -112,4 +120,5 @@ if (fail) {
   for (const b of bad) console.log('  - ' + b);
 }
 console.log('任务结构 / 上下文：' + pass + ' 过 / ' + fail + ' 挂');
+try { fs.rmSync(process.env.MINI_AGENT_DATA, { recursive: true, force: true }); } catch {}
 process.exit(fail ? 1 : 0);

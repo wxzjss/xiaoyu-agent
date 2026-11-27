@@ -43,9 +43,18 @@ const TEMP_ONLY = new Map([
   ['check-sendfile.mjs', '探针写在仓库根 _sf_probe.txt，测完删'],
   ['check-plan-gate.mjs', '只写仓库内 .state/plan（开发数据），不是主人 App 数据'],
   ['check-slim-prune-nonblocking.mjs', 'unlinkSync 只出现在正则/字符串里，没有真写盘'],
+  ['check-write-track.mjs', 'noteFileRead/noteFileWrite 只写 read-track 的内存 Map，不落盘'],
 ]);
 
 const WRITE_RE = /\b(writeFileSync|appendFileSync|renameSync|copyFileSync|unlinkSync|rmSync|mkdirSync|createWriteStream)\s*\(/;
+/**
+ * 【2026-11-27 补·只看脚本自己写盘是不够的】
+ * 实测真实目录里攒了上千份 __probe_compact_note_* 和 6MB 的 slim 探针目录 ——
+ * 那些门禁自己一行 writeFileSync 都没有，是**调了会写盘的入口**（saveSelfNote / planAction /
+ * saveSlimOriginal …），隔离缺失时它们直接把探针写进主人的 .state。
+ * 所以再补一条：调了这些写入口、又没隔离的，同样算违规。
+ */
+const WRITE_API_RE = /\b(saveSelfNote|acceptSelfNote|appendDigest|planAction|savePlan|archivePlan|pruneSlimDir|saveSlimOriginal|noteFileWrite|saveSession|setOverride|saveSettings|appendJournal|noteWorker|finishWorker|sendWorkerMail|saveOversize)\s*\(/;
 
 const all = readdirSync(SCRIPTS).filter((f) => f.startsWith('check-') && f.endsWith('.mjs')).sort();
 ok(all.length > 100, '① 扫到足够多的门禁脚本（≥100）', String(all.length));
@@ -55,7 +64,9 @@ let writers = 0;
 for (const f of all) {
   const src = readFileSync(join(SCRIPTS, f), 'utf8');
   const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  if (!WRITE_RE.test(code)) continue;
+  const writesDirect = WRITE_RE.test(code);
+  const callsWriter = WRITE_API_RE.test(code);
+  if (!writesDirect && !callsWriter) continue;
   writers += 1;
   if (TEMP_ONLY.has(f)) continue;
   const isolates = /MINI_AGENT_DATA/.test(code);

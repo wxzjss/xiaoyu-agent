@@ -139,4 +139,7 @@ try {
   }
 }
 
+/* 隔离目录用完就删（check-tmp-hygiene 会盯「建了临时目录却不删」）。 */
+try { fs.rmSync(process.env.MINI_AGENT_DATA, { recursive: true, force: true }); } catch {}
+
 t.done();

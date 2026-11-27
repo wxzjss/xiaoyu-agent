@@ -13,7 +13,13 @@
  *
  * 六块是给「以后能接上」用的：目标 / 清单 / 已定的决定 / 关键路径命令参数 / 坑 / 现在断在哪。
  */
-import { readFileSync } from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+/* 【2026-11-27 加·隔离】不设 MINI_AGENT_DATA 时 saveSelfNote 会往主人真实 .state/selfnote 写探针
+ * （实测真实目录里攒了上千份 __probe_compact_note_*）。先指到临时目录，再 import 被测模块。 */
+process.env.MINI_AGENT_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-compact-note-'));
 
 const sc = readFileSync(new URL('../src/self-compress.mjs', import.meta.url), 'utf8');
 const prompt = readFileSync(new URL('../persona/FACTORY-PROMPT.md', import.meta.url), 'utf8');
@@ -120,4 +126,6 @@ ok('提示词里不再出现「最多 1200 字」', !/最多\s*1200\s*字/.test(
 }
 
 console.log('\n压缩记忆：' + pass + ' 过 / ' + fail + ' 挂');
+/* 隔离目录用完就删（check-tmp-hygiene 会盯「建了临时目录却不删」）。 */
+try { fs.rmSync(process.env.MINI_AGENT_DATA, { recursive: true, force: true }); } catch {}
 process.exit(fail ? 1 : 0);

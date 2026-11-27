@@ -74,7 +74,10 @@ console.log('\n[接线] agent 侧');
   ok(/_noteGate\.note/.test(src) && /saveSelfNote\(sid, _noteRaw\)/.test(src), 'saveSelfNote 从闸门取记忆正文');
   ok(/assistantMsg\.tool_calls\.length \|\| String\(assistantMsg\.content \|\| ''\)\.trim\(\)/.test(src),
     '空正文且无工具调用 → 不落历史（空壳气泡的根因）');
-  ok(/String\(text \|\| ''\)\.trim\(\) && !isFillerReply\(text\)\) messages\.push/.test(src),
+  /* 【2026-11-27 修·别罚引号风格】这条要防的是「不判空就把空消息塞进历史」，
+   * 而单/双引号只是写法差异 —— 之前有人把 '' 改成 "" 就红，红得没有意义。
+   * 现在两种引号都认，仍然要求「判空 && 非敷衍」两个条件同时出现在 push 前。 */
+  ok(/String\(text \|\| (?:''|"")\)\.trim\(\) && !isFillerReply\(text\)\) messages\.push/.test(src),
     '收尾落历史前先判空');
 }
 

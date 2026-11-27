@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+/**
+ * 【真增量 · 真机渲染端到端门禁】—— 2026-11-27
+ *
+ * 为什么必须有这一条：
+ *   服务端 ipt 与前端 applyLiveDelta 各自都有单测了，但「真浏览器里，字到底有没有完整、
+ *   不重、不丢地上屏」只有真页面能回答。这次事故的教训就是：两端都没实现，而门禁从没跑过。
+ *
+ * 验什么：
+ *   ① window.__logStore.applyLiveDelta 真的存在（此前恒不存在 → 每帧退回快照）；
+ *   ② 一轮真流式里，增量路径**真的被用到**（ok 次数 ≥ 1）；
+ *   ③ 结束时 live 清单正文 == 假模型说的整句（一个字不丢）；
+ *   ④ 屏幕上那句话出现**恰好一次**（不重）；
+ *   ⑤ 任何取样时刻都不出现「同一句出现两遍」；
+ *   ⑥ F5 之后历史渲染仍然恰好一次（不因增量而写重）；
+ *   ⑦ 收尾后 live 不再 running。
+ *
+ * 用法：node scripts/check-live-delta-render.mjs
+ * 自起隔离实例（临时数据目录 + 无头 Edge + 独立 CDP），结束全杀，不碰主人的实例。
+ */
+import { startIsolated } from './_test-instance.mjs';
+import { connect } from './_cdp-connect.mjs';
+
+const EXPECT = '这是本地回归模型的第一段回复。这是后续流式内容。回归回复结束。';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const cnt = (hay, needle) => String(hay || '').split(needle).length - 1;
+
+let pass = 0, fail = 0;
+const ok = (cond, label, extra) => {
+  if (cond) { pass++; console.log('[ok] ' + label); }
+  else { fail++; console.log('[FAIL] ' + label + (extra ? '  → ' + extra : '')); }
+};
+
+let iso = null;
+let cdp = null;
+
+async function waitReady() {
+  for (let i = 0; i < 120; i += 1) {
+    try {
+      const v = await cdp.eval('return { ready: !!document.getElementById("log"), sid: window.sessionId || "" };');
+      if (v && v.ready && v.sid) return v.sid;
+    } catch { /* 还没就绪 */ }
+    await sleep(250);
+  }
+  throw new Error('页面没起来（#log / sessionId 一直没就绪）');
+}
+
+/** 装探针：包一层 applyLiveDelta 记「真走了几次增量」 */
+async function armProbe() {
+  await cdp.eval(`
+    return (() => {
+      window.__qaDelta = { ok: 0, no: 0, maxLiveLen: 0, hasFn: false };
+      const s = window.__logStore;
+      if (!s || typeof s.applyLiveDelta !== 'function') return 1;
+      window.__qaDelta.hasFn = true;
+      const orig = s.applyLiveDelta.bind(s);
+      s.applyLiveDelta = (sid, ev) => {
+        let r = false;
+        try { r = orig(sid, ev); } catch (e) { r = false; }
+        if (r) window.__qaDelta.ok += 1; else window.__qaDelta.no += 1;
+        try {
+          const live = window.__logState && window.__logState.live;
+          const items = (live && Array.isArray(live.items)) ? live.items : [];
+          const t = items.filter((x) => x && x.k === 'text').map((x) => String(x.t || '')).join('');
+          if (t.length > window.__qaDelta.maxLiveLen) window.__qaDelta.maxLiveLen = t.length;
+        } catch {}
+        return r;
+      };
+      return 1;
+    })();
+  `);
+}
+
+const snap = () => cdp.eval(`
+  return (() => {
+    const log = document.getElementById('log');
+    const live = window.__logState && window.__logState.live;
+    const items = (live && Array.isArray(live.items)) ? live.items : [];
+    return {
+      screen: log ? String(log.innerText || '') : '',
+      liveText: items.filter((x) => x && x.k === 'text').map((x) => String(x.t || '')).join(''),
+      running: Boolean(live && live.running),
+      delta: window.__qaDelta || null,
+    };
+  })();
+`);
+
+try {
+  iso = await startIsolated();
+  console.log('隔离实例 ' + iso.base + '（CDP ' + iso.cdpPort + '）');
+  cdp = await connect({ port: iso.cdpPort });
+  await waitReady();
+
+  /* ① 导出面 */
+  await armProbe();
+  const d0 = (await snap()).delta || {};
+  ok(d0.hasFn === true, 'window.__logStore.applyLiveDelta 存在（消费端已接上）');
+
+  /* ② 跑一轮真流式，边跑边取样 */
+  await cdp.eval('window.__qaTurnP = window.runTurn({ text: "QA 增量一句" }); return 1;');
+  const series = [];
+  for (let i = 0; i < 240; i += 1) {
+    const s = await snap();
+    series.push(s);
+    if (i > 3 && s.running === false && String(s.liveText || '').length === 0 && s.screen.includes(EXPECT)) break;
+    if (i > 3 && s.running === false && s.screen.includes(EXPECT)) break;
+    await sleep(100);
+  }
+  const last = series[series.length - 1] || {};
+  const maxOk = Math.max(...series.map((s) => (s.delta && s.delta.ok) || 0));
+  const maxNo = Math.max(...series.map((s) => (s.delta && s.delta.no) || 0));
+
+  /* ② 增量真的被消费 */
+  ok(maxOk >= 1, '一轮里增量落账真的被用到（ok ≥ 1）', 'ok=' + maxOk + ' no=' + maxNo);
+
+  /* ③ 不丢字：live 清单与屏幕都要有整句 */
+  const sawFullLive = series.some((s) => String(s.liveText || '').includes(EXPECT));
+  const sawFullScreen = series.some((s) => String(s.screen || '').includes(EXPECT));
+  ok(sawFullLive, '直播清单里出现过完整整句（一个字不丢）');
+  ok(sawFullScreen, '屏幕上出现过完整整句（含结尾「回归回复结束。」）');
+
+  /* ④ 不重：结束时屏幕恰好一次 */
+  ok(cnt(last.screen, EXPECT) === 1, '结束时屏幕上整句出现恰好一次', '实际 ' + cnt(last.screen, EXPECT) + ' 次');
+
+  /* ⑤ 任一刻不出现「同一句两遍」 */
+  let dup = '';
+  for (const s of series) {
+    if (cnt(s.screen, '回归回复结束。') > 1) { dup = '某一刻出现 ' + cnt(s.screen, '回归回复结束。') + ' 次'; break; }
+  }
+  ok(!dup, '整个流式过程任何一刻都没有「同一句出现两遍」', dup);
+
+  /* ⑥ F5：历史渲染仍然恰好一次 */
+  try {
+    await cdp.eval('location.reload(); return 1;');
+  } catch { /* reload 会断一次连接，正常 */ }
+  await sleep(1200);
+  cdp = await connect({ port: iso.cdpPort });
+  await waitReady();
+  let reloadScreen = '';
+  for (let i = 0; i < 80; i += 1) {
+    reloadScreen = (await snap()).screen;
+    if (String(reloadScreen).includes(EXPECT)) break;
+    await sleep(250);
+  }
+  ok(cnt(reloadScreen, EXPECT) === 1, 'F5 之后历史渲染恰好一次（增量没写重）', '实际 ' + cnt(reloadScreen, EXPECT) + ' 次');
+
+  /* ⑦ 收尾 */
+  const fin = await snap();
+  ok(fin.running === false, '收尾后 live 不再 running');
+} catch (e) {
+  fail += 1;
+  console.log('[FAIL] 检查本身抛错：' + String((e && e.message) || e));
+} finally {
+  try { await iso?.stop(); } catch { /* 清理失败不影响结论 */ }
+}
+
+console.log('');
+console.log('──── 真增量 · 真机渲染：' + pass + ' 过 / ' + fail + ' 挂 ────');
+process.exit(fail ? 1 : 0);

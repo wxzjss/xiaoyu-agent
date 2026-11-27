@@ -24,6 +24,14 @@ const ISO = await fsp.mkdtemp(path.join(os.tmpdir(), 'xy-maintsch-'));
 process.env.MINI_AGENT_DATA = ISO;
 delete process.env.XIAOYU_DATA_DIR;
 const REAL_MARK = path.join(process.env.APPDATA || os.homedir(), '小鱼Agent', 'data', '.state', '.last-maint');
+/*
+ * 【2026-11-27 修·这条判据原来是假红制造机】
+ * 原来写的是「真实账本必须不存在、或超过 1 小时没动」。可主人 App 正在跑，
+ * 真维护也会写这个文件 —— 于是门禁在任何活跃机器上都会红，而它想验的「测试没写真实账本」
+ * 一点都没验到（时间判断只能测出『最近有人写过』，分不清是测试还是真 App）。
+ * 现在改成**前后快照比对**：开跑前记下字节，跑完必须逐字节相同。这才是要防的那件事。
+ */
+const realMarkBefore = fs.existsSync(REAL_MARK) ? fs.readFileSync(REAL_MARK, 'utf8') : null;
 
 const mod = await import(new URL('../src/maint-schedule.mjs', import.meta.url).href);
 
@@ -60,8 +68,9 @@ console.log('\n[3] 一天只一次');
 /* 先把 [2] 里那次留下的账本读出来，确认它真的落在隔离目录 */
 const markPath = path.join(ISO, '.state', '.last-maint');
 ok(fs.existsSync(markPath), '账本落在**临时**目录（不是真实目录）', markPath);
-ok(!fs.existsSync(REAL_MARK) || Date.now() - Number(fs.readFileSync(REAL_MARK, 'utf8') || 0) > 3600000,
-  '真实账本没有被这次测试改写');
+ok(fs.existsSync(REAL_MARK) ? fs.readFileSync(REAL_MARK, 'utf8') === realMarkBefore : realMarkBefore === null,
+  '真实账本没有被这次测试改写（前后逐字节相同）',
+  'before=' + String(realMarkBefore).slice(0, 24) + ' after=' + (fs.existsSync(REAL_MARK) ? String(fs.readFileSync(REAL_MARK, 'utf8')).slice(0, 24) : 'null'));
 
 const r2 = mod.kickMaintenance({});
 ok(r2.started === false, '同一天第二次不跑', JSON.stringify(r2));

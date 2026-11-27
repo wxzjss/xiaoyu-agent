@@ -1737,6 +1737,33 @@ for (let round = 0; round < config.maxRounds; round++) {
     toolCalls = [];
     _truncated = false;        // 【2026-11-14】length 截断信号只属于当前这一圈
     _callAcc.reset();          // 换一圈就换一桶，别把上一圈的工具带过来
+    /**
+     * 【2026-11-27 修·断流续写把半截话重复落库】
+     *
+     * 主人报过「断流重续会重复发一遍」。11-17 那次只修了「接着往下写」
+     * 那条临时指令不许累积，**半截话本身没修** —— 它照样每断一次 push 一条。
+     *
+     * 实测（`scripts/check-stream-break.mjs`，断 3 次）：
+     * 会话里 `XY_STREAM_HEAD` 出现 **4 次**：
+     *   assistant "头段"（第一次断）
+     *   assistant "头段"（第二次断）
+     *   assistant "头段"（第三次断）
+     *   assistant "头段+尾段"（终于续上）
+     * 也就是屏幕上/历史里**同一句话写了三遍**。
+     *
+     * 为什么会重复：假模型每次断之前都把完整前半句吐完了，
+     * 所以每次 `partial` 都是同一段字；而这里无条件 push。
+     *
+     * 修法两条一起：
+     *   ① 记下「这条半截话已经落过库了」（`_dropSavedText`）——
+     *      下一圈再断，partial 跟它一模一样就不再 push；
+     *   ② 一圈正常收尾时清掉它（换圈了，下次断流是新的一段话）。
+     *
+     * 为什么用「内容相等」而不是「我 push 过就不 push 了」：
+     * 断流后模型可能**真的多吐了一点**（partial 变长了），那是有新内容的，
+     * 必须落库。只有**一字不差**才算重复。
+     */
+    let _dropSavedText = '';
     _meter.startRound();
     const _streamAt = Date.now();
     let usage = null;
@@ -2100,7 +2127,27 @@ for (let round = 0; round < config.maxRounds; round++) {
              *   · 但"请接着往下写"这条指令改成**一次性**的：只在本次重试的
              *     请求里存在，重试成功/失败后立刻从 messages 里摘掉，绝不累积。
              */
-            messages.push({ role: 'assistant', content: _narratorize(scrubNarration(partial), sessionId) });
+            /* 【2026-11-27 修·半截话去重】见 round 开头 `_dropSavedText` 那段。
+             * 一字不差的同一段话不重复落库（断 3 次写 3 遍是实测出来的真事：
+             * check-stream-break 里 `XY_STREAM_HEAD` 出现 4 次，其中 3 条一模一样）。 */
+            if (partial !== _dropSavedText) {
+              /* 【2026-11-27 再修·标上 `_dropHalf`】
+               *
+               * 光去重还不够 —— 实测还是剩 2 次，因为**另一条是收尾时落的**：
+               * 断流时这里 push 一条「头段」（没 `_at`），
+               * 续上之后收尾又 push 一条「头段+尾段」（带 `_at` 和 `model`）。
+               * `alreadyCollected` 的指纹带 `_at`，两条 `_at` 不同 → 判成不同消息 → 都留下。
+               *
+               * 所以给这条打个记号：**它是「这一轮话还没说完」的过程记录**。
+               * 收尾真落了最终正文时，把带记号的这条摘掉（内容已在最终正文里）。
+               * 没续上（整轮失败）就留着 —— 那时候它是唯一的记录，不能丢。 */
+              messages.push({
+                role: 'assistant',
+                content: _narratorize(scrubNarration(partial), sessionId),
+                _dropHalf: true,
+              });
+              _dropSavedText = partial;
+            }
             /* 把上一发留下的临时指令先摘掉（正常情况下没有，保险） */
             for (let _i = messages.length - 1; _i >= 0; _i--) {
               if (messages[_i] && messages[_i]._dropRetryHint) messages.splice(_i, 1);
@@ -2373,6 +2420,15 @@ for (let round = 0; round < config.maxRounds; round++) {
       }
       /* 【2026-11-15 修·只有署名的空消息】正文是空的就一律不落 —— 她这一句只写了
        * 压缩记忆（已被闸门剪走），界面上不该出现任何气泡，历史里也不该留空壳。 */
+      /* 【2026-11-27 修·断流过程记录收尾时摘掉】见 `_dropHalf` 那段。
+       * 这一轮**真的写完了**（text 有内容），那断流时落的那条「半截话」
+       * 内容已经完整包含在最终正文里，留着就是同一句话说两遍。
+       * 只摘 `_dropHalf` 的，别误伤别的 assistant。 */
+      if (String(text || '').trim() && !isFillerReply(text)) {
+        for (let _i = messages.length - 1; _i >= 0; _i--) {
+          if (messages[_i] && messages[_i]._dropHalf) messages.splice(_i, 1);
+        }
+      }
       /* 【2026-11-27 恢复·P2-7】无工具收尾这条也要带 model（最容易漏的一条）；_at 是落盘时刻，只给人看。 */
       if (String(text || '').trim() && !isFillerReply(text)) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId), _at: Date.now(), model: turnModel });
       /**

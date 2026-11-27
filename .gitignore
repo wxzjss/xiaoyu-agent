@@ -76,6 +76,15 @@ playground/
 # check-sendfile 自己生成、自己删的测试文件（删不掉就留在这儿）
 /_sf_*.txt
 
+# 【2026-11-28 加】check-ask-approval 的两件测试垃圾：靶子窗口的 pid 账本 + 诊断 dump。
+# 它们自己会删，但被强杀时会留下；更糟的是**一旦进过 git，ignore 就管不到了**
+# （e27de59 用 `git rm --cached` 清过一次，29e497c 又整片 add 混了回去）。
+# 这条规则保证「就算又被整片 add，也不会进仓库」—— 新文件直接忽略，
+# 已跟踪的还得靠 `git rm --cached`（这次又做了一遍）。
+scripts/.notepad-pids.json
+scripts/_dlglog.txt
+scripts/_diag2.json
+
 # 临时编号脚本（_a1.cjs / _b2.cjs 这类），不该进仓库
 /_[a-z][0-9]*.cjs
 

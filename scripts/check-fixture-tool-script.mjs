@@ -20,6 +20,7 @@
  * 不是「源码里有没有那行字」——那种断言实现一改就假红，真坏了却测不出来。
  */
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
@@ -212,5 +213,29 @@ const PAGE = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
 t.ok('探针用的 __logState.sid 页面上确实有', PAGE.includes('__logState'));
 t.ok('探针用的 send 按钮 id 页面上确实是 send', /id="send"/.test(PAGE));
 t.ok('探针没用不存在的 sendBtn id', !/id="sendBtn"/.test(PAGE));
+
+/* 断言 6：这两个测试垃圾不许再进仓库。
+ *
+ * 【为什么归到这里】它们正是 check-ask-approval 自己造的（靶子窗口 pid 账本 +
+ * 诊断 dump）。e27de59 用 `git rm --cached` 清过一次，29e497c 又整片 add 混了回去，
+ * 之后每跑一次门禁，`git status` 就多两条删除记录。
+ *
+ * 要同时钉两件事：①**不在索引里**（ignore 对已跟踪文件无效，只能靠移除）
+ * ②**有 ignore 规则**（防止下次整片 add 再混进来）。
+ * 只钉 ② 不够 —— 已经跟踪的情况下 ignore 完全不生效。 */
+const tracked = (() => {
+  try {
+    const out = execFileSync('git', ['ls-files', '--', 'scripts/.notepad-pids.json', 'scripts/_dlglog.txt'],
+      { cwd: ROOT, encoding: 'utf8' });
+    return out.trim().split('\n').filter(Boolean);
+  } catch { return ['(git 不可用，无法判断)']; }
+})();
+t.ok('两个测试垃圾都不在 git 索引里（ignore 对已跟踪文件无效）',
+  tracked.length === 0, tracked.length ? '仍在索引：' + tracked.join(', ') : '');
+
+const IGNORE = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8');
+for (const f of ['scripts/.notepad-pids.json', 'scripts/_dlglog.txt']) {
+  t.ok('.gitignore 挡住了 ' + f, IGNORE.includes(f));
+}
 
 t.done();

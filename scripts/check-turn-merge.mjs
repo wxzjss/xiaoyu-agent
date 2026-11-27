@@ -67,12 +67,43 @@ const TOOL = (name) => ({ role: 'assistant', turn: 'SAME', text: '', who: '小�
     TOOL('跑命令'),
     A('后半句', 'SAME'),
   ]);
-  t.ok('同一轮三段正文 → 只有一个助手气泡', r.asst.length === 1,
-    '实际 ' + r.asst.length + ' 个');
+  /**
+   * 【2026-11-26 改·断言要盯真正的危害，不是盯实现形式】
+   *
+   * 原来这里断言「只有一个助手 item」，理由是「同一轮的话要连成一段」。
+   * 可那条断言有个**假绿**：它只验工具卡**张数**（`r.tools.length === 3`），
+   * 注释却写着「它们还留在各自位置」—— 位置从来没验过。
+   *
+   * 而实测（真算法跑这份数据）旧实现给出的是：
+   *     assistant(前半句+中间句+后半句)  tool  tool  tool     ← 三张卡全沉到轮末
+   * 这就是主人 2026-11-26 报的「消息堆在一块、中间一张卡都没有、
+   * 最底下只有一行『调了 N 次工具』」。
+   *
+   * 现在改的正是这件事：正文保留各自位置，工具卡回到它们该在的地方，
+   * 而视觉上仍然「一个人连着说、只署一次名、段距很小」。
+   *
+   * 所以断言换成三条**真正的危害**：
+   *   ① 工具卡不许沉底 —— 每张卡后面必须还有正文（除非它本来就是最后）
+   *   ② 署名只画一次（续接段 roleHidden）
+   *   ③ 正文一段不少、一字不重、顺序不变
+   */
+  const kinds = r.all.map((x) => x.kind).join(',');
+  t.ok('工具卡没被沉到轮末（顺序 = 正文/卡交替）',
+    kinds === 'assistant,tool,tool,assistant,tool,assistant',
+    '实际 ' + kinds);
+  t.ok('工具卡一张不少', r.tools.length === 3, '实际 ' + r.tools.length + ' 张');
+  t.ok('卡后面还有正文（第一张卡不许直接接轮末）',
+    r.all.findIndex((x) => x.kind === 'tool') < r.all.length - 1,
+    kinds);
+  t.ok('同一轮只画一次署名',
+    r.asst.filter((x) => !x.roleHidden).length === 1,
+    '画署名的条数：' + r.asst.filter((x) => !x.roleHidden).length);
+  t.ok('续接段都标了 cont（不重复挂编辑/回退按钮）',
+    r.asst.slice(1).every((x) => x.cont === true),
+    JSON.stringify(r.asst.map((x) => !!x.cont)));
   t.ok('三段正文都在、顺序没乱',
-    JSON.stringify(r.asst[0] && r.asst[0].bubbles) === JSON.stringify(['前半句', '中间句', '后半句']),
-    JSON.stringify(r.asst[0] && r.asst[0].bubbles));
-  t.ok('工具卡一张不少（它们还留在各自位置）', r.tools.length === 3, '实际 ' + r.tools.length + ' 张');
+    JSON.stringify(r.asst.flatMap((x) => x.bubbles)) === JSON.stringify(['前半句', '中间句', '后半句']),
+    JSON.stringify(r.asst.flatMap((x) => x.bubbles)));
 }
 
 /* ── ② 不同轮次不合并 ── */
@@ -115,8 +146,13 @@ const TOOL = (name) => ({ role: 'assistant', turn: 'SAME', text: '', who: '小�
     { role: 'assistant', text: '老正文A', who: '小鱼' },
     { role: 'assistant', text: '老正文B', who: '小鱼' },
   ]);
-  t.ok('老数据没轮次号 → 紧挨着的仍并成一个气泡', r.asst.length === 1, '实际 ' + r.asst.length + ' 个');
-  t.ok('老数据两段都在', r.asst[0] && r.asst[0].bubbles.length === 2);
+  /* 【2026-11-26】「不重复挂按钮 + 不重复署名」是硬要求；至于它是「一条 item 两个
+   * bubble」还是「两条 item、后一条 cont」，只是实现形式 —— 这里断言行为：
+   * 两段都在、顺序对、署名只一次、后一段标了 cont。 */
+  t.ok('老数据两段都在、顺序没乱',
+    JSON.stringify(r.asst.flatMap((x) => x.bubbles)) === JSON.stringify(['老正文A', '老正文B']),
+    JSON.stringify(r.asst.flatMap((x) => x.bubbles)));
+  t.ok('老数据也只画一次署名', r.asst.filter((x) => !x.roleHidden).length === 1);
 }
 
 /* ── ④ 中间隔了小鲸插话（say）不误并 ── */
@@ -129,7 +165,10 @@ const TOOL = (name) => ({ role: 'assistant', turn: 'SAME', text: '', who: '小�
   const fish = r.asst.filter((x) => x.who === '小鱼');
   t.ok('小鲸插话单独成泡，不并进小鱼的话', r.all.some((x) => x.kind === 'say'),
     '气泡序列：' + r.all.map((x) => x.kind + ':' + (x.who || '')).join(' / '));
-  t.ok('小鱼自己的两段仍并回一个气泡', fish.length === 1, '实际 ' + fish.length + ' 个');
+  t.ok('小鱼自己的两段都还在、顺序没乱',
+    JSON.stringify(fish.flatMap((x) => x.bubbles)) === JSON.stringify(['小鱼前半', '小鱼后半']),
+    JSON.stringify(fish.flatMap((x) => x.bubbles)));
+  t.ok('小鱼两段只画一次署名', fish.filter((x) => !x.roleHidden).length === 1);
 }
 
 /* ── ⑤ 源码护栏：这条逻辑得真在 buildMerged 里，且 bundle 是重新构建过的 ── */

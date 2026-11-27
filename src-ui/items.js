@@ -193,7 +193,14 @@ function turnSpeaker() {
 }
 
 function hasText(s) {
-  return String(s == null ? '' : s).trim().length > 0;
+  /* 【2026-11-25 修·空气泡的第二条来路（历史这半边）】
+   * 只判 trim 不够：`</thinking>`、`</thinking></thinking>` 这种纯标签正文
+   * trim 完也「有字」，于是历史里照样建一个气泡 —— 而 Markdown 把标签吞掉，
+   * 屏幕上就剩一个只有署名 + 时间的空壳。
+   * 口径与直播侧一致：剥掉思考标签之后还剩字，才算真有正文。
+   * 剥了之后空 → 这条 assistant 项连 bubbles 都不建（`[]` 也绝不建）。 */
+  const _s = String(s == null ? '' : s).replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, '');
+  return _s.trim().length > 0;
 }
 
 function numOrNull(v) {
@@ -368,12 +375,18 @@ function turnToItems(turn, abs, userChars) {
           userChars: Number(userChars) || 0,
         });
       }
-    } else {
+    } else if (hasText(text)) {
     out.push({
       kind: 'assistant',
       key,
       who: String(turn.who || '').trim() || mainAgentName(),
-      bubbles: hasText(text) ? [text] : [],
+      /* 【2026-11-25 修·只发文件、没说话的轮次也长出空气泡】
+       * 这个分支的入口判据是 `hasText(text) || outs.length` —— 可下面这里
+       * 又按 `hasText(text)` 决定 bubbles。于是「发了文件但一个字没说」的轮次
+       * 会 push 一个 `bubbles: []` 的 assistant 项：屏幕上一个只有署名+时间的空壳。
+       * （文件卡由下面的循环单独画，不靠这个壳落脚 —— 那本来就是这个分支的本意。）
+       * 现在入口就要求真有正文；纯文件轮只画文件卡，绝不留空壳。 */
+      bubbles: [text],
       reasoning,
       rewindId: numOrNull(turn.rewindId),
       ts: numOrNull(turn.ts),
@@ -421,6 +434,9 @@ function turnToItems(turn, abs, userChars) {
        * 可那一轮早结束了。现在标 'stopped'（中断），由 ToolCard 显示成「中断」。 */
       status: t.ok === null || t.ok === undefined ? 'stopped' : t.ok ? 'ok' : 'err',
       output: String(t.output || ''),
+      /* 【2026-11-26】工具耗时：agent 收工时算出的 _durMs 落盘成 t.ms，这儿必须透传，
+       * 不然 ToolCard 的「完成 · x分x秒」拼不出来（历史路一直丢这个字段）。 */
+      ms: Number(t.ms) || 0,
     });
   }
 
@@ -489,6 +505,27 @@ function liveToItems(items, running, startedAt) {
        * 因为它不含任何正文。
        */
       if (!String(it.t || '').trim()) continue;
+      /**
+       * 【2026-11-25 修·「好几个空气泡」（主人第二次报·附截图）】
+       *
+       * 现场：屏幕上连着几条「只有『小鱼』署名 + 时间、正文一个字都没有」的气泡，
+       * 时间全是本轮开工时刻（= 直播条目），上下各夹着工具柜。
+       *
+       * 实证（.state/live/smwhl7cen31rh.jsonl 那一轮 115 条 items）：
+       *   里面有 5 条正文是**纯标签**：`</thinking>`、`</thinking></thinking>` ×3 …
+       *   而历史落盘 0 条 —— 差的正是「流式那一侧没剥」。
+       * 上游模型这块把思考走 reasoning_content 通道，正文却单独吐了收尾标签；
+       * 旧的流式剥离器只找**起始**标签，孤立的 `</thinking>` 就整串放行了。
+       * （源头已在 llm.mjs 的 createThinkStripper 修掉，这里是第二道。）
+       *
+       * 为什么显示成「空白」而不是显示标签：Markdown 渲染把 `</thinking>` 当
+       * 未知 HTML 标签吞掉，气泡壳还在、字没了 —— 看着就是「一个字都没说」。
+       *
+       * 判据：剥掉思考标签后**一个字都不剩** → 这一条没有任何可显示的东西，跳过。
+       * 只剥不判的话，`（正文）</thinking>` 这种尾巴还得照常显示正文，所以是「剥后判空」
+       * 而不是「含标签就跳」。
+       */
+      if (!String(it.t || '').replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, '').trim()) continue;
       /**
        * 【2026-11-15 修·「只有署名的空消息」（主人报·游戏鱼截图）】
        *
@@ -588,8 +625,8 @@ function liveToItems(items, running, startedAt) {
         args: it.args,
         status: String(it.status || 'run'),
         output: String(it.output || ''),
-        /* 【2026-11-11 加】开跑时刻（tool_start 事件带的 ts）：
-         * 跑着的卡上用它算「已耗时秒数」。没有就是 0，卡片不画耗时。 */
+        /* 【2026-11-26】同历史路：tool_end 带的 ms 要透传到卡片，不然跑完不显示耗时。 */
+        ms: Number(it.ms) || 0,
         startedAt: Number(it.startedAt) || 0,
         isLive: true,
       });
@@ -618,8 +655,10 @@ function liveToItems(items, running, startedAt) {
        * 这里原样往下传 → React 建一个「别人说了句空话」的空气泡）。
        * 服务端源头已改（不再落空 say），这里再把对称的滤空钉住：
        * 就算旧进程 / 旧重放里还有空 say，屏幕上也不冒空气泡。
+       * 【2026-11-25 补】与 text 分支同一道：剥掉思考标签后没字也不画
+       * （别人说的话同样可能被塞一个孤立的 `</thinking>`）。
        */
-      if (!String(it.t || '').trim()) continue;
+      if (!String(it.t || '').replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, '').trim()) continue;
       out.push({
         kind: 'say',
         key,
@@ -799,7 +838,15 @@ function splitSteerAt(prev, steerItem, at) {
        * 时间跟着前半走。 */
       ts: (prev && prev.ts) || null,
     edited: false,
-    cont: false,
+    /* 【2026-11-26 修·后半截也是「续接段」】
+     * 原来写死 false。可这个 backItem 是前半截劈出来的**同一条回复的后半**，
+     * 编辑/回退/分支那四颗按钮已经挂在 frontItem 上了（rewindId: null 就是这意思）。
+     * 不标 cont 的后果：AssistantBubble 里 `if (it.cont) return;` 拦不住它 →
+     * 后半截又长出第二套按钮 = 同一条回复两套按钮。
+     * 实测证据：`check-steer-position` 场景 D 报 `[false,true,false]`
+     * —— 前半 false（对）、插话后那段 true（对）、**插话后那半截 false（错）**。 */
+    cont: true,
+    roleHidden: true,   /* 同一条回复，不重复画署名 */
     usage: null,
     model: '',
     replyChars: last.slice(cut).length,
@@ -1000,6 +1047,42 @@ export function buildMerged(snap) {
    * 一律并进这一段的第一条气泡（工具卡留在原位，它们本来就该显示）。
    * lastAsst 记「本轮最近那条 assistant item」，跳过中间的工具/文件卡也能找到。
    * 没有 turnId 的老消息退回原判据（紧挨着的两条仍合并），行为不变。
+   *
+   * ══════════════════════════════════════════════════════════════════════
+   * 【2026-11-26 修·「消息堆在一块」——上面那句「工具卡留在原位」当初根本没实现】
+   *
+   * 主人又报（附截图）：一屏十几条一句话短句连排成一坨，中间一张工具卡都没有，
+   * 最底下只有一行「调了 N 次工具」。
+   *
+   * 用真算法复现（三段正文 + 三张卡，同一个 turnId）：
+   *   期望  assistant(第一句) tool tool assistant(第二句) tool assistant(第三句)
+   *   实际  assistant(第一句+第二句+第三句) tool tool tool     ← 卡全沉底
+   *
+   * 病根就在下面那个 `target.bubbles.concat(...)`：它只搬文本，**不搬位置**。
+   * 而工具卡是在 turnToItems 里跟着各自的 turn 独立 push 的，
+   * 正文一被抽到轮首，中间就空了 —— 剩下的卡就全连在一起了。
+   *
+   * 「卡全连在一起」不只是位置难看，它还触发一连串后续失真：
+   *   · LogView 的 toRows 把连续 tool 折成**一个**柜子 → 整轮只剩底部一行（截图那样）
+   *   · 那个柜子 ToolGroup 默认收起 → 主人完全看不到她干了什么
+   *   · 10~19 段短句之间没有任何分隔物，共用顶部一个署名、段距只有 6px → 「一坨」
+   *
+   * 现在的做法：**不再把后面的正文并进第一条，改成保留各自位置 + 标成「续接」**。
+   *   · 每段正文照旧是自己那一条 item（key 天然唯一：`t-<绝对下标>`）
+   *   · 第 2 段起打 `cont: true`（这个字段渲染层一直在读：AssistantBubble 的
+   *     `if (it.cont) return;` 就是「续接段不重复挂编辑/回退/分支按钮」）
+   *   · 顺带给它 `roleHidden: true`，渲染层据此不重复画署名
+   * 这样正文、工具卡、下一段正文全都在事件原本的位置上，
+   * 而视觉上仍然是「一个人连着说，只在开头署一次名」—— 两个目标同时满足。
+   *
+   * 为什么不是「干脆不合并」（撤掉这条判据）：那会退回 2026-11-18 那个
+   * 「断断续续、每句都顶个署名」的老毛病。合并的本意是对的，错的是
+   * 「合并 = 搬到一起」这个实现方式。
+   *
+   * 为什么不是「只改 CSS 让一坨看着不那么挤」：那只治观感。
+   * 工具卡沉底是**信息错位**（她第三句之前跑的什么命令，屏幕上显示在第三句之后），
+   * 加样式治不了这个。
+   * ══════════════════════════════════════════════════════════════════════
    */
   let lastAsst = null;
   let lastAsstTurn = '';
@@ -1009,8 +1092,17 @@ export function buildMerged(snap) {
     if (turn && turn.role === 'user') {
       lastUserChars = String(turn.text || '').length;
       wantUsageRow = true;
-      lastAsst = null;
-      lastAsstTurn = '';
+      /* 【2026-11-26 修·插话不是「新一轮开始」，不许清同轮游标】
+       * 插话（steer / steerAt）是插进当前这一轮中间的一条 user，
+       * 不是主人新开的一轮。原来这里无条件清 lastAsst / lastAsstTurn，
+       * 结果插话后面那段正文（跟插话前那段同一个 turn）在下面 1104 行
+       * 认不回上一条 assistant（lastAsst 已被清空），整段不标 cont →
+       * 渲染层会给它重复挂编辑/回退/分支那一排按钮，看着像新的一轮。
+       * 所以插话只更新字数/用量行，不动这两个游标。 */
+      if (!turn.steer && !Number.isFinite(turn.steerAt)) {
+        lastAsst = null;
+        lastAsstTurn = '';
+      }
     }
     const turnId = (turn && typeof turn.turn === 'string' && turn.turn) || '';
     for (const it of part) {
@@ -1025,12 +1117,29 @@ export function buildMerged(snap) {
         }
       }
       if (target) {
-        target.bubbles = (target.bubbles || []).concat(it.bubbles || []);
+        /* 【2026-11-26 改·只标「续接」，不再把正文搬到第一条】
+         *
+         * 原来这里 `target.bubbles.concat(...)` + `continue`：
+         *   文本全进第一条，这一条自己不建 item → 位置信息当场丢掉。
+         *
+         * 现在只做两件事：
+         *   ① 把后续段的第一条气泡标成 cont（渲染层：续接段不挂按钮）
+         *   ② 标 roleHidden（渲染层：不重复画「小鱼」署名）
+         * 然后**照常往下走**，让这一段按自己原来的位置进 items ——
+         * 夹在它前面的工具卡因此保住了原位。
+         *
+         * 只搬 reasoning / rewindId / usage 这些「整轮级」的字段（它们本来就该
+         * 汇总到第一条上，一条回复只该有一套按钮和一份用量）。
+         */
+        if (Array.isArray(it.bubbles) && it.bubbles.length) {
+          it.cont = true;          /* 续接段：不挂编辑/回退/分支/删除按钮（AssistantBubble 一直在读） */
+          it.roleHidden = true;    /* 续接段：不重复画署名，视觉上仍是「一个人连着说」 */
+        }
         if (it.reasoning) target.reasoning = String(it.reasoning);
         if (it.rewindId != null) target.rewindId = target.rewindId == null ? it.rewindId : target.rewindId;
         if (it.usageRow) target.usageRow = true;
         if (it.usage && !target.usage) target.usage = it.usage;
-        continue;                                  // 这一条不单独建气泡了
+        /* 【注意·这里不许 continue，也不许 return】下一段要自己 push 进 items */
       }
       if (it.kind === 'assistant' && wantUsageRow) {
         /* 【2026-11-12 修·主人问「为什么露了署名但没说话」】
@@ -1043,6 +1152,17 @@ export function buildMerged(snap) {
           it.usageRow = true;
           wantUsageRow = false;
         }
+      }
+      /* 【2026-11-26 加·段距衔接】
+       * 合并成一条时，段与段靠 `.msg .bubble + .bubble { margin-top: 6px }` 隔开。
+       * 现在拆成多条 item 之后，`.msg` 自带 `padding-bottom: 26px`（那是给左下角
+       * 编辑/回退/分支那排按钮让的高度）—— 续接段不挂按钮，这 26px 就成了纯空隙，
+       * 一段一个 26px 的坑，比原来更散。
+       * 这里给「紧邻的前一条」打个 contNext，CSS 据此把两段之间的空隙压回 6px。
+       * 中间隔着工具柜时不打（柜子自己有间距，26px 不碍事）。 */
+      if (it.cont && items.length) {
+        const _pv = items[items.length - 1];
+        if (_pv && _pv.kind === 'assistant') _pv.contNext = true;
       }
       items.push(it);
       if (it.kind === 'assistant' && !it.isLive) {

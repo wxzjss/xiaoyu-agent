@@ -94,32 +94,70 @@ console.log('\n场景 C：steerAt=0 → 插话排在该段前面');
   ok(s.seq[1] === 'A:' + LONG, '整段正文一个字没动', String(s.seq[1] || '').length + ' 字');
 }
 
-console.log('\n场景 D：一条 assistant 里多段正文（bubbles 合并）→ 只劈最后一段，不空气泡');
+console.log('\n场景 D：一条 assistant 里多段正文 → 只劈最后一段，不空气泡');
 {
-  /* 同一轮里被工具劈成两段 assistant turn，buildMerged 会把它们并回一个气泡组 */
+  /* 同一轮里被工具劈成两段 assistant turn。
+   *
+   * 【2026-11-26 改·契约变了，断言跟着改，但护的还是那几件真事】
+   * 原来这里断言的是「两段被**合并**成一个气泡组，bubbles = ['AAAA','BB']」。
+   * 那是 11-18 引入跨工具合并时的形状。11-26 为了让**工具卡留在原位**
+   * （主人报「消息堆成一块」，卡全沉到轮末），改成「不搬正文、各留原位、
+   * 只标 cont/roleHidden」—— 所以现在这里是 4 条：AAAA / BB / 插话 / BB。
+   *
+   * 形状变了不代表可以随便写。**真正要护住的是这三件**：
+   *   ① 正文一个字不丢、不重复（守恒）；
+   *   ② 插话切在 steerAt 那个字的位置上 —— 它前面正好是 AAAA+前 2 字；
+   *   ③ 不许出现空气泡 / 空字符串。
+   * 这三条跟「合并成一个还是拆成两条」无关，所以换成它们才不会一改形状就假红。
+   * （教训见第 18 条规矩：断言要盯真正的危害，不是盯「我不习惯的变化」。） */
   const s = screen([
     ass('AAAA'),
     ass('BBBB'),
     usr('插一句', { steer: true, steerAt: 2 }),
   ]);
-  ok(s.seq.length === 3, '三条：前段(含更早那几段) / 插话 / 后半', JSON.stringify(s.seq));
   const asstItems = s.items.filter((x) => x.kind === 'assistant');
-  ok(asstItems.length === 2 && asstItems[0].bubbles.join('|') === 'AAAA|BB',
-    '更早那一段原样保留（不跨气泡累加去劈），只有最后一段末两个字符被切到后半',
-    asstItems[0] && JSON.stringify(asstItems[0].bubbles));
-  ok(s.seq[2] === 'A:BB', '只把**最后**那一段劈成「BB」+ 插话 +「BB」', s.seq[2]);
+  const seqText = s.seq.map((x) => x.replace(/^[AU]:/, ''));
+  const uAt = s.seq.findIndex((x) => x.startsWith('U:'));
+
+  ok(uAt >= 0, '插话画出来了', JSON.stringify(s.seq));
+  ok(
+    seqText.slice(0, uAt).join('') === 'AAAABB',
+    '插话前面的正文 = AAAA + BBBB 的前 2 字（切点没跑偏）',
+    JSON.stringify(seqText.slice(0, uAt)),
+  );
+  ok(
+    seqText.slice(uAt + 1).join('') === 'BB',
+    '插话后面只剩 BBBB 的后 2 字',
+    JSON.stringify(seqText.slice(uAt + 1)),
+  );
+  ok(
+    asstItems.map((x) => x.bubbles.join('')).join('') === 'AAAABBBB',
+    '总正文守恒（AAAA + BBBB）', asstItems.map((x) => x.bubbles.join('')).join('') || '(空)',
+  );
   ok(asstItems.every((x) => Array.isArray(x.bubbles) && x.bubbles.length > 0), '没有气泡被劈成空数组');
   ok(asstItems.every((x) => x.bubbles.every((b) => String(b).length > 0)), '没有空字符串气泡');
-  ok(asstItems.map((x) => x.bubbles.join('')).join('') === 'AAAABBBB', '总正文守恒（AAAA + BBBB）',
-    asstItems.map((x) => x.bubbles.join('')).join('') || '(空)');
-  /* steerAt=6 超过最后一段（4 字）→ 夹到段末：按「最后一段」口径算，等于排在 BBBB 之后 */
+  /* 续接段必须标 cont —— 不标就会重复挂编辑/回退/分支那一排按钮。
+   * 【注意：这里不能简单用 slice(1)】插话会把这一轮从中间切开，
+   * 后半段（插话后面那段 BB）同样属于「同一轮的续接」，也必须标 cont。
+   * 所以判据是「首条之外、所有同轮正文段」都要标 —— 用「有条目不是首条却没标」来查。 */
+  const firstAsst = asstItems[0];
+  const laterNoCont = asstItems.filter((x) => x !== firstAsst && x.cont !== true);
+  ok(laterNoCont.length === 0,
+    '续接段都标了 cont（含被插话切开的后半段）',
+    JSON.stringify(asstItems.map((x) => !!x.cont)));
+
+  /* steerAt=0 超过「还没说」→ 夹到当前段开头：插话排在 BBBB 前面，AAAA 位置不动 */
   const atZero = screen([ass('AAAA'), ass('BBBB'), usr('插一句', { steer: true, steerAt: 0 })]);
   ok(atZero.seq.join(' ≤ ') === 'A:AAAA ≤ U:插一句 ≤ A:BBBB',
     '零字插话仅排在当前段前面，更早正文位置不动', JSON.stringify(atZero.seq));
+
+  /* steerAt=6 超过最后一段（4 字）→ 夹到段末：插话排在整段之后，一个字都不切 */
   const s2 = screen([ass('AAAA'), ass('BBBB'), usr('插一句', { steer: true, steerAt: 6 })]);
-  ok(s2.seq.join(' ≤ ') === 'A:AAAA|BBBB ≤ U:插一句',
-    'steerAt 超过最后一段 → 夹到段末（不劈），插话排在整段之后',
-    JSON.stringify(s2.seq));
+  const s2text = s2.seq.map((x) => x.replace(/^[AU]:/, ''));
+  ok(s2.seq[s2.seq.length - 1] === 'U:插一句',
+    'steerAt 超段末 → 插话排在整段之后', JSON.stringify(s2.seq));
+  ok(s2text.filter((x) => x !== '插一句').join('') === 'AAAABBBB',
+    'steerAt 超段末 → 一个字都不切（正文完整）', JSON.stringify(s2text));
 }
 
 console.log('\n场景 E：不带 steer 的普通 user 完全不受影响');

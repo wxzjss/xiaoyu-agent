@@ -23,3 +23,5 @@ export * from './turn-watchdog.mjs';
 export * from './repeat-guard.mjs';
 /* 【2026-11-27 恢复】前缀稳定性审计 + schema 开销粗估（P2-1/P2-2）。 */
 export * from './prefix-audit.mjs';
+/* 【2026-11-27 恢复】工具失败三类码（TIMEOUT/ABORTED/FAILED）—— agent 超时分支要用。 */
+export * from './tool-error.mjs';

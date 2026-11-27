@@ -69,6 +69,7 @@ import {
   noteUserMessage,
   auditPrefix,
   roughSchemaTokens,
+  classifyToolError,
   DEADLINES,
 } from './harness/index.mjs';
 import {
@@ -2640,7 +2641,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       if (_pre) {
         try { if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', _onTurnAbort); } catch (e) {}
       }
-      const { ok, output } = _pre ? _pre : await (async () => {
+      const { ok, output, _errCode } = _pre ? _pre : await (async () => {
         // 只在实际执行前记账，清账由会话保存负责。
         journalTokens.set(call.id, beginTool(sessionId, call));
         try {
@@ -2658,12 +2659,24 @@ for (let round = 0; round < config.maxRounds; round++) {
              * 工具该跑多久还是跑多久，只是不再插话 —— TOOL_MAX_MS 那道 30 分钟的闸没动。
              */
             },
-          ).catch((e) => ({
-            ok: false,
-            output: e?.isTimeout
-              ? '「' + toolCn(call.function.name) + '」超过 ' + (TOOL_MAX_MS >= 60000 ? Math.round(TOOL_MAX_MS / 60000) + ' 分钟' : Math.round(TOOL_MAX_MS / 1000) + ' 秒') + '还是没返回，先跳过它，接着往下走。'
-              : String(e?.message ?? e),
-          })).finally(() => {
+          ).catch((e) => {
+            /* 【2026-11-27 恢复·P2-4】失败三类码：
+             * aborted 永远优先于 timeout —— 主人叫停之后，绝不能让模型去「调大超时再试」。
+             * 分类本身出错就退回老行为（原文），绝不把工具结果弄丢。 */
+            let _cls;
+            try {
+              _cls = classifyToolError({
+                aborted: Boolean(signal?.aborted || _toolAc?.signal?.aborted),
+                isTimeout: Boolean(e?.isTimeout || e?.name === 'TimeoutError'),
+                name: toolCn(call.function.name),
+                maxMs: TOOL_MAX_MS,
+                detail: String(e?.message ?? e),
+              });
+            } catch {
+              _cls = { code: 'TOOL_FAILED', text: String(e?.message ?? e) };
+            }
+            return { ok: false, output: _cls.text, _errCode: _cls.code };
+          }).finally(() => {
             try { if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', _onTurnAbort); } catch {}
           });
         } catch (e) {
@@ -2683,7 +2696,8 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 单张图读失败只丢那一张，不能让整个工具结果变成错误 ——
        * 文字部分（时间点、位置映射）本身就是有用的。
        */
-      let toolContent = ok ? output : `ERROR: ${output}`;
+      /* 【2026-11-27 恢复】有码就带码（形制 ERROR [TOOL_TIMEOUT]: …），没码走老格式，零破坏。 */
+      let toolContent = ok ? output : (_errCode ? 'ERROR [' + _errCode + ']: ' + String(output ?? '') : `ERROR: ${output}`);
       let imgGot = 0;
       if (ok && output && typeof output === 'object' && Array.isArray(output.images) && output.images.length) {
         const parts = [{ type: 'text', text: String(output.text ?? '') }];

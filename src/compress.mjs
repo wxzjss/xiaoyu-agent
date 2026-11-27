@@ -946,9 +946,31 @@ export async function compressHistory({
       if (!m || typeof m.content !== "string") continue;
       const self = estimateTokens([m], sessionId);
       if (self <= hardCap) continue;
+      /**
+       * 【2026-11-27 修·截断必须幂等，否则原文指针会被残文顶掉】
+       *
+       * 门禁 check-oversize-recoverable 抓到的真缺陷：第二刀会把「已经截过的残文」
+       * 当成原文再存一份，于是：
+       *   · .state/oversize 里多一份假原文（内容只有前 10%，怎么翻都翻不回全的）；
+       *   · 新指针指向那份残文，链条断了 —— 承诺「原文随时能翻回来」静默失效。
+       * 截断是不可逆操作，**每条消息只许截一刀**：见到自己留的标记就跳过。
+       */
+      const _already = String(m.content).indexOf('……【这段太长') >= 0;
+      if (_already) continue;
       const keepChars = Math.max(500, Math.floor(m.content.length * (hardCap / self)));
       let savedPath = "";
       try { savedPath = saveOversize(sessionId, i, m.content); } catch {}
+      /**
+       * 【2026-11-27 加·C-2 事务化：原文没落盘成功就**不许截**】
+       *
+       * 截断是不可逆的：写盘失败（目录权限 / 磁盘满 / 杀软锁文件）时如果照旧截，
+       * 主人的几万字就永久没了，而界面上只留一句没有路径的「已省略」。
+       * 宁可不截、让这一轮继续报超窗（上层下一轮再试），也不能拿原文去赌一次写盘。
+       */
+      if (!savedPath) {
+        try { console.warn('[compress] 第 ' + i + ' 条超窗消息的原文没能落盘，本次不截断（宁可下次再试）'); } catch {}
+        continue;
+      }
       const omitted = m.content.length - keepChars;
       const mark = "……【这段太长，超出上下文窗口，后面 " + omitted + " 字已省略"
         + (savedPath ? "，原文存到 " + savedPath : "") + "】";

@@ -47,11 +47,18 @@ if (mFn) {
 ok('开场提示里不再有清单分流（_planLine 已撤）', !/let _planLine =/.test(text));
 ok('开场提示里不再有「没建清单就建」那句', !/这一轮还没建清单/.test(text));
 ok('开场提示里不再有「清单还剩 N 步」那句', !/清单还剩 ' \+ _openNow\.length/.test(text));
-/* 底线里「必须先列清单」这条规矩必须还在（删的是提示，不是规矩）——
- * 注意它在 src/settings.mjs，不在 server.mjs */
+/* 底线的「必须先列清单」这条规矩必须还在（删的是提示，不是规矩）。
+ *
+ * 【2026-11-27 修·判据迁到规矩实际所在处】
+ * 原来钉的是 src/settings.mjs 的 bottomLines —— 但主人 2026-11-22 手清了底线
+ * （原话「底线剩一条是我手动清的」），那几条工作规矩搬进了 persona.mjs 的
+ * OWNER_RULES_BLOCK（无条件注入、改不掉）。钉在一处已经不该有它的文件上，
+ * 等于把「规矩还在」验成了「那个文件里有没有这句话」。
+ * 现在直接钉规矩本体。 */
 {
-  const settingsSrc = readFileSync(new URL('../src/settings.mjs', import.meta.url), 'utf8');
-  ok('底线的「做任务前必须先列清单」没被误删', /做任务前：必须先列清单再做/.test(settingsSrc));
+  const personaSrc = readFileSync(new URL('../src/persona.mjs', import.meta.url), 'utf8');
+  ok('底线的「工作前必须先写好清单」没被误删（在 persona 的 OWNER_RULES_BLOCK 里）',
+    /工作前：必须先写好【清单】再做/.test(personaSrc));
 }
 
 /* ③ 续跑提示末尾不许写死「请先整理清单」 */

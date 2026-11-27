@@ -600,6 +600,11 @@ function frameFixed(fixed, budget) {
   const orderIdx = [];
   for (let i = sections.length - 1; i >= 0; i--) if (!isProtected(sections[i])) orderIdx.push(i);
   let dropped = 0;
+  /**
+   * 每个小节被退掉的行（从旧到新）。回填阶段要用它把内容装回去 ——
+   * 只记总数（dropped）不够：不知道退的是哪些行，就装不回来。
+   */
+  const evictedBySection = {};
 
   for (let pass = 0; pass < 3 && size() > avail; pass++) {
     for (const i of orderIdx) {
@@ -610,12 +615,14 @@ function frameFixed(fixed, budget) {
       if (pass === 0) {
         if (!bodyLines.length) continue;
         const n = bodyLines.length;
+        (evictedBySection[i] || (evictedBySection[i] = [])).unshift(...bodyLines);
         sec.body = ['（这一节 ' + n + ' 条这次没贴进来，原文还在本子里）'];
         dropped += n;
       } else {
         if (bodyLines.length <= MIN_KEEP) continue;
         // 从最旧的开始退（本子里越靠前越旧）
         const cut = Math.min(bodyLines.length - MIN_KEEP, Math.max(1, Math.ceil((bodyLines.length - MIN_KEEP) / 2)));
+        (evictedBySection[i] || (evictedBySection[i] = [])).unshift(...bodyLines.slice(0, cut));
         sec.body = ['（这一节最旧的 ' + cut + ' 条没贴进来，原文还在本子里）', ...bodyLines.slice(cut)];
         dropped += cut;
       }
@@ -642,6 +649,134 @@ function frameFixed(fixed, budget) {
       dropped += cut;
       out = render();
     }
+  }
+
+  /**
+   * 【2026-11-27 修·第四轮：退过头了要装回去】
+   *
+   * 上面那套「从后往前整节退光」有个荒唐的边界，实测：
+   *   固定区 8569 字（200 条事实）→ 注入 **182 字**，一条事实都没留下；
+   *   17169 字（400 条）→ 同样 **182 字**。
+   * 预算是 12000，实际只用了 182 —— **98.5% 的预算空着，内容全退了**。
+   * 提示里只剩「这一节 200 条这次没贴进来」，等于这本子对模型形同不存在。
+   *
+   * 这跟 MEMORY 第 11 条「压缩做负功」是同一个病：门槛一刀切，退多退少不看剩余空间。
+   * `pass 0` 整节退光的本意是「先腾地方给别的节」，但它退完**从不回头看还有没有余量**。
+   *
+   * 修法：退完后再跑一遍「按预算装回去」——
+   * 从最新的往前，一条一条试着塞回去，塞得下就留。
+   * 判据只有一条：`render().length <= avail`，别的一概不管。
+   * 顺序跟退货相反（退是从旧往新退，装是从新往旧装），
+   * 这样留下的天然是**最近**的那些，跟滚动区的取向一致。
+   */
+  const refill = () => {
+    /* 有货可装的节：evictedBySection 里有记录的 */
+    const candidates = [];
+    for (let i = 0; i < sections.length; i += 1) {
+      if (!evictedBySection[i] || !evictedBySection[i].length) continue;
+      candidates.push(i);
+    }
+    if (!candidates.length) return;
+
+    /* 这一轮已经确认塞不下的节，后面的轮次不再试（省掉每轮一次 render） */
+    const full = new Set();
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      /* 每一轮给每个没满的节塞一条，直到谁都塞不下为止。
+         evictedBySection 里存的是从旧到新的退货顺序，装回去取末尾（最新的先装）。 */
+      for (const i of candidates) {
+        if (full.has(i)) continue;
+        const pool = evictedBySection[i];
+        if (!pool || !pool.length) continue;
+        const sec = sections[i];
+        const isPlaceholder = sec.body.length > 0 && /没贴进来/.test(sec.body[0]);
+        const backupBody = sec.body.slice();
+        const line = pool[pool.length - 1];
+        sec.body = isPlaceholder ? [sec.body[0], line, ...sec.body.slice(1)] : [...sec.body, line];
+        if (render().length <= avail) {
+          pool.pop();
+          progressed = true;
+        } else {
+          sec.body = backupBody;          // 塞不下就原样退回，一个字都不多占
+          /* 【别在这一节上死循环，但也别判它「彻底满了」】
+             保留 pool，只把这一节从本轮候选中剔除 —— dropped 统计才准。 */
+          full.add(i);
+        }
+      }
+    }
+    /* 装回去的那些不该再算进 dropped —— 它们在注入里了 */
+    let left = 0;
+    for (const i of Object.keys(evictedBySection)) left += (evictedBySection[i] || []).length;
+    dropped = left;
+
+    /**
+     * 【2026-11-27 修·第四轮第三块：一整节只有「一条巨长的行」时，按行退等于退光】
+     *
+     * 实测：`## 关键事实（已验证）` 底下就一行 10879 字的连续正文
+     * → 注入只剩 **178 字**（一句「这一节 1 条这次没贴进来」）。
+     * 10879 字的内容，一个字都没进上下文。
+     *
+     * 根因是整套退货逻辑的最小单位是「行」：`bodyLines.length === 1` 时，
+     * `MIN_KEEP(2)` 直接把它放过，回填又因为整行塞不下而放弃。
+     * 「一行」不代表「一条信息」—— 只要那一行很长，它就是整节的内容本身。
+     *
+     * 修法：回填装不下时，再试一次**按字符切**：
+     * 从这条长行的开头往后取，能塞多少塞多少，尾巴留一句「后面还有 N 字」。
+     * 跟滚动区/详细区的取新弃旧不同，这里必须留**前段** ——
+     * 行内没有"新旧"语义，只有一个开头是能读懂的片段。
+     */
+    for (const i of Object.keys(evictedBySection)) {
+      const pool = evictedBySection[i];
+      if (!pool || !pool.length) continue;
+      const sec = sections[i];
+      /* 只处理"这一节被退得只剩占位行"的情况；还有正文本就没事 */
+      const isPlaceholder = sec.body.length > 0 && /没贴进来/.test(sec.body[0]);
+      if (!isPlaceholder) continue;
+      const line = pool[pool.length - 1];
+      if (!line || line.length < 200) continue;   // 短的没切的价值，塞不下就是不值得
+      const room = avail - render().length - 200; // 200 给「后面还有 N 字」留位置
+      if (room < 200) break;
+      let head = line.slice(0, room);
+      const sp = Math.max(head.lastIndexOf('。'), head.lastIndexOf('；'));
+      if (sp > room * 0.5) head = head.slice(0, sp + 1);
+      const rest = line.length - head.length;
+      /* 把原来那句「这一节 N 条没贴进来」换成更准确的「贴了开头、后面还有多少」——
+         两条一起摆着，读起来像"没贴"和"贴了"同时成立，自相矛盾。 */
+      sec.body = [head, '（这一条太长，后面还有 ' + rest + ' 字没贴进来，原文在本子里）'];
+      pool.pop();
+      pool.push('（剩余 ' + rest + ' 字）');   // 占位，别让 dropped 把它算成完整一条
+      dropped = Math.max(0, dropped - 1);
+    }
+  };
+  refill();
+  out = render();
+
+  /**
+   * 【2026-11-27 修·第四轮另一半：没有任何 `## ` 小节时，字数闸整个失效】
+   *
+   * 实测：固定区写成 18106 字的连续正文（一个小节标题都不带）→ 注入 **18111 字**，
+   * 比 MAX_CHARS 多出 6111，一个字都没被退。
+   * 原因：上面所有退出逻辑都建立在「按 `## ` 切成 sections」上，
+   * 没小节时整段全在 `cur.head` 里、`body` 是空的，`bodyLines.length` 恒为 0，
+   * 每个分支都 `continue` —— 等于闸门被拆了。
+   *
+   * 正常补记（appendFixed）一定会挂到某个 `## ` 小节下，所以这条主要防
+   * `write_file` 手改本子 / 老格式导入 / 人设自带一段长正文这几种情况。
+   * 但闸不能被"数据长得不规矩"就整个失效 —— 最后必须有一道无条件兜底：
+   * 不管什么形态，`text.length` 超过 `budget` 就**按字符**截断，
+   * 并明确标出「截了 N 字，原文在本子里」。
+   */
+  if (out.length > avail) {
+    const mark = '\n\n…（固定记忆太长，这次只贴了前 ' + '\u0000' + ' 字；本子里一个字没删）';
+    /* 预留标记本身的长度，算清还能留多少正文 */
+    const reserve = mark.replace('\u0000', String(out.length)).length;
+    const keep = Math.max(0, avail - reserve);
+    let cut = out.slice(0, keep);
+    /* 尽量别切断一行（除非整段就是一行） */
+    const nl = cut.lastIndexOf('\n');
+    if (nl > keep * 0.6) cut = cut.slice(0, nl);
+    out = cut + mark.replace('\u0000', String(out.length - cut.length));
   }
   return { text: out, dropped };
 }

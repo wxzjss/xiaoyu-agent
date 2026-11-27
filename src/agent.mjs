@@ -63,6 +63,7 @@ import {
   createCallAccumulator,
   executeBatch,
   createTurnMeter,
+  noteCompaction,
   DEADLINES,
 } from './harness/index.mjs';
 import {
@@ -1475,6 +1476,25 @@ for (let round = 0; round < config.maxRounds; round++) {
         compressed = { ...noCompress, error: String(e?.message ?? e) };
         onEvent({ type: 'compressed', before: 0, after: 0, removed: 0, error: String(e?.message ?? e) });
       }
+      /* 【2026-11-27 加·压缩观测】只写指标文件，不产生任何界面事件（静默要求不变）。
+       * 覆盖三种形态：真压成（hasSummary）、只截断（trimmed）、抛错失败。 */
+      try {
+        if (compressed) {
+          noteCompaction({
+            sessionId,
+            reason: String(compressed.reason || ''),
+            before: compressed.before,
+            after: compressed.after,
+            kept: compressed.kept,
+            limit: compressed.limit,
+            trigger: compressed.trigger,
+            trimmed: Boolean(compressed.trimmed),
+            trimmedCount: Number(compressed.trimmedCount) || 0,
+            hasSummary: compressed.hasSummary === true,
+            failed: Boolean(compressed.error),
+          });
+        }
+      } catch { /* 指标失败绝不影响压缩本身 */ }
       /**
        * 【2026-11-17】记一笔成败，喂给熔断。
        * 「压成了」和「抛了」都要记；「压根没压」（noCompress 且没 error）不记 ——
@@ -1502,6 +1522,22 @@ for (let round = 0; round < config.maxRounds; round++) {
         }
       } catch { /* 记账失败不影响干活 */ }
     }
+    /**
+     * 【2026-11-27 加·「截断过」必须留痕，且不许冒充「压成了」】
+     *
+     * compress.mjs 里那条「单条超窗就地截断」会改 messages，但它可能走到
+     * 「没摘要 → 原文不动」那条分支（返回 compressed:false）—— 外面看着像什么都没做。
+     * 现在返回值带 trimmed/trimmedCount：这里如实记一笔（日志 + 影子日志），
+     * 静默要求照旧（不往对话里插任何字）。
+     */
+    if (compressed && compressed.trimmed && !compressed.compressed) {
+      try {
+        console.warn('[compress] 这轮截断了 ' + (compressed.trimmedCount || 0) + ' 条超窗消息（无摘要，原文在 .state/oversize/）');
+        appendJournal(sessionId, 'compaction/trimmed', { count: compressed.trimmedCount || 0 });
+      } catch { /* 记账失败不影响干活 */ }
+    }
+    /* 【2026-11-27】trimmed-only 的返回也带 compressed:true（要给 llm 的 400 重发留出「历史已改」信号），
+     * 但它没有摘要 —— 别把「这份笔记用掉了」写死：那会让下一段历史没有笔记可用。 */
     if (compressed.compressed) {
       compressedThisTurn = true;
       /* 【2026-11-16 晚】压完了就把那句工作单摘掉 —— 不摘她会一直以为还有一份没写。 */
@@ -1522,7 +1558,7 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 四道闸门全过，压完看着正常，其实内容错位了。墓碑写下来就没货可认。
        * （位置特意放在量线复位之后：那三行是「压成功」的既有证据链，别插在中间。）
        */
-      try { clearSelfNote(sessionId || ctxNow()?.sessionId || ''); } catch {}
+      try { if (compressed.hasSummary !== false) clearSelfNote(sessionId || ctxNow()?.sessionId || ''); } catch {}
       onEvent({
         type: 'compressed',
         before: compressed.before,

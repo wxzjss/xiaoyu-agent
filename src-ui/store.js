@@ -315,6 +315,52 @@ let _liveRestoreTimer = 0;
 let _liveRestoreSid = '';
 let _liveRestoreObj = null;
 
+/**
+ * 【2026-11-27 加·真增量落账（前端这一半）】
+ *
+ * 服务端在 text / reasoning 帧上带 ipt = { i, len }（见 server.mjs 的 send 里那段）。
+ * 这里把新字**就地**并进 live.items[i]，前端不必为每一块字再拉一次全量快照。
+ *
+ * 契约（宁慢一帧，不许画错）：
+ *   · 只要有一处对不上 —— 没带 ipt / i 越界 / item 类型不符 /
+ *     len 与本地长度不连续 / 不是当前会话 / 这一轮没在跑 —— 一律 return false，
+ *     调用方（public/index.html 的 SSE 循环）会退回 nudgeLive 拉快照对账。
+ *   · 增量只做「追加」，从不改结构、从不建 item：结构由服务端追加的事件决定。
+ *   · 不发通知的帧（空 text）也返回 true —— 它确实被消费了，没必要再拉快照。
+ *
+ * 为什么计数不用另开账本：item.t 的长度本身就是唯一真相。
+ * 另开一个 Map 迟早会和 items 漂移（切会话/回放/快照顶掉都会），而一致性正是这里最怕丢的东西。
+ *
+ * @param {string} sid 这一屏的会话 id
+ * @param {object} ev  SSE 帧
+ * @returns {boolean} true = 已就地落账；false = 请调用方退回快照
+ */
+export function applyLiveDelta(sid, ev) {
+  try {
+    if (!ev || typeof ev !== 'object') return false;
+    if (ev.type !== 'text' && ev.type !== 'reasoning') return false;
+    if (ev.notice) return false;
+    const p = ev.ipt;
+    if (!p || !Number.isInteger(p.i) || !Number.isFinite(p.len)) return false;
+    const st = logState();
+    if (String(st.sid || '') !== String(sid || '')) return false;
+    const live = st.live;
+    if (!live || live.running !== true) return false;
+    const items = Array.isArray(live.items) ? live.items : null;
+    if (!items) return false;
+    const it = items[p.i];
+    if (!it || typeof it.t !== 'string') return false;
+    const kind = ev.type === 'reasoning' ? 'think' : 'text';
+    if (it.k !== kind) return false;
+    const add = String(ev.text == null ? '' : ev.text);
+    if (it.t.length + add.length !== Number(p.len)) return false;
+    if (add) { it.t += add; bump(); }
+    return true;
+  } catch (e) {
+    try { console.warn('[live-delta] 增量落账出错，退回快照：' + String((e && e.message) || e)); } catch (e2) {}
+    return false;
+  }
+}
 /** 写直播 + 维护快照缓存（null = 这一轮收摊，缓存一起删） */
 function writeLive(sid, live) {
   const st = logState();
@@ -812,6 +858,8 @@ window.__logStore = {
   notify,
   setHistory,
   setLive,
+  /* 【2026-11-27】真增量：public/index.html 的 applyLiveDelta 直接调它（唯一实现）。 */
+  applyLiveDelta,
   /* 【2026-11-22】「这张工具卡现在能不能出场」——items.js 渲染时问的就是这一句。
    * 判定只在这里做一份，免得两处各写一套阈值。 */
   toolVisible: (key) => _toolVisible(String(key || ''), Date.now()),

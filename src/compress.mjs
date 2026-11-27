@@ -890,6 +890,12 @@ export async function compressHistory({
    * 做法：把超预算的那条截到预算的 85%，末尾留一句「已截断」的说明；
    * 原文不删，另存到 .state/oversize/ 下（主人给的东西不能凭空消失）。
    */
+  /* 【2026-11-27 加·截断计数】这一轮到底截了几条超窗消息。
+   * 为什么要数：截断会**就地改 messages**，可后面「没摘要就不压」那条分支会返回
+   * compressed:false —— 外面以为历史没动过，其实已经动了。带上这个数，
+   * 调用方/审计才能分清「真没动」和「动了但没摘要」。
+   * 注意作用域：必须声明在这个 `{ }` 块**外面**（下面的返回语句都在块外）。 */
+  let _trimmedCount = 0;
   {
     const windowTok = Number.isFinite(cap) && cap > 0 ? cap : budget + headTokens;
     const hardCap = Math.max(2000, Math.floor(windowTok * 0.85));
@@ -905,6 +911,7 @@ export async function compressHistory({
       const mark = "……【这段太长，超出上下文窗口，后面 " + omitted + " 字已省略"
         + (savedPath ? "，原文存到 " + savedPath : "") + "】";
       m.content = m.content.slice(0, keepChars) + mark;
+      _trimmedCount += 1;
       console.warn("[compress] 第 " + i + " 条消息自身体积就超窗口（" + self + " token > " + hardCap
         + "），已截断到 " + keepChars + " 字符" + (savedPath ? "，原文存 " + savedPath : ""));
     }
@@ -927,7 +934,8 @@ export async function compressHistory({
     if (process.env.COMPRESS_DEBUG) {
       console.log("[compress] 截断后已在线内：before=" + before + " trigger=" + trigger);
     }
-    return { compressed: true, before, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
+    auditCompress(sessionId, { before, after: before, body: 0, es: 0, compressed: true, reason: "trimmed-oversize" });
+    return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
   }
   // 【2026-10-31 · 我自己定切点】
   // 我写的摘要里只要有一行「切点=N」，就按我说的 N 切，不信程序的预算（边界照样守）。
@@ -975,9 +983,10 @@ export async function compressHistory({
   if (cut <= start) {
     // 兜底：实在没得切，返回 trimmed 的结果而不是谎报 nothing-safe-to-drop
     if (beforeAfterTrim < beforeOrigin) {
-      return { compressed: true, before: beforeAfterTrim, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
+      auditCompress(sessionId, { before: beforeAfterTrim, after: before, body: 0, es: 0, compressed: true, reason: "trimmed-oversize-no-cut" });
+      return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before: beforeAfterTrim, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
     }
-    return { compressed: false, before, after: before, limit: cap, trigger, reason: "nothing-safe-to-drop" };
+    return { compressed: false, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount, before, after: before, limit: cap, trigger, reason: "nothing-safe-to-drop" };
   }
 
   /**
@@ -1185,6 +1194,9 @@ export async function compressHistory({
       after: before,
       limit: cap,
       reason: 'no-self-note-keep-original',
+      trimmed: _trimmedCount > 0,
+      trimmedCount: _trimmedCount,
+      hasSummary: false,
       error: '自动摘要已停用：这一轮没有我亲手写的压缩记忆，原文一条不动',
     };
   }
@@ -1334,6 +1346,9 @@ export async function compressHistory({
       after: before,
       limit: cap,
       reason: 'no-self-note-keep-original',
+      trimmed: _trimmedCount > 0,
+      trimmedCount: _trimmedCount,
+      hasSummary: false,
       error: error || '这一轮没有我亲手写的压缩记忆，原文不动',
     };
   }
@@ -1451,6 +1466,9 @@ function auditCompress(sessionId, info) {
       limit: cap,
       trigger,
       reason: 'summary-body-empty-keep-original',
+      trimmed: _trimmedCount > 0,
+      trimmedCount: _trimmedCount,
+      hasSummary: false,
       error: error || '摘要正文洗完是空的 —— 这轮不压，原文一条不动（压下去等于把历史换成一张空壳）',
     };
   }
@@ -1659,7 +1677,7 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
    */
   auditCompress(sessionId, { before, after, body: __summaryBody.length, es: String(summaryText || '').length, compressed: true, reason: trigger });
   return {
-    compressed: true, before, after, limit: cap, trigger,
+    compressed: true, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount, hasSummary: true, before, after, limit: cap, trigger,
     removed: old.length + dropped, kept: keep.length,
     ...(segInfo ? { segId: segInfo.id } : {}),
     start: cut,

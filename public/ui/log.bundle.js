@@ -7283,16 +7283,17 @@
   });
 
   // src-ui/main.jsx
-  var import_react16 = __toESM(require_react());
+  var import_react17 = __toESM(require_react());
   var import_client = __toESM(require_client());
   var import_react_dom = __toESM(require_react_dom());
 
   // src-ui/LogView.jsx
-  var import_react15 = __toESM(require_react());
+  var import_react16 = __toESM(require_react());
 
   // src-ui/store.js
   var store_exports = {};
   __export(store_exports, {
+    applyLiveDelta: () => applyLiveDelta,
     beginEdit: () => beginEdit,
     bump: () => bump,
     dropPending: () => dropPending,
@@ -7463,6 +7464,38 @@
   var _liveRestoreTimer = 0;
   var _liveRestoreSid = "";
   var _liveRestoreObj = null;
+  function applyLiveDelta(sid, ev) {
+    try {
+      if (!ev || typeof ev !== "object") return false;
+      if (ev.type !== "text" && ev.type !== "reasoning") return false;
+      if (ev.notice) return false;
+      const p = ev.ipt;
+      if (!p || !Number.isInteger(p.i) || !Number.isFinite(p.len)) return false;
+      const st = logState();
+      if (String(st.sid || "") !== String(sid || "")) return false;
+      const live = st.live;
+      if (!live || live.running !== true) return false;
+      const items = Array.isArray(live.items) ? live.items : null;
+      if (!items) return false;
+      const it = items[p.i];
+      if (!it || typeof it.t !== "string") return false;
+      const kind = ev.type === "reasoning" ? "think" : "text";
+      if (it.k !== kind) return false;
+      const add = String(ev.text == null ? "" : ev.text);
+      if (it.t.length + add.length !== Number(p.len)) return false;
+      if (add) {
+        it.t += add;
+        bump();
+      }
+      return true;
+    } catch (e) {
+      try {
+        console.warn("[live-delta] \u589E\u91CF\u843D\u8D26\u51FA\u9519\uFF0C\u9000\u56DE\u5FEB\u7167\uFF1A" + String(e && e.message || e));
+      } catch (e2) {
+      }
+      return false;
+    }
+  }
   function writeLive(sid, live) {
     const st = logState();
     st.live = live;
@@ -7799,6 +7832,8 @@
     notify,
     setHistory,
     setLive,
+    /* 【2026-11-27】真增量：public/index.html 的 applyLiveDelta 直接调它（唯一实现）。 */
+    applyLiveDelta,
     /* 【2026-11-22】「这张工具卡现在能不能出场」——items.js 渲染时问的就是这一句。
      * 判定只在这里做一份，免得两处各写一套阈值。 */
     toolVisible: (key) => _toolVisible(String(key || ""), Date.now()),
@@ -7864,7 +7899,8 @@
     return "\u5C0F\u9C7C";
   }
   function hasText(s) {
-    return String(s == null ? "" : s).trim().length > 0;
+    const _s = String(s == null ? "" : s).replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, "");
+    return _s.trim().length > 0;
   }
   function numOrNull(v) {
     return Number.isFinite(Number(v)) ? Number(v) : null;
@@ -7961,12 +7997,18 @@
             userChars: Number(userChars) || 0
           });
         }
-      } else {
+      } else if (hasText(text)) {
         out.push({
           kind: "assistant",
           key,
           who: String(turn.who || "").trim() || mainAgentName(),
-          bubbles: hasText(text) ? [text] : [],
+          /* 【2026-11-25 修·只发文件、没说话的轮次也长出空气泡】
+           * 这个分支的入口判据是 `hasText(text) || outs.length` —— 可下面这里
+           * 又按 `hasText(text)` 决定 bubbles。于是「发了文件但一个字没说」的轮次
+           * 会 push 一个 `bubbles: []` 的 assistant 项：屏幕上一个只有署名+时间的空壳。
+           * （文件卡由下面的循环单独画，不靠这个壳落脚 —— 那本来就是这个分支的本意。）
+           * 现在入口就要求真有正文；纯文件轮只画文件卡，绝不留空壳。 */
+          bubbles: [text],
           reasoning,
           rewindId: numOrNull(turn.rewindId),
           ts: numOrNull(turn.ts),
@@ -8007,7 +8049,10 @@
          * 当时没跑完就被掐了」（重启/中断）。原来直接标成 'run' → 卡片永远显示「运行中…」，
          * 可那一轮早结束了。现在标 'stopped'（中断），由 ToolCard 显示成「中断」。 */
         status: t.ok === null || t.ok === void 0 ? "stopped" : t.ok ? "ok" : "err",
-        output: String(t.output || "")
+        output: String(t.output || ""),
+        /* 【2026-11-26】工具耗时：agent 收工时算出的 _durMs 落盘成 t.ms，这儿必须透传，
+         * 不然 ToolCard 的「完成 · x分x秒」拼不出来（历史路一直丢这个字段）。 */
+        ms: Number(t.ms) || 0
       });
     }
     const workers = Array.isArray(turn.workers) ? turn.workers : [];
@@ -8045,6 +8090,7 @@
       const key = "l-" + i;
       if (it.k === "text") {
         if (!String(it.t || "").trim()) continue;
+        if (!String(it.t || "").replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, "").trim()) continue;
         if (/^\s*【压缩记忆[·・]/.test(String(it.t || ""))) continue;
         if (it.process === true || it._process === true) {
           if (String(it.t || "").trim()) {
@@ -8090,8 +8136,8 @@
           args: it.args,
           status: String(it.status || "run"),
           output: String(it.output || ""),
-          /* 【2026-11-11 加】开跑时刻（tool_start 事件带的 ts）：
-           * 跑着的卡上用它算「已耗时秒数」。没有就是 0，卡片不画耗时。 */
+          /* 【2026-11-26】同历史路：tool_end 带的 ms 要透传到卡片，不然跑完不显示耗时。 */
+          ms: Number(it.ms) || 0,
           startedAt: Number(it.startedAt) || 0,
           isLive: true
         });
@@ -8113,7 +8159,7 @@
           isLive: true
         });
       } else if (it.k === "say") {
-        if (!String(it.t || "").trim()) continue;
+        if (!String(it.t || "").replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, "").trim()) continue;
         out.push({
           kind: "say",
           key,
@@ -8210,7 +8256,16 @@
        * 时间跟着前半走。 */
       ts: prev && prev.ts || null,
       edited: false,
-      cont: false,
+      /* 【2026-11-26 修·后半截也是「续接段」】
+       * 原来写死 false。可这个 backItem 是前半截劈出来的**同一条回复的后半**，
+       * 编辑/回退/分支那四颗按钮已经挂在 frontItem 上了（rewindId: null 就是这意思）。
+       * 不标 cont 的后果：AssistantBubble 里 `if (it.cont) return;` 拦不住它 →
+       * 后半截又长出第二套按钮 = 同一条回复两套按钮。
+       * 实测证据：`check-steer-position` 场景 D 报 `[false,true,false]`
+       * —— 前半 false（对）、插话后那段 true（对）、**插话后那半截 false（错）**。 */
+      cont: true,
+      roleHidden: true,
+      /* 同一条回复，不重复画署名 */
       usage: null,
       model: "",
       replyChars: last.slice(cut).length,
@@ -8324,8 +8379,10 @@
       if (turn && turn.role === "user") {
         lastUserChars = String(turn.text || "").length;
         wantUsageRow = true;
-        lastAsst = null;
-        lastAsstTurn = "";
+        if (!turn.steer && !Number.isFinite(turn.steerAt)) {
+          lastAsst = null;
+          lastAsstTurn = "";
+        }
       }
       const turnId = turn && typeof turn.turn === "string" && turn.turn || "";
       for (const it of part) {
@@ -8339,12 +8396,14 @@
           }
         }
         if (target) {
-          target.bubbles = (target.bubbles || []).concat(it.bubbles || []);
+          if (Array.isArray(it.bubbles) && it.bubbles.length) {
+            it.cont = true;
+            it.roleHidden = true;
+          }
           if (it.reasoning) target.reasoning = String(it.reasoning);
           if (it.rewindId != null) target.rewindId = target.rewindId == null ? it.rewindId : target.rewindId;
           if (it.usageRow) target.usageRow = true;
           if (it.usage && !target.usage) target.usage = it.usage;
-          continue;
         }
         if (it.kind === "assistant" && wantUsageRow) {
           const _hasTalk = Array.isArray(it.bubbles) && it.bubbles.some((b) => String(b || "").trim());
@@ -8352,6 +8411,10 @@
             it.usageRow = true;
             wantUsageRow = false;
           }
+        }
+        if (it.cont && items.length) {
+          const _pv = items[items.length - 1];
+          if (_pv && _pv.kind === "assistant") _pv.contNext = true;
         }
         items.push(it);
         if (it.kind === "assistant" && !it.isLive) {
@@ -8565,6 +8628,15 @@
     }
     return n ? String(n) : "";
   }
+  function fmtDur(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const s = Math.floor(ms / 1e3);
+    if (s < 1) return "";
+    if (s < 60) return s + "\u79D2";
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + "\u5206" + s % 60 + "\u79D2";
+    return Math.floor(m / 60) + "\u65F6" + m % 60 + "\u5206";
+  }
   function formatArgs(args) {
     if (args == null || args === "") return "";
     if (typeof args === "object") {
@@ -8580,6 +8652,60 @@
       }
     }
     return String(args);
+  }
+  function toolTarget(name, args) {
+    try {
+      let a = args;
+      if (typeof a === "string") {
+        const s = a.trim();
+        if (s.startsWith("{") || s.startsWith("[")) {
+          try {
+            const o = JSON.parse(s);
+            if (o && typeof o === "object") a = o;
+          } catch (e) {
+          }
+        }
+      }
+      let raw = "";
+      if (typeof a === "string") raw = a;
+      else if (a && typeof a === "object") {
+        const keys = [
+          "path",
+          "file",
+          "filePath",
+          "filepath",
+          "dir",
+          "folder",
+          "pattern",
+          "query",
+          "url",
+          "command",
+          "cmd",
+          "text",
+          "name",
+          "id",
+          "title"
+        ];
+        for (const k of keys) {
+          const v = a[k];
+          if (typeof v === "string" && v.trim()) {
+            raw = v.trim();
+            break;
+          }
+        }
+      }
+      raw = String(raw || "").replace(/\s+/g, " ").trim();
+      if (!raw) return "";
+      if (/^[[{]/.test(raw)) return "";
+      if (/^[A-Za-z]:[\\/]|^\\\\/.test(raw) && !/\s/.test(raw)) {
+        const parts = raw.split(/[\\/]/).filter(Boolean);
+        if (parts.length > 3) raw = "\u2026\\" + parts.slice(-2).join("\\");
+      }
+      if (raw.length > 56) raw = raw.slice(0, 56) + "\u2026";
+      return raw;
+    } catch (e) {
+      return "";
+    }
   }
 
   // src-ui/EditArea.jsx
@@ -8882,10 +9008,14 @@
           const dt = last ? Math.min(0.12, Math.max(0, (now - last) / 1e3)) : 0.016;
           last = now;
           const gap = target - cur;
-          const cps = gap > 300 ? 420 : 150;
-          cur = Math.min(target, cur + Math.max(1, Math.round(cps * dt)));
+          if (gap <= 60) {
+            cur = target;
+          } else {
+            const cps = gap > 300 ? 420 : 150;
+            cur = Math.min(target, cur + Math.max(1, Math.round(cps * dt)));
+          }
           curRef.current = cur;
-          if (cur === target || now - lastPublish >= 50) {
+          if (cur === target || now - lastPublish >= 100) {
             lastPublish = now;
             setShown(cur);
           }
@@ -8994,7 +9124,10 @@
       }
     })();
     const color = who !== "\u5C0F\u9C7C" ? mateColorOf(who) : "";
-    const cls = "msg assistant" + (it.cont ? " cont" : "") + (it.edited ? " edited" : "") + (editing ? " editing" : "") + (it.aside ? " aside" : "");
+    const contCls = it.cont ? " cont" : "";
+    const hideRole = it.roleHidden === true || it.cont === true && it.roleHidden !== false;
+    const contNextCls = it.contNext ? " contNext" : "";
+    const cls = "msg assistant" + contCls + contNextCls + (it.edited ? " edited" : "") + (editing ? " editing" : "") + (it.aside ? " aside" : "");
     return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(
       "div",
       {
@@ -9004,7 +9137,7 @@
         "data-rewind-id": it.rewindId == null ? void 0 : String(it.rewindId),
         "data-at": it.rewindId == null ? void 0 : String(it.rewindId),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "role", style: color ? { color } : void 0, children: who }),
+          hideRole ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "role", style: color ? { color } : void 0, children: who }),
           editing ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(EditArea, { text: bubbles.join("\n\n"), at: it.rewindId, msgAt: it.ts }) : bubbles.map((t, i) => {
             const cls2 = "bubble" + (i > 0 ? " cont" : "");
             if (reasoning && i === lastIdx && showReasoning) {
@@ -9140,8 +9273,8 @@
     let n = 0;
     for (const k of keys) {
       openMap.set(k, false);
-      const subs = listeners2.get(k);
-      if (subs) for (const fn of subs) {
+      const subs2 = listeners2.get(k);
+      if (subs2) for (const fn of subs2) {
         try {
           fn(false);
         } catch (e) {
@@ -9157,15 +9290,15 @@
       return Boolean(defaultOpen);
     });
     (0, import_react6.useEffect)(() => {
-      let subs = listeners2.get(key);
-      if (!subs) {
-        subs = /* @__PURE__ */ new Set();
-        listeners2.set(key, subs);
+      let subs2 = listeners2.get(key);
+      if (!subs2) {
+        subs2 = /* @__PURE__ */ new Set();
+        listeners2.set(key, subs2);
       }
-      subs.add(setOpen);
+      subs2.add(setOpen);
       return () => {
-        subs.delete(setOpen);
-        if (!subs.size) listeners2.delete(key);
+        subs2.delete(setOpen);
+        if (!subs2.size) listeners2.delete(key);
       };
     }, [key]);
     const onToggle = (0, import_react6.useCallback)(
@@ -9227,44 +9360,106 @@
   }
 
   // src-ui/WorkerCard.jsx
+  var import_react10 = __toESM(require_react());
+
+  // src-ui/sharedTick.js
   var import_react9 = __toESM(require_react());
+  var subs = /* @__PURE__ */ new Set();
+  var timer = null;
+  function beat() {
+    if (document.hidden) return;
+    for (const fn of subs) {
+      try {
+        fn();
+      } catch {
+      }
+    }
+  }
+  function ensure() {
+    if (timer || !subs.size) return;
+    timer = setInterval(beat, 1e3);
+  }
+  function release() {
+    if (!subs.size && timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+  function useSharedTick(active = true) {
+    const [tick, setTick] = (0, import_react9.useState)(0);
+    (0, import_react9.useEffect)(() => {
+      if (!active) return void 0;
+      const fn = () => setTick((x) => x + 1);
+      subs.add(fn);
+      ensure();
+      return () => {
+        subs.delete(fn);
+        release();
+      };
+    }, [active]);
+    return tick;
+  }
+
+  // src-ui/WorkerCard.jsx
   var import_jsx_runtime8 = __toESM(require_jsx_runtime());
   var PREFIX = { mail: "  \u2709 ", start: "  \u25B6 " };
-  function fmtDur(ms) {
-    if (!Number.isFinite(ms) || ms <= 0) return "";
-    const s = Math.floor(ms / 1e3);
-    if (s < 60) return s + "\u79D2";
-    const m = Math.floor(s / 60);
-    if (m < 60) return m + "\u5206" + s % 60 + "\u79D2";
-    return Math.floor(m / 60) + "\u65F6" + m % 60 + "\u5206";
+  function isToolStep(s) {
+    return Boolean(s && typeof s === "object" && s.tool);
+  }
+  function StepCard({ s, idx, uid }) {
+    const key = "ws-" + uid + "-" + idx;
+    const [open, onToggle] = useOpen(key, false);
+    const name = String(s.title || s.tool || "\u5DE5\u5177");
+    const ok = s.ok !== false;
+    const dur = fmtDur(Number(s.ms) || 0);
+    const status = (ok ? "\u5B8C\u6210" : "\u5931\u8D25") + (dur ? " \xB7 " + dur : "");
+    const body = (0, import_react10.useMemo)(() => {
+      let out = "";
+      const args = String(s.args || "").trim();
+      out += args ? "\u53C2\u6570\uFF1A" + args : "\uFF08\u65E0\u53C2\u6570\uFF09";
+      const o = String(s.output || "");
+      if (o.trim()) out += "\n--- output ---\n" + o;
+      return out;
+    }, [s.args, s.output]);
+    return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("details", { className: "wstep", open, onToggle, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("summary", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "wsname", children: name }),
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: ok ? "wsstat ok" : "wsstat err", children: status })
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { children: body })
+    ] });
   }
   function WorkerCard({ it, onStop }) {
     const [open, onToggle] = useOpen(it.key, false);
-    const [, tick] = (0, import_react9.useState)(0);
     const running = it.status === "run";
-    (0, import_react9.useEffect)(() => {
-      if (!running || !it.startedAt) return void 0;
-      const t = setInterval(() => tick((x) => x + 1), 1e3);
-      return () => clearInterval(t);
-    }, [running, it.startedAt]);
+    const sharedBeat = useSharedTick(running && !!it.startedAt);
+    const [, tick] = (0, import_react10.useState)(0);
+    (0, import_react10.useEffect)(() => {
+      if (sharedBeat) tick((x) => x + 1);
+    }, [sharedBeat]);
     const steps = Array.isArray(it.steps) ? it.steps : [];
-    const st = (0, import_react9.useMemo)(() => {
+    const st = (0, import_react10.useMemo)(() => {
       if (it.status === "ok") return { txt: "\u56DE\u6765\u4E86", cls: "status ok" };
       if (it.status === "err") return { txt: "\u6CA1\u5E72\u6210", cls: "status err" };
       if (it.status === "stopped") return { txt: "\u505C\u4E86", cls: "status stopped" };
       if (it.status === "interrupted") return { txt: "\u4E2D\u65AD\u4E86\uFF08\u7A0B\u5E8F\u91CD\u542F\u8FC7\uFF09", cls: "status stopped" };
       return { txt: "\u5E72\u6D3B\u4E2D\u2026", cls: "status run" };
     }, [it.status]);
-    const body = (0, import_react9.useMemo)(() => {
+    const body = (0, import_react10.useMemo)(() => {
       const lines = steps.map((x) => (PREFIX[x && x.kind] || "  \xB7 ") + String(x && x.t || ""));
       if (it.note) lines.push("  \u21E2 " + String(it.note).replace(/\n/g, " "));
       return lines.join("\n");
     }, [steps, it.note]);
+    const toolSteps = (0, import_react10.useMemo)(() => steps.filter(isToolStep), [steps]);
+    const useDrawers = toolSteps.length > 0;
     const dur = it.startedAt ? fmtDur((it.endedAt || (running ? Date.now() : 0)) - it.startedAt) : "";
     const cnt = (steps.length ? " \xB7 " + steps.length + " \u6B65" : "") + (Number(it.rounds) || Number(it.tools) ? " \xB7 " + (it.rounds || 0) + "\u8F6E/" + (it.tools || 0) + "\u6B21\u5DE5\u5177" : "") + (dur ? " \xB7 " + dur : "");
     const name = "#" + it.id + " " + String(it.name || "");
     return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("details", { className: "wcard", open, onToggle, "data-wid": it.id || void 0, children: [
       /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("style", { children: `
+        /* \u30102026-11-23\u3011\u8FDB\u5EA6\u4E0D\u518D\u53EA\u7559\u51E0\u5341\u6761\uFF0C\u957F\u6D3B\u53EF\u80FD\u6709\u4E0A\u5343\u884C \u2014\u2014 \u76D2\u5B50\u9650\u9AD8 + \u5185\u90E8\u6EDA\u52A8\uFF0C
+         * \u884C\u6570\u4E00\u6761\u4E0D\u5C11\uFF08\u6EDA\u8F6E\u80FD\u770B\u5230\u5168\u90E8\uFF09\uFF0C\u4F46\u4E0D\u4F1A\u628A\u804A\u5929\u533A\u9876\u5F97\u8001\u957F\u3002 */
+        details.wcard > pre { max-height: 360px; overflow: auto; }
         details.wcard > summary .status.stopped { color: var(--muted, #9a9a9a); }
         details.wcard > summary .wstop {
           margin-left: auto;
@@ -9279,6 +9474,45 @@
         }
         details.wcard > summary:hover .wstop { display: inline-block; }
         details.wcard > summary .wstop:hover { color: var(--bad, #d0564a); border-color: var(--bad, #d0564a); }
+        /* \u30102026-11-26\u3011\u62BD\u5C49\u5217\u8868\uFF1A\u8DDF\u5DE5\u5177\u5361\u4E00\u6837\u4E00\u884C\u4E00\u683C\uFF0C\u6574\u4F53\u9650\u9AD8\u5185\u90E8\u6EDA\u3002 */
+        details.wcard > .wsteps { max-height: 460px; overflow: auto; }
+        details.wcard .wstep {
+          border-top: 1px solid var(--line, #f0f0f0);
+          padding: 2px 0;
+        }
+        details.wcard .wstep:first-child { border-top: 0; }
+        details.wcard .wstep > summary {
+          display: flex; align-items: baseline; gap: 8px;
+          cursor: pointer; list-style: none;
+          font-size: 12.5px;
+          padding: 3px 2px;
+        }
+        details.wcard .wstep > summary::-webkit-details-marker { display: none; }
+        details.wcard .wstep > summary:hover .wsname { color: var(--accent); }
+        details.wcard .wstep > summary .wsname {
+          font-weight: 600; min-width: 0;
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        details.wcard .wstep > summary .wsstat {
+          margin-left: auto; flex: none;
+          opacity: .78; font-size: 11.5px;
+        }
+        details.wcard .wstep > summary .wsstat.ok { color: var(--ok, #55a86a); }
+        details.wcard .wstep > summary .wsstat.err { color: var(--bad, #d0564a); }
+        details.wcard .wstep > pre {
+          margin: 2px 0 6px 0; padding: 6px 8px;
+          max-height: 320px; overflow: auto;
+          font-size: 12px; line-height: 1.45;
+          white-space: pre-wrap; overflow-wrap: anywhere;
+          background: color-mix(in srgb, var(--line, #ddd) 30%, transparent);
+          border-radius: 6px;
+        }
+        /* \u5939\u5728\u62BD\u5C49\u4E4B\u95F4\u7684\u8FC7\u7A0B\u8BDD\uFF1A\u4E00\u884C\u5C0F\u5B57\uFF0C\u522B\u957F\u6210\u5927\u5757 */
+        details.wcard .wline {
+          margin: 2px 0; padding: 1px 2px;
+          font-size: 12px; line-height: 1.5; opacity: .78;
+          white-space: pre-wrap; overflow-wrap: anywhere;
+        }
       ` }),
       /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("summary", { children: [
         /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "name", children: name }),
@@ -9288,7 +9522,7 @@
           {
             type: "button",
             className: "wstop",
-            title: "\u505C\u6389\u8FD9\u4E2A worker\uFF08\u5B83\u624B\u4E0A\u7684\u547D\u4EE4\u4F1A\u7ACB\u523B\u65AD\uFF09",
+            title: "\u505C\u6389\u8FD9\u4E2A worker\uFF08\u5979\u624B\u4E0A\u7684\u547D\u4EE4\u4F1A\u7ACB\u523B\u65AD\uFF09",
             onClick: (e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -9298,12 +9532,15 @@
           }
         ) : null
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { children: body })
+      useDrawers ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "wsteps", children: [
+        steps.map((s, i) => isToolStep(s) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(StepCard, { s, idx: i, uid: String(it.key || it.id || "") }, i) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: ((PREFIX[s && s.kind] || "  \xB7 ") + String(s && s.t || "")).trim() }, i)),
+        it.note ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: "  \u21E2 " + String(it.note).replace(/\n/g, " ") }) : null
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { children: body || "  \uFF08\u8FD8\u6CA1\u8F93\u51FA\u4EFB\u4F55\u8FDB\u5EA6\uFF1A\u5979\u53EF\u80FD\u521A\u8D77\u8DD1\uFF09" })
     ] });
   }
 
   // src-ui/TeamBar.jsx
-  var import_react10 = __toESM(require_react());
+  var import_react11 = __toESM(require_react());
   var import_jsx_runtime9 = __toESM(require_jsx_runtime());
   async function teamStopWorker(sid, wid) {
     try {
@@ -9316,16 +9553,16 @@
     }
   }
   function TeamBar({ sid, items }) {
-    const [ws, setWs] = (0, import_react10.useState)([]);
-    const aliveRef = (0, import_react10.useRef)(true);
-    const curSidRef = (0, import_react10.useRef)(sid);
-    (0, import_react10.useEffect)(() => {
+    const [ws, setWs] = (0, import_react11.useState)([]);
+    const aliveRef = (0, import_react11.useRef)(true);
+    const curSidRef = (0, import_react11.useRef)(sid);
+    (0, import_react11.useEffect)(() => {
       curSidRef.current = sid;
     }, [sid]);
-    (0, import_react10.useEffect)(() => {
+    (0, import_react11.useEffect)(() => {
       aliveRef.current = true;
       const mySid = sid;
-      let timer = null;
+      let timer2 = null;
       const poll = async () => {
         if (!aliveRef.current) return;
         try {
@@ -9335,18 +9572,18 @@
           if (String(curSidRef.current || "") !== String(mySid || "")) return;
           const list = Array.isArray(j && j.workers) ? j.workers : [];
           setWs(list);
-          timer = setTimeout(poll, list.some((w) => w && w.status === "running") ? 3e3 : 1e4);
+          timer2 = setTimeout(poll, list.some((w) => w && w.status === "running") ? 3e3 : 1e4);
         } catch {
-          if (aliveRef.current) timer = setTimeout(poll, 8e3);
+          if (aliveRef.current) timer2 = setTimeout(poll, 8e3);
         }
       };
       if (sid) poll();
       return () => {
         aliveRef.current = false;
-        if (timer) clearTimeout(timer);
+        if (timer2) clearTimeout(timer2);
       };
     }, [sid]);
-    (0, import_react10.useEffect)(() => {
+    (0, import_react11.useEffect)(() => {
       setWs([]);
     }, [sid]);
     const running = ws.filter((w) => w && w.status === "running");
@@ -9361,7 +9598,7 @@
       } catch {
       }
     };
-    const [collapsed, setCollapsed] = (0, import_react10.useState)(true);
+    const [collapsed, setCollapsed] = (0, import_react11.useState)(true);
     const onToggleCollapse = () => setCollapsed((v) => !v);
     if (!running.length && !extra.length) return null;
     return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "teamBar", "data-team-sid": String(sid || ""), children: [
@@ -9458,12 +9695,12 @@
   }
 
   // src-ui/SysNote.jsx
-  var import_react11 = __toESM(require_react());
+  var import_react12 = __toESM(require_react());
   var import_jsx_runtime10 = __toESM(require_jsx_runtime());
   function SysNote({ it, sid }) {
     const acts = Array.isArray(it.actions) ? it.actions : [];
     const isProcess = it.process === true;
-    const [open, setOpen] = (0, import_react11.useState)(false);
+    const [open, setOpen] = (0, import_react12.useState)(false);
     const fullText = String(it.text || "").replace(/^[\s\u3000]+|[\s\u3000]+$/g, "");
     const oneLine = (() => {
       const flat = fullText.replace(/\s+/g, " ").trim();
@@ -9507,7 +9744,7 @@
   }
 
   // src-ui/FileCard.jsx
-  var import_react12 = __toESM(require_react());
+  var import_react13 = __toESM(require_react());
   var import_jsx_runtime11 = __toESM(require_jsx_runtime());
   function fileUrl(f, download) {
     if (f.fkey) return "/api/attach/outbox-out?key=" + encodeURIComponent(f.fkey) + (download ? "&download=1" : "");
@@ -9535,11 +9772,11 @@
     return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "msgVoice", children: /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(Vbub, { url, dl, name: String(f.name || "\u8BED\u97F3") }) });
   }
   function Vbub({ url, dl, name }) {
-    const au = (0, import_react12.useRef)(null);
-    const [dur, setDur] = (0, import_react12.useState)(0);
-    const [left, setLeft] = (0, import_react12.useState)(0);
-    const [playing, setPlaying] = (0, import_react12.useState)(false);
-    const [paused, setPaused] = (0, import_react12.useState)(false);
+    const au = (0, import_react13.useRef)(null);
+    const [dur, setDur] = (0, import_react13.useState)(0);
+    const [left, setLeft] = (0, import_react13.useState)(0);
+    const [playing, setPlaying] = (0, import_react13.useState)(false);
+    const [paused, setPaused] = (0, import_react13.useState)(false);
     const secs = (n) => (n > 0 ? Math.max(1, Math.round(n)) : "\u2013") + "\u2033";
     const toggle = () => {
       const a = au.current;
@@ -9725,14 +9962,16 @@
     if (f.fkind === "video") return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(VideoRow, { f });
     return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(DownCard, { f });
   }
-  var FileCard_default = (0, import_react12.memo)(FileCardInner);
+  var FileCard_default = (0, import_react13.memo)(FileCardInner);
 
   // src-ui/ToolCard.jsx
-  var import_react13 = __toESM(require_react());
+  var import_react14 = __toESM(require_react());
   var import_jsx_runtime12 = __toESM(require_jsx_runtime());
-  function statusText(s) {
-    if (s === "ok") return "\u5B8C\u6210";
-    if (s === "err") return "\u5931\u8D25";
+  function statusText(s, ms) {
+    const dur = fmtDur(Number(ms) || 0);
+    const tail = dur ? " \xB7 " + dur : "";
+    if (s === "ok") return "\u5B8C\u6210" + tail;
+    if (s === "err") return "\u5931\u8D25" + tail;
     if (s === "stopped") return "\u4E2D\u65AD";
     return "\u8FD0\u884C\u4E2D\u2026";
   }
@@ -9744,18 +9983,7 @@
   }
   var SPIN = ["\u280B", "\u2819", "\u2839", "\u2838", "\u283C", "\u2834", "\u2826", "\u2827", "\u2807", "\u280F"];
   function useRunTicker(active) {
-    const [tick, setTick] = (0, import_react13.useState)(0);
-    (0, import_react13.useEffect)(() => {
-      if (!active) return void 0;
-      const t = setInterval(() => {
-        try {
-          setTick((x) => x + 1);
-        } catch {
-        }
-      }, 500);
-      return () => clearInterval(t);
-    }, [active]);
-    return tick;
+    return useSharedTick(active);
   }
   function runStatus(startedAt, spinChar) {
     const s0 = Number(startedAt) || 0;
@@ -9765,8 +9993,13 @@
   }
   function ToolCard({ it }) {
     const [open, onToggle] = useOpen(it.key, false);
-    const name = (0, import_react13.useMemo)(() => niceTool(it.name, it.args) || "\u5DE5\u5177", [it.name, it.args]);
-    const body = (0, import_react13.useMemo)(() => {
+    const name = (0, import_react14.useMemo)(() => niceTool(it.name, it.args) || "\u5DE5\u5177", [it.name, it.args]);
+    const peek = (0, import_react14.useMemo)(() => {
+      const t = toolTarget(it.name, it.args);
+      if (!t) return "";
+      return t === name || name.includes(t) ? "" : t;
+    }, [it.name, it.args, name]);
+    const body = (0, import_react14.useMemo)(() => {
       const args = formatArgs(it.args);
       let s = args ? "\u53C2\u6570\uFF1A" + tidyToolText(args) : "\uFF08\u65E0\u53C2\u6570\uFF09";
       if (it.output) s += "\n--- output ---\n" + tidyToolText(it.output);
@@ -9774,11 +10007,12 @@
     }, [it.args, it.output]);
     const running = String(it.status || "run") === "run";
     const tick = useRunTicker(running && (Number(it.startedAt) || 0) > 0);
-    const status = running ? runStatus(it.startedAt, SPIN[tick % SPIN.length]) : statusText(it.status);
+    const status = running ? runStatus(it.startedAt, SPIN[tick % SPIN.length]) : statusText(it.status, it.ms);
     const cls = running ? statusClass("run") + " live" : statusClass(it.status);
     return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("details", { className: "tool", open, onToggle, "data-tool-id": it.id || void 0, children: [
       /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("summary", { children: [
         /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "name", children: name }),
+        running ? null : peek ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(GrayPeek, { className: "toolpeek", text: peek }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: cls, children: status })
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("pre", { children: body })
@@ -9788,14 +10022,32 @@
     const list = Array.isArray(items) ? items : [];
     const tools = list.filter((t) => t && t.kind === "tool");
     const thinks = list.filter((t) => t && t.kind === "think");
-    const [open, onToggle] = useOpen("hub-" + (list[0] ? list[0].key : "x"), false);
+    const _hubKey = "hub-" + (list[0] ? list[0].key : "x");
+    const _hubLive = list.some((it) => it && it.isLive);
+    const _liveSig = _hubLive ? list.map((it) => String(it && it.key || "")).join("|") : "";
+    const _sigRef = (0, import_react14.useRef)("");
+    (0, import_react14.useEffect)(() => {
+      if (!_hubLive) {
+        _sigRef.current = "";
+        return;
+      }
+      if (_sigRef.current && _sigRef.current !== _liveSig) {
+        try {
+          openMap.delete(_hubKey);
+        } catch {
+        }
+      }
+      _sigRef.current = _liveSig;
+    }, [_hubLive, _liveSig, _hubKey]);
+    const [open, onToggle] = useOpen(_hubKey, false);
     const _running0 = tools.find((t) => t.status === "run" && (Number(t.startedAt) || 0) > 0) || null;
     const tick = useRunTicker(Boolean(_running0));
-    const stat = (0, import_react13.useMemo)(() => {
+    const stat = (0, import_react14.useMemo)(() => {
       const n = tools.length;
       const runList = tools.filter((t) => t.status === "run");
       const running = runList.length ? runList[runList.length - 1] : null;
       let name = "\u8C03\u4E86 " + n + " \u6B21\u5DE5\u5177";
+      if (thinks.length) name += " \xB7 " + thinks.length + " \u6BB5\u601D\u8003";
       if (running) {
         name = runList.length > 1 ? "\u6B63\u5728\u8DD1 " + runList.length + " \u4E2A\u5DE5\u5177\u2026" : "\u6B63\u5728" + (niceTool(running.name, running.args) || "\u5E72\u6D3B") + "\u2026";
       }
@@ -9807,8 +10059,8 @@
     const spinOn = !!stat.running && _startedAt > 0;
     const doorTitle = spinOn ? stat.name.replace(/…$/, "") : stat.name;
     const doorSecs = spinOn ? Math.max(1, Math.round((Date.now() - _startedAt) / 1e3)) : 0;
-    const bodyRef = (0, import_react13.useRef)(null);
-    const followRef = (0, import_react13.useRef)(true);
+    const bodyRef = (0, import_react14.useRef)(null);
+    const followRef = (0, import_react14.useRef)(true);
     const onBodyScroll = () => {
       const el = bodyRef.current;
       if (!el) return;
@@ -9816,7 +10068,7 @@
     };
     const _lastOfList = list.length ? list[list.length - 1] : null;
     const tailSig = _lastOfList ? String(_lastOfList.output || "").length + String(_lastOfList.text || "").length : 0;
-    (0, import_react13.useLayoutEffect)(() => {
+    (0, import_react14.useLayoutEffect)(() => {
       const el = bodyRef.current;
       if (!el || !open) return;
       if (!followRef.current) return;
@@ -9840,22 +10092,22 @@
     return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("details", { className: "toolhub", open, onToggle: onHubToggle, children: [
       /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("summary", { children: [
         /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "hubname", children: doorTitle }),
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(GrayPeek, { text: stat.running ? "" : niceTool(last.name, last.args) }),
         spinOn ? /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("span", { className: "hubStatus", children: [
           SPIN[tick % SPIN.length],
           " \u6B63\u5728\u8DD1 \xB7 ",
           doorSecs,
           "s"
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: stat.statusCls, children: stat.statusTxt }),
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(GrayPeek, { text: stat.running ? "" : niceTool(last.name, last.args) })
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: stat.statusCls, children: stat.statusTxt })
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "hubBody", ref: bodyRef, onScroll: onBodyScroll, children: list.map((t) => t.kind === "think" ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ThinkBlock, { it: t }, t.key) : /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ToolCard, { it: t }, t.key)) })
     ] });
   }
 
   // src-ui/RowBoundary.jsx
-  var import_react14 = __toESM(require_react());
+  var import_react15 = __toESM(require_react());
   var import_jsx_runtime13 = __toESM(require_jsx_runtime());
-  var RowBoundary = class extends import_react14.default.Component {
+  var RowBoundary = class extends import_react15.default.Component {
     constructor(props) {
       super(props);
       this.state = { err: null };
@@ -9950,21 +10202,21 @@
     return hoistTurnThinks(rows);
   }
   function LogView() {
-    (0, import_react15.useSyncExternalStore)(subscribe, getVersion, getVersion);
+    (0, import_react16.useSyncExternalStore)(subscribe, getVersion, getVersion);
     const snap = getSnapshot();
-    const merged = (0, import_react15.useMemo)(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
-    const rows = (0, import_react15.useMemo)(() => toRows(merged.items), [merged]);
-    const listRef = (0, import_react15.useRef)(null);
-    const atBottomRef = (0, import_react15.useRef)(true);
-    const userScrolledRef = (0, import_react15.useRef)(false);
-    const lastHeightRef = (0, import_react15.useRef)(0);
-    const lastDistRef = (0, import_react15.useRef)(0);
-    const lastScrollTopRef = (0, import_react15.useRef)(0);
-    const keepFromBottom = (0, import_react15.useRef)(null);
-    const preSwapScrollTop = (0, import_react15.useRef)(0);
-    const selfWriteRef = (0, import_react15.useRef)(0);
-    const prevCountRef = (0, import_react15.useRef)(0);
-    const followRef = (0, import_react15.useRef)(true);
+    const merged = (0, import_react16.useMemo)(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
+    const rows = (0, import_react16.useMemo)(() => toRows(merged.items), [merged]);
+    const listRef = (0, import_react16.useRef)(null);
+    const atBottomRef = (0, import_react16.useRef)(true);
+    const userScrolledRef = (0, import_react16.useRef)(false);
+    const lastHeightRef = (0, import_react16.useRef)(0);
+    const lastDistRef = (0, import_react16.useRef)(0);
+    const lastScrollTopRef = (0, import_react16.useRef)(0);
+    const keepFromBottom = (0, import_react16.useRef)(null);
+    const preSwapScrollTop = (0, import_react16.useRef)(0);
+    const selfWriteRef = (0, import_react16.useRef)(0);
+    const prevCountRef = (0, import_react16.useRef)(0);
+    const followRef = (0, import_react16.useRef)(true);
     const writeTop = (v) => {
       const el = listRef.current || document.getElementById("log");
       if (!el) return;
@@ -9981,7 +10233,7 @@
       const t = listRef.current.scrollTop;
       if (typeof t === "number" && t >= 0) preSwapScrollTop.current = t;
     }
-    (0, import_react15.useLayoutEffect)(() => {
+    (0, import_react16.useLayoutEffect)(() => {
       const el = listRef.current || document.getElementById("log");
       if (!el) return;
       listRef.current = el;
@@ -10123,7 +10375,7 @@
         }
       };
     }, []);
-    (0, import_react15.useLayoutEffect)(() => {
+    (0, import_react16.useLayoutEffect)(() => {
       const el = listRef.current;
       if (!el) return;
       try {
@@ -10131,8 +10383,8 @@
       } catch (e) {
       }
     }, [merged.totalTurns]);
-    const sidRef = (0, import_react15.useRef)(null);
-    (0, import_react15.useLayoutEffect)(() => {
+    const sidRef = (0, import_react16.useRef)(null);
+    (0, import_react16.useLayoutEffect)(() => {
       const el = listRef.current || document.getElementById("log");
       if (!el) return;
       listRef.current = el;
@@ -10153,7 +10405,7 @@
       lastScrollTopRef.current = el.scrollTop;
     }, [snap.sid]);
     const count = merged.items.length;
-    (0, import_react15.useLayoutEffect)(() => {
+    (0, import_react16.useLayoutEffect)(() => {
       const el = listRef.current;
       if (!el) return;
       if (keepFromBottom.current != null) return;
@@ -10174,7 +10426,7 @@
       }
       prevCountRef.current = count;
     }, [count]);
-    (0, import_react15.useLayoutEffect)(() => {
+    (0, import_react16.useLayoutEffect)(() => {
       const el = listRef.current;
       if (!el || keepFromBottom.current == null) return;
       writeTop(el.scrollHeight - keepFromBottom.current);
@@ -10263,5 +10515,5 @@
   } catch (e) {
   }
   window.__mateColorsApply = applyMateColor;
-  window.__logDebug = { React: import_react16.default, createRoot: import_client.createRoot, LogView, store: store_exports };
+  window.__logDebug = { React: import_react17.default, createRoot: import_client.createRoot, LogView, store: store_exports };
 })();

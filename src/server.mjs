@@ -12233,6 +12233,41 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
        */
       if (res.writableEnded || res.destroyed) return;
       try {
+        /**
+         * 【2026-11-27 加·真增量 ipt（服务端这一半）】
+         *
+         * 契约：text / reasoning 帧带 ipt = { i, len }
+         *   i   = 这条内容在 live.items 里的下标（think 也算一条 item）
+         *   len = 这条 item 到这一帧为止的累计字数
+         * 前端按 i 记账：len 对不上就说明漏帧 → 退回快照对账，绝不硬猜。
+         *
+         * 为什么在 send() 里算、而不在 onEvent 里自己数：
+         *   appendLiveCache(live, ev) 已经把这一帧并进 items 了，此刻
+         *   「落在哪个 item、现在多长」是唯一真相。自己数会踩两个坑：
+         *   ① 正文被思考块隔开时会并回上一条 text；② reasoning 是另一条 think item。
+         * 算不出来就不带（前端退回快照）——宁慢一帧，不许画错。
+         */
+        try {
+          if (_cached && (_cached.type === 'text' || _cached.type === 'reasoning')) {
+            const _k = _cached.type === 'reasoning' ? 'think' : (_cached.notice ? 'note' : 'text');
+            const _items = (live && Array.isArray(live.items)) ? live.items : null;
+            if (_items) {
+              let _found = false;
+              for (let _i = _items.length - 1; _i >= 0; _i -= 1) {
+                const _it = _items[_i];
+                if (_it && _it.k === _k && typeof _it.t === 'string') {
+                  _cached.ipt = { i: _i, len: _it.t.length };
+                  _found = true;
+                  break;
+                }
+              }
+              /* 【2026-11-27 补·空帧】流刚开、items 里还没有这条内容时，
+               * 上面找不到 item。但它照样是「第 0 条、长度 0」——给这个兜底 ipt，
+               * 前端账本才好从 0 开始对账；没有它就变成「前两帧没带 ipt」被判漏帧。 */
+              if (!_found) _cached.ipt = { i: 0, len: 0 };
+            }
+          }
+        } catch { /* 带不上 ipt 也不能影响这一帧 */ }
         res.write(`data: ${JSON.stringify(_cached)}
 
 `);

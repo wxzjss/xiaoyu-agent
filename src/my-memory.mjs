@@ -886,6 +886,23 @@ export function composeMemory(maxChars = MAX_CHARS) {
    * 现在丢掉之前先把它们攒起来，最后一并归档，并在索引里记一笔。
    */
   const evicted = [];
+  /**
+   * 【2026-11-27 修·第三轮：详细区被字数挤掉也进 evicted】
+   *
+   * 下面第二圈 `while (keptDetail.length > 0 && text.length > maxChars)`
+   * 原来是**裸 `slice(1)`** —— 挤掉就没了。而滚动条那圈会 `evicted.push` 进归档。
+   * 两条路一个留档、一个蒸发，跟 2026-10-30 修过的那次滚动条问题一模一样。
+   *
+   * 后果实测（造 80 条 + 最后 5 轮带 3000 字 detail + 固定区压爆）：
+   * 调一次 composeMemory → FE76/FE77 的 **detail 正文既不在本子、也不在归档、
+   * memory_search 也搜不到**，永久丢失 2 条。摘要还在，细节没了，没任何提示。
+   *
+   * 顺带记一条教训：**第一版探针判「tag 还在不在」是假通过** ——
+   * 摘要行和 detail 行共用同一个 R 编号，tag 出现在磁盘上完全可能是
+   * "摘要还在、detail 早没了"。判据必须判 detail 独有的正文。
+   * 这跟 MEMORY 第 17 条同源：判据要钉危害本身，不要钉一个顺带还在的痕迹。
+   */
+  const evictedDetail = [];
   // 再兜一层：先丢最旧的滚动条，再丢详细区
   while (keptRoll.length > 0 && text.length > maxChars) {
     evicted.push(keptRoll[0]);
@@ -893,6 +910,7 @@ export function composeMemory(maxChars = MAX_CHARS) {
     text = build();
   }
   while (keptDetail.length > 0 && text.length > maxChars) {
+    evictedDetail.push(keptDetail[0]);
     keptDetail = keptDetail.slice(1);
     text = build();
   }
@@ -912,10 +930,14 @@ export function composeMemory(maxChars = MAX_CHARS) {
    * 只写 keptRoll 就是上面说的净蒸发 58 条的根源 —— 那段不在 keptRoll 里，
    * 也没机会进 evicted，一写就没了。
    */
-  if (evicted.length) {
+  if (evicted.length || evictedDetail.length) {
     try {
       const day = new Date().toISOString().slice(0, 10);
-      const hook = archiveOverflow(evicted, day);
+      /**
+       * 滚动条和详细区一起归档 —— 两边都是"被字数挤出去的记录"，
+       * 只是所在的小节不同。合并成一批写，索引里那个「（N 条）」才是真数。
+       */
+      const hook = archiveOverflow([...evicted, ...evictedDetail], day);
       /**
        * 【2026-11-27 修·hook 为空时也必须写回】
        *
@@ -931,7 +953,11 @@ export function composeMemory(maxChars = MAX_CHARS) {
         renderMemory({ fixed, roll: [...untouched, ...keptRoll], detail: keptDetail, archive: nextArchive }),
       );
       if (!hook) {
-        try { console.warn('[my-memory] 超字数那 ' + evicted.length + ' 条没存进归档（本子已写回，但这批只能从 memory_search 找不到）'); } catch {}
+        try {
+          console.warn('[my-memory] 超字数那 ' + (evicted.length + evictedDetail.length)
+            + ' 条（滚动 ' + evicted.length + ' + 详细 ' + evictedDetail.length
+            + '）没存进归档（本子已写回，但这批只能从 memory_search 找不到）');
+        } catch {}
       }
     } catch (e) {
       /* 【2026-11-27 修·不许静默】原来这里是空的 catch {}。
@@ -940,7 +966,7 @@ export function composeMemory(maxChars = MAX_CHARS) {
     }
   }
 
-  return { text, keptRoll: keptRoll.length, totalRoll, evicted: evicted.length };
+  return { text, keptRoll: keptRoll.length, totalRoll, evicted: evicted.length, evictedDetail: evictedDetail.length };
 }
 
 /** 下一个编号：从文件里现有的最大编号 +1，不用模型自己数。 */

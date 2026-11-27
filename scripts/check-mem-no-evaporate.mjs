@@ -44,8 +44,21 @@ const TMPROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'memnova-'));
 
   t.ok('①写回时把「没被碰过的前段」拼回去', /untouched/.test(body),
     /untouched/.test(body) ? '' : '只写 keptRoll 就会净蒸发（80-22=58 条）');
-  t.ok('②淘汰的条目确实走了归档', /archiveOverflow\s*\(\s*evicted/.test(body),
-    /archiveOverflow\s*\(\s*evicted/.test(body) ? '' : '淘汰了却不归档 = 悄悄扔');
+  /**
+   * 【2026-11-27 修·这条断言原来钉死在字面量上，假红过一次】
+   *
+   * 原来写的是 `/archiveOverflow\s*\(\s*evicted/` —— 要求第一个参数**必须**紧挨着
+   * `evicted` 这四个字母。后来 `composeMemory` 里第二圈挤详细区也得一起归档，
+   * 参数变成了 `archiveOverflow([...evicted, ...evictedDetail], day)`，
+   * 语义一模一样（甚至更全：滚动条的也被归档了），这条却当场红了。
+   *
+   * 这跟计划书第 14 条「门禁钉字面量」是同一个坑。改成判语义：
+   * **archiveOverflow 的实参里出现了 evicted**，不管外面包没包数组、有没有别的项。
+   */
+  const archCall = /archiveOverflow\s*\(([^)]*)\)/.exec(body);
+  const archArg = archCall ? archCall[1] : '';
+  t.ok('②淘汰的条目确实走了归档', /\bevicted\b/.test(archArg),
+    archArg ? '' : '淘汰了却不归档 = 悄悄扔');
   t.ok('③归档失败也要写回（不是 if(hook) 才写）', !/if\s*\(\s*hook\s*\)\s*\{\s*\n?\s*\/\/.*\n?\s*const nextArchive/.test(body),
     '');
 }

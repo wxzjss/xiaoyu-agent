@@ -223,6 +223,91 @@ if (subOut) {
 }
 rmSync(TMP2, { recursive: true, force: true });
 
+// ---------------------------------------------------------------- 10 composeMemory 挤掉 detail 也不许丢
+/**
+ * 【第三轮严检抓到的第三个隐式丢失，同一族】
+ *
+ * `composeMemory` 超字数时有两圈挤：
+ *   ① `while (keptRoll…) { evicted.push(keptRoll[0]); keptRoll = keptRoll.slice(1) }` — 进归档 ✓
+ *   ② `while (keptDetail…) { keptDetail = keptDetail.slice(1) }` — **裸 slice，直接蒸发** ✗
+ *
+ * 实测（造 80 条 + 最后 5 轮带 3000 字 detail + 固定区压爆）：调一次
+ * composeMemory → FE76/FE77 的 detail 正文**本子没有、归档没有、搜不到**。
+ * 摘要还在，细节没了，没有任何提示。
+ *
+ * 【第一版探针是假通过 —— 这个教训必须记在这儿】
+ * 它判的是「tag 还在不在」。可摘要行和 detail 行**共用同一个 R 编号**，
+ * tag 出现在磁盘上完全可能是"摘要还在、detail 早没了"。
+ * 判据必须判 detail **独有的正文**。这跟 MEMORY 第 17 条同源：
+ * 判据要钉危害本身，不要钉一个顺带还在的痕迹。
+ */
+console.log('\n【十】composeMemory 因字数挤掉 detail，也不许凭空消失');
+const TMP3 = join(ROOT, '.tmp-gate-mem-cmdetail');
+rmSync(TMP3, { recursive: true, force: true });
+mkdirSync(TMP3, { recursive: true });
+
+const subScript2 = `
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const ROOT = ${JSON.stringify(ROOT)};
+process.env.MINI_AGENT_DATA = ${JSON.stringify(TMP3)};
+const { config } = await import(pathToFileURL(join(ROOT, 'src/config.mjs')).href);
+const mem = await import(pathToFileURL(join(ROOT, 'src/my-memory.mjs')).href);
+const RE = (n) => 'CXDET' + String(n).padStart(2, '0');
+/** detail 独有的正文签名：摘要行里绝不会出现这一串 */
+const sig = (i) => '细 ' + RE(i) + ' ' + 'D'.repeat(200);
+
+for (let i = 1; i <= 80; i += 1) {
+  mem.appendRolling('第' + i + '轮 ' + RE(i),
+    i > 75 ? { detail: '细 ' + RE(i) + ' ' + 'D'.repeat(3000) } : {});
+}
+const before = readFileSync(mem.memoryPath(), 'utf8');
+mem.appendFixed('任务目标', Array.from({ length: 200 }, () => '- 填充 ' + 'x'.repeat(80)).join('\\n'));
+const r = mem.composeMemory();
+const after = readFileSync(mem.memoryPath(), 'utf8');
+const archDir = join(config.dataDir, '.state', 'memory-archive');
+let arch = '';
+if (existsSync(archDir)) for (const f of readdirSync(archDir)) arch += readFileSync(join(archDir, f), 'utf8');
+
+const out = { beforeHas: [], result: { evicted: r.evicted, evictedDetail: r.evictedDetail }, rows: [] };
+for (let i = 76; i <= 80; i += 1) {
+  out.beforeHas.push(before.includes(sig(i)));
+  const inMem = after.includes(sig(i));
+  const inArch = arch.includes(sig(i));
+  const searchable = mem.searchMemory('细 ' + RE(i)).some((h) => String(h.text).includes(sig(i)));
+  out.rows.push({ i, inMem, inArch, searchable });
+}
+out.movedOutOfMem = out.rows.filter((x) => !x.inMem).length;
+console.log(JSON.stringify(out));
+`;
+let sub2 = null;
+try {
+  const raw2 = execFileSync(process.execPath, ['--input-type=module', '-e', subScript2], {
+    cwd: ROOT, encoding: 'utf8', timeout: 90000,
+  });
+  sub2 = JSON.parse(String(raw2).trim().split('\n').pop());
+} catch (e) {
+  t.ok(false, '㉜ 子进程没跑起来（本条无从判断）', String((e && e.message) || e).slice(0, 200));
+}
+if (sub2) {
+  t.ok(sub2.beforeHas.every(Boolean),
+    '㉜ 前提：压爆之前 5 条 detail 确实都在本子里（不然等于白测）',
+    JSON.stringify(sub2.beforeHas));
+  t.ok(sub2.movedOutOfMem > 0,
+    '㉝ 前提：这次确实把 detail 挤出去了（不然测不到那条路）',
+    '挤出 ' + sub2.movedOutOfMem + ' 条');
+
+  for (const row of sub2.rows) {
+    if (row.inMem) continue;
+    const where = row.inArch ? '归档' : (row.searchable ? '搜索' : '**哪都没有**');
+    t.ok(row.inArch && row.searchable,
+      '㉞ ★被挤掉的 detail（第 ' + row.i + ' 轮）正文必须还找得回来',
+      '本子=否 归档=' + row.inArch + ' 搜得=' + row.searchable + ' → ' + where);
+  }
+}
+rmSync(TMP3, { recursive: true, force: true });
+
 // ---------------------------------------------------------------- 9 真实目录没被碰
 console.log('\n【九】真实数据目录必须毫发无伤');
 const realAfter = existsSync(realFile) ? statSync(realFile).mtimeMs : 0;

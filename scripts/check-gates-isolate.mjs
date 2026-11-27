@@ -43,6 +43,7 @@ const TEMP_ONLY = new Map([
   ['check-sendfile.mjs', '探针写在仓库根 _sf_probe.txt，测完删'],
   ['check-slim-prune-nonblocking.mjs', 'unlinkSync 只出现在正则/字符串里，没有真写盘'],
   ['check-write-track.mjs', 'noteFileRead/noteFileWrite 只写 read-track 的内存 Map，不落盘'],
+  ['check-reset.mjs', '活实例门禁：必须用隔离实例自己的数据目录（smoke 设的），不能再换一份'],
 ]);
 
 const WRITE_RE = /\b(writeFileSync|appendFileSync|renameSync|copyFileSync|unlinkSync|rmSync|mkdirSync|createWriteStream)\s*\(/;
@@ -59,6 +60,7 @@ const all = readdirSync(SCRIPTS).filter((f) => f.startsWith('check-') && f.endsW
 ok(all.length > 100, '① 扫到足够多的门禁脚本（≥100）', String(all.length));
 
 const violations = [];
+const writeRisk = new Set();
 let writers = 0;
 for (const f of all) {
   const src = readFileSync(join(SCRIPTS, f), 'utf8');
@@ -67,6 +69,7 @@ for (const f of all) {
   const callsWriter = WRITE_API_RE.test(code);
   if (!writesDirect && !callsWriter) continue;
   writers += 1;
+  writeRisk.add(f);
   if (TEMP_ONLY.has(f)) continue;
   const isolates = /MINI_AGENT_DATA/.test(code);
   const tempDir = /mkdtemp|mkdtempSync|tmpdir\(|makeTempDir/.test(code);
@@ -80,6 +83,21 @@ for (const f of all) {
 }
 ok(writers > 0, '② 确实找到了写盘的门禁（判据有牙，不是空跑）', String(writers) + ' 个写盘脚本');
 ok(violations.length === 0, '③ 没有「写真实数据又不隔离」的门禁', violations.join(' | '));
+
+/* ③b 禁止「继承来的 MINI_AGENT_DATA 当真」的写法：
+ * 本会话环境里它已经被设成主人真实目录，`process.env.MINI_AGENT_DATA || 临时目录` 等于直接写真数据。 */
+const inherited = [];
+for (const f of all) {
+  if (TEMP_ONLY.has(f)) continue;    // 已登记豁免（理由见上表）
+  const src3 = readFileSync(join(SCRIPTS, f), 'utf8');
+  if (!writeRisk.has(f)) continue;   // 只读的门禁不算风险（读真实数据是允许的）
+  if (!/process\.env\.MINI_AGENT_DATA\s*\|\|/.test(src3)) continue;
+  /* 只要它先 import 了隔离引导（_harness_util / _isolate-env），继承值就已经被换成临时目录，
+   * `||` 兜底拿到的也是临时目录 —— 安全。只有「没引导 + 直接吃继承值」才危险。 */
+  const bootstrapped = /_harness_util|_isolate-env/.test(src3);
+  if (!bootstrapped) inherited.push(f);
+}
+ok(inherited.length === 0, '③b 没有「MINI_AGENT_DATA || 兜底」的写法（那是把继承值当真）', inherited.join(' | '));
 
 /* 白名单不能烂：条目必须存在，理由关键词必须还在 */
 for (const x of REPAIR_TOOLS) {

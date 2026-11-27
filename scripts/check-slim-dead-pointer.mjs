@@ -10,6 +10,8 @@
  *
  * 跑法：node scripts/check-slim-dead-pointer.mjs（必须在仓库根目录）
  */
+/* 【2026-11-27 修】必须在任何 import 之前把数据目录指走 —— 见 _isolate-env.mjs 顶部说明。 */
+import './_isolate-env.mjs';
 import fs from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';

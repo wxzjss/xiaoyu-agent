@@ -665,6 +665,46 @@ function __segMatch(note, messages, sessionId) {
   }
 }
 
+/**
+ * 【2026-11-27 恢复·触发线 = cap - 输出预留 - 头顶余量（C-1 判据收敛第二半）】
+ *
+ * 以前显式档是 `trigger = Math.floor(cap)` —— 把「窗口上限」当成「能用到这儿」，
+ * 可请求本身还要给输出留空间（各家 max_tokens 占窗口），还要给折叠/摘要留头顶余量。
+ * 结果就是「填 200000 却在 200000 才压」= 压的时候已经晚了，上游直接 400。
+ *
+ * 现在两处显式档都走同一个纯函数，门禁直接枚举边界：
+ *   · 默认预留 8192（没声明 max_tokens 时用它）；
+ *   · 默认头顶余量 32768；
+ *   · 地板 2000（cap 很小时不许算出负数）。
+ * 自动档的 comfortable 分支**故意**还是 `Math.floor(cap)`（等价于「别压」），
+ * 那处跟 headroom 无关，扣了反而改变自动档行为。
+ */
+const RESERVED_COMPLETION_DEFAULT = 8192;
+const HEADROOM_TOKENS = 32768;
+const TRIGGER_FLOOR = 2000;
+
+/**
+ * 这一轮该给输出预留多少 token。
+ * 声明了就按声明的（字符串数字也认 —— 网关常给串）；没声明/非法就回默认 8192。
+ */
+export function resolveReservedCompletion(maxTokens) {
+  const v = Number(maxTokens);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : RESERVED_COMPLETION_DEFAULT;
+}
+
+/**
+ * 触发线：cap - 输出预留 - 头顶余量，落到 2000 地板。
+ * 纯函数、无副作用 —— 门禁可以直接枚举边界值。
+ */
+export function computeTrigger(cap, reservedCompletion = RESERVED_COMPLETION_DEFAULT, headroom = HEADROOM_TOKENS) {
+  const c = Number(cap);
+  const r = Number(reservedCompletion);
+  const h = Number(headroom);
+  const room = (Number.isFinite(c) ? c : 0)
+    - (Number.isFinite(r) ? r : RESERVED_COMPLETION_DEFAULT)
+    - (Number.isFinite(h) ? h : HEADROOM_TOKENS);
+  return Math.max(TRIGGER_FLOOR, Math.floor(room));
+}
 export async function compressHistory({
   messages,
   // 默认取「设置面板里填的那个阈值」，没填才回落到 .env 的 CONTEXT_LIMIT。
@@ -755,7 +795,8 @@ export async function compressHistory({
      * 可上面第 430 行的注释明明写着「没填（自动档）就走下面自动档那条比例判断」，
      * 代码和注释对不上，以注释为准修这里。
      */
-    trigger = Math.floor(cap);
+    /* 显式填了数字：填多少压多少 —— 但要把「输出预留 + 头顶余量」扣掉。 */
+    trigger = computeTrigger(cap, resolveReservedCompletion(process.env.MAX_OUTPUT_TOKENS));
     judgeLine = trigger;
   } else if (Math.abs(cap - Math.floor(contextWindowOf(model) * 0.7)) <= 1) {
     // 自动档：按比例判断
@@ -791,7 +832,8 @@ export async function compressHistory({
     }
     // verdict === 'act'：trigger 保持 30% 线，before 早已超过，会往下压
   } else {
-    trigger = Math.floor(cap); // 显式填了数字：填多少压多少
+    /* 显式填了数字：填多少压多少 —— 扣掉输出预留与头顶余量（同 pureNow 分支）。 */
+    trigger = computeTrigger(cap, resolveReservedCompletion(process.env.MAX_OUTPUT_TOKENS));
     judgeLine = trigger;
   }
   // 专业模式：历史条数太少也不压（压完只剩摘要，等于开局失忆）
@@ -1527,6 +1569,33 @@ function auditCompress(sessionId, info) {
   let guard = 0;
   // 专业模式没有 summaryMsg 这一条；用空数组拼，`...[]` 就是什么都不插
   const summaryMsg = makeSummary();
+  /**
+   * 【2026-11-27 恢复·第二道闸：摘要比原文还长就判失败】
+   *
+   * 病根：压完的「摘要 + 尾巴」如果比原来的那一大段还长，这次压缩就是**负功** ——
+   * 花了钱、花了时间，上下文反而更大。实测出现过（摘要里把工具输出又抄了一遍）。
+   * 判据放在 summaryMsg 生成之后（不踩 TDZ、old 也已经算好）。
+   * 判失败就原样保留，让上层下一轮再试 —— 绝不「压了但更糟」。
+   */
+  if (summaryMsg) {
+    try {
+      const _srcChars = messages.slice(start).reduce((a, m) => (
+        a + (typeof m.content === 'string' ? m.content.length : 0)
+      ), 0);
+      const _sumChars = String(summaryMsg.content || '').length;
+      if (_srcChars > 0 && _sumChars >= _srcChars) {
+        return {
+          reason: 'summary-bigger-than-source-keep-original',
+          compressed: false,
+          before,
+          after: before,
+          limit: cap,
+          trigger,
+          error: '这次压缩是负功（摘要比原文片段还长），原文一条不动，下一轮再试',
+        };
+      }
+    } catch { /* 量不出来就按原来的路走，别因为闸门本身出错挡住压缩 */ }
+  }
   const withSummary = (tailPart) => (
     summaryMsg ? [...messages.slice(0, start), summaryMsg, ...tailPart] : [...messages.slice(0, start), ...tailPart]
   );

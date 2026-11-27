@@ -2908,11 +2908,14 @@ function appendLiveItem(items, ev) {
     }
     /* 【2026-11-27 恢复·工具耗时】优先用事件里带的 ms（agent 真算的那个）；
      * 老事件没有 ms 就按这张卡的 startedAt 现算 —— 至少直播时能出个数字。 */
+    /* 【2026-11-27 修·不许自己编耗时】只用事件里带的 ms。
+     * 以前 fallback 到 `Date.now() - startedAt`：
+     *   ① 重放（从头算清单）时 Date.now() 是「现在」，同一批事件两次重算得到不同数字 → 增量/重放永远不等；
+     *   ② 时间戳异常（startedAt 很小/未来）会算出天文数字，界面上「完成 · 1795754117 秒」。
+     * 老事件没有 ms 就不画耗时（主人要的是「没有就别冒充」），不猜。 */
     const _ms = (() => {
       const fromEv = Number(ev.ms);
-      if (Number.isFinite(fromEv) && fromEv >= 0) return fromEv;
-      const st = Number(it && it.startedAt) || 0;
-      return st > 0 ? Math.max(0, Date.now() - st) : 0;
+      return Number.isFinite(fromEv) && fromEv >= 0 ? fromEv : 0;
     })();
     if (it) { it.status = ev.ok ? 'ok' : 'err'; it.output = String(ev.output || ''); if (_ms > 0) it.ms = _ms; }
     else items.push({ k: 'tool', id, name: String(ev.name || ''), args: '', status: ev.ok ? 'ok' : 'err', output: String(ev.output || ''), startedAt: 0, ...(_ms > 0 ? { ms: _ms } : {}) });

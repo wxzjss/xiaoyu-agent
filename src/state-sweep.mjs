@@ -71,6 +71,69 @@ export function healthReport() {
 }
 
 /**
+ * 【2026-11-27 恢复·体检不许卡住事件循环】
+ *
+ * 同步版 healthReport 递归 readdirSync/statSync 整个 .state（1.3GB / 3.4 万文件），
+ * 实测一次 10.3 秒 —— 期间事件循环被按住，主人看到的就是「未响应」。
+ *
+ * 异步版守三条：
+ *   · 只用 fsp.readdir / fsp.stat（不碰 Sync 版）；
+ *   · 每 32 个目录 setImmediate 让一次事件循环（批间让出）；
+ *   · 有总预算 budgetMs（默认 4 秒）—— 量不完就提前收工，返回已经量到的部分，
+ *     绝不为了「量全」把宿主拖死。
+ */
+export async function healthReportAsync(opts = {}) {
+  const budgetMs = Number(opts.budgetMs) > 0 ? Number(opts.budgetMs) : 4000;
+  const t0 = Date.now();
+  const overBudget = () => Date.now() - t0 > budgetMs;
+  const base = stateDir();
+  const dirStatsAsync = async (p) => {
+    let files = 0;
+    let bytes = 0;
+    if (!fs.existsSync(p)) return { files, bytes };
+    const stack = [p];
+    let batch = 0;
+    while (stack.length) {
+      if (overBudget()) break;
+      const d = stack.pop();
+      let list = [];
+      try { list = await fsp.readdir(d, { withFileTypes: true }); } catch { continue; }
+      for (const e of list) {
+        const fp = join(d, e.name);
+        if (e.isDirectory()) { stack.push(fp); continue; }
+        if (!e.isFile()) continue;
+        files++;
+        try { bytes += (await fsp.stat(fp)).size; } catch {}
+      }
+      batch += 1;
+      if (batch % 32 === 0) await new Promise((r) => setImmediate(r));
+    }
+    return { files, bytes };
+  };
+  const DIRS = [
+    'memory', 'memory/.trash', 'memory-archive', 'folded', 'chronicle',
+    'slim', 'outbox', 'ui', 'plan', 'plan/_history', 'summary-audit',
+    'tool-out', 'sessions', 'sessions/.trash',
+  ];
+  const total = await dirStatsAsync(base);
+  const items = [];
+  for (const d of DIRS) {
+    if (overBudget()) break;
+    const p = join(base, d.replace(/\//g, path.sep));
+    if (!fs.existsSync(p)) continue;
+    const s = await dirStatsAsync(p);
+    items.push({ dir: d, files: s.files, mb: +(s.bytes / 1048576).toFixed(1) });
+    await new Promise((r) => setImmediate(r));
+  }
+  items.sort((a, b) => b.mb - a.mb);
+  return {
+    stateMB: +(total.bytes / 1048576).toFixed(1),
+    stateFiles: total.files,
+    items,
+    budgetHit: overBudget(),
+  };
+}
+/**
  * 孤儿记忆本回收：memory/<id>.md 对应的会话已经不在了 → 挪进 .trash。
  * 只挪不删，主人反悔还能捞回来。
  */
@@ -155,9 +218,10 @@ export function startHealthWatch() {
     console.warn('[state-sweep] 清孤儿失败:', e && e.message ? e.message : e);
   }
   // 体检放到后台：它要递归走完整个 .state，是启动阶段最重的一步，别挡着开窗。
-  const runReport = () => {
+  const runReport = async () => {
     try {
-      const h = healthReport();
+      /* 【2026-11-27 恢复】改走异步版：同步版一次量 10.3 秒，等于把主进程按住。 */
+      const h = await healthReportAsync({ budgetMs: 4000 });
       if (h.stateMB >= 500) {
         const top = h.items.slice(0, 3).map((x) => x.dir + ' ' + x.mb + 'MB').join('、');
         console.log('[state-sweep] .state 已经 ' + h.stateMB + 'MB / ' + h.stateFiles + ' 个文件（占地方前几名: ' + top + '）');

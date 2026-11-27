@@ -2,7 +2,7 @@
 import { readFile, writeFile, readdir, mkdir, stat } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, createReadStream } from 'node:fs';
-import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, lstatSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, lstatSync } from 'node:fs';
 import { exec, execFile, spawnSync } from 'node:child_process';
 import { resolve, dirname, isAbsolute, relative, join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,7 @@ import { config } from './config.mjs';
 /* 【2026-11-18】工作区按会话分（主人问「为什么所有工作区都在同一个文件夹下」） */
 import { workspaceFor, sharedWorkspace, runInSession, currentSessionId as wsSessionId } from './workspace.mjs';
 // 读文件记账（供压缩后「刚才看过哪些文件」用，见 read-track.mjs 顶部说明）
-import { noteFileRead, noteFileWrite } from './read-track.mjs';
+import { noteFileRead, noteFileWrite, lastReadStat } from './read-track.mjs';
 /* 【2026-11-07 harness 重做 · P5】简单命令不进 PowerShell（省约 300ms/次启动）。
  * 直接引子模块，不绕 index —— tools.mjs 和 tools-sendfile 是循环依赖，加载链越短越稳。 */
 import { pickShell } from './harness/exec-shell.mjs';
@@ -898,9 +898,28 @@ export const tools = [
         return '没写：' + path + ' 是程序维护的会话记忆本（固定记忆 + 滚动摘要都在里面），'
           + '整份覆盖会把它清空。要写压缩记忆就把【压缩记忆·seg-xxx】直接写在回复里，程序会收进本子。';
       }
+      /**
+       * 【2026-11-27 恢复·P1-2】覆盖前对账：读过、且读完之后被外部改过 → **照写，但明说一句**。
+       * 为什么不拦：主人的正常用法就是「读一下再整份写回」，加硬前置会挡掉它；
+       * 真正要防的是「无声盖掉别人的改动」—— 那就让模型/人看见这一句。
+       * 从没读过的新建/整份重写不提示（那是正常用法，不该被打扰）。
+       */
+      let _verHint = '';
+      try {
+        const _seen = lastReadStat(ctxNow()?.sessionId || '', path);
+        if (_seen && existsSync(abs)) {
+          const _st = await stat(abs);
+          const _sawMtime = Number(_seen.mtimeMs);
+          const _changed = (Number.isFinite(_sawMtime) ? _st.mtimeMs !== _sawMtime : false)
+            || (Number(_seen.size) >= 0 && _st.size !== Number(_seen.size));
+          if (_changed) {
+            _verHint = '\n⚠️ 这个文件在你上次读之后被改过（可能别处也在改它），本次是直接覆盖。';
+          }
+        }
+      } catch { /* 对账失败就不提示，绝不影响这次写入 */ }
       await mkdir(dirname(abs), { recursive: true });
       await writeFile(abs, content, 'utf8');
-      return `wrote ${content.length} chars to ${path}`;
+      return `wrote ${content.length} chars to ${path}` + _verHint;
     },
   },
   {
@@ -3692,6 +3711,17 @@ async function saveToolOut(sessionId, name, text) {
 /** 出门闸门本体：超阈值就截成「头 + 尾 + 落盘路径」。 */
 async function clipToolResult(name, r, sessionId, rawArgs) {
   const out = r && r.output;
+  /**
+   * 【2026-11-27 修·记账读不到路径的真因】
+   * runTool 把 rawArgs **原样**传进来，而它通常是 JSON 字符串（模型给的就是串）。
+   * 旧代码这里写 `rawArgs.path` —— 字符串上取属性永远 undefined → 读/写记账一条都没记上
+   * （P1-2 对账、P1-4 压缩提示全成了摆设）。这里先统一解析成对象。
+   */
+  let _args = null;
+  try {
+    _args = rawArgs == null ? null
+      : (typeof rawArgs === 'string' ? (rawArgs.trim() ? JSON.parse(rawArgs) : null) : rawArgs);
+  } catch { _args = null; }
 
   /**
    * 【2026-11-22 加】读文件成功就记一笔，供压缩后「刚才看过哪些文件」用。
@@ -3706,10 +3736,17 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
    */
   if (name === 'read_file' && r && r.ok) {
     try {
-      const p = rawArgs && typeof rawArgs.path === 'string' ? rawArgs.path : '';
+      const p = _args && typeof _args.path === 'string' ? _args.path : '';
       if (p) {
         const body = typeof out === 'string' ? out : String((out && out.text) || '');
-        noteFileRead(sessionId, p, body ? body.split('\n').length : 0);
+        /* 【2026-11-27 恢复·P1-2】把「读那一刻的 mtime/size」也记下来 —— 覆盖前对账靠它判「有没有被改过」。 */
+        let _st = null;
+        try {
+          const _abs = safePath(p, { tool: 'read_file' });
+          const _s = statSync(_abs);
+          _st = { mtimeMs: _s.mtimeMs, size: _s.size };
+        } catch { /* 拿不到 stat 就只记路径 */ }
+        noteFileRead(sessionId, p, body ? body.split('\n').length : 0, 'read', _st);
       }
     } catch {
       // 记账失败不该影响工具本身返回什么
@@ -3723,7 +3760,7 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
    */
   if ((name === 'write_file' || name === 'edit_file' || name === 'apply_patch') && r && r.ok) {
     try {
-      const p = rawArgs && typeof rawArgs.path === 'string' ? rawArgs.path : '';
+      const p = _args && typeof _args.path === 'string' ? _args.path : '';
       if (p) noteFileWrite(sessionId, p, 0);
     } catch {
       // 记账失败不影响工具本身

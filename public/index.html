@@ -6597,6 +6597,68 @@ const dropDesc = document.getElementById("dropDesc");
 
 /** 这轮要带上的附件：{path,name,kind,size,dataUrl?} */
 let attachments = [];
+/**
+ * 【2026-11-23 加·附件按会话各存一份】
+ *
+ * 病根：附件一直是全局一个数组，切会话就整组清掉（防串味）。
+ * 可主人切出去看一眼别的会话再切回来，挑好的文件全没了，得一个一个重选。
+ *
+ * 现在跟草稿一个规矩：按会话各存一份 —— 切走前把当前这份存到旧会话名下，
+ * 切进来后把目标会话那份换回来。内存 Map + localStorage（`xy.atts.<sid>`）；
+ * 只在切会话那一拍写一次（附件里有 dataUrl，几十 KB，不能每敲一个字都写）。
+ * 写不进盘（配额/私密模式）也不影响主流程 —— 内存那份照样能用。
+ */
+window.attachments = attachments;   // chat.js 清附件那段读的是 window.attachments
+const _attachBySid = new Map();
+/** 把现在这组附件存到「当前会话」名下（切走时调） */
+window.stashAttachments = function () {
+  try {
+    const sid = sessionId || 'default';
+    const copy = attachments.map((a) => ({
+      path: a.path, name: a.name, kind: a.kind, size: a.size, dataUrl: a.dataUrl,
+    }));
+    _attachBySid.set(sid, copy);
+    if (copy.length) {
+      try { localStorage.setItem('xy.atts.' + sid, JSON.stringify(copy)); } catch {}
+    } else {
+      try { localStorage.removeItem('xy.atts.' + sid); } catch {}
+    }
+  } catch {}
+};
+/** 把「目标会话」名下的附件换进当前这一组（切进来时调） */
+window.restoreAttachments = function () {
+  try {
+    const sid = sessionId || 'default';
+    let list = _attachBySid.get(sid);
+    if (!Array.isArray(list)) {
+      /* 刷新回来 / 第一次切到这个会话：内存里没有，读盘 */
+      let raw = null;
+      try { raw = localStorage.getItem('xy.atts.' + sid); } catch {}
+      if (raw) { try { list = JSON.parse(raw); } catch { list = null; } }
+    }
+    attachments.length = 0;
+    for (const a of (Array.isArray(list) ? list : [])) {
+      if (!a || !a.path) continue;
+      attachments.push({
+        path: a.path,
+        name: a.name || baseName(a.path),
+        kind: a.kind || (isImg(a.path) ? 'image' : 'file'),
+        size: a.size,
+        dataUrl: a.dataUrl,
+      });
+    }
+    try { renderAttachBar(); } catch {}
+    try { syncSendBtn(); } catch {}
+  } catch {}
+};
+/** 一个会话的附件彻底不要了（会话被删时调） */
+window.dropAttachmentsOf = function (sid) {
+  try {
+    if (!sid) return;
+    _attachBySid.delete(sid);
+    try { localStorage.removeItem('xy.atts.' + sid); } catch {}
+  } catch {}
+};
 /** 浮层当前状态 */
 /**
  * 浮层当前状态。
@@ -21421,6 +21483,9 @@ document.getElementById('sessBulkDel').onclick = async () => {
     paintBulkCount();
     return;
   }
+  /* 【2026-11-23 加】会话没了，它名下那份待发附件也别再占 localStorage（不然删得越多，
+   * 那些再也用不上的 dataUrl 就一直烂在盘上）。 */
+  try { for (const _sid of ids) window.dropAttachmentsOf(_sid); } catch {}
   picked.clear();
     try {
       if (hasCur) {
@@ -21539,6 +21604,8 @@ sessList.addEventListener('click', async (e) => {
     // 2026-10-26 主人报「删除失败」，其实是会话被保护拦住了，界面把原因吞了。
     if (r && r.refused) { alert('删不了：' + (r.error || '这个会话现在不能删')); return; }
     if (!r || r.error) { alert('删除失败' + (r && r.error ? '：' + r.error : '')); return; }
+    /* 【2026-11-23 加】这个会话没了，它名下那份待发附件一起清掉（同批量删除）。 */
+    try { window.dropAttachmentsOf(id); } catch {}
     try {
       if (id === sessionId) {
         // 删的就是当前这个：自动切到另一个（或新建一个），然后彻底回到能打字的状态

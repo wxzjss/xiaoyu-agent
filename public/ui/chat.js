@@ -459,6 +459,9 @@ export function renderTurns(turns, opts) {
 }
 
 export async function switchSessionSafe(id, opts) {
+  /* 【2026-11-23 加·附件按会话各存一份】切走前先存，切回来再换回 —— 见 index.html 的
+   * stashAttachments/restoreAttachments。没有那两个函数（老构建）时下面 512 行那段会退回老行为。 */
+  try { if (typeof window.stashAttachments === 'function') window.stashAttachments(); } catch {}
   try {
     return await Promise.race([
       switchSession(id, opts),
@@ -470,6 +473,9 @@ export async function switchSessionSafe(id, opts) {
     console.warn('[switchSessionSafe] 切会话出错:', e && e.message ? e.message : e);
     window.releaseComposer();
     return false;
+  } finally {
+    /* 【2026-11-23 加】切完了把目标会话那份附件换回来（成功失败都换，避免卡在空白状态）。 */
+    try { if (typeof window.restoreAttachments === 'function') window.restoreAttachments(); } catch {}
   }
 }
 

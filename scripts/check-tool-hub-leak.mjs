@@ -86,17 +86,38 @@ t.ok('收尾不再用整轮合并版盖掉按圈存的思考',
  * 这一整行被 RowBoundary 换成「⚠ 这一条渲染出错了」。真机探针踩到过。
  * 断言的是顺序：useOpen / useRunTicker 都得排在第一个形态 return 前面。 */
 {
-  const iUseOpen = toolCard.indexOf("const [open, onToggle] = useOpen('hub-'");
-  const iTicker = toolCard.indexOf('const tick = useRunTicker(Boolean(_running0));');
-  const iDispatch = toolCard.indexOf('if (!tools.length)');
+  /* 【2026-11-26 修·钉字面量把「提取变量」这种等价重构判成回归】
+   * 原来钉 `useOpen('hub-' + (list[0] ? ...` 整串字面量。2026-11-25 有人把柜门 key
+   * 提成 `const _hubKey = 'hub-' + (...)` 再传进去 —— **语义一模一样**，却被判红。
+   * 断言该盯的是「谁排在谁前面」，不是一个变量被拆成了两行。
+   * 所以：只要求 useOpen 调用、ticker 调用、形态分派三处的**先后顺序**成立，
+   * 不要求它们各自长什么样。 */
+  const iUseOpen = toolCard.search(/const \[open, onToggle\] = useOpen\(/);
+  const iTicker = toolCard.search(/const tick = useRunTicker\(/);
+  const iDispatch = toolCard.search(/if \(!tools\.length\)/);
   t.ok('hooks 全挂在形态分派之前（直播里「思考先到、工具后到」不会炸）',
     iUseOpen >= 0 && iTicker > iUseOpen && iDispatch > iTicker,
     'useOpen@' + iUseOpen + ' ticker@' + iTicker + ' 分派@' + iDispatch);
 }
 /* 【2026-11-12 加·柜门默认收起】主人钦定过两次（9e75bdf / 24495e4 都还原过），
- * 并行会话两次把它冲回 true。这里钉死：柜门的 useOpen 默认必须是 false（收起）。 */
-t.ok('柜门默认收起（useOpen 第二参必须是 false，主人钦定过两次）',
-  /const \[open, onToggle\] = useOpen\('hub-' \+ \(list\[0\] \? list\[0\]\.key : 'x'\), false\)/.test(toolCard));
+ * 并行会话两次把它冲回 true。这里钉死：柜门的 useOpen 默认必须是 false（收起）。
+ *
+ * 【2026-11-26 修·同一条假红】不再要求「'hub-' 字面量直接写在调用里」，
+ * 取 useOpen(...) 括号里**最后那个参数**判真假即可 —— 不管 key 是字面量、
+ * 拼出来的、还是先存进 _hubKey 变量，默认值必须是 false 就是不变的那件事。 */
+{
+  /* 【注意·必须限定在 ToolGroup 里找】
+   * ToolCard 里也有一句 `useOpen(it.key, false)`（单张卡的开合），
+   * 不限定范围就抓到它 —— 那也是 false，但**不是柜门**，等于断了个寂寞。 */
+  const gi = toolCard.search(/export function ToolGroup\(/);
+  const groupBody = gi >= 0 ? toolCard.slice(gi) : '';
+  const m = groupBody.match(/const \[open, onToggle\] = useOpen\(([^;]*?)\);/s);
+  const args = m ? m[1] : '';
+  const lastArg = args.includes(',') ? args.slice(args.lastIndexOf(',') + 1).trim() : '';
+  t.ok('柜门默认收起（useOpen 第二参必须是 false，主人钦定过两次）',
+    Boolean(args) && lastArg === 'false',
+    'ToolGroup 里的 useOpen 参数：' + (args ? args.replace(/\s+/g, ' ').trim() : '（没找到）'));
+}
 /* 【别死抠「函数还在不在」】那台「搬节点自愈守卫」还留着定义（死代码，无害），
  * 但**没有任何调用点** —— 也就是它根本没装。断言「没装」而不是「不存在」，
  * 这样将来谁把死代码删干净了也不会误报。 */

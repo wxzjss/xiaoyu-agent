@@ -2512,7 +2512,28 @@ function journalLiveEvent(sid, live, ev) {
   try {
     if (!sid || !live || !ev) return;
     if (!liveJournalHeads.has(live)) startLiveJournal(sid, live);
-    __diagAppend(liveJournalFor(sid), JSON.stringify({ k: 'ev', ev }) + '\n', 'utf8');
+    /* 【2026-11-26 加·落盘的每一条都必须带编号（兜底）】
+     *
+     * 上面 `appendLiveCacheRaw` 有好几个 return 分支（合并 / push / 封顶 notice / 压薄），
+     * 每一处都得自己盖 seq/rev —— 合并分支就漏了（实测 `smvwf26l5ap3c.jsonl`
+     * 57 条 ev 里 54 条没有编号，text 21/21 全无）。一处一处补必然还会再漏，
+     * 所以在这里兜一层：**落盘前谁没编号就照内存补上**。
+     *
+     * 补法：没 seq 就取「它在 events 里的位置」，没 rev 就取 live.rev。
+     * 找不到位置（事件已不在数组里，比如被封顶丢掉的）就跳过这次落盘 ——
+     * 写一条无编号的坏数据，比不写更坑。
+     */
+    let _ev = ev;
+    if (typeof _ev.seq !== 'number' || typeof _ev.rev !== 'number') {
+      const _evs = Array.isArray(live.events) ? live.events : [];
+      const _i = _evs.indexOf(_ev);
+      if (typeof _ev.seq !== 'number') {
+        if (_i < 0) return;                    // 不在数组里：不落无编号的坏数据
+        _ev = { ..._ev, seq: _i };
+      }
+      if (typeof _ev.rev !== 'number') _ev = { ..._ev, rev: Number(live.rev) || 0 };
+    }
+    __diagAppend(liveJournalFor(sid), JSON.stringify({ k: 'ev', ev: _ev }) + '\n', 'utf8');
   } catch {}
 }
 
@@ -3169,6 +3190,23 @@ function appendLiveCacheRaw(live, ev) {
         text: String(_last0.text || '') + String(ev.text || ''),
         rev: live.rev,
       };
+      /* 【2026-11-26 修·落盘那份 ev 从来没盖过编号】
+       *
+       * 实测 `smvwf26l5ap3c.jsonl`：ev 事件 57 条，**54 条没有 seq/rev**，
+       * 其中 text 21/21 全无、reasoning 33/34 无 —— 而 peer_mail / tool_end 这些
+       * 走「push 新事件」分支的，条条都有。差别就在这里：
+       *
+       *   journalLiveEvent 落盘写的是这个函数**返回的那个 ev**，
+       *   而合并分支一直 `return ev`（原始 delta 对象），只把数组里那条补了 rev。
+       *   于是落盘的每一条都是裸事件 —— 谁去读日志都会以为「这些事件拉不到增量」，
+       *   我这次就被骗了一轮。**它不骗前端**：SSE 增量读的是内存 events 里的 rev，
+       *   那条确实有。所以这是个「只骗后来人」的不自洽，但必须修 ——
+       *   数据本身该自洽，别把排查成本留给下一个人。
+       *
+       * seq 跟被并进去那条同位置（它俩表达的是同一条累积事件），rev 用新的。
+       */
+      ev.seq = typeof _last0.seq === 'number' ? _last0.seq : live.events.length - 1;
+      ev.rev = live.rev;
       return ev;
     }
     if (live.events.length < LIVE_MAX_EVENTS) {

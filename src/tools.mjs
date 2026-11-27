@@ -43,6 +43,7 @@ import { planAction, noteAction } from './plan.mjs';
 import { isToolEnabled, featureOnFor, featureNameOfTool, enabledToolNames } from './features.mjs';
 import { snapshotBeforeWrite } from './rewind.mjs';
 import { validateArgs, formatArgError, argValidateEnabled } from './harness/tool-args.mjs';
+import { isMemoryBookPath, commandMentionsMemory } from './harness/memory-paths.mjs';
 import { riskNoteFor, applyRiskNote } from './harness/exec-policy.mjs';
 import { webSearch, formatResults } from './search.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
@@ -544,15 +545,10 @@ function stateBlocked(abs) {
      *   · whale-reset-backup-开头的目录   她本子的整本备份（备份里也是本子内容）
      * 其余照常，一个都不拦。
      */
-    const rel = relative(join(config.dataDir, '.state'), abs).replace(/\\/g, '/');
-    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false; // 不在 .state 里，不管
-    const seg = rel.split('/');
-    if (seg[0] === 'memory') return true;
-    const base = seg[seg.length - 1];
-    if (/^my-memory.*\.md/i.test(base)) return true;
-    if (/^whale-memory.*\.md/i.test(base)) return true;
-    if (seg[0].startsWith('whale-reset-backup-')) return true;
-    return false;
+    /* 【2026-11-27 修·三套正则收成一套】路径判定统一走 harness/memory-paths.mjs。
+     * 原来这里只认 basename 是 my-memory*.md，**分人设的本子**（.state/my-memory/<哈希>.md）
+     * 一条都不匹配 → 「关掉记忆 = 只读」在那些本子上是开着的（只读模式 write_file 能整本覆盖）。 */
+    return isMemoryBookPath(abs, config.dataDir);
   } catch { return false; }
 }
 
@@ -587,7 +583,7 @@ function memoryLocked(abs) {
  */
 function isSessionMemoryBook(abs) {
   const s = String(abs || '').replace(/\\/g, '/');
-  return /\/\.state\/memory\/[^/]+\.md$/i.test(s);
+  return isMemoryBookPath(abs, config.dataDir);
 }
 
 export function safePath(p, { tool = '' } = {}) {
@@ -779,10 +775,8 @@ function commandTouchesMemory(command) {
     if (featureOnFor(currentSessionId(), 'memory') !== false) return false; // 开着：随便
     const s = String(command ?? '');
     if (!s) return false;
-    if (/my-memory/i.test(s)) return true;
-    if (/whale-memory/i.test(s)) return true;
-    if (/whale-reset-backup-/i.test(s)) return true;
-    if (/[\\/]\.state[\\/]memory([\\/]|$)/i.test(s)) return true;
+    /* 【2026-11-27 修·同上】命令侧也走同一份判定（含分人设目录）。 */
+    return commandMentionsMemory(s);
     return false;
   } catch {
     return false;

@@ -31,20 +31,21 @@ const serverSrc = fs.readFileSync('src/server.mjs', 'utf8');
 
 /* ── 源码：柜子只由「折行」产生 ─────────────────────────────────── */
 t.ok('LogView 里有唯一的分组逻辑 toRows', /function toRows\(items\)/.test(logView));
-/* 【2026-11-11 改·思考块也进柜子 + 只在「下一段的思考」处切边界】
- * 主人问「柜子为什么夹在思考链中间 / 思考链不该在柜子里吗」（v0.9.46 及以前确实是这么做的），
- * 0.9.47 换 React 重写时这条丢了。现在 toRows 把 tool **和 think** 一起收成一串。
+/* 【2026-11-27 改回·思考链放回柜子里】
  *
- * 边界规矩后来又按主人的报障收窄了一次（「柜子突然没了、工具全跑出来了」）：
- * 干活时一条 assistant 常常只装一次工具，落盘后是 tool(A)/tool(B)/tool(C) 一路相邻 ——
- * 那是同一段活，不许按轮次切开（切开就全成裸卡）。真正要切的只有「下一段的思考」
- * （历史里顺序是 思考→正文→工具，所以「上一轮工具 + 下一轮思考」才是跨消息的相邻形态）。 */
-t.ok('toRows 把连续的 tool / think 收成一组',
-  /if \(it\.kind === 'tool' \|\| it\.kind === 'think'\)[\s\S]{0,1400}run\.items\.push\(it\)/.test(logView));
-t.ok('思考不再按 turn 标签切开工具串（按圈存思考后，换圈不是换段）',
-  !/if \(run && it\.kind === 'think' && tag && run\.tag && tag !== run\.tag\) run = null;/.test(logView)
-  && /不再按 think 的 turn 标签切柜子/.test(logView));
-t.ok('柜子组件 ToolGroup 在（单卡不成柜 / 只有思考时直画思考块）',
+ * 主人原话：「把思考链消息改回柜子里」。
+ *
+ * 11-28 那版断言的是反向口径（「柜子只收 tool，think 不参与」）。现在整条翻转：
+ *   · think 和 tool **一起**收进柜子（一段活 = 一个柜子）；
+ *   · 但不许按 think 的 turn 标签切柜子（11-16 那个报障的成因）。
+ * 判据盯两件事：入口条件是 `tool || think`，且**没有**「think 单独收口成行」那一支。
+ */
+t.ok('柜子把 tool 和 think 一起收（思考折在柜子里）',
+  /if \(it\.kind === 'tool' \|\| it\.kind === 'think'\)/.test(logView));
+t.ok('不再有「遇到 think 就收口、自己单独成行」那一支（思考链回到柜子里）',
+  !/if \(it\.kind === 'think'\) \{\s*\n\s*run = null;/.test(logView)
+  && !/2026-11-28 主人钦点·思考链出柜/.test(logView));
+t.ok('柜子组件 ToolGroup 在（单卡直挂 / 只有思考时直画思考块）',
   /tools\.length === 1 && !thinks\.length\) return <ToolCard it=\{tools\[0\]\} \/>/.test(toolCard)
   && /if \(!tools\.length\)/.test(toolCard)
   && /className="toolhub"/.test(toolCard));
@@ -58,23 +59,62 @@ t.ok('柜子内容区套了 .hubBody（限高 + 内部滚动靠它）',
 t.ok('分组仍认得「轮次」标签（turnTagOf 读 key 里的 t-<n> / l-<n>）',
   /function turnTagOf\(it\)/.test(logView) && /\^\(t-\\d\+\)\(\?:-\|\$\)/.test(logView)
   && /tag, items: \[it\]/.test(logView));
-/* 同一轮里思考在她的话上面、工具在她的话下面 —— 不挪就永远进不了柜子（主人要的是「思考在柜子里」） */
-t.ok('同一轮里「只有思考」的那一行会并进那一轮的工具柜（hoistTurnThinks）',
-  /function hoistTurnThinks\(rows\)/.test(logView) && /return hoistTurnThinks\(rows\)/.test(logView)
-  && /n\.items = r\.items\.concat\(n\.items\)/.test(logView));
-/* 【2026-11-16 加·主人报「一轮结束后思考链在柜子外面」
- * 落盘顺序是「工具 → 正文（带整轮思考）」，思考在柜子**下面** —— 只往后找永远找不到柜子。
- * 现在还要往回找最近的工具柜并进去，碰到主人/别人说话才收手。 */
-t.ok('思考在柜子下面时，往回并进最近的工具柜（不许留在柜子外）',
-  /n\.items = n\.items\.concat\(r\.items\)/.test(logView)
-  && /k === 'user' \|\| k === 'mate' \|\| k === 'say'/.test(logView));
-/* 【2026-11-16 晚·主人报「柜子里思考块窄一截」「一轮结束只剩最后一条」】
- * 宽度：历史思考块 .thinkPast 原来固定 92%/820px（给独立块用的），
- *       收进柜子后要跟工具卡同宽，必须有一条更高特异性的覆盖。
- * 条数：服务端原来把整轮思考并成一段挂最后一条，刷新后只剩一块；
- *       现在每圈挂自己那条 assistant 上，收尾不能再拿合并版覆盖。 */
-t.ok('柜子里的历史思考块和工具卡同宽（有覆盖 92%/820px 的规则）',
-  /#log \.hubBody details\.think\.thinkPast\s*\{\s*max-width:\s*100%/.test(html));
+/* 【2026-11-27 改回·思考并进柜子，靠的是 toRows 的入口条件，不是 hoistTurnThinks】
+ *
+ * 这段原来盯着 `hoistTurnThinks`（把「只有思考」的行并进同一轮工具柜）。
+ * 实测那个函数**一直是空转的**：它只认 `t-<n>` 历史标签，而历史那条路
+ * （turnToItems）从来不产出独立 think 条目 —— 思考挂在 assistant 的 reasoning 上，
+ * 由气泡自己画；独立 think 只有直播那条路才有、key 是 `l-<n>`，第一道闸就被挡掉。
+ * 所以它删掉/留着都不影响屏幕，真正决定形态的是 toRows 里
+ * `if (it.kind === 'tool' || it.kind === 'think')` 那一个入口条件（上面第一条已断言）。
+ *
+ * 这里改成守真正的不变量：**不许按 think 的 turn 标签切柜子**。
+ * 11-16 那个报障（「工具调用没在同一个柜子里，被思考链隔开了」）就是栽在这 ——
+ * 按圈存思考后每圈带新 turn 标签，一换标签就切出一个新柜子，一柜一张卡。
+ */
+{
+  /* 反证：真源码里 thinker 确实还进得去柜子（不然上面那条是空转） */
+  const rowFn = logView.slice(logView.indexOf('function toRows(items)'));
+  const body = rowFn.slice(0, rowFn.indexOf('\n}'));
+  t.ok('toRows 里 think 和 tool 是同一个入口条件（都在柜子那支里）',
+    /if \(it\.kind === 'tool' \|\| it\.kind === 'think'\)/.test(body),
+    /if \(it\.kind === 'tool' \|\| it\.kind === 'think'\)/.test(body) ? '' : 'think 又被拿出柜子了');
+  /* 关键回归守卫：不许出现「think 换标签就 run = null」那种切法 */
+  const okNoSplit = !/if \(run && it\.kind === 'think' && tag && run\.tag && tag !== run\.tag\) run = null;/.test(body);
+  t.ok('不按 think 的 turn 标签切柜子（11-16 那个报障不许回来）', okNoSplit,
+    okNoSplit ? '' : '按 think 的 turn 标签切柜子又回来了 → 一柜一张卡');
+}
+/* 【2026-11-27 改回·单卡恢复直挂裸卡】
+ *
+ * 11-28 为了配合出柜曾要求「单卡也成柜」（切分后 60.4% 的柜只有 1 张卡）。
+ * 思考收回柜子后切分不再发生，单卡套大壳只剩坏处，恢复老规矩。
+ *
+ * 【注意·必须先剥注释】ToolCard.jsx 里那段说明**原文引用了这一行**
+ * （「原来这里是 `if (tools.length === 1 ...)`」），
+ * 直接在整份源码上 grep 会把注释判成真代码（第 17 条规矩的老坑）。
+ */
+{
+  const noCmt = toolCard
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1');
+  const hasOldRule = /tools\.length === 1 && !thinks\.length\)\s*return\s*<ToolCard/.test(noCmt);
+  t.ok('单卡直挂裸卡（一柜一卡的壳子不许回来）', hasOldRule,
+    hasOldRule ? '' : '单卡又被套上柜门了 → 满屏空柜');
+  /* 空集反证：真源码里得确实还有「单卡」这件事要处理（不然上面那条是空转） */
+  t.ok('确认 ToolGroup 里仍然按 tools.length 分派（不是把整段删了）',
+    /tools\.length/.test(noCmt) && /className="toolhub"/.test(noCmt));
+}
+/* 【2026-11-27 改回·思考块回到柜子里，柜内那条宽度覆盖重新变成必须】
+ *
+ * 思考块收在柜子里时，历史的 `.thinkPast` 固定 92%/820px 会在柜内窄一截，
+ * 所以必须有 `#log .hubBody details.think.thinkPast { max-width: 100% }` 这一条兜着。
+ * （11-28 出柜时这条被判「用不上」，现在收回来它又是必须的 —— 别跟着删。）
+ */
+{
+  const okW = /#log \.hubBody details\.think\.thinkPast \{[^}]*max-width:\s*100%/.test(html);
+  t.ok('柜内的历史思考块铺满柜宽（.hubBody 里 thinkPast 覆盖成 100%）', okW,
+    okW ? '' : '思考块回到柜子里了，柜内那条 max-width:100% 的覆盖必须还在');
+}
 t.ok('每一圈把自己的思考挂在自己那条 assistant 上（_reasoning 按圈落盘）',
   /assistantMsg\._reasoning\s*=/.test(agentSrc));
 t.ok('收尾不再用整轮合并版盖掉按圈存的思考',
@@ -205,10 +245,17 @@ if (cdp) {
   t.ok('真机：隔一句话就是两组（2 张卡 / 0 个柜）', r3 && r3.tools === 2 && r3.hubs === 0, JSON.stringify(r3));
   t.ok('真机：顺序是「卡 → 话 → 卡」（没被搬乱）', r3 && /details|tool/.test(r3.order) && r3.order.indexOf('assistant') > -1, r3 && r3.order);
 
-  /* ④ 【2026-11-11 加·主人两问】一段活「思考 → 工具 → 思考 → 工具 → 她的回答」
-   * 期望：**一个**柜子把思考也装进去（不再被思考切成一小截一小截夹在思考链中间），
-   * 柜外没有游离的思考块。另外逐步喂两帧（先只有思考、再添工具）——
-   * 「只有思考」那一帧 ToolGroup 会走 early return，hooks 顺序搞错就会当场崩成报错行。 */
+  /* ④ 【2026-11-27 改回·思考链折在柜子里，一段活一个柜子】
+   *
+   * 主人原话：「把思考链消息改回柜子里」（撤销 11-28 的出柜口径）。
+   *
+   * 喂进去的是「思考 → 工具 → 思考 → 工具 → 正文」，
+   * 期望屏幕上按这个顺序出现：**一个柜子（里面装着 2 段思考 + 2 张工具卡）→ 正文**。
+   * 也就是 1 个柜子、柜内 2 段思考、柜外 0 个游离思考块、柜外 0 张裸卡。
+   *
+   * 另外仍然逐步喂两帧（先只有思考、再添工具）——
+   * 「只有思考」那一帧 ToolGroup 走 early return，hooks 顺序搞错就当场崩成报错行。
+   */
   const r4 = await cdp.eval(`
     const sid = window.sessionId;
     const lg = document.getElementById('log');
@@ -235,18 +282,30 @@ if (cdp) {
       hubTool: lg.querySelectorAll('details.toolhub details.tool').length,
       looseThink: lg.querySelectorAll(':scope > details.think').length,
       looseTool: lg.querySelectorAll(':scope > details.tool').length,
-      hubName: String((lg.querySelector('details.toolhub > summary .hubname') || {}).textContent || ''),
+      /* 屏幕上的实际顺序（把 #log 直属子元素按种类拼起来） */
+      order: [].slice.call(lg.children).filter(function(el){
+        return el.querySelector && (el.matches('details.toolhub') || el.matches('details.think') || el.className.indexOf('msg') >= 0);
+      }).map(function(el){
+        if (el.matches('details.think')) return 'think';
+        if (el.matches('details.toolhub')) return 'hub';
+        return 'text';
+      }).join(','),
       rowErrors: lg.querySelectorAll('.sysnote').length,
     };
     try { window.__logStore.setLive(sid, null); } catch (e) {}
     return out;
   `);
-  t.ok('真机：思考+工具交替的一段活 → 恰好 1 个柜子', r4 && r4.hubs === 1, JSON.stringify(r4));
-  t.ok('真机：柜子里装着 2 段思考（思考不再被留在柜子外面）', r4 && r4.hubThink === 2, JSON.stringify(r4 && { hubThink: r4.hubThink }));
-  t.ok('真机：柜子里 2 张工具卡', r4 && r4.hubTool === 2, JSON.stringify(r4 && { hubTool: r4.hubTool }));
+  t.ok('真机：思考+工具交替的一段活 → 恰好 1 个柜子（思考折在柜子里）',
+    r4 && r4.hubs === 1, JSON.stringify(r4 && { hubs: r4.hubs, order: r4.order }));
+  t.ok('真机：柜子里装着 2 段思考（思考不再被留在柜子外面）',
+    r4 && r4.hubThink === 2, JSON.stringify(r4 && { hubThink: r4.hubThink }));
+  t.ok('真机：柜子里 2 张工具卡',
+    r4 && r4.hubTool === 2, JSON.stringify(r4 && { hubTool: r4.hubTool }));
   t.ok('真机：柜外 0 个游离思考块 / 0 张散卡',
-    r4 && r4.looseThink === 0 && r4.looseTool === 0, JSON.stringify(r4 && { t: r4.looseThink, l: r4.looseTool }));
-  t.ok('真机：柜门只数工具（调了 2 次工具）', r4 && r4.hubName === '调了 2 次工具', r4 && r4.hubName);
+    r4 && r4.looseThink === 0 && r4.looseTool === 0,
+    JSON.stringify(r4 && { t: r4.looseThink, l: r4.looseTool }));
+  t.ok('真机：顺序是「柜子（装着思考+工具）→ 正文」',
+    r4 && r4.order === 'hub,text', r4 && r4.order);
   t.ok('真机：先只到思考那一帧不炸（0 个柜子、1 个思考块、0 行报错）',
     r4 && r4.mid && r4.mid.hubs === 0 && r4.mid.think === 1 && r4.mid.errs === 0, JSON.stringify(r4 && r4.mid));
 

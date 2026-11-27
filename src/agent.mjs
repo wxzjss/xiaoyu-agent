@@ -1778,6 +1778,11 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 必须落库。只有**一字不差**才算重复。
      */
     let _dropSavedText = '';
+    /**
+     * 【2026-11-27 加·递话要静默】整轮（不是单圈）调过的工具名。
+     * 声明在这里是因为收尾那段在同一个函数作用域里，而工具循环可能跑好几圈。
+     */
+    const _roundToolNames = [];
     _meter.startRound();
     const _streamAt = Date.now();
     let usage = null;
@@ -2434,6 +2439,64 @@ for (let round = 0; round < config.maxRounds; round++) {
       }
       /* 【2026-11-15 修·只有署名的空消息】正文是空的就一律不落 —— 她这一句只写了
        * 压缩记忆（已被闸门剪走），界面上不该出现任何气泡，历史里也不该留空壳。 */
+      /* 【2026-11-27 主人钦定·递话要静默】
+       *
+       * 主人原话：「跨会话互递完话后很喜欢说一句『已经把消息递过去了』、
+       * 『已经把消息递回去了』之类的内容，我不想看到这些内容，我希望递话能像
+       * 压缩一样保持静默，仅显示递话时工具调用消息就行了」。
+       *
+       * 真数据（本机 sessions 里 53 次 ask_peer）：几乎每次后面都跟一句复述 ——
+       * 「（尾巴一摆）回过去了：…」「话已经递过去了：…」「已经回给搭建鱼了：…」。
+       * 工具返回值本身也写着「话已经放进「xxx」的信箱了」，等于给她递了台词。
+       *
+       * 判据（只吞**纯递话**，别误伤正经汇报）：
+       *   · 这一轮调过的工具里有 ask_peer / list_peers（递话类）；
+       *   · 且**没有**任何别的工具（一调文件/命令就说明她在干活，正文必须留）；
+       *   · 且正文里确实是「我已经递过去了」这类复述（下面 RELAY_ECHO_RE）。
+       * 三条同时成立才吞。少一条都不动 —— 宁可多留一句废话，也不许把
+       * 「活干完了，结果是这样」这种正经正文吃掉。
+       */
+      const _isPureRelayTurn = (() => {
+        try {
+          const names = Array.isArray(_roundToolNames) ? _roundToolNames : [];
+          if (!names.length) return false;
+          const RELAY_TOOLS = new Set(['ask_peer', 'list_peers']);
+          const hasRelay = names.some((n) => RELAY_TOOLS.has(n));
+          const onlyRelay = names.every((n) => RELAY_TOOLS.has(n));
+          if (!hasRelay || !onlyRelay) return false;
+          const t = String(text || '').trim();
+          if (!t) return false;
+          /* 复述的各种说法（全部来自本机真数据）：
+           *   · 「（尾巴一甩）话已经递过去了：…」
+           *   · 「（尾巴一摆）回过去了：…」
+           *   · 「（尾鳍一摆）回话了：…」
+           *   · 「已经回给搭建鱼了：…」        ← 无括号开头
+           *   · 「递过去了。」
+           *
+           * 【为什么必须「只在开头认 + 动词后必须跟对象/补语」】
+           * 第一版写成「任意前缀 + 递过去」→ 把
+           * 「（一边等小鲸回话，一边动手）主人，我先把压缩记忆…」误吞了：
+           * 括号里含「回话」两个字就命中了，而那句正文是要给主人看的。
+           * 所以收紧成三段：
+           *   ① 可选的一个括号动作头 `（尾巴一摆）`，**括号内不许跨越逗号**（避免吞长括号）；
+           *   ② 紧跟复述动词（可带「已经/话」前缀）；
+           *   ③ 动词后面必须还有「对象」——给某人 / 过去 / 回去 / 话 / 了 / 句末标点。
+           * 三条都满足才算复述。宁可漏判（多留一句废话），绝不误吞正经汇报。
+           */
+          const RELAY_ECHO_RE = new RegExp(
+            '^(?:[（(][^）)，,]{1,12}[）)]\\s*)?'
+            + '(?:话\\s*)?(?:已经)?'
+            + '(?:回|递)(?:过去|回去|给[^\\s，,。]{1,10}|话|了)'
+            + '[了话。！!，,：:]?',
+          );
+          return RELAY_ECHO_RE.test(t);
+        } catch {
+          return false;
+        }
+      })();
+      if (_isPureRelayTurn) {
+        console.log('[relay-silent] 纯递话回合，正文不落库也不显示（工具卡照常显示）· ' + String(text || '').slice(0, 40).replace(/\n/g, ' '));
+      }
       /* 【2026-11-27 修·断流过程记录收尾时摘掉】见 `_dropHalf` 那段。
        * 这一轮**真的写完了**（text 有内容），那断流时落的那条「半截话」
        * 内容已经完整包含在最终正文里，留着就是同一句话说两遍。
@@ -2444,7 +2507,7 @@ for (let round = 0; round < config.maxRounds; round++) {
         }
       }
       /* 【2026-11-27 恢复·P2-7】无工具收尾这条也要带 model（最容易漏的一条）；_at 是落盘时刻，只给人看。 */
-      if (String(text || '').trim() && !isFillerReply(text)) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId), _at: Date.now(), model: turnModel });
+      if (String(text || '').trim() && !isFillerReply(text) && !_isPureRelayTurn) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId), _at: Date.now(), model: turnModel });
       /**
        * 【2026-11-04 修「压缩死循环」的最后一环 · 写进去】
        *
@@ -2600,6 +2663,8 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 而「完成 · x分x秒」要跟着消息落盘 —— 历史侧也要有数字。
      */
     const toolStartedAt = new Map();
+    /* 【2026-11-27 递话要静默】`_roundToolNames` 在轮次开头（`_dropSavedText` 旁边）声明，
+     * 那个作用域收尾处也看得见；这里不再重复声明（重复就是 SyntaxError: 重复声明同一个块级变量）。 */
     /* 【2026-11-27 恢复·P1-1】先把「参数可能被截断」的那几条算出来；它们不进并行批
      * （否则批里那几条在 executeBatch 内部就跑掉了，循环里拦不住）。 */
     const _truncMarkOf = (call, i) => _truncIds.get(String(call && call.id)) ?? _truncIds.get('#i' + i) ?? '';
@@ -2681,6 +2746,9 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 下一轮主人说话时会重新拼一条新的，所以「下次发消息再出现」天然成立。
        */
       _toolCallCount += 1;
+      /* 【2026-11-27 加·递话要静默】把工具名记下来，收尾时判「这一轮是不是纯递话」。
+       * 记在这里是因为串行 / 并行（executeBatch 内部）/ 命中缓存三条路都会走到这一行。 */
+      try { _roundToolNames.push(String(call && call.function && call.function.name || '')); } catch {}
       if (_toolCallCount === 3) {
         try {
           for (let _i = messages.length - 1; _i >= 0; _i--) {

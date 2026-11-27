@@ -17757,18 +17757,48 @@ paintFeatNow();
   /* 【2026-11-13 合并·mac 侧】外观插件（主题/壁纸/目录功能）跟在功能行后面 */
   for (const p of apAll) featList.appendChild(apPlugCard(p));
   const off = rows.filter((f) => !f.enabled).length;
-  const apOff = apAll.filter((p) => !p.enabled).length;
   /* 总数一律从 features 现算，不读 featState.total —— 后端那份 total 会随
    * 「按会话 / 带自定义」变（31 → 33），写死或另取一处必然对不上。
-   * customCount 后端有就用它的，没有就自己数一遍。 */
-  const own = Number.isFinite(featState.customCount) ? featState.customCount : rows.filter((f) => f.custom).length;
+   * （原来的 `own` 变量已并入下面 allOwn —— 它只数功能表里的 custom，
+   *   漏掉了插件目录那半边，正是主人对不上账的原因之一。） */
   if (featHint) {
-    /* 【2026-11-13 合并·mac 侧】统计两边一起算：功能 + 插件目录，一眼看清总共几个 */
-    const total = rows.length + apAll.length;
-    const offAll = off + apOff;
-    const head = own
-      ? `${total} 个插件（${own} 个自己加的功能）`
-      : `${total} 个插件`;
+    /**
+     * 【2026-11-27 主人问「插件页显示有 38 个插件，实际有 38 个吗」→ 这行字说不清】
+     *
+     * 原来只写一个总数（`rows.length + apAll.length`），最多在括号里补
+     * 「N 个自己加的功能」。问题有三个，主人对不上账就是因为它们：
+     *   ① **插件目录里的条目没算进「自己加的」** —— own 只数功能表里的 custom，
+     *      而插件目录（data/plugins/）里每一个也都是主人自己装的。于是「38」里
+     *      到底有几个是自带的、几个是自己加的，从这行字里看不出来；
+     *   ② 搜索时 apAll 被过滤过，那行字会跟着搜索变，看着像「插件变少了」；
+     *   ③ 总数和「插件目录」混在一起，没法一眼分清「系统插件」和「目录插件」。
+     *
+     * 现在按来源拆开写，并且**搜索时明确告诉你这是筛选后的数**：
+     *   全态：`38 个插件（系统 35 · 自己加 3）· 3 个关着`
+     *   搜索：`筛出 5 个 / 共 38 个 · 4 个关着`
+     */
+    /* 【关键·必须用全量算总数】这个函数里的 `rows` 是**搜索过滤之后**的，
+     * 拿它算 total 会让「共 N 个」跟着搜索一起变小（实测：搜「功能3」时
+     * 显示成「共 10 个」，而真实是 39 个）—— 主人一看就以为插件丢了。
+     * 所以分母一律取 `featRows()`（全量），分子才用过滤后的 rows / apAll。 */
+    const allRows = featRows();
+    const allOwn = allRows.filter((f) => f.custom).length;
+    const sysCount = allRows.length - allOwn;              // 系统自带的功能
+    const dirCount = featApPlugins.length;                 // 插件目录里一共几个（不受搜索影响）
+    const total = allRows.length + dirCount;
+    const offAll = allRows.filter((f) => !f.enabled).length
+      + featApPlugins.filter((p) => !p.enabled).length;
+    const filtering = Boolean(featQuery.trim()) && (rows.length + apAll.length) < total;
+    let head;
+    if (filtering) {
+      head = `筛出 ${rows.length + apAll.length} 个 / 共 ${total} 个`;
+    } else if (allOwn || dirCount) {
+      /* 有自己加的就拆开写，让主人对得上账 */
+      const mine = allOwn + dirCount;
+      head = `${total} 个插件（系统 ${sysCount} · 自己加 ${mine}）`;
+    } else {
+      head = `${total} 个插件（全是系统自带）`;
+    }
     featHint.textContent = offAll ? `${head} · ${offAll} 个关着` : `${head} · 全开`;
   }
   paintFeatNow();

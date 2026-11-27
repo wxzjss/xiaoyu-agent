@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
@@ -2663,6 +2663,11 @@
     border-radius: 5px; border: 1px solid rgba(127,127,127,.30);
     background: transparent; color: var(--dim); font-size: 10px;
     cursor: pointer; padding: 0;
+  }
+  /* 【2026-11-23 改】方块用 CSS 画，不再用 ⏹ 字符（会被 emoji 字体染成蓝白） */
+  .sessStop::before {
+    content: ''; width: 7px; height: 7px; border-radius: 1.5px;
+    background: currentColor;
   }
   .sessStop:hover { color: var(--err); border-color: var(--err); }
 /* 会话名旁边的小标签：这个会话是哪张智能体卡在说话（没绑就不显示） */
@@ -10270,11 +10275,34 @@ function toolArgsOf(args) {
   try { const o = JSON.parse(String(args)); return (o && typeof o === 'object') ? o : {}; } catch (e) { return {}; }
 }
 
+/**
+ * 【2026-11-24 加·模型自述优先】任何工具都认它自己写的那句「我在干嘛」。
+ *
+ * 从此前只在 run_command 一个分支里认 description，其余工具全被 TOOL_NICE 表压成
+ * 「读文件」「看一眼屏幕」这种两个字 —— 主人一眼看不出在干什么。
+ * 不同工具用了不同字段名，这里一并收；只在「像一句话」（≥2 字）时采用。
+ */
+function toolSelfNote(a) {
+  if (!a || typeof a !== 'object') return '';
+  const keys = ['description', 'why', 'reason', 'note', 'summary'];
+  for (const k of keys) {
+    const v = a[k];
+    if (typeof v === 'string') {
+      const s = v.replace(/\s+/g, ' ').trim();
+      if (s.length >= 2) return s;
+    }
+  }
+  return '';
+}
+
 function niceTool(name, args) {
   const n = String(name || '').trim();
   if (!n) return '工具';
+  const a = toolArgsOf(args);
+  /* 模型自述优先（见上面 toolSelfNote）—— 上限 32 字，这是标题不是正文。 */
+  const self = toolSelfNote(a);
+  if (self) return self.slice(0, 32);
   if (n === 'run_command') {
-    const a = toolArgsOf(args);
     const cmd = a && (a.command != null ? a.command : a.cmd);
     if (cmd) return niceCommand(cmd);
   }

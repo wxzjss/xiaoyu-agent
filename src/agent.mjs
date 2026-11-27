@@ -394,7 +394,21 @@ export function contextMessage(sessionId = 'default', opts = {}) {
       const __id = currentIdentity(sessionId);
       if (__id && !__id.builtin && (__id.id || __id.name)) __mine = { id: __id.id, name: __id.name };
     } catch {}
-    memory = __mine ? (readMemoryFor(__mine) || '') : memoryText();
+    /**
+     * 【2026-11-27 修·P0-5】自建智能体也走 memoryText，不再直接读文件全文
+     *
+     * 原来是 `__mine ? (readMemoryFor(__mine) || '') : memoryText()` ——
+     * 自建身份那条路把文件**全文原样**拼进提示：没横幅、没路径、
+     * 没「关着只能看」的警告、没 memory_search 提示，
+     * 更没有 composeMemory 的 22 条 / 12000 字上限。
+     *
+     * 实测一份 44799 字节的本子：自建身份注入 44799 字节（≈3 万 token），
+     * 内置身份同一份只注入 125 字 —— **换个身份就把上下文预算的闸全拆了**。
+     *
+     * 本子还是那个本子（按 who 分），闸也是同一套闸。不要复制一份
+     * "给自建用的记忆注入" —— 本次四个 bug 的共同形状就是两份实现。
+     */
+    memory = memoryText(__mine);
   } catch (e) {
     console.warn('[memory] 记忆本没读出来：', String(e?.message ?? e));
     memory = '';

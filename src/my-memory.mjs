@@ -798,10 +798,29 @@ export function searchMemory(query, limit = 8) {
   return scored.slice(0, Math.max(1, Math.min(30, Number(limit) || 8)));
 }
 
-export function composeMemory(maxChars = MAX_CHARS) {
-  ensureFile();
+/**
+ * 组装「给模型看的那一段」。
+ *
+ * @param {number} maxChars 总字数上限
+ * @param {string} [file] 读哪一本。不给就按当前人设（老行为，一个字不变）。
+ *
+ * 【2026-11-27 加 `file` 参数·P0-5「自建智能体的注入没有闸」】
+ *
+ * 原来这个函数写死 `activeFile()`，所以自建智能体（`readMemoryFor`）那条路
+ * **根本用不上它** —— 那条路直接把文件全文拼进提示，没有 22 条注入上限、
+ * 没有 `MAX_CHARS` 字数上限、没有横幅、没有「关着只能看」的警告。
+ * 实测一份 44799 字节的本子，自建身份注入 44799 字节（≈3 万 token），
+ * 内置身份同一份只注入 125 字。
+ *
+ * 加个 `file` 参数，让两条路共用同一套截断逻辑 ——
+ * **不是复制一份"给自建用的 composeMemory"**，本次四个 bug 的共同形状
+ * 就是"同一件事两份实现，修了一份忘了另一份"。
+ */
+export function composeMemory(maxChars = MAX_CHARS, file = null) {
+  const target = file || activeFile();
+  if (!file) ensureFile();
   let raw = '';
-  try { raw = readTextNoBom(activeFile()); } catch { return { text: '', keptRoll: 0, totalRoll: 0 }; }
+  try { raw = readTextNoBom(target); } catch { return { text: '', keptRoll: 0, totalRoll: 0 }; }
 
   const { fixed, roll, detail, archive } = parseMemory(raw);
   const detailLines = String(detail ?? '').split('\n').filter((l) => l.trim() !== '');
@@ -949,7 +968,7 @@ export function composeMemory(maxChars = MAX_CHARS) {
       const nextArchive = hook ? mergeArchiveIndex(archive, hook) : archive;
       const untouched = injectFrom > 0 ? roll.slice(0, injectFrom) : [];
       writeMemAtomic(
-        activeFile(),
+        target,
         renderMemory({ fixed, roll: [...untouched, ...keptRoll], detail: keptDetail, archive: nextArchive }),
       );
       if (!hook) {
@@ -1207,13 +1226,25 @@ export function appendFixed(section, text) {
  *
  * 就算本子还是空的，也要把**路径**报出来 ——
  * 否则新开局时我拿到一片空白，连该往哪写都不知道。
+ *
+ * 【2026-11-27 加 `who` 参数·P0-5】
+ *
+ * 自建智能体原来走 `readMemoryFor(who)` —— 直接读文件全文，**什么都没包**：
+ * 没横幅、没路径、没「关着只能看」的警告、没 `memory_search` 提示，
+ * 也没有 `composeMemory` 的 22 条 / 12000 字上限。实测一份 44799 字节的本子，
+ * 自建身份注入 44799 字节（≈3 万 token），内置身份同一份只注入 125 字。
+ *
+ * 现在两种身份走同一个函数：传 `who` 就按 `who` 那本算，不传就是老行为。
+ * **`memoryText()` 本身就是一个没有 who 的 `memoryText(null)`。**
+ *
+ * @param {{id?:string,name?:string}|null} [who] 不给就按当前人设
  */
-export function memoryText() {
+export function memoryText(who = null) {
   /**
    * 【关着的时候：本子照给，但先说清「只能看不能写」】—— 2026-10-28
    *
    * 上一版这里是 `if (memoryOff()) return '';` —— 一个字都不给，
-   * 连路径都不给（理由写得很足：她顺着路径 read_file 就把本子全拿到了）。
+   * 连路径都不给（理由写得很足：她顺着路径 read_file 就把本子全拿下来了）。
    * 但那是替主人拿的主意。主人要的是「关掉之后还能翻，只是不许添」。
    *
    * 现在：内容照常拼进去，头尾各加一句状态 ——
@@ -1223,19 +1254,52 @@ export function memoryText() {
    * 她不知道自己在做不该做的事，只会一遍遍试。
    */
   const off = memoryOff();
-  const { text } = composeMemory();
+  /**
+   * 自建身份读自己那本；内置走老的 `composeMemory()`（不传 file，行为不变）。
+   * 【注意】给自建身份传了 file 之后**不能**再 `ensureFile()` ——
+   * 那会顺手把默认人设那本建出来，等于替主人写了一本他不要的本子。
+   */
+  const targetFile = who && (who.id || who.name) ? memoryFileFor(who) : null;
+  const { text } = targetFile
+    ? composeMemory(MAX_CHARS, targetFile)
+    : composeMemory();
+  /**
+   * 【自建身份的空本子要去把文件建出来】
+   * 走 `memoryText()` 老路时 `composeMemory()` 内部有 `ensureFile()`；
+   * 传了 file 之后不会建，所以这里补一次 —— 否则新加的自建身份永远是空的，
+   * 她连"该往哪写"都拿不到。
+   */
+  if (targetFile) {
+    try {
+      if (!existsSync(targetFile)) {
+        ensureDir();
+        /**
+         * 【这里原来写的是 `SKELETON` —— 但那是 `session-memory.mjs` 的导出，
+         * 本模块根本没有这个名字。`ReferenceError` 被 catch 吞掉，
+         * 于是「新加的自建身份」永远建不出本子，而外面看着一切正常。
+         *
+         * 门禁 ⑰ 抓到的就是这个：注入文本说「文件：<路径>」，可那个文件不存在。
+         * —— 又一条「指针说假话」，只是这次假在路径上。 */
+        writeMemAtomic(targetFile, template(), 'utf8');
+      }
+    } catch (e) {
+      /* 不许静默：建不出来她就会按一个不存在的路径去写 */
+      try { console.warn('[my-memory] 自建身份的本子建不出来 ' + targetFile + ': ' + String((e && e.message) || e)); } catch {}
+    }
+  }
   const banner = off
     ? '【我的记忆本】（这不是这次对话的内容，是我自己攒下来的）\n⚠ 长期记忆现在是**关着**的：这本子我只能看，不能往里写，也不能改。'
     : '【我的记忆本】（这不是这次对话的内容，是我自己攒下来的）';
   const footer = off
     ? '\n（上面这些是关掉之前记下的。现在不要调 memory_add / memory_pin，也别用 write_file 去改本子 —— 写了也不会进去。）'
     : '';
+  const shownPath = targetFile || activeFile();
   if (!text) {
     const head = off
-      ? ['【我的记忆本】', `文件：${activeFile()}`, '（现在还是空的。⚠ 长期记忆关着，我现在只能看，不能往里写。）']
+      ? ['【我的记忆本】', `文件：${shownPath}`, '（现在还是空的。⚠ 长期记忆关着，我现在只能看，不能往里写。）']
       : [
           '【我的记忆本】',
-          `文件：${activeFile()}`,
+          `文件：${shownPath}`,
           /**
            * 【2026-10-29：这一行里的「主人」也是漏点】
            *
@@ -1248,7 +1312,7 @@ export function memoryText() {
         ];
     return head.join('\n');
   }
-  return [banner, `文件：${activeFile()}`, '', text + footer].join('\n');
+  return [banner, `文件：${shownPath}`, '', text + footer].join('\n');
 }
 
 /** 给界面/自检看的状态。 */

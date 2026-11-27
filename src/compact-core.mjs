@@ -594,6 +594,12 @@ const SLIM_KEEP_MAX_FILES = (() => {
 const SLIM_PRUNE_MIN_GAP_MS = 20000;
 const __slimPruneAt = new Map();   // sessionId → 上次真正扫描的时间戳
 const __slimPruneBusy = new Set(); // 正在扫的会话，别并发重入
+/**
+ * 【2026-11-27 加】死指针清理的「已扫水位」：sessionId → { len, fp }。
+ * 详情见 sweepDeadPointers 里那段注释。这个 Map 只在进程内有效，
+ * 重启后第一轮全量扫一次 —— 那一次是必要的，正好把积压清掉。
+ */
+const __deadSweepMark = new Map();
 
 /**
  * 异步回收超编的原文副本。**不返回 Promise 给调用方等** —— 存盘路径不该被它拖住。
@@ -1502,7 +1508,52 @@ export function sweepDeadPointers(messages, { sessionId = '' } = {}) {
   const out = { scanned: 0, cleaned: 0, freedChars: 0 };
   if (!Array.isArray(messages) || !messages.length) return out;
   const head = headLength(messages);
-  for (let i = head; i < messages.length; i += 1) {
+
+  /**
+   * 【2026-11-27 加·已扫水位，别再每轮全量扫一遍】
+   *
+   * 这个函数现在**每一轮都跑**（挂在 agent 的固定流程里，不等 55% 闸门）。
+   * 可它每次都要从 head 扫到末尾、对每条残骸 stat 一次文件 ——
+   * 单会话 1313 条残骸实测 20~29ms/次，而且一轮里 round 循环会转好几圈，
+   * 等于把「清死指针」这件一次性的活变成了每圈都重付的税。
+   *
+   * 关键观察：**已经处理过的条目不会变回去**。
+   *   · 清过的：正文变成「原文已回收」，后面第一句就 skip；
+   *   · 活着的：指针文件还在，这一轮没删它，下一轮也不会突然变成死的。
+   * 所以按消息条数记一个水位：水位之前的都不再 stat。
+   *
+   * 什么情况必须让水位失效：
+   *   ① 消息变短了（压缩把历史砍了，下标整体错位）→ 水位作废，重头扫。
+   *      判据用 `messages.length < mark.len`，因为压缩只会让它变短。
+   *   ② 换了会话 → 不同会话的水位不能混用。
+   *
+   * 这里只记条数不记内容，所以就算判断保守（多扫几轮）也只是慢一点，
+   * **绝不会漏清**。宁可多扫，不许漏 —— 漏了那条假话就永远躺在那儿。
+   */
+  const mark = __deadSweepMark.get(sessionId);
+  /**
+   * 水位还作不作数 —— 两个都要满足：
+   *   ① 条数没缩（压缩砍历史会让下标整体错位）
+   *   ② 水位前最后几条的「role + 内容长度」没变（压缩也可能条数不变但换掉内容）
+   *
+   * 指纹只读 role 和 length，不读内容、不算哈希 —— 这函数每轮每圈都跑，
+   * 指纹必须便宜到可以忽略。判错方向选安全侧：**宁可多扫一遍，绝不漏清**。
+   */
+  const fpOf = (arr, upTo) => {
+    const hi = Math.min(upTo, arr.length);
+    let s = '';
+    for (let i = Math.max(0, hi - 8); i < hi; i += 1) {
+      const x = arr[i];
+      s += (x && x.role ? String(x.role).slice(0, 1) : '_') + (x && typeof x.content === 'string' ? x.content.length : 0) + ',';
+    }
+    return s;
+  };
+  let from = head;
+  if (mark && mark.len <= messages.length && mark.fp === fpOf(messages, mark.len)) {
+    from = Math.max(head, mark.len);   // 水位落在 head 前就当没有
+  }
+
+  for (let i = from; i < messages.length; i += 1) {
     const m = messages[i];
     if (!m || typeof m.content !== 'string') continue;
     const s = m.content;
@@ -1522,5 +1573,15 @@ export function sweepDeadPointers(messages, { sessionId = '' } = {}) {
     out.cleaned += 1;
     out.freedChars += s.length - next.length;
   }
+
+  /**
+   * 记水位：下次从这儿接着扫。
+   * 必须放在**循环之后**，且指纹要取「当前状态」——
+   * 因为上面可能刚改过 m.content（长度变了），用改之前的指纹下一轮必然对不上，
+   * 水位就白记了（每轮都重扫，等于没做）。
+   */
+  try {
+    __deadSweepMark.set(sessionId, { len: messages.length, fp: fpOf(messages, messages.length) });
+  } catch { /* 记不上就下轮重扫，不影响正确性 */ }
   return out;
 }

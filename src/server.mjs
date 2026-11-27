@@ -606,7 +606,7 @@ function clipTool(s, max) {
  * 失败时 agent.mjs 会把内容写成 `ERROR: xxx`，所以 ok 能从内容里认出来；
  * 结果压根没落盘（那一轮被打断了）就给 null，界面显示「没跑完」，别冒充失败。
  */
-function toolListOf(m, toolResults) {
+function toolListOf(m, toolResults, toolDurs) {
   if (!Array.isArray(m.tool_calls) || !m.tool_calls.length) return [];
   const out = [];
   for (const c of m.tool_calls) {
@@ -615,12 +615,15 @@ function toolListOf(m, toolResults) {
     const raw = toolResults.has(id) ? toolResults.get(id) : null;
     let ok = null;
     if (raw !== null) ok = !/^\s*ERROR:\s*/.test(raw);
+    /* 【2026-11-27 恢复】耗时从落盘消息的 _durMs 索引里取；老会话没有就是 0（界面不画）。 */
+    const ms = Number((toolDurs && toolDurs.get(id)) || 0) || 0;
     out.push({
       id,
       name: String(f.name || '工具'),
       args: clipTool(f.arguments || '', TOOL_ARGS_MAX),
       ok,
       output: raw === null ? '' : clipTool(raw, TOOL_OUT_MAX),
+      ...(ms > 0 ? { ms } : {}),
     });
   }
   return out;
@@ -706,8 +709,12 @@ function publicSession(session) {
   // 历史里 role:'tool' 的消息本身不是「谁说的话」，只带 tool_call_id。
   // 先按 id 建索引，等会儿把结果挂回对应的那条 assistant 上（工具调用就是这么配对的）。
   const toolResults = new Map();
+  /* 【2026-11-27 恢复】工具耗时索引：agent 把毫秒写在 role:'tool' 消息的 _durMs 上，
+   * 这里按 tool_call_id 建一张表，交给 toolListOf 挂到 turn.tools[].ms —— 刷新后也能显示。 */
+  const toolDurs = new Map();
   for (const x of all) {
     if (x && x.role === 'tool' && x.tool_call_id) toolResults.set(String(x.tool_call_id), String(x.content ?? ''));
+    if (x && x.role === 'tool' && x.tool_call_id && Number(x._durMs) > 0) toolDurs.set(String(x.tool_call_id), Number(x._durMs));
   }
   let foldNoteShown = false;   // 折叠存档的交代只补一条
   for (let i = 0; i < all.length; i++) {
@@ -815,7 +822,7 @@ function publicSession(session) {
     });
     // 只调了工具、一个字没说的那条 assistant 消息（content 是 null），
     // 以前被这句 `continue` 整个丢掉 —— 那正是「退出再回来工具调用全消失」的直接原因。
-    const tools = m.role === 'assistant' ? toolListOf(m, toolResults) : [];
+    const tools = m.role === 'assistant' ? toolListOf(m, toolResults, toolDurs) : [];
     if (!text && !atts.length && !tools.length) continue;
     const edited = Object.prototype.hasOwnProperty.call(editedAt, i);
     if (m.role === 'user') {
@@ -2952,8 +2959,16 @@ function appendLiveItem(items, ev) {
       const lb = lastOf('tool');
       if (lb && String(lb.id || '') === id) it = lb;
     }
-    if (it) { it.status = ev.ok ? 'ok' : 'err'; it.output = String(ev.output || ''); }
-    else items.push({ k: 'tool', id, name: String(ev.name || ''), args: '', status: ev.ok ? 'ok' : 'err', output: String(ev.output || ''), startedAt: 0 });
+    /* 【2026-11-27 恢复·工具耗时】优先用事件里带的 ms（agent 真算的那个）；
+     * 老事件没有 ms 就按这张卡的 startedAt 现算 —— 至少直播时能出个数字。 */
+    const _ms = (() => {
+      const fromEv = Number(ev.ms);
+      if (Number.isFinite(fromEv) && fromEv >= 0) return fromEv;
+      const st = Number(it && it.startedAt) || 0;
+      return st > 0 ? Math.max(0, Date.now() - st) : 0;
+    })();
+    if (it) { it.status = ev.ok ? 'ok' : 'err'; it.output = String(ev.output || ''); if (_ms > 0) it.ms = _ms; }
+    else items.push({ k: 'tool', id, name: String(ev.name || ''), args: '', status: ev.ok ? 'ok' : 'err', output: String(ev.output || ''), startedAt: 0, ...(_ms > 0 ? { ms: _ms } : {}) });
   } else if (ev.type === 'whale' || ev.type === 'agent') {
     /* 【2026-11-10 修·空气泡（A6）】空 say 不落清单（源头不产生）。
      * 注意 whale_stream_start 的空占位**不在此列**（见下）：它是分段语义的一部分。 */

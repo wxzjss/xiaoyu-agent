@@ -298,6 +298,48 @@ const CONTEXT_PREAMBLE = '下面是本次对话的设定与规则，从现在起
  * 只发 system 就等于没发规矩。所以副本这一趟是必要的。
  *
  */
+/**
+ * 【2026-11-27 恢复 · 截断工具调用拦截（P1-1）】
+ *
+ * 背景：上游把输出按 token 上限掐断（finish=length）或流被掐断时，已经攒着的
+ * tool_calls 参数可能只有半截。半截的 write_file 会真的去写半份内容，
+ * 半截的 run_command 会跑成另一条命令 —— 所以**执行前必须拦**。
+ *
+ * 两档判据（不能只按 JSON 判）：
+ *   · 'xml'：XML 兜底那条路，arguments 是本地 JSON.stringify 拼的、**永远合法**，
+ *           按 JSON.parse 判等于没判 → 整批拦。
+ *   · 'json'：原生 tool_calls 路径，逐条试 JSON.parse：抛了才拦，解析得动的照常跑
+ *           （实测里同一批确实可能一好一坏）。
+ *
+ * @param {Array} toolCalls 形如 {id, function:{name, arguments}}
+ * @param {(call:object, i:number)=>string} markOf 返回 '' | 'json' | 'xml'
+ * @returns {Map<string,string>} 被拦下的 id -> 档位
+ */
+export function planBlockedCalls(toolCalls, markOf) {
+  const out = new Map();
+  const list = Array.isArray(toolCalls) ? toolCalls : [];
+  const markEach = typeof markOf === 'function' ? markOf : () => '';
+  const marks = list.map((c, i) => {
+    try { return String(markEach(c, i) || ''); } catch { return ''; }
+  });
+  /* xml 档：整批拦（理由见上）。 */
+  if (marks.some((m) => m === 'xml')) {
+    list.forEach((c, i) => {
+      out.set(String((c && c.id) || ('#i' + i)), 'xml');
+    });
+    return out;
+  }
+  list.forEach((c, i) => {
+    const mark = marks[i];
+    if (!mark) return;
+    const fn = (c && (c.function || c)) || {};
+    let ok = true;
+    try { JSON.parse(String(fn.arguments == null ? '{}' : fn.arguments)); } catch { ok = false; }
+    if (!ok) out.set(String((c && c.id) || ('#i' + i)), 'json');
+  });
+  return out;
+}
+
 export function contextMessage(sessionId = 'default', opts = {}) {
   const rules = buildSystemPrompt({ sessionId, ...opts });
   if (!rules) return '';
@@ -735,6 +777,12 @@ export async function runAgent({
    */
   let _noteSavedRaw = '';
   let toolCalls = [];
+/**
+ * 【2026-11-27 恢复】本圈里「交付时就不完整」的调用：id -> 'json' | 'xml'。
+ * 键跟交付侧一致：有 id 用 id，没 id 用 '#i<下标>'。
+ * 洗白规则：最后一次交付说了算 —— 重发完整版时把这几条 id 从账上删掉。
+ */
+const _truncIds = new Map();
   /* 【2026-11-15 修·工具卡延迟】占位 tool_start 的登记处。
    * 键 = 占位 id（'pending-<idx>'），值 = {name, args, order, used}。
    * 正式 tool_calls 到达时按 order 配对，用占位 id 发 tool_start（前端覆盖同一张卡）。 */
@@ -1780,6 +1828,15 @@ for (let round = 0; round < config.maxRounds; round++) {
             /* 累积，不覆盖。第二次交付是补充，不是「把第一批冲掉」。 */
             _callAcc.merge(ev.toolCalls);
             toolCalls = _callAcc.values();
+            /* 【2026-11-27 恢复·P1-1】这批交付完不完整：
+             *   带标 → 记账（xml 整批拦 / json 逐条试解析）；
+             *   不带标 → 洗白（断流重发完整版时能自动恢复）。 */
+            for (let _i = 0; _i < (ev.toolCalls || []).length; _i += 1) {
+              const _c = ev.toolCalls[_i];
+              const _id = String((_c && _c.id) || ('#i' + _i));
+              if (ev.maybeTruncated) _truncIds.set(_id, String(ev.maybeTruncated));
+              else _truncIds.delete(_id);
+            }
           } else if (ev.type === 'usage') {
             usage = ev.usage;
           } else if (ev.type === 'truncated') {
@@ -2385,13 +2442,34 @@ for (let round = 0; round < config.maxRounds; round++) {
      */
     const _poMap = new Map();
     const journalTokens = new Map();
+    /**
+     * 【2026-11-27 恢复·工具耗时】id -> 真正开跑的时刻。
+     * 为什么本地也记一份：tool_start 只把 ts 发给了界面（刷新就没），
+     * 而「完成 · x分x秒」要跟着消息落盘 —— 历史侧也要有数字。
+     */
+    const toolStartedAt = new Map();
+    /* 【2026-11-27 恢复·P1-1】先把「参数可能被截断」的那几条算出来；它们不进并行批
+     * （否则批里那几条在 executeBatch 内部就跑掉了，循环里拦不住）。 */
+    const _truncMarkOf = (call, i) => _truncIds.get(String(call && call.id)) ?? _truncIds.get('#i' + i) ?? '';
+    const _blockedCalls = planBlockedCalls(assistantMsg.tool_calls, _truncMarkOf);
     const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
+      .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id))))
       .filter((layer) => layer.length > 1)
       .map((layer) => [layer[0], layer]));
 
     for (const call of assistantMsg.tool_calls) {
-      // Start each batch only after all preceding calls have settled.
       const layer = parallelLayers.get(call);
+      /**
+       * 【2026-11-27 恢复·P1-1】参数可能被上游截断 —— **不执行**，但必须回一条结果。
+       * 悄悄跳过最糟：模型既不知道自己发过、也不知道为什么没效果，只会重发或放弃。
+       */
+      if (_blockedCalls.has(String(call.id))) {
+        const _why = '这次调用的参数可能被上游截断了，没有执行。请重新完整地发一次。';
+        onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: Date.now() });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: 'ERROR: ' + _why });
+        onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok: false, output: _why, ts: Date.now() });
+        continue;
+      }
       if (layer && !signal?.aborted) {
         try {
           const _batched = await executeBatch(layer, {
@@ -2399,6 +2477,8 @@ for (let round = 0; round < config.maxRounds; round++) {
             emitEvents: false, // tool_end 仍在结果处理时逐条发出
             onStart: (c) => {
               journalTokens.set(c.id, beginTool(sessionId, c));
+              /* 【2026-11-27】并行批这条最容易漏：漏了并行工具就永远没有耗时。 */
+              toolStartedAt.set(c.id, Date.now());
               onEvent({
                 type: 'tool_start',
                 id: c.id,
@@ -2451,6 +2531,8 @@ for (let round = 0; round < config.maxRounds; round++) {
       const _hit = _poMap.get(call.id);
       if (!_hit) {
         /* 【2026-11-11 加】ts 同上：工具卡的动态耗时从事件上读 */
+        /* 【2026-11-27】耗时起点：逐条执行这条也要记（并行批那条在 onStart 里记）。 */
+        toolStartedAt.set(call.id, Date.now());
         onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: Date.now() });
       }
       /**
@@ -2596,14 +2678,19 @@ for (let round = 0; round < config.maxRounds; round++) {
           } catch { /* 压不动就用原样，别因为预算闸把这一轮搞挂 */ }
         }
       }
+      /* 【2026-11-27 恢复·工具耗时】起点在 tool_start 那一刻；这里算完就删账（别让它长）。 */
+      const _durMs = Math.max(0, Date.now() - (toolStartedAt.get(call.id) || Date.now()));
+      try { toolStartedAt.delete(call.id); } catch { /* 删不掉最多多留一条账 */ }
       const journalToken = journalTokens.get(call.id);
       messages.push({
         role: 'tool',
         tool_call_id: call.id,
         content: toolContent,
         ...(journalToken ? { _journalToken: journalToken } : {}),
+        /* 【2026-11-27】落盘带着耗时：刷新之后历史侧的工具卡也能显示「完成 · x分x秒」。 */
+        ...(_durMs ? { _durMs } : {}),
       });
-      onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot });
+      onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot, ms: _durMs });
       /**
        * 一个工具跑完就检查一次「是不是被叫停了」。
        *

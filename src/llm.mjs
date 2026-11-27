@@ -945,6 +945,9 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
   }
 
   const acc = new Map(); // index -> {id, name, arguments}
+  /* 【2026-11-27 恢复·截断打标】finish_reason=length 说明上游按 token 上限硬掐了：
+   * 已经攒着的 tool_calls 参数可能只有半截。这里先记一个旗，等真正交出那批时带标。 */
+  let _lenCut = false;
   const decoder = new TextDecoder();
   let buf = '';
   /**
@@ -1047,7 +1050,12 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
              * 既然已经确定要交工具调用，尾巴就是正文，不会再变成 XML 标记了，先放出去。 */
             const _t0 = _xmlGuard.flush();
             if (_t0) yield { type: 'text', text: _t0 };
-            yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name) };
+            /* 【2026-11-27 恢复】finish=length 之后交出：参数可能半截，带 'json' 档。 */
+            yield {
+              type: 'tool_calls',
+              toolCalls: [...acc.values()].filter((t) => t.name),
+              ...(_lenCut ? { maybeTruncated: 'json' } : {}),
+            };
             acc.clear();
           } catch {}
         }
@@ -1109,7 +1117,11 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
           const _t1 = _xmlGuard.flush();
           if (_t1) yield { type: 'text', text: _t1 };
         } catch {}
-        yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name) };
+        yield {
+          type: 'tool_calls',
+          toolCalls: [...acc.values()].filter((t) => t.name),
+          ...(_lenCut ? { maybeTruncated: 'json' } : {}),
+        };
         acc.clear();
       }
       /* 【2026-11-14 修·正文被截断的信号发不出去】
@@ -1117,7 +1129,12 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
        * agent.mjs 一直在等这个信号好接着续写，可这里从来没人发过
        * → 她这轮就半句断掉，看着像「说到一半不说了」。
        * 现在把信号发出去（agent 侧收到后把半句落历史、再要一次接着写）。 */
-      if (finish === 'length') yield { type: 'truncated' };
+      if (finish === 'length') {
+      /* 【2026-11-27】打旗：这批 tool_calls（如果后面还有交付）的参数可能被截断。
+       * 不在这里直接打标，是因为此刻 acc 还没交出去（交付发生在 [DONE] 兜底那支）。 */
+      _lenCut = true;
+      yield { type: 'truncated' };
+    }
     }
     }
     if (!sawFinish) {
@@ -1146,7 +1163,17 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
       let _xc = [];
       if (!acc.size && (_xmlGuard.hit || /<(?:tool_call|invoke|run_command)\b/i.test(_xmlAcc))) {
         _xc = parseXmlToolCalls(_xmlAcc, _toolNames);
-        if (_xc.length) yield { type: 'tool_calls', toolCalls: _xc };
+        if (_xc.length) {
+          /* 【2026-11-27 恢复】这条路的 arguments 是本地 JSON.stringify 拼的，**永远合法**，
+           * 所以只能看标签闭合判缺尾：开标签多于闭标签 = 参数被截在半路 → 'xml' 整批拦。 */
+          const _open = (_xmlAcc.match(/<(?:invoke|tool_call|call)\b/gi) || []).length;
+          const _close = (_xmlAcc.match(/<\/(?:invoke|tool_call|call)\s*>/gi) || []).length;
+          yield {
+            type: 'tool_calls',
+            toolCalls: _xc,
+            ...((_open > _close) ? { maybeTruncated: 'xml' } : {}),
+          };
+        }
       }
       /**
        * 扣住了、却没认成工具调用 —— 那多半是模型在**讲解**这段格式（或者名字不认识）。
@@ -1166,7 +1193,13 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
          * 续写要靠它接上，丢了就等于「同一句话少一截」 */
         const _t2 = _xmlGuard.flush();
         if (_t2) yield { type: 'text', text: _t2 };
-        yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name) };
+        /* 【2026-11-27 恢复】流被掐断时攒着的 tool_calls 参数**必然**可能半截 → 'json' 档。
+         * agent 侧逐条试 JSON.parse：解析得动的照常跑，解析不动的拦下并回一条能看懂的错。 */
+        yield {
+          type: 'tool_calls',
+          toolCalls: [...acc.values()].filter((t) => t.name),
+          maybeTruncated: 'json',
+        };
         acc.clear();
       } catch {}
     }

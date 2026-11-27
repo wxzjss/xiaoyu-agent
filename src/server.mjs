@@ -13820,8 +13820,15 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
               }
             } catch { /* 吐不出来就照旧，别把工具卡耽误了 */ }
             /* 【2026-11-11 加】ts 跟着转发：前端实时流的工具卡也算耗时 */
+            /* 【2026-11-27 修·ms 被吞在转发这一跳】
+             * agent.mjs:2800 明明算好了 `ms: _durMs` 一起发出来，
+             * 可这里转发时只挑了 id/name/ok/output/images —— **ms 就丢在这一行**。
+             * 后果：实时看到的工具卡永远不显示耗时（刷新页面走历史反而有，因为
+             * 历史那条是 items.js:495 从 t.ms 读的）。前端 items.js:709 早就
+             * 写好了 `ms: Number(it.ms) || 0`，等的就是这个字段。
+             * 补上即可，不用动别处。 */
             if (ev.type === 'tool_start') send({ type: 'tool_start', id: ev.id, name: ev.name, args: ev.args, ts: ev.ts });
-            else send({ type: 'tool_end', id: ev.id, name: ev.name, ok: ev.ok, output: ev.output, images: ev.images || 0 });
+            else send({ type: 'tool_end', id: ev.id, name: ev.name, ok: ev.ok, output: ev.output, images: ev.images || 0, ms: ev.ms || 0 });
           }
         },
       });

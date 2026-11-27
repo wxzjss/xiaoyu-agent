@@ -2816,11 +2816,23 @@ function appendLiveItem(items, ev) {
     /* 【2026-11-27 恢复】封口要钉在**最近那条正文**上，别只钉「最后一条」。
      * 以前最后一条不是 text（比如收尾前还想了两句 → think）就 break，等于没封 ——
      * 下一轮开头那句话于是并进了上一轮的收尾里（跨轮粘连）。 */
-    for (let i = items.length - 1; i >= 0; i--) {
-      const it = items[i];
-      if (!it || it.k !== 'text') continue;
-      try { Object.defineProperty(it, '__segEnd', { value: true, enumerable: false, configurable: true }); } catch { it.__segEnd = true; }
-      break;
+    /* 【2026-11-27 修·两种轮末语义不一样】
+     *   · done（这一轮真结束了）—— 封口钉在**最近那条正文**上：收尾前可能还夹着 think，
+     *     不往后找就会漏封，下一轮开头那句并进上一轮（cross-turn 粘连）；
+     *   · aborted / error（这一轮被打断）—— 只封「最后一条就是正文」的情形：
+     *     被打断时后面还挂着 think 的，那句正文本来就没说完，不封（否则续写的半句被劈成两个气泡）。 */
+    if (ev.type === 'done') {
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        if (!it || it.k !== 'text') continue;
+        try { Object.defineProperty(it, '__segEnd', { value: true, enumerable: false, configurable: true }); } catch { it.__segEnd = true; }
+        break;
+      }
+    } else {
+      const p = items.length ? items[items.length - 1] : null;
+      if (p && p.k === 'text') {
+        try { Object.defineProperty(p, '__segEnd', { value: true, enumerable: false, configurable: true }); } catch { p.__segEnd = true; }
+      }
     }
     return;
   }
@@ -3060,7 +3072,10 @@ function appendLiveItem(items, ev) {
      * 两条路径读到同一个数；事件没带就留 0（前端 fmtDur 对 <=0 不显示，不崩）。 */
     if (ev.kind === 'end') it.endedAt = Number(ev.endedAt) || 0;
     const _st = String(ev.text || '').trim();
-    if (_st && (ev.kind === 'step' || ev.kind === 'start' || ev.kind === 'mail')) {
+    /* 【2026-11-27 修·start 不是「一步」】start 事件那句话是卡片状态（「开始」），
+     * 不是步骤流水；混进 steps 会让步数与实际步数差一（parity 门禁抓到的就是这个）。
+     * 只收 step / mail 两类真步骤。 */
+    if (_st && (ev.kind === 'step' || ev.kind === 'mail')) {
       it.steps.push({ kind: String(ev.kind || 'step'), t: _st });
       /* 【2026-11-23 主人钦点·前端可见条数不设限】原来只留最后 40 步，
        * 子Agent 卡点开就是一小截。现在跟名册同口径（2000 是防爆上限，不是显示上限）。 */

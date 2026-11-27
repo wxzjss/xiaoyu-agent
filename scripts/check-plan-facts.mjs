@@ -244,6 +244,9 @@ for (const doc of docs) {
 
   // 1. 路径/行号引用（围栏内的不算）
   for (const r of extractRefs(scanText)) {
+    /* 【2026-11-27 修·占位符不是引用】文档里用 `scripts/xxx.mjs` 这种写法举例（教人怎么核脚本），
+     * 它不是真路径。以前会被当成「引用了一个不存在的文件」报红 —— 那是判据在罚举例的人。 */
+    if (/xxx|…|<[^>]*>/.test(String(r.path || ''))) continue;
     checked += 1;
     const n = lineCount(r.path);
     if (n < 0) {

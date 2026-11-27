@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 把「两份数据」拍平成一份 keyed 清单。
  *
  * 规格 4.2 / 4.3：
@@ -318,6 +318,62 @@ function turnToItems(turn, abs, userChars) {
   /* reasoning 在正文生成后附到同一条助手气泡，默认不单独占屏。 */
   const reasoning = !turn.whale ? String(turn.reasoning || '') : '';
 
+  /**
+   * 【2026-11-28 修·主人报「退出重进后，夹在工具调用之间的思考链消失了」】
+   *
+   * 真凶（用真实数据量的，不是猜的）：下面这个分支的入口判据是
+   * `hasText(text) || outs.length` —— **思考根本不在这个判据里**。
+   *
+   * 真实会话里最常见的形态恰恰是「这一圈只调了工具、一个字没说，但想了半天」：
+   * 量了 61 个会话 13735 条消息，**有思考的 assistant 2938 条里 2498 条（85%）
+   * 是「有工具、有思考、没正文」**。这些圈走到这里：
+   *   · `hasText(text)` = false、`outs.length` = 0 → 整个分支跳过；
+   *   · 思考（reasoning）只在这个分支里的两个 push 里携带 → **跟着一起丢**；
+   *   · 工具是下面那个独立循环 push 的 → **工具还在**。
+   * 于是屏幕上就是「柜子里一堆工具卡，中间那几段思考一个都没有」。
+   * 直播时看得见（think 是独立事件、liveToItems 单独 push），一刷新就没了。
+   * 实测：直播侧应见思考 5658 段 → 历史侧实存 2952 段，**丢了 2706 段**；
+   * 222 轮里 **125 轮（56%）整轮思考全灭**。
+   *
+   * 修法：思考**独立成一条 think 条目**，放在工具之前 push ——
+   * 不再依赖「有没有正文」这个判据。这一改同时也正好满足主人 2026-11-28 的另一条
+   * 要求「思考链不放在柜子里」：思考现在从源头就是独立条目，
+   * 前端 toRows 遇到它就收口，屏幕上自然是「柜子A → 思考 → 柜子B」。
+   *
+   * 三条边界：
+   *   · 只有**真有字**才出条目（空 reasoning 不出，免得屏幕上多个空折叠框）；
+   *   · `running: false` —— 历史里的思考一定是「想完了」的；
+   *   · key 用 `-th` 后缀，跟工具（-tl）和文件（-f）不撞。
+   */
+  /**
+   * 【2026-11-27 恢复·有正文的轮次：思考挂在助手气泡上，不单独占屏】
+   *
+   * 11-28 那轮为了救「只有工具+思考、没正文的那些圈」把思考一律独立成条；
+   * 可「有正文」的轮次这样一来屏幕上就多一个独立思考块（主人原来要的是挂在气泡里）。
+   * 两条要求可以并存：
+   *   · 这一轮**有正文** → 思考挂到 assistant 条目的 reasoning 字段（气泡里可点开），不另出 think 条；
+   *   · 这一轮**没正文**（只有工具/只有思考）→ 独立思考条（11-28 的修复不丢：85% 就是这种形态）。
+   */
+  const _textEarly = String(turn.text || '');
+  const _attachReasoning = hasText(_textEarly) ? reasoning : '';
+  if (hasText(reasoning) && !_attachReasoning) {
+    out.push({ kind: 'think', key: key + '-th', text: reasoning, running: false, isLive: false });
+  }
+
+  /**
+   * 【2026-11-28 改·思考不再挂在气泡上】
+   *
+   * 思考已经在上面对独立 push 成 think 条目了（见那段「退出重进后消失」的注释）。
+   * 这里要是还往 assistant 条目上带 reasoning，屏幕上就会出两份：
+   * 一份独立思考块（上面那个 push）、一份气泡里可点开的折叠块。
+   *
+   * 所以两个 assistant 分支里的 `reasoning` 字段一律留空 —— 它们是同一份数据的
+   * 两个消费点，只保留「独立条目」这一条路。
+   *
+   * 注意：`reasoning` 这个变量本身还要用（上面那个 push 拿它判空），别删。
+   * 下面只用 `''` 覆盖掉交给气泡的那一份。
+   */
+
   const tools = Array.isArray(turn.tools) ? turn.tools : [];
   /** 她这一轮发出去的文件（服务端存的是 turn.out，老字段名 _out）：
    *  【2026-11-10 收编（A2）】不再由 AssistantBubble 调 attachFiles 往气泡上挂，
@@ -364,7 +420,7 @@ function turnToItems(turn, abs, userChars) {
           key,
           who: String(turn.who || '').trim() || mainAgentName(),
           bubbles: [text],
-          reasoning,
+          reasoning: _attachReasoning,   /* 有正文时挂在这里；没正文时思考走独立 think 条 */
           rewindId: numOrNull(turn.rewindId),
           ts: numOrNull(turn.ts),
           edited: Boolean(turn.edited),
@@ -387,7 +443,7 @@ function turnToItems(turn, abs, userChars) {
        * （文件卡由下面的循环单独画，不靠这个壳落脚 —— 那本来就是这个分支的本意。）
        * 现在入口就要求真有正文；纯文件轮只画文件卡，绝不留空壳。 */
       bubbles: [text],
-      reasoning,
+      reasoning: _attachReasoning,   /* 有正文时挂在这里；没正文时思考走独立 think 条 */
       rewindId: numOrNull(turn.rewindId),
       ts: numOrNull(turn.ts),
       edited: Boolean(turn.edited),
@@ -488,9 +544,32 @@ function liveToItems(items, running, startedAt) {
    * **不是** mainAgentName()（历史兜底固定小鱼）—— 切到小鲸时她正在说的话
    * 必须署小鲸，否则屏幕上会出现"小鲸在说、署名却是小鱼"。 */
   const speaker = turnSpeaker();
+  /*
+   * 【2026-11-27 恢复·直播里 think 跟着后面那条助手回复走】
+   *
+   * 主人要的是「思考挂在气泡里可点开」，直播这半边原来把 think 当独立条目 push，
+   * 屏幕上就多一个「正在想…」的独立块，跟历史那半边两种画法。
+   * 现在：先攒着；下一条助手正文来了就挂到它的 reasoning 上；
+   * 要是中间先来工具/文件（说明这段思考没换来正文），再把它当独立 think 条补出去 —— 一个字不丢。
+   */
+  let _pendingThink = '';
+  const _flushThink = () => {
+    const t = _pendingThink;
+    _pendingThink = '';
+    if (t.trim()) out.push({ kind: 'think', key: 'lth-' + out.length, text: t, running: false, isLive: true });
+  };
+  const _takeThink = (base) => {
+    const extra = _pendingThink;
+    _pendingThink = '';
+    const b = String(base || '');
+    if (!b) return extra;
+    return extra ? (b + '\n\n' + extra) : b;
+  };
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     if (!it || !it.k) continue;
+    /* 不是思考、也不是正文的事件（工具 / 文件 / 子任务 / 提示…）= 真正的分段线：先把攒的思考补出去。 */
+    if (it.k !== 'think' && it.k !== 'text') _flushThink();
     const key = 'l-' + i;
     if (it.k === 'text') {
       /**
@@ -557,7 +636,7 @@ function liveToItems(items, running, startedAt) {
             key,
             who: speaker,
             bubbles: [String(it.t || '')],
-            reasoning: String(it.reasoning || ''),
+            reasoning: _takeThink(it.reasoning),
             rewindId: null,
             ts: T,
             edited: false,
@@ -572,7 +651,7 @@ function liveToItems(items, running, startedAt) {
         key,
         who: speaker,
         bubbles: [String(it.t || '')],
-        reasoning: String(it.reasoning || ''),
+        reasoning: _takeThink(it.reasoning),
         rewindId: null,
         ts: T,
         edited: false,
@@ -596,7 +675,8 @@ function liveToItems(items, running, startedAt) {
        */
       const thinkText = String(it.t || '');
       if (!thinkText.trim()) continue;
-      out.push({ kind: 'think', key, text: thinkText, running: running !== false, isLive: true });
+      /* 先攒着，等后面那条正文（见上面 _pendingThink 那段）；没正文时到分段线/收尾会补出去。 */
+      _pendingThink += thinkText;
     } else if (it.k === 'tool') {
       /**
        * 【2026-11-10 主人定：压缩一律不显示】
@@ -1213,22 +1293,25 @@ export function buildMerged(snap) {
       const segThinks = seg.filter((x) => x && x.kind === 'think');
 
       if (segHasTool) {
-        /* 这一段在干活：思考属于这段活，**原位置保留**，让它跟工具一起进柜子。 */
+        /* 这一段在干活：思考属于这段活，**原位置保留**（现在是独立 think 条目，
+         * 前端 toRows 遇到它就收口 → 屏幕上「柜子A 思考 柜子B」）。 */
         kept.push(...seg);
       } else if (segThinks.length && end < list.length && list[end].kind === 'assistant') {
-        /* 一段纯思考 + 紧跟着她的话：并进那句的 reasoning，不单独占屏。
+        /**
+         * 【2026-11-28 改·纯思考不再并进气泡，就留在原地当独立块】
          *
-         * 【2026-11-22 修·别再给这里加 isLive 判断】
-         * 我一度在这里加了 `&& !list[end].isLive`，想法是「她正想着就该看得见」——
-         * 结果是 6 条探针同时挂（check-live-items-parity 2 条、check-log-react 4 条），
-         * 而且挂得很隐蔽：数据没崩，只是 think 留在屏幕上多占一行。
+         * 原来这里把「一段纯思考 + 紧跟着她的话」的思考**并进 bubbles 的 reasoning**、
+         * 从清单里删掉，理由是「她想了想然后说了，不单独占屏」。
          *
-         * 原来的契约就是**无条件合并**（直播态也一样），屏幕对这一条早有断言。
-         * 真要看「她正在想」这件事，有专门的流式思考通道，不靠这行独立的 think 条目。
-         * 所以这里不加任何 isLive 条件。 */
-        const as = list[end];
-        as.reasoning = [as.reasoning].concat([segThinks.map((x) => x.text).filter(Boolean).join('\n\n')])
-          .filter(Boolean).join('\n\n');
+         * 现在口径变了（主人 2026-11-28：「思考链不放在柜子里」，改成独立展示），
+         * 而且 11-28 那天还查清了另一半问题：历史里 `reasoning` 只在
+         * 「有正文」的气泡分支里携带，**没正文的圈（85%）整块丢**。
+         * 既然思考现在是独立条目、不再依赖气泡，就没理由再把它藏进气泡里。
+         *
+         * 所以：原样留着（`kept.push(...seg)`），不合并、不删除。
+         * 屏幕上是「思考块 → 她的那句话」，两块都看得见，谁也不吞谁。
+         */
+        kept.push(...seg);
       } else {
         /* 其余（纯思考后面没人说话 / 直播）原样留着，别丢。 */
         kept.push(...seg);

@@ -266,8 +266,12 @@ console.log('\n一·二、投影契约：直接断言条目、顺序和字段');
   for (const [path, [card, ...rest]] of [['增量', svInc], ['重放', svOne]]) {
     ok(card.k === 'worker' && card.id === 'w' && card.name === '子任务' && card.status === 'ok' && card.note === '完成'
       && card.startedAt === 10 && card.endedAt === 20
-      && J(card.steps) === J(Array.from({ length: 40 }, (_, i) => ({ kind: 'step', t: String(i + 1) })))
-      && J(rest) === J([{ k: 'text', t: 'AB' }]), '子任务更新不切断正文，保留事件时间和最后 40 步：' + path);
+      /* 【2026-11-27 修·判据跟上主人 11-23 的改动】
+       * 原来这里要求「只留最后 40 步」—— 主人 2026-11-23 明确要求「前端可见条数不设限」，
+       * 代码已改成保留全部（2000 只是防爆上限，不是显示上限）。
+       * 所以这里改成：41 步一条不少（判据本意不变：**更新不许丢步**、不许切断正文、时间戳来自事件）。 */
+      && J(card.steps) === J(Array.from({ length: 41 }, (_, i) => ({ kind: 'step', t: String(i) })))
+      && J(rest) === J([{ k: 'text', t: 'AB' }]), '子任务更新不切断正文，保留事件时间和全部步数（不设限）：' + path);
   }
 }
 

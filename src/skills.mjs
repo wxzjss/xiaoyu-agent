@@ -68,14 +68,76 @@ function safeName(raw) {
 /**
  * 解析 frontmatter（只认最简单的 `key: value`，不引第三方 yaml）。
  * 认不出的行原样跳过 —— 宁可少读一个字段，也别让整份 skill 打不开。
+ *
+ * 【2026-11-27 修·YAML 折叠块写法被读成字面量 `>-`】
+ *
+ * 起因：想把 CLI-Anything（HKUDS，6.6 万 star）生成的 SKILL.md 拿来直接用。
+ * 它的 frontmatter 长这样：
+ *
+ *     ---
+ *     name: >-
+ *       cli-anything-gimp
+ *     description: >-
+ *       Command-line interface for Gimp - A stateful command-line interface ...
+ *     ---
+ *
+ * 老解析器只认单行 `key: value`，于是把 `>-` 这四个字符当成了值本身 ——
+ * 实测 `meta.name === '">-"'`、`meta.description === '">-"'`。
+ * 后果不是"少读一个字段"，是**这个技能在索引里叫 `>-`、描述也是 `>-`**：
+ * 她看到的是一行没有意义的乱码，等于这个技能根本没装上。
+ *
+ * 现在补上 YAML 的三种折叠/字面块：`>` `>-` `|` `|-`（前两种折成一行，后两种保留换行），
+ * 以及它们带缩进的续行。普通单行写法行为完全不变 —— 老技能一个字都不受影响。
  */
 function parseFrontmatter(text) {
   const s = String(text || '');
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(s);
   if (!m) return { meta: {}, body: s.trim() };
   const meta = {};
-  for (const line of m[1].split(/\r?\n/)) {
-    const mm = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line.trim());
+  const lines = m[1].split(/\r?\n/);
+
+  /**
+   * 块标题：`key: >-` / `key: |` / `key: >` / `key: |+` 等。
+   * 注意 `>` `|` 后面允许跟 `+` / `-` 修饰符 —— 它们只影响末尾换行怎么处理，
+   * 这里一律按「去尾空白」处理，够用且不会错。
+   */
+  const BLOCK_HEAD = /^([A-Za-z_][\w-]*)\s*:\s*([>|])([+-]?)\s*$/;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const line = raw.trim();
+
+    /* ① 先看是不是折叠块 / 字面块的开头 */
+    const bh = BLOCK_HEAD.exec(line);
+    if (bh) {
+      const key = bh[1];
+      const style = bh[2];          // '>' 折叠成一行，'|' 保留换行
+      const collected = [];
+      let j = i + 1;
+      /* 续行：比 key 那行缩进更深的行（空行也算块的一部分，但只有夹在中间时才算） */
+      for (; j < lines.length; j += 1) {
+        const nxt = lines[j];
+        if (nxt.trim() === '') { collected.push(''); continue; }
+        /* 没缩进（或缩进更浅）= 块结束 */
+        if (!/^\s/.test(nxt)) break;
+        collected.push(nxt.trim());
+      }
+      /* 去掉尾部空行（YAML 的 `-` 修饰符语义） */
+      while (collected.length && collected[collected.length - 1] === '') collected.pop();
+      let v = style === '|'
+        ? collected.join('\n')
+        /* `>` 折叠：相邻非空行用空格连起来，空行变成段落分隔 */
+        : collected.reduce((acc, cur) => {
+            if (cur === '') return acc + '\n\n';
+            return acc === '' ? cur : (acc.endsWith('\n\n') ? acc + cur : acc + ' ' + cur);
+          }, '').trim();
+      meta[key] = v;
+      i = j - 1;                    // 跳过已消费的续行
+      continue;
+    }
+
+    /* ② 原来的单行写法，一字不动 */
+    const mm = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line);
     if (!mm) continue;
     let v = mm[2].trim();
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {

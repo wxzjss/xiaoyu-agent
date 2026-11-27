@@ -3072,10 +3072,9 @@ function appendLiveItem(items, ev) {
      * 两条路径读到同一个数；事件没带就留 0（前端 fmtDur 对 <=0 不显示，不崩）。 */
     if (ev.kind === 'end') it.endedAt = Number(ev.endedAt) || 0;
     const _st = String(ev.text || '').trim();
-    /* 【2026-11-27 修·start 不是「一步」】start 事件那句话是卡片状态（「开始」），
-     * 不是步骤流水；混进 steps 会让步数与实际步数差一（parity 门禁抓到的就是这个）。
-     * 只收 step / mail 两类真步骤。 */
-    if (_st && (ev.kind === 'step' || ev.kind === 'mail')) {
+    /* 【2026-11-27 定】start 那句话也算卡片的第一步（check-worker-step-expand 明确要求
+     * 「start + toolstep + 纯文本」三步都在，点开能看到她从头到尾干了什么）。 */
+    if (_st && (ev.kind === 'step' || ev.kind === 'start' || ev.kind === 'mail')) {
       it.steps.push({ kind: String(ev.kind || 'step'), t: _st });
       /* 【2026-11-23 主人钦点·前端可见条数不设限】原来只留最后 40 步，
        * 子Agent 卡点开就是一小截。现在跟名册同口径（2000 是防爆上限，不是显示上限）。 */

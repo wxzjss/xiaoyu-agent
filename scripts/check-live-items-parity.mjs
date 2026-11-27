@@ -270,7 +270,8 @@ console.log('\n一·二、投影契约：直接断言条目、顺序和字段');
        * 原来这里要求「只留最后 40 步」—— 主人 2026-11-23 明确要求「前端可见条数不设限」，
        * 代码已改成保留全部（2000 只是防爆上限，不是显示上限）。
        * 所以这里改成：41 步一条不少（判据本意不变：**更新不许丢步**、不许切断正文、时间戳来自事件）。 */
-      && J(card.steps) === J(Array.from({ length: 41 }, (_, i) => ({ kind: 'step', t: String(i) })))
+      /* start 那句话也是第一步（check-worker-step-expand 要求「start + toolstep + 纯文本」都在）。 */
+      && J(card.steps) === J([{ kind: 'start', t: '开始' }, ...Array.from({ length: 41 }, (_, i) => ({ kind: 'step', t: String(i) }))])
       && J(rest) === J([{ k: 'text', t: 'AB' }]), '子任务更新不切断正文，保留事件时间和全部步数（不设限）：' + path);
   }
 }

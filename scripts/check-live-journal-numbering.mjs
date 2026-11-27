@@ -26,6 +26,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { makeChecker } from './_harness_util.mjs';
 
 const t = makeChecker('直播日志·编号自洽');
@@ -89,74 +90,101 @@ function sliceBlock(s, startToken) {
   t.ok('合并分支会给返回的 ev 盖 rev', /_?ev\.rev\s*=/.test(body));
 }
 
-/* ── 三、行为：真跑一遍合并分支，落盘读回来逐条查 ────────────── */
+/* ── 三、行为：**真跑源码里那两个函数**，不搞复刻 ────────────── */
 {
-  /* 直接 import 不到（appendLiveCacheRaw 不是导出的内部函数），
-   * 所以这里用**结构等价的最小复刻**验不变式：
-   * 造一个 live，按合并分支的规则喂事件，再看「返回的那个对象」有没有号。
-   * 复刻一旦跟真代码脱节，上面第二组的源码断言会先红 —— 两层互为保险。 */
-  const LIVE_MAX = 500;
-  function makeLive() { return { sessionId: 'probe', events: [], items: [], rev: 0 }; }
-  function append(live, ev) {
-    const sameKind = (ev.type === 'reasoning' || ev.type === 'text')
-      && live.events.length
-      && live.events[live.events.length - 1].type === ev.type;
-    if (sameKind) {
-      const last0 = live.events[live.events.length - 1];
-      live.rev += 1;
-      live.events[live.events.length - 1] = {
-        ...last0, text: String(last0.text || '') + String(ev.text || ''), rev: live.rev,
-      };
-      /* 这就是修好的那两行 */
-      ev.seq = typeof last0.seq === 'number' ? last0.seq : live.events.length - 1;
-      ev.rev = live.rev;
-      return ev;
+  /**
+   * 【2026-11-27 换掉复刻版·复刻会骗人】
+   *
+   * 第一版这里是「结构等价的最小复刻」——自己手抄一份合并逻辑，再验那份抄件。
+   * 问题：抄件永远是对的，真代码改坏了它也不会红。这跟「只看代码说修好了」没区别。
+   *
+   * 现在改成：把 `server.mjs` 里的 `journalLiveEvent` / `appendLiveCacheRaw` /
+   * `appendLiveCache` **原样抠出来**（按括号配平截整函数），配上最小桩依赖跑。
+   * 这样跑的就是线上真代码 —— 它坏了这里必红。
+   *
+   * 【踩过的坑·空集上的断言永远真】
+   * 第一版探针直接调 `appendLiveCacheRaw`，绕过了会落盘的 `appendLiveCache`，
+   * 于是落盘 0 条、断言「无编号 0 条」→ 绿得漂亮，其实什么都没验。
+   * 所以下面第一条就是**「必须真落到了盘」**，落盘条数不够直接判红。
+   */
+  function sliceFn(s, token) {
+    const i = s.indexOf(token);
+    if (i < 0) return '';
+    const b = s.indexOf('{', i);
+    if (b < 0) return '';
+    let depth = 0;
+    for (let k = b; k < s.length; k++) {
+      if (s[k] === '{') depth++;
+      else if (s[k] === '}') { depth--; if (depth === 0) return s.slice(i, k + 1); }
     }
-    if (live.events.length < LIVE_MAX) {
-      live.rev += 1;
-      ev.seq = live.events.length;
-      ev.rev = live.rev;
-      live.events.push(ev);
-      return ev;
-    }
-    return null;
+    return '';
   }
 
-  const live = makeLive();
+  const fJournal = sliceFn(src, 'function journalLiveEvent(');
+  const fRaw = sliceFn(src, 'function appendLiveCacheRaw(');
+  const fCache = sliceFn(src, 'function appendLiveCache(');
+  t.ok('三个函数都从源码里抠出来了（不是复刻）',
+    fJournal.length > 300 && fRaw.length > 1000 && fCache.length > 100,
+    `journal=${fJournal.length} raw=${fRaw.length} cache=${fCache.length}`);
+
+  /* 最小桩：只补这三个函数用到的外部符号 */
+  const STUB = `
+const LIVE_MAX_EVENTS = 500;
+const LIVE_SOFT_MAX = 400;
+const LIVE_CAP_NOTICE_TEXT = '(cap)';
+const liveJournalHeads = new WeakSet();
+const __OUT = [];
+function appendLiveItem() {}
+function startLiveJournal() {}
+function liveJournalFor(sid) { return sid; }
+function __diagAppend(_p, line) { __OUT.push(JSON.parse(line.trim())); }
+function maybeNudgeProgress() {}
+`;
+  const mod = STUB + '\n' + fJournal + '\n' + fRaw + '\n' + fCache + '\n'
+    + 'export { appendLiveCache, appendLiveCacheRaw, __OUT };\n';
+
+  const tmpMod = path.join(DIR, 'probe-real.mjs');
+  fs.writeFileSync(tmpMod, mod, 'utf8');
+
+  const M = await import(pathToFileURL(tmpMod).href);
+  const live = { sessionId: 'probe', events: [], items: [], rev: 0 };
   const fed = [
-    { type: 'text', text: '第一句' },
-    { type: 'text', text: '第二句' },       // 合并分支
-    { type: 'text', text: '第三句' },       // 合并分支
+    { type: 'text', text: 'A' },
+    { type: 'text', text: 'B' },            // 合并分支
+    { type: 'text', text: 'C' },            // 合并分支
     { type: 'tool_start', id: 'c1', name: 'read_file' },
-    { type: 'reasoning', text: '想一想' },
-    { type: 'reasoning', text: '再想' },    // 合并分支
+    { type: 'reasoning', text: 'R1' },
+    { type: 'reasoning', text: 'R2' },      // 合并分支
   ];
-  const returned = fed.map((e) => append(live, e)).filter(Boolean);
+  /* 走真链路：appendLiveCache（→ 落盘）→ appendLiveCacheRaw */
+  const ret = fed.map((e) => M.appendLiveCache(live, e));
+  const journal = M.__OUT;
 
-  t.ok('每条返回的事件都带数字 seq', returned.every((e) => typeof e.seq === 'number'),
-    returned.map((e) => e.seq).join(','));
-  t.ok('每条返回的事件都带数字 rev', returned.every((e) => typeof e.rev === 'number'),
-    returned.map((e) => e.rev).join(','));
-  t.ok('合并分支不再吐裸事件（text 三条全有号）',
-    returned.slice(0, 3).every((e) => typeof e.seq === 'number' && typeof e.rev === 'number'));
-  t.ok('合并进去的那几条 seq 相同（它们是同一条累积事件）',
-    returned[0].seq === returned[1].seq && returned[1].seq === returned[2].seq,
-    returned.slice(0, 3).map((e) => e.seq).join(','));
+  /* 【先验「真的落盘了」】不然后面全是空集上的漂亮话 */
+  t.ok('真的落到了盘（6 条事件 → 6 条日志，不是空集）', journal.length === 6,
+    '实际 ' + journal.length + ' 条');
+
+  const bad = journal.filter((o) => !(o && o.ev
+    && typeof o.ev.seq === 'number' && typeof o.ev.rev === 'number'));
+  t.ok('落盘的每一条都有数字 seq 和 rev（真代码跑出来的）', bad.length === 0,
+    bad.length ? bad.map((o) => (o.ev && o.ev.type) + ':seq=' + (o.ev && o.ev.seq)).join(' ') : '6/6');
+
+  const texts = journal.filter((o) => o.ev.type === 'text').map((o) => o.ev);
+  t.ok('合并分支那两条（B/C）也带编号，不再吐裸事件',
+    texts.length === 3 && texts.every((e) => typeof e.seq === 'number'),
+    texts.map((e) => `seq=${e.seq},rev=${e.rev}`).join(' '));
+  t.ok('三条 text 的 seq 相同（它们表达同一条累积事件）',
+    texts.length === 3 && new Set(texts.map((e) => e.seq)).size === 1,
+    texts.map((e) => e.seq).join(','));
   t.ok('rev 严格递增（增量游标靠它推进）',
-    returned.every((e, i) => i === 0 || e.rev > returned[i - 1].rev),
-    returned.map((e) => e.rev).join(','));
+    journal.every((o, i) => i === 0 || o.ev.rev > journal[i - 1].ev.rev),
+    journal.map((o) => o.ev.rev).join(','));
 
-  /* 真正「落盘 → 读回来」走一遍，确认 JSON 这一层没把字段弄丢 */
-  const f = path.join(DIR, 'probe.jsonl');
-  fs.mkdirSync(DIR, { recursive: true });
-  for (const e of returned) fs.appendFileSync(f, JSON.stringify({ k: 'ev', ev: e }) + '\n', 'utf8');
-  const lines = fs.readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean);
-  let bad = 0;
-  for (const l of lines) {
-    const o = JSON.parse(l);
-    if (!(o.ev && typeof o.ev.seq === 'number' && typeof o.ev.rev === 'number')) bad++;
-  }
-  t.ok('落盘再读回来，' + lines.length + ' 条一条不缺编号', bad === 0, bad + ' 条缺');
+  /* 返回值这条路也要有号（它是 journalLiveEvent 的入参） */
+  const okRet = ret.filter(Boolean);
+  t.ok('函数返回的每个 ev 也都带号（落盘取的正是它）',
+    okRet.length === 6 && okRet.every((e) => typeof e.seq === 'number' && typeof e.rev === 'number'),
+    okRet.length + ' 个返回，' + okRet.filter((e) => typeof e.seq === 'number').length + ' 个有 seq');
 }
 
 /* ── 四、真数据体检：生效目录里最近那份日志 ──────────────────── */

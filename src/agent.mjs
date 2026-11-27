@@ -50,6 +50,8 @@ import { adminPromptBlock } from './admin-mode.mjs';
 // 办事模式：主智能体不自己动手，只派活/检查/验收/压上下文。
 import { taskOn, KEEP_TOOLS as TASK_KEEP_TOOLS } from './task-mode.mjs';
 import { plan as planToolLayers } from './harness/scheduler.mjs';
+/* 【2026-11-27 修·identifiers 抓到的真 bug】appendJournal 用了却没导入 —— 截断记账那条路会 ReferenceError。 */
+import { appendJournal } from './harness/journal.mjs';
 /* 【2026-11-21 加·工具 schema 渐进加载】见 src/tool-deferral.mjs 文件头。
  * 只有**真正发给上游那一处**走收口，enabledToolSchemas 原样保留给
  * subagent / persona 用（它们要的是完整工具表，不是存根）。 */

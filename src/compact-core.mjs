@@ -39,7 +39,8 @@ import { mkdirSync, writeFileSync, existsSync, readdirSync, statSync, unlinkSync
 /* 【2026-11-25 加】回收 slim 原文改走异步 IO：同步 statSync 全目录一遍
  * 在 16958 个文件的会话上要 128 秒，事件循环被按住 = 主人看到的「未响应」。 */
 import { promises as fsp } from 'node:fs';
-import { join, relative } from 'node:path';
+/* 【2026-11-27 修·identifiers 抓到的真 bug】resolve 用了却没导入 —— 摘要归档那条路会 ReferenceError。 */
+import { join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { config } from './config.mjs';
 import { currentCalibration } from './compress.mjs';

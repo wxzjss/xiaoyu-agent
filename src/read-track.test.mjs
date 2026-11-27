@@ -94,9 +94,9 @@ check('P1-4 先写后读 → 不降级', _dump('w2')[0].mode === 'write', JSON.s
 // 14. 改过的排前面（读的在后面）
 _clearAll();
 noteFileRead('w3', 'read-only.mjs', 10);
-noteFileWrite('w3', 'i-wrote-this.mjs', 20);
+noteFileWrite('w3', 'i-wrote-mine.mjs', 20);
 const hint3 = restoreHint('w3');
-check('P1-4 改过的排前面', hint3.indexOf('i-wrote-this.mjs') < hint3.indexOf('read-only.mjs'), hint3);
+check('P1-4 改过的排前面', hint3.indexOf('i-wrote-mine.mjs') < hint3.indexOf('read-only.mjs'), hint3);
 
 // 15. 没写过 → 不输出「改过」空段
 _clearAll();

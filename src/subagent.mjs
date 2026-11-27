@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 子智能体：叫一个「小鲸」出来，独立跑一轮完整的干活循环。
  *
  * 跟主人的那个「我」完全分开：
@@ -317,6 +317,32 @@ function bottomLineText(who) {
  */
 const DEFAULT_MAX_ROUNDS = Infinity;
 /**
+ * 【2026-11-27 恢复·子Agent 轮数规则（主人 2026-11-24 钦点）】
+ *
+ * 原话：「子Agent 的 40 轮上限就停改为不设上限，但每 40 轮系统提醒该子Agent
+ *        必须汇报一次进度，如果没汇报那就 50 轮时再提醒一次，以此类推，直到汇报为止」
+ *
+ * 为什么要这么细：不设上限之后，一个跑飞的子Agent 可能闷头干一小时、主人完全看不见；
+ * 而「催一次」不够 —— 她那次没交，就再也不会催了。所以按 10 轮步长一路催下去。
+ */
+export const WORKER_REPORT_FIRST_ROUND = 40;
+export const WORKER_REPORT_RETRY_STEP = 10;
+
+/**
+ * 下一次该在第几轮催（参数/返回都是 0 基轮序号）。
+ *   · 交了进度 → 从这一轮起再数 40 轮（第 40 轮交，第 80 轮再催）；
+ *   · 没交     → 顺延 10 轮（40 → 50 → 60 …）。
+ * 垃圾输入回到第 40 轮，绝不返回负数。
+ */
+export function nextReportAskAfter(idx, outcome) {
+  const r = Number(idx);
+  /* 垃圾输入：回到「第 40 轮该催」这个初始态，绝不返回负数，也不额外加步长。 */
+  if (!Number.isFinite(r) || r < 0) return WORKER_REPORT_FIRST_ROUND - 1;
+  const base = Math.floor(r);
+  if (String(outcome || "") === "reported") return base + WORKER_REPORT_FIRST_ROUND;
+  return base + WORKER_REPORT_RETRY_STEP;
+}
+/**
  * 默认总超时。
  *
  * 【2026-11-16 一起改成不设上限】轮数都不限了，再卡 30 分钟就没意义。
@@ -562,6 +588,14 @@ export async function runSubagent({
   // 她说过的最后一句结论，到这里兜着 —— 万一中途抛出、或者调用方那条路断了，
   // finally 里还能把它投进信箱，主人至少能看到她说的话。
   let lastSaid = '';
+/* 【2026-11-27 恢复】催进度的状态机：
+ *   nextReportAsk —— 下一次该在第几轮催（0 基）；
+ *   reportAskedAt —— 上一次在第几轮催的（用来判「催过之后她还在干」）；
+ *   reportPending —— 已经催了、正等她那条进度回复；她回的话先当进度，不当收工。 */
+let nextReportAsk = WORKER_REPORT_FIRST_ROUND - 1;
+let reportAskedAt = -1;
+let reportPending = false;
+const progressReports = [];
   // 她的话要是已经由调用方（ask_subagent）投过一次，这里就不重复投了。
   // 子智能体自己不知道外面投没投，所以这里按「调用方有没有拿到结论」判断：
   // 拿到 ok 结论的，外面那条路会投；只有异常/半路断掉时才轮到 finally 兜底。
@@ -1085,6 +1119,26 @@ export async function runSubagent({
         }
       } catch {}
 
+      /* 【2026-11-27 恢复】催了但她没停手（没交进度、还在干活）→ 顺延 10 轮，
+       * 不能原地不动变成「只催一次」。 */
+      if (reportAskedAt >= 0 && round > reportAskedAt) {
+        nextReportAsk = reportAskedAt + WORKER_REPORT_RETRY_STEP;
+        reportAskedAt = -1;
+      }
+      /* 到点了就催一份进度（只在「本轮不设上限」时才启用 —— 有上限的调用方自有它的节奏）。 */
+      if (round === nextReportAsk && !Number.isFinite(maxRounds)) {
+        reportPending = true;
+        reportAskedAt = round;
+        messages.push({
+          role: 'user',
+          content: '（到第 ' + (round + 1) + ' 轮了：先花两句话交一份**进度汇报**（做到哪儿、还差什么、下一步）。'
+            + '这是进度汇报，不是收工 —— 交完接着干，别收尾。）',
+          context: true,
+        });
+        /* 催她交一次进度：只催进度，不收她的工 */
+        try { if (onProgress) onProgress('（系统）到第 ' + (round + 1) + ' 轮，催了一次进度汇报'); } catch {}
+      }
+
       if (abortCtrl.signal.aborted) {
         return { ok: false, text: `超时了（${Math.round(timeoutMs / 1000)} 秒还没查完）。已经查到的：\n${trace.join('\n') || '（无）'}`, timedOut: true };
       }
@@ -1229,7 +1283,28 @@ export async function runSubagent({
           clean = kept.join('\n').trim();
         }
 
-        lastSaid = clean || '';
+        /* 【2026-11-27 恢复】她这条要是「催来的进度」而不是收工 —— 收下、记进 progressReports、
+         * 塞回上下文让她接着干。以前没有这道拦截：催进的进度会被当成最终结论交出去，
+         * 主人看到的就是「她干了 40 轮，然后交了两句进度就收工」。 */
+        const __finalText = clean || '';
+        if (reportPending) {
+          reportPending = false;
+          reportAskedAt = -1;
+          const _rep = String(__finalText || '').trim();
+          if (_rep) {
+            progressReports.push(_rep);
+            try { if (onProgress) onProgress(_rep); } catch {}
+            messages.push({ role: 'assistant', content: _rep });
+            messages.push({
+              role: 'user',
+              content: '（收到，进度记下了。这不是收工：接着干，剩下的做完再汇报收尾。）',
+              context: true,
+            });
+            nextReportAsk = nextReportAskAfter(round, 'reported');
+            continue;
+          }
+        }
+        lastSaid = __finalText;
         saidDelivered = true; // 正常返回，ask_subagent 那边会投，别重复
         finishedOk = true;
         outcomeText = clean || '';

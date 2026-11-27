@@ -31,7 +31,7 @@ function workerTraceDir(sessionId) {
 }
 import { featureOnFor } from './features.mjs';
 import { followup, peekInbox, drainTurns, dropWorkerNote } from './inbox.mjs';
-import { drainWorkerMail, finishWorker, listWorkers, noteWorker, workersPath, beatWorker, findStalledWorkers, reapStalledWorker } from './task-mode.mjs';
+import { drainWorkerMail, finishWorker, listWorkers, noteWorker, noteWorkerProgress, workersPath, beatWorker, findStalledWorkers, reapStalledWorker } from './task-mode.mjs';
 import { enforceZhWorkerName } from './name-zh.mjs';
 
 /** 这个会话现在开没开团队模式。读盘失败 = 没开（fail-closed，跟 taskOn 同一口径）。 */
@@ -147,6 +147,19 @@ function pushWorkerEvent(sid, ev) {
  * 【事件走哪条路】不用 ctxNow().pushEvent —— 那是主轮的 live 缓冲，主轮一收尾
  * 就没了；走注入进来的 pushWorkerEvent（liveLogs），主轮结束后前端照样收得到。
  */
+/**
+ * 【2026-11-27 恢复·子Agent 轮数不设上限（主人 2026-11-24 钦点）】
+ *
+ * 原来这里硬封顶 40 轮 —— 子Agent 干活干到一半被掐断，主人看到的是「她停了，但没说为什么」。
+ * 现在：传了就按传的走（不封顶），不传/传垃圾 = Infinity（一直干到她自己收工）。
+ * 「不设上限」的代价由 subagent.mjs 的「每 40 轮催一次进度」兜住（见那边常量）。
+ */
+function clampWorkerRounds(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return Infinity;   // 不传 / 传垃圾 = 不设上限
+  return Math.floor(v);
+}
+
 export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeoutMs }) {
   const sid = String(sessionId || 'default');
   const key = String(wid);
@@ -201,6 +214,10 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
           pushEv('step', line);
           /* 每一行都进轨迹缓冲（封顶 800 行，防长活把内存吃光） */
           try { if (trace.length < 800) trace.push(String(line || '').slice(0, 300)); } catch {}
+          /* 【2026-11-27 恢复】同时写进名册 —— 底部「⚑ N 个在后台干活」的卡读的是
+           * /api/team/workers 的 workers[].progress；只推实时事件的话，点开就是一片空白
+           * （主人 2026-11-23 报的「子Agent干活时点开看不到内容」就是这么来的）。 */
+          try { noteWorkerProgress(sid, key, line); } catch { /* 写名册失败不影响干活 */ }
         },
       });
     } catch (e) {

@@ -7483,6 +7483,18 @@ function stripThinkingTags(input) {
 
 function mdInto(el, rawText) {
   if (!el) return;
+  /**
+   * 【2026-11-27 加·同文本直接跳过（R-2 的第一步）】
+   *
+   * React 那边因为别处 state 变化重渲染时，会带着**同一段**正文再次调 mdInto ——
+   * 而 mdInto 每次都把整段 markdown 重新解析、重建 DOM（长文几百个块）。
+   * 同一段文本、同一个元素，产物必然一样（等价性门禁已钉死），直接跳过即可。
+   *
+   * 只跳过「完全相同」的：文本一变就照旧整段重建（分块缓存是下一步，别在这儿偷懒）。
+   */
+  const __mdKey = String(rawText == null ? '' : rawText);
+  if (el.__mdText === __mdKey) return;
+  el.__mdText = __mdKey;
   /* 【2026-11-05】正文里偶尔会混进模型自己的 <thinking> 块，画之前先剥掉。 */
   const _cleaned = stripXmlToolCalls(stripCompressMemoryText(stripThinkingTags(rawText)));
   if (String(rawText || '').trim() && !String(_cleaned || '').trim()) {

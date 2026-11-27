@@ -1,0 +1,163 @@
+#!/usr/bin/env node
+/**
+ * 门禁：memory_search 必须搜得到归档。
+ *
+ * 【这条门禁在防什么】
+ *
+ * 注入横幅和工具描述都写着「这里只给最近 22 条，共 80 条 —— **更早的用
+ * memory_search 查**」。滚动超 80 条时，最旧的会被 `archiveOverflow`
+ * 写进 `.state/memory-archive/YYYY-MM-DD.md`。
+ *
+ * 2026-11-27 之前的实现里，`searchMemory()` 只读 `activeFile()`，
+ * **从头到尾没碰过归档目录** —— 也就是说那句话是假的：她照着去查，
+ * 永远查不到。真数据佐证：本子滚动区 59 条 + 归档 49 条，那 49 条
+ * 对 memory_search 完全不可见。
+ *
+ * 【为什么必须盯"最老那条能搜到"，而不是盯"代码里有没有 readdir"】
+ *
+ * 代码里加个 readdir 太容易了，加完之后能不能真搜出来是另一回事
+ * （路径拼错、正则没匹配上、按天数窗口筛掉了、排序把老的挤到 limit 外……）。
+ * 所以主打断言一律走**端到端行为**：造 100 条 → 让前 20 条滚进归档 →
+ * 搜第 1 条，必须搜得到。
+ */
+import { mkdirSync, rmSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+/** Windows 上绝对路径直接 import 会报 ERR_UNSUPPORTED_ESM_URL_SCHEME，必须转成 file:// */
+const url = (p) => pathToFileURL(p).href;
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const TMP = join(ROOT, '.tmp-gate-mem-archive');
+rmSync(TMP, { recursive: true, force: true });
+mkdirSync(TMP, { recursive: true });
+process.env.MINI_AGENT_DATA = TMP;
+
+let pass = 0;
+let fail = 0;
+const t = {
+  ok(cond, msg, detail) {
+    if (cond) { pass += 1; console.log('  ✓ ' + msg); }
+    else { fail += 1; console.log('  ✗ ' + msg + (detail ? '  ← ' + detail : '')); }
+  },
+};
+
+const { config } = await import(url(join(ROOT, 'src/config.mjs')));
+
+// ---------------------------------------------------------------- 0 隔离自检
+/**
+ * 【先确认隔离真的生效·MEMORY 第 8 条】
+ * 隔离写错一次就会往主人真实目录写假清单。判据不是「设了环境变量」，
+ * 而是「dataDir 真的指到 tmp」。
+ */
+const isolated = String(config.dataDir).replace(/\\/g, '/').toLowerCase()
+  .includes('.tmp-gate-mem-archive');
+console.log('\n[隔离] dataDir =', config.dataDir);
+if (!isolated) {
+  console.error('!! 隔离没生效，拒绝往下跑（会污染真实记忆本）');
+  process.exit(2);
+}
+console.log('[隔离] ✓ 指向临时目录\n');
+
+const mem = await import(url(join(ROOT, 'src/my-memory.mjs')));
+const REAL_STATE = 'C:/Users/35453/AppData/Roaming/小鱼Agent/data/.state';
+const realFile = join(REAL_STATE, 'my-memory.md');
+const realBefore = existsSync(realFile) ? statSync(realFile).mtimeMs : 0;
+const realArchBefore = existsSync(join(REAL_STATE, 'memory-archive'))
+  ? readdirSync(join(REAL_STATE, 'memory-archive')).length : 0;
+
+// ---------------------------------------------------------------- 1 造 100 条
+console.log('【一】造 100 条，前 20 条必须滚进归档');
+for (let i = 1; i <= 100; i += 1) {
+  mem.appendRolling('第' + i + '条 GATEZQ' + String(i).padStart(3, '0') + ' 这件事');
+}
+const memFile = mem.memoryPath();
+const info = mem.memoryInfo();
+t.ok(info.totalRoll === 80, '① 库里滚动区恰好 80 条（TURN_LIMIT）', '实际 ' + info.totalRoll);
+t.ok(info.keptRoll === 22, '② 注入侧恰好 22 条（INJECT_ROLL，设计如此不算缺陷）', '实际 ' + info.keptRoll);
+
+const archDir = join(config.dataDir, '.state', 'memory-archive');
+const archFiles = existsSync(archDir) ? readdirSync(archDir) : [];
+t.ok(archFiles.length > 0, '③ 归档目录真的生成了文件', '目录里 ' + archFiles.length + ' 个');
+
+let archText = '';
+for (const f of archFiles) archText += readFileSync(join(archDir, f), 'utf8');
+t.ok(archText.includes('GATEZQ001'), '④ 第 1 条确实在归档文件里（前提成立，不然下面等于白测）');
+t.ok(archText.includes('GATEZQ020'), '⑤ 第 20 条确实在归档文件里');
+t.ok(!archText.includes('GATEZQ021'), '⑥ 第 21 条不该在归档里（边界对齐）');
+
+// ---------------------------------------------------------------- 2 核心：搜得到
+console.log('\n【二】核心断言：归档里的最老那条必须能搜到');
+const h1 = mem.searchMemory('GATEZQ001');
+t.ok(h1.length >= 1, '⑦ ★搜第 1 条（已滚进归档）必须搜得到 —— 这是本条门禁的主断言', '实际 ' + h1.length + ' 条');
+t.ok(h1.some((x) => String(x.text).includes('GATEZQ001')), '⑧ 而且命中的确实是那一条', JSON.stringify(h1[0] || {}).slice(0, 120));
+t.ok(h1.some((x) => /归档/.test(String(x.kind))), '⑨ 命中要标出来自归档（她才知道这是老记录，不是刚记的）',
+  'kind = ' + (h1[0] ? h1[0].kind : '无'));
+
+const h20 = mem.searchMemory('GATEZQ020');
+t.ok(h20.length >= 1, '⑩ 第 20 条（归档里最新那条边界）也要搜得到', '实际 ' + h20.length + ' 条');
+
+// ---------------------------------------------------------------- 3 本子里的还正常
+console.log('\n【三】本子里的不能被改坏');
+const h100 = mem.searchMemory('GATEZQ100');
+t.ok(h100.length >= 1, '⑪ 本子里最新那条照常搜得到', '实际 ' + h100.length + ' 条');
+t.ok(h100.some((x) => !/归档/.test(String(x.kind))), '⑫ 本子里的不该被错标成归档');
+
+const h50 = mem.searchMemory('GATEZQ050');
+t.ok(h50.length >= 1, '⑬ 中间那条（在本子里）搜得到', '实际 ' + h50.length + ' 条');
+
+// ---------------------------------------------------------------- 4 边界
+console.log('\n【四】边界');
+t.ok(mem.searchMemory('').length === 0, '⑭ 空查询返回空（不许把整本倒出来）');
+t.ok(mem.searchMemory('   ').length === 0, '⑮ 纯空白查询也返回空');
+t.ok(mem.searchMemory('这个肯定不存在ZZZZQQ').length === 0, '⑯ 无命中返回空');
+t.ok(mem.searchMemory('GATEZQ001', 1).length === 1, '⑰ limit 生效');
+t.ok(mem.searchMemory('GATEZQ001', 999).length <= 30, '⑱ limit 有上限（不许一次倒 30 条以上）');
+
+// ---------------------------------------------------------------- 5 跨本子
+console.log('\n【五】跨本子（换过人设后旧本也该搜得到）');
+const stateDir = join(config.dataDir, '.state');
+mkdirSync(join(stateDir, 'my-memory'), { recursive: true });
+writeFileSync(join(stateDir, 'my-memory', '别的人设-gate1.md'),
+  '# 小鱼的记忆\n\n# 固定记忆\n\n- 2026-10-01 另一本里记的 GATEOTHER 规矩\n\n# 滚动摘要\n\n'
+  + '- R0001 [2026-10-01 10:00] 摘要：另一本的 GATEOTHER 条目\n', 'utf8');
+const ho = mem.searchMemory('GATEOTHER');
+t.ok(ho.length >= 1, '⑲ ★其它人设本子里的记忆也要搜得到（换人设不该等于失忆）', '实际 ' + ho.length + ' 条');
+t.ok(ho.some((x) => /别的人设/.test(String(x.kind))), '⑳ 跨本命重要标出是哪一本',
+  'kind = ' + (ho[0] ? ho[0].kind : '无'));
+
+// ---------------------------------------------------------------- 6 天数窗口与性能
+console.log('\n【六】归档只读最近窗口，且不许扫太慢');
+for (let d = 0; d < 30; d += 1) {
+  const day = '2026-08-' + String(d + 1).padStart(2, '0');
+  const lines = ['# 记忆归档 · ' + day, ''];
+  for (let i = 0; i < 300; i += 1) {
+    lines.push('- R' + String(i).padStart(4, '0') + ' [2026-08-01] 摘要：第' + i + '条 BULK' + d);
+  }
+  writeFileSync(join(archDir, day + '.md'), lines.join('\n') + '\n', 'utf8');
+}
+writeFileSync(join(archDir, '2019-01-01.md'),
+  '# 记忆归档 · 2019-01-01\n\n- R0001 [2019-01-01] 摘要：很久以前的 OLDONLY\n', 'utf8');
+
+const t0 = Date.now();
+const bulk = mem.searchMemory('BULK7');
+const dt = Date.now() - t0;
+t.ok(bulk.length >= 1, '㉑ 大批归档里也搜得到', '实际 ' + bulk.length + ' 条');
+t.ok(dt < 1500, '㉒ 9000 条归档搜一次要够快（<1.5s）', dt + 'ms');
+
+t.ok(mem.searchMemory('OLDONLY').length === 0,
+  '㉓ 超出天数窗口的超老归档不读（防止归档无限增长拖死查询）—— 这是有意的取舍，不是 bug');
+
+// ---------------------------------------------------------------- 7 真实目录没被碰
+console.log('\n【七】真实数据目录必须毫发无伤');
+const realAfter = existsSync(realFile) ? statSync(realFile).mtimeMs : 0;
+const realArchAfter = existsSync(join(REAL_STATE, 'memory-archive'))
+  ? readdirSync(join(REAL_STATE, 'memory-archive')).length : 0;
+t.ok(realBefore === realAfter, '㉔ 真实 my-memory.md 没被改过');
+t.ok(realArchBefore === realArchAfter, '㉕ 真实 memory-archive 没多出文件',
+  realArchBefore + ' → ' + realArchAfter);
+
+rmSync(TMP, { recursive: true, force: true });
+
+console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败（共 ' + (pass + fail) + ' 条）\n');
+process.exit(fail === 0 ? 0 : 1);

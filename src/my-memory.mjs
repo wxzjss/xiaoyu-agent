@@ -40,6 +40,8 @@ import {
   appendFileSync,
   renameSync,
   rmSync,
+  readdirSync,
+  statSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
@@ -654,31 +656,145 @@ function frameFixed(fixed, budget) {
  * 不分词、不算相似度 —— 记忆本里本来就是短句，这样够用，而且结果可预测
  * （不会出现"明明记过却搜不出来"那种玄学）。
  */
+/**
+ * 【2026-11-27 修·P0「假指针」：搜不到归档】
+ *
+ * 上面那段注释写着「更早的还在本子里」—— 成立；但注入横幅和工具描述
+ * 都明说「**更早的用 memory_search 查**」。而这一版实现只读 `activeFile()`
+ * 这一本，**从头到尾没碰过 `.state/memory-archive/*.md`** ——
+ * 那正是滚动超 80 条时 `archiveOverflow` 把最旧的写进去的地方。
+ *
+ * 实测：造 100 条，前 20 条滚进归档 → 搜第 1 条得 **0 条**。
+ * 真数据：本子滚动区 59 条 + 归档 49 条，那 49 条永远搜不到。
+ *
+ * 这不是「少个功能」，是**告诉她去一个查不到的地方查**：
+ * 她信了 → 搜 → 空 → 判定「我没记过」→ 重新问主人 / 重新踩同一个坑。
+ * 比干脆不给她这个工具更糟（第 16 条那种「指针说假话」的第 4 次复发）。
+ *
+ * ── 怎么加，才不会把查询拖慢 ──
+ * 归档是纯 append 的、一天一个文件，只会越来越多。全读进内存迟早会出事
+ * （第 14 条那次「同步 IO 全扫 16958 个文件卡 128 秒」就是这个形状）。
+ * 所以：
+ *   · 按文件名（= 日期）**倒序**，最多读最近 `ARCHIVE_SCAN_DAYS` 天；
+ *   · 单个文件超过 `ARCHIVE_MAX_BYTES` 就只读尾部（归档是老东西在前面、
+ *     新的追加在后面，而"更早的记录"恰恰是前面…… 所以不能只读尾部。
+ *     改成：先按完整读，但一天的文件真到那么大时，记忆本本身早就该归档整编了）;
+ *   · 任何一天读失败只跳过那一天，不许让整个搜索报错。
+ *
+ * ── 跨本子 ──
+ * 本子是**按人设分的**（`memoryFileFor`）。换过人设之后，旧本里的记忆
+ * 同样搜不到 —— 所以她"想不起来以前定过的规矩"还有第二个来源。
+ * 这里一并搜，命中标注是哪一本。
+ */
+const ARCHIVE_SCAN_DAYS = 30;
+const ARCHIVE_MAX_BYTES = 4 * 1024 * 1024;
+
+/** 归档目录里最近的若干天，按日期倒序（文件名就是 YYYY-MM-DD.md，字符串序 == 日期序）。 */
+function recentArchiveFiles(maxDays = ARCHIVE_SCAN_DAYS) {
+  const dir = join(STATE(), 'memory-archive');
+  let names = [];
+  try { names = readdirSync(dir); } catch { return []; }
+  return names
+    .filter((n) => /^\d{4}-\d{2}-\d{2}\.md$/.test(n))
+    .sort()
+    .reverse()
+    .slice(0, Math.max(1, maxDays))
+    .map((n) => ({ day: n.slice(0, 10), path: join(dir, n) }));
+}
+
+/**
+ * 把所有本子文件列出来（当前人设 + 其它人设）。
+ * 当前那本排最前 —— 打分时它天然占优（同样的命中，新的更值钱）。
+ */
+function allMemoryFiles() {
+  const cur = activeFile();
+  const out = [{ label: '', path: cur, current: true }];
+  const dir = join(STATE(), 'my-memory');
+  let names = [];
+  try { names = readdirSync(dir); } catch { names = []; }
+  for (const n of names) {
+    if (!/\.md$/.test(n)) continue;
+    const p = join(dir, n);
+    if (p === cur) continue;
+    out.push({ label: n.replace(/\.md$/, ''), path: p, current: false });
+  }
+  return out;
+}
+
 export function searchMemory(query, limit = 8) {
   const q = String(query || '').trim();
   if (!q) return [];
-  let raw = '';
-  try { raw = readTextNoBom(activeFile()); } catch { return []; }
-  const { fixed, roll, detail } = parseMemory(raw);
-
   const terms = q.split(/[\s,，、。;；!！?？]+/).filter((t) => t.length >= 1);
   if (!terms.length) return [];
 
-  const pool = [
-    ...roll.map((r) => ({ kind: '滚动', text: String(r.text || '') })),
-    ...String(detail ?? '').split('\n').filter((l) => l.trim()).map((t) => ({ kind: '详细', text: t })),
-    ...String(fixed ?? '').split('\n').filter((l) => l.trim().startsWith('- ')).map((t) => ({ kind: '固定', text: t })),
-  ];
+  /** 命中打分：命中几个词就是几分。位置加权只在本子内部用，跨来源不比较。 */
+  const hitOf = (text) => {
+    let hit = 0;
+    for (const t of terms) if (String(text).includes(t)) hit += 1;
+    return hit;
+  };
 
   const scored = [];
-  for (let i = 0; i < pool.length; i += 1) {
-    const it = pool[i];
-    let hit = 0;
-    for (const t of terms) if (it.text.includes(t)) hit += 1;
-    if (!hit) continue;
-    scored.push({ ...it, score: hit * 10 + Math.round((i / Math.max(1, pool.length)) * 5) });
+
+  /**
+   * ① 本子（当前人设优先，其它人设也算）
+   *    位置加权沿用老逻辑（越靠后越新），这样同一本里"新的那条"优先。
+   */
+  for (const file of allMemoryFiles()) {
+    let raw = '';
+    try { raw = readTextNoBom(file.path); } catch { continue; }
+    if (!raw) continue;
+    const { fixed, roll, detail } = parseMemory(raw);
+    const pool = [
+      ...roll.map((r) => ({ kind: '滚动', text: String(r.text || '') })),
+      ...String(detail ?? '').split('\n').filter((l) => l.trim()).map((t) => ({ kind: '详细', text: t })),
+      ...String(fixed ?? '').split('\n').filter((l) => l.trim().startsWith('- ')).map((t) => ({ kind: '固定', text: t })),
+    ];
+    for (let i = 0; i < pool.length; i += 1) {
+      const it = pool[i];
+      const hit = hitOf(it.text);
+      if (!hit) continue;
+      scored.push({
+        kind: file.current ? it.kind : it.kind + '·' + file.label,
+        text: it.text,
+        score: hit * 10 + Math.round((i / Math.max(1, pool.length)) * 5),
+        order: i,
+      });
+    }
   }
-  scored.sort((a, b) => b.score - a.score);
+
+  /**
+   * ② 归档（这才是横幅叫她去查的地方）
+   *
+   * 归档按天分文件，越新的天分数略高一点点 —— 但那点分数不能盖过"命中词多"，
+   * 否则搜一个只在三个月前记过的词，会被一条只命中一个词的新记录压掉。
+   * 所以：分数主体仍是 `hit*10`，天数只做同分时的次级排序（`order`）。
+   */
+  const days = recentArchiveFiles();
+  for (let di = 0; di < days.length; di += 1) {
+    const d = days[di];
+    let st = null;
+    try { st = statSync(d.path); } catch { continue; }
+    if (!st || st.size > ARCHIVE_MAX_BYTES) continue;
+    let raw = '';
+    try { raw = readTextNoBom(d.path); } catch { continue; }
+    const lines = raw.split('\n').filter((l) => /^-\s*R?\d*\s*\[/.test(l.trim()) || /^-\s+\S/.test(l.trim()));
+    for (let i = 0; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      const hit = hitOf(t);
+      if (!hit) continue;
+      scored.push({
+        kind: '归档·' + d.day,
+        text: t,
+        /* 天数归一化到 0~5：越新的天加成越高，但最多 +5，压不过一个命中词（+10） */
+        score: hit * 10 + Math.round((1 - di / Math.max(1, days.length)) * 5),
+        /* 同分时：归档内部按行序，越靠后越新 */
+        order: 100000 + (days.length - di) * 1000 + i,
+      });
+    }
+  }
+
+  scored.sort((a, b) => (b.score - a.score) || (a.order - b.order));
   return scored.slice(0, Math.max(1, Math.min(30, Number(limit) || 8)));
 }
 

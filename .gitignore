@@ -87,3 +87,5 @@ playground/
 
 # 临时补丁脚本
 /_patch_*.cjs
+# 门禁隔离引导（必需文件，不是临时探针）：_*.mjs 会忽略它，这里显式放行
+!scripts/_isolate-env.mjs

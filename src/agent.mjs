@@ -2317,16 +2317,8 @@ for (let round = 0; round < config.maxRounds; round++) {
       }
       /* 【2026-11-15 修·只有署名的空消息】正文是空的就一律不落 —— 她这一句只写了
        * 压缩记忆（已被闸门剪走），界面上不该出现任何气泡，历史里也不该留空壳。 */
-      /* 【2026-11-27 恢复·P2-7】无工具收尾这条也要带 model（最容易漏的一条）。
-       * _at 是这条落盘时刻：跟 assistantMsg 的 at 一样只给人看，不发上游。 */
-      if (String(text || '').trim() && !isFillerReply(text)) {
-        messages.push({
-          role: 'assistant',
-          content: _narratorize(scrubNarration(text), sessionId),
-          _at: Date.now(),
-          model: turnModel,
-        });
-      }
+      /* 【2026-11-27 恢复·P2-7】无工具收尾这条也要带 model（最容易漏的一条）；_at 是落盘时刻，只给人看。 */
+      if (String(text || '').trim() && !isFillerReply(text)) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId), _at: Date.now(), model: turnModel });
       /**
        * 【2026-11-04 修「压缩死循环」的最后一环 · 写进去】
        *
@@ -2444,6 +2436,22 @@ for (let round = 0; round < config.maxRounds; round++) {
       modelMs: Date.now() - _streamAt,
       toolCount: assistantMsg.tool_calls.length,
       usage,
+      /* 【2026-11-27 恢复·P1-6】本轮 run_command 自述描述的填写率 —— 软必填的兑现度。
+       * 只数本轮的 tool_calls，rate 在 meter 里汇总；形状不对就不带，别让它炸。 */
+      desc: (() => {
+        try {
+          const calls = assistantMsg.tool_calls.filter((c) => String((c.function || {}).name || '') === 'run_command');
+          if (!calls.length) return null;
+          let withDesc = 0;
+          for (const c of calls) {
+            try {
+              const a = JSON.parse(String((c.function || {}).arguments || '{}'));
+              if (a && typeof a.description === 'string' && a.description.trim()) withDesc += 1;
+            } catch { /* 解析不了这条，按没填算 */ }
+          }
+          return { total: calls.length, withDesc };
+        } catch { return null; }
+      })(),
     });
 
     /**
@@ -2494,9 +2502,10 @@ for (let round = 0; round < config.maxRounds; round++) {
        */
       if (_blockedCalls.has(String(call.id))) {
         const _why = '这次调用的参数可能被上游截断了，没有执行。请重新完整地发一次。';
-        onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: Date.now() });
+        const _now = Date.now();
+        onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: _now });
         messages.push({ role: 'tool', tool_call_id: call.id, content: 'ERROR: ' + _why });
-        onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok: false, output: _why, ts: Date.now() });
+        onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok: false, output: _why, ts: _now });
         continue;
       }
       if (layer && !signal?.aborted) {

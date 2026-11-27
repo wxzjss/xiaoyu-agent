@@ -1051,11 +1051,7 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
             const _t0 = _xmlGuard.flush();
             if (_t0) yield { type: 'text', text: _t0 };
             /* 【2026-11-27 恢复】finish=length 之后交出：参数可能半截，带 'json' 档。 */
-            yield {
-              type: 'tool_calls',
-              toolCalls: [...acc.values()].filter((t) => t.name),
-              ...(_lenCut ? { maybeTruncated: 'json' } : {}),
-            };
+            yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name), ...(_lenCut ? { maybeTruncated: 'json' } : {}) };
             acc.clear();
           } catch {}
         }
@@ -1117,11 +1113,7 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
           const _t1 = _xmlGuard.flush();
           if (_t1) yield { type: 'text', text: _t1 };
         } catch {}
-        yield {
-          type: 'tool_calls',
-          toolCalls: [...acc.values()].filter((t) => t.name),
-          ...(_lenCut ? { maybeTruncated: 'json' } : {}),
-        };
+        yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name), ...(_lenCut ? { maybeTruncated: 'json' } : {}) };
         acc.clear();
       }
       /* 【2026-11-14 修·正文被截断的信号发不出去】
@@ -1168,11 +1160,8 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
            * 所以只能看标签闭合判缺尾：开标签多于闭标签 = 参数被截在半路 → 'xml' 整批拦。 */
           const _open = (_xmlAcc.match(/<(?:invoke|tool_call|call)\b/gi) || []).length;
           const _close = (_xmlAcc.match(/<\/(?:invoke|tool_call|call)\s*>/gi) || []).length;
-          yield {
-            type: 'tool_calls',
-            toolCalls: _xc,
-            ...((_open > _close) ? { maybeTruncated: 'xml' } : {}),
-          };
+          const _xmlMark = _open > _close ? 'xml' : '';
+          yield { type: 'tool_calls', toolCalls: _xc, ...(_xmlMark ? { maybeTruncated: _xmlMark } : {}) };
         }
       }
       /**
@@ -1195,11 +1184,7 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
         if (_t2) yield { type: 'text', text: _t2 };
         /* 【2026-11-27 恢复】流被掐断时攒着的 tool_calls 参数**必然**可能半截 → 'json' 档。
          * agent 侧逐条试 JSON.parse：解析得动的照常跑，解析不动的拦下并回一条能看懂的错。 */
-        yield {
-          type: 'tool_calls',
-          toolCalls: [...acc.values()].filter((t) => t.name),
-          maybeTruncated: 'json',
-        };
+        yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name), maybeTruncated: 'json' };
         acc.clear();
       } catch {}
     }

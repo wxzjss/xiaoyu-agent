@@ -41,7 +41,6 @@ const TEMP_ONLY = new Map([
   ['check-inline-image.mjs', '只清自己造的临时图片文件'],
   ['check-gates-self.mjs', '锁文件在仓库内 sandbox/（不是主人 App 数据）'],
   ['check-sendfile.mjs', '探针写在仓库根 _sf_probe.txt，测完删'],
-  ['check-plan-gate.mjs', '只写仓库内 .state/plan（开发数据），不是主人 App 数据'],
   ['check-slim-prune-nonblocking.mjs', 'unlinkSync 只出现在正则/字符串里，没有真写盘'],
   ['check-write-track.mjs', 'noteFileRead/noteFileWrite 只写 read-track 的内存 Map，不落盘'],
 ]);
@@ -54,7 +53,7 @@ const WRITE_RE = /\b(writeFileSync|appendFileSync|renameSync|copyFileSync|unlink
  * saveSlimOriginal …），隔离缺失时它们直接把探针写进主人的 .state。
  * 所以再补一条：调了这些写入口、又没隔离的，同样算违规。
  */
-const WRITE_API_RE = /\b(saveSelfNote|acceptSelfNote|appendDigest|planAction|savePlan|archivePlan|pruneSlimDir|saveSlimOriginal|noteFileWrite|saveSession|setOverride|saveSettings|appendJournal|noteWorker|finishWorker|sendWorkerMail|saveOversize)\s*\(/;
+const WRITE_API_RE = /\b(saveSelfNote|acceptSelfNote|appendDigest|planAction|savePlan|archivePlan|pruneSlimDir|saveSlimOriginal|slimHistory|noteFileWrite|saveSession|setOverride|saveSettings|appendJournal|noteWorker|finishWorker|sendWorkerMail|saveOversize)\s*\(/;
 
 const all = readdirSync(SCRIPTS).filter((f) => f.startsWith('check-') && f.endsWith('.mjs')).sort();
 ok(all.length > 100, '① 扫到足够多的门禁脚本（≥100）', String(all.length));

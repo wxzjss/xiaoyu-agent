@@ -51,8 +51,16 @@ if (P && typeof P.pruneSlimDir === 'function') {
    * 文件数必须**大于保底条数**，否则按设计一个都不该删（保底优先），验不出东西。 */
   const N = 120;
   const SIZE = 100 * 1024;
+  /**
+   * 【2026-11-27 修·夹具跟实现脱节】
+   * 回收器 2026-11-26 改成「只回收认得出时间戳的文件名」（防一颗老鼠屎坏一锅粥，见
+   * compact-core pruneSlimDir 那段注释）。而本门禁的夹具还写 `0000-tool-0.txt` ——
+   * 一个都认不出来 → 一个都不回收 → 6 条断言全红（是**夹具**的问题，不是回收器坏了）。
+   * 现在按真实命名造：`序号-tool-<10 位以上时间戳>.txt`，时间戳递增。
+   */
+  const stampOf = (i) => 1730000000000 + i * 60000;
   for (let i = 0; i < N; i++) {
-    const f = join(d, String(i).padStart(4, '0') + '-tool-' + i + '.txt');
+    const f = join(d, String(i).padStart(4, '0') + '-tool-' + stampOf(i) + '.txt');
     writeFileSync(f, 'x'.repeat(SIZE));
     const when = (Date.now() / 1000) - (N - i) * 60;   // i 越大越新
     utimesSync(f, when, when);
@@ -60,7 +68,17 @@ if (P && typeof P.pruneSlimDir === 'function') {
   const beforeCount = readdirSync(d).filter((f) => f.endsWith('.txt')).length;
   t.ok('造好了场景（120 个文件 / 共 12MB）', beforeCount === N, beforeCount + ' 个');
 
-  P.pruneSlimDir(sid);
+  /**
+   * 【2026-11-27 修·异步】回收器 2026-11-25 起改成「发起异步回收」（同步 stat 16958 个文件会卡
+   * 128 秒 = 主人看到的「未响应」），函数返回 undefined、删除在 promise 链里完成。
+   * 门禁必须等它跑完再断言，否则看到的永远是「一个没删」。
+   */
+  const pruneAndWait = async (s) => {
+    try { P.pruneSlimDir(s, { force: true }); } catch {}
+    await new Promise((r) => setTimeout(r, 600));
+  };
+
+  await pruneAndWait(sid);
   const left = readdirSync(d).filter((f) => f.endsWith('.txt')).sort();
   const leftBytes = left.reduce((s, f) => s + fs.statSync(join(d, f)).size, 0);
 
@@ -74,8 +92,8 @@ if (P && typeof P.pruneSlimDir === 'function') {
     '剩 ' + Math.round(leftBytes / 1024) + 'KB');
 
   /* 关键：留下的一定是**最新**的（不能把刚用过的那几份删了） */
-  const keptNewest = left.includes(String(N - 1).padStart(4, '0') + '-tool-' + (N - 1) + '.txt');
-  const droppedOldest = !fs.existsSync(join(d, '0000-tool-0.txt'));
+  const keptNewest = left.includes(String(N - 1).padStart(4, '0') + '-tool-' + stampOf(N - 1) + '.txt');
+  const droppedOldest = !fs.existsSync(join(d, '0000-tool-' + stampOf(0) + '.txt'));
   t.ok('最新的那份留下了', keptNewest);
   t.ok('最旧的那份被回收了', droppedOldest);
   t.ok('留下的正好是最新的一批（不是随机删）',
@@ -83,7 +101,7 @@ if (P && typeof P.pruneSlimDir === 'function') {
 
   /* 幂等：再跑一遍不该再删（已经在上限内） */
   const before2 = readdirSync(d).filter((f) => f.endsWith('.txt')).length;
-  P.pruneSlimDir(sid);
+  await pruneAndWait(sid);
   const after2 = readdirSync(d).filter((f) => f.endsWith('.txt')).length;
   t.ok('再跑一遍不再动（幂等）', after2 === before2, before2 + ' → ' + after2);
 }

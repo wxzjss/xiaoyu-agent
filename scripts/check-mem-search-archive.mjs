@@ -148,8 +148,83 @@ t.ok(dt < 1500, '㉒ 9000 条归档搜一次要够快（<1.5s）', dt + 'ms');
 t.ok(mem.searchMemory('OLDONLY').length === 0,
   '㉓ 超出天数窗口的超老归档不读（防止归档无限增长拖死查询）—— 这是有意的取舍，不是 bug');
 
-// ---------------------------------------------------------------- 7 真实目录没被碰
-console.log('\n【七】真实数据目录必须毫发无伤');
+// ---------------------------------------------------------------- 8 详细区被挤出去也得进归档
+/**
+ * 【这一组防的是第二个"隐式丢失"】
+ *
+ * `memory_add` 有个可选 `detail` 参数，工具描述对她说「想留得更细一点就写在这儿」。
+ * 但详细区只留 `DETAIL_LIMIT(5)` 条 —— 第 6 轮开始时最老那条被 `slice` 直接砍掉，
+ * **不进归档、也搜不到**。摘要还在、细节没了，而且没有任何提示。
+ *
+ * 实测（修之前）：12 轮之后第 1~7 轮的 detail 搜出来全是 0 条，而摘要条条都在。
+ * 她照那句话写了细节，过 6 轮就再也翻不到 —— 跟"假指针"是同一个病：
+ * **以为记下了，其实只剩一句摘要。**
+ */
+console.log('\n【八】详细区被挤出 DETAIL_LIMIT 的，也必须能在归档里搜到');
+const TMP2 = join(ROOT, '.tmp-gate-mem-detail');
+rmSync(TMP2, { recursive: true, force: true });
+mkdirSync(TMP2, { recursive: true });
+
+/* 用子进程重开一个干净数据目录 —— 同一个进程里 config 已经定死了，换不了 dataDir */
+const { execFileSync } = await import('node:child_process');
+const subScript = `
+import { mkdirSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const ROOT = ${JSON.stringify(ROOT)};
+const TMP = ${JSON.stringify(TMP2)};
+process.env.MINI_AGENT_DATA = TMP;
+const { config } = await import(pathToFileURL(join(ROOT, 'src/config.mjs')).href);
+const mem = await import(pathToFileURL(join(ROOT, 'src/my-memory.mjs')).href);
+const out = { ok: true };
+for (let i = 1; i <= 12; i += 1) {
+  mem.appendRolling('第' + i + '轮摘要 DTL' + String(i).padStart(2, '0'),
+    { detail: '第' + i + '轮独特细节 DETAILDETAIL' + String(i).padStart(2, '0') });
+}
+out.hits = [];
+for (const i of [1, 4, 7, 8, 12]) {
+  const tag = 'DETAILDETAIL' + String(i).padStart(2, '0');
+  out.hits.push({ i, n: mem.searchMemory(tag).length });
+}
+const archDir = join(config.dataDir, '.state', 'memory-archive');
+out.archText = '';
+if (existsSync(archDir)) for (const f of readdirSync(archDir)) out.archText += readFileSync(join(archDir, f), 'utf8');
+out.detailLimit = mem.DETAIL_LIMIT;
+out.memRaw = readFileSync(mem.memoryPath(), 'utf8');
+console.log(JSON.stringify(out));
+`;
+let subOut = null;
+try {
+  const raw = execFileSync(process.execPath, ['--input-type=module', '-e', subScript], {
+    cwd: ROOT, encoding: 'utf8', timeout: 60000,
+  });
+  subOut = JSON.parse(String(raw).trim().split('\n').pop());
+} catch (e) {
+  t.ok(false, '㉖ 子进程没跑起来（下面几条无从判断）', String((e && e.message) || e).slice(0, 200));
+}
+if (subOut) {
+  t.ok(subOut.detailLimit === 5, '㉖ 前提：DETAIL_LIMIT 确实是 5', String(subOut.detailLimit));
+  t.ok(!subOut.memRaw.includes('DETAILDETAIL01'),
+    '㉗ 前提：第 1 轮 detail 确实已被挤出详细区（不然下面等于白测）');
+  t.ok(subOut.memRaw.includes('DETAILDETAIL12'),
+    '㉘ 对照：最新那轮 detail 还在详细区里');
+
+  for (const h of subOut.hits) {
+    const tag = 'DETAILDETAIL' + String(h.i).padStart(2, '0');
+    const gone = h.i <= 7;
+    t.ok(h.n >= 1,
+      (gone ? '㉙ ★' : '㉚ ') + '第 ' + h.i + ' 轮 detail（' + tag + '，'
+      + (gone ? '已被挤出去' : '还在详细区') + '）必须搜得到',
+      '实际 ' + h.n + ' 条');
+  }
+
+  t.ok(subOut.archText.includes('DETAILDETAIL01'),
+    '㉛ 被挤出去的 detail 要真的落进归档文件（不是只让搜索函数假装能查）');
+}
+rmSync(TMP2, { recursive: true, force: true });
+
+// ---------------------------------------------------------------- 9 真实目录没被碰
+console.log('\n【九】真实数据目录必须毫发无伤');
 const realAfter = existsSync(realFile) ? statSync(realFile).mtimeMs : 0;
 const realArchAfter = existsSync(join(REAL_STATE, 'memory-archive'))
   ? readdirSync(join(REAL_STATE, 'memory-archive')).length : 0;

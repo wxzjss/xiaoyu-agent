@@ -2267,7 +2267,7 @@ export const tools = [
         },
         detail: {
           type: 'string',
-          description: '可选。想留得更细一点就写在这儿，它只进「最近详细区」，不占滚动条的编号。',
+          description: '可选。想留得更细一点就写在这儿。它不占滚动条的编号，但只在「最近详细区」保留最近 5 轮，更早的会被挪进归档（还能用 memory_search 搜到，但不会再自动出现在眼前）。真要长期记住的，写 summary 或干脆用 memory_pin。',
         },
       },
       required: ['summary'],

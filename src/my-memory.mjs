@@ -1053,9 +1053,52 @@ export function appendRolling(summary, extra = {}) {
     .flatMap((l) => l.split(/,(?=\s*-\s*R\d)/))
     .map((l) => l.trim())
     .filter((l) => l !== '');
-  const nextDetail = [...prevDetail, detailLine].slice(-DETAIL_LIMIT);
+  const withNew = [...prevDetail, detailLine];
+  /**
+   * 【2026-11-27 修·second pass「详细区被挤掉就永久消失」】
+   *
+   * 详细区只留 `DETAIL_LIMIT(5)` 条，第 6 轮开始时最老那条就被 `slice` 掉了 ——
+   * **直接消失**：不进归档（归档只收滚动条 `overflow`）、也搜不到
+   * （`searchMemory` 只读本子 + 归档）。
+   *
+   * 而 `memory_add` 的工具描述对她说的是「可选。想留得更细一点就写在这儿，
+   * 它只进「最近详细区」，**不占滚动条的编号**」—— 听着像"多写点没坏处"，
+   * 完全没提"只留 5 轮"。她照这句话写了细节，过 6 轮就再也翻不到，
+   * 摘要还在、细节没了，而且没有任何提示。
+   *
+   * 实测：12 轮之后第 1~7 轮的 detail 全部搜不到（0 条），摘要全都在。
+   *
+   * 修法跟滚动条一个待遇：**被挤出去的也进归档**，一样能 `memory_search` 搜到。
+   * 归档行保持原样（`- Rxxxx [时间] 细节正文`），搜索端不需要额外适配。
+   */
+  const nextDetail = withNew.slice(-DETAIL_LIMIT);
+  /**
+   * 【只归档"真带了 detail"的那些】
+   *
+   * 没传 `extra.detail` 时 `detailLine === line`，也就是详细区那条**只是摘要的副本**。
+   * 这种副本被挤出详细区不算丢失 —— 摘要本身在滚动区，超 80 条时会走 `overflow`
+   * 那条路正常归档。要是把副本也一起归档，同一个 R 编号会在归档文件里出现两遍，
+   * 白占地方还让「归档索引（N 条）」这个数字虚高。
+   *
+   * 判据用结构：真 detail 的行是 `- Rxxxx [时间] 正文`，副本一定是
+   * `- Rxxxx [时间] 摘要：…`（`line` 的固定形状）。
+   */
+  const isPlainSummaryCopy = (l) => /^-\s*R\d+\s*\[[^\]]*\]\s*摘要：/.test(String(l).trim());
+  const detailOverflow = withNew.length > DETAIL_LIMIT
+    ? withNew.slice(0, withNew.length - DETAIL_LIMIT).filter((l) => !isPlainSummaryCopy(l))
+    : [];
+  let finalArchive = nextArchive;
+  if (detailOverflow.length) {
+    try {
+      const dhook = archiveOverflow(detailOverflow, day);
+      if (dhook) finalArchive = mergeArchiveIndex(finalArchive, dhook);
+    } catch (e) {
+      /* 不许静默：这批细节真要没了，得留一行 */
+      try { console.warn('[my-memory] 详细区挤出去的 ' + detailOverflow.length + ' 条没存进归档：' + String((e && e.message) || e)); } catch {}
+    }
+  }
 
-  writeMemAtomic(activeFile(), renderMemory({ fixed, roll: keptRoll, detail: nextDetail, archive: nextArchive }), 'utf8');
+  writeMemAtomic(activeFile(), renderMemory({ fixed, roll: keptRoll, detail: nextDetail, archive: finalArchive }), 'utf8');
   return { id, path: activeFile(), count: keptRoll.length, limit: TURN_LIMIT, archived: overflow.length };
 }
 

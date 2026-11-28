@@ -18,6 +18,71 @@
 
 import { chat } from './llm.mjs';
 import { buildSystemPrompt } from './persona.mjs';
+/**
+ * 【2026-11-28 加·群聊也得有记忆、有钟点、有「别泄压」这条铁律】
+ *
+ * 病：这条路径只调 `buildSystemPrompt()`，而 `contextMessage()` 里那些块
+ * 一个都没跟过来 —— 实测群聊发出去 8349 字里，长期记忆本、会话记忆本子、
+ * 当前时间、压缩铁律、项目说明、清单进度**七项全缺**。
+ *
+ * 最要紧的是记忆本：群聊里的她**完全不记得跟主人积累过什么**，
+ * 也不记得自己踩过哪些坑。主人在群里问她「上次那个事怎么样了」，
+ * 她只能瞪着最近 16 条记录现编。而 `earlierSayings` 只是**本次会话**的
+ * 聊天摘要，不是跨会话的长期记忆，两回事。
+ *
+ * 为什么不全搬：群聊是「每说一句话付一次钱、speaker 还串行」的场景
+ * （见下面 HISTORY_LIMIT 那段：为了慢的问题特意从 24 条缩到 16 条）。
+ * 所以这里只补三样，且记忆本**走预算闸**不给全文：
+ *   · 记忆本 → 4000 字预算（全覆盖 5866 字要 20% 额外开销，值）
+ *   · 当前时间 → 群聊里说「刚才 / 昨天」太需要它了
+ *   · 压缩铁律 → 不然她在群里说「我压一下」没人管
+ * 清单进度 / 电量 / 项目说明**不补**：群聊不干活，那些只有反作用。
+ */
+import { memoryText } from './my-memory.mjs';
+
+/**
+ * 群聊里记忆本的预算：比主路的 12000 小得多，但比「一点不给」好得多。
+ * 为什么是 4000：`composeMemory` 的 `MIN_COMPOSE_BUDGET` 就是 4000，
+ * 再低会被它退回默认值（12000），反而更大。
+ */
+const GROUP_MEMORY_BUDGET = 4000;
+
+/**
+ * 群聊的「记忆本 + 现在几点 + 别泄压」。
+ *
+ * 【2026-11-28 改·必须走 memoryText()，不许自己拼横幅】
+ *
+ * 第一版我在这里写的是「composeMemory(4000) 加一句横幅」。
+ * 那是第二份实现 —— 漏了 memoryText() 本来就有三样东西：
+ *   ① memoryOff() 的「关着只能看」警告（主人关了长期记忆，群里照样塞本子、
+ *      还不告诉她不能写，她只会在群里一遍遍试 memory_add）；
+ *   ② 「文件：<路径>」（她要更新本子得知道往哪写）；
+ *   ③ 空本子时的引导语。
+ * 这正是计划书里 P0-5 那个 bug 的同一个形状：同一件事两条实现，修了一条忘另一条。
+ * 现在 memoryText 多收一个预算参数，群聊直接调它 —— 一份实现，两处用。
+ */
+function groupExtras(sessionId = 'default') {
+  const bits = [];
+  try {
+    const t = String(memoryText(null, GROUP_MEMORY_BUDGET) || '').trim();
+    if (t) bits.push(t);
+  } catch { /* 记忆读不出来就当没有，别拖垮这一句 */ }
+
+  try {
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const wd = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
+    const st = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate())
+      + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+    bits.push('【现在】' + st + '（星期' + wd + '）');
+  } catch { /* 时间拼不出来就算了 */ }
+
+  bits.push(
+    '【压缩不许出声】关于压缩、上下文余量、压完多少 —— 一个字都不要说出来。'
+    + '群里说话更不该提这些，别人听不懂也不需要知道。',
+  );
+  return bits.join('\n\n');
+}
 
 /** 群聊最多带多少条历史：够接上下文，又不至于每说一句都烧一大截钱 */
 /**
@@ -128,7 +193,23 @@ export function buildCardMessages({ agent, messages, sessionId = 'default', main
    */
   const olderRaw = all.slice(0, Math.max(0, all.length - HISTORY_LIMIT));
   const earlier = earlierSayings(olderRaw, meId, mainName);
+  /**
+   * 【2026-11-28 改·规则副本也得带上记忆 / 时间 / 压缩铁律】
+   *
+   * 原来这里只有一条 system。现在把 `groupExtras` 拼成一条 user 消息接在
+   * system 后面 —— 理由跟主路 `contextMessage` 完全一样（agent.mjs 那边写着）：
+   * 很多网关会把 system 整段丢掉，真正读到的恰恰是 user 那一份。
+   * 而且群聊的 system 里是「人设」，记忆和钟点本来也不该混进人设里。
+   *
+   * 顺序：system(人设) → 【记忆本/现在/压缩铁律】 → 更早的时候 → 最近记录 → 轮到你了
+   * 那个 extras 是**每轮都变**的（时间一直在走），所以紧贴在 system 后面、
+   * 对话记录之前 —— 对话记录才是这一轮最该被完整读到的内容。
+   */
   const out = [{ role: 'system', content: buildSystemPrompt({ sessionId, agentId: meId }) }];
+  {
+    const extras = groupExtras(sessionId);
+    if (extras) out.push({ role: 'user', content: extras, _ctxExtras: true });
+  }
   if (earlier.length) {
     out.push({
       role: 'user',

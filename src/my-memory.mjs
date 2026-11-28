@@ -1163,7 +1163,37 @@ export function searchMemory(query, limit = 8) {
  * **不是复制一份"给自建用的 composeMemory"**，本次四个 bug 的共同形状
  * 就是"同一件事两份实现，修了一份忘了另一份"。
  */
-export function composeMemory(maxChars = MAX_CHARS, file = null) {
+/**
+ * @param {number} [maxChars] 预算
+ * @param {string|null} [file] 读哪本（null = 当前人设那本）
+ * @param {object} [opts]
+ * @param {boolean} [opts.write=true] 超预算时允不允许写回本子
+ *
+ * 【2026-11-28 加 opts.write —— 被这个「只读函数会写盘」坑了第二次，必须给它一个开关】
+ *
+ * 这个函数最初的设计是：正文超字数就把挤出去的条目归档并**写回本子**。
+ * 注释当时写着「只读函数里做写入是没办法的事 —— 不写就等于丢掉」，
+ * 那个取舍本身有道理（不留归档就是真丢）。
+ *
+ * 但代价是**每一个调用它的人都会意外改本子**，今天栽了第二个跟头：
+ *   第一次（第 24 轮）：传 `maxChars=0` 测容错 → 所有内容都"超预算"
+ *     → 把主人真实的 54 条滚动写成 10 条（靠归档恢复）。
+ *   第二次（本轮）：群聊要按 4000 预算取记忆 → 它照做，顺手把
+ *     54 条里 42 条挤进了归档、本子从 16700 字节掉到 7779。
+ *     **这次是我自己写的调用**，而我在注释里还写着"群聊要小预算"，
+ *     完全没想到"小预算"在这个函数里等于"写小本子"。
+ *
+ * 所以给调用方一个明确的开关：
+ *   · `write: true`（默认）—— 主路 `memoryText()` 用。挤出就归档 + 写回，行为不变。
+ *   · `write: false` —— **只读预览**。按预算截断给文本，一个字节都不落盘。
+ *     群聊、`memoryInfo()`、以及任何"只是想知道现在长什么样"的调用都该用它。
+ *
+ * 判据不是"谁在调"，是"要不要留下副作用"。默认保持 true 是为了
+ * 主路行为逐字不变 —— 那条路每轮都跑，改它的风险远大于收益。
+ */
+export function composeMemory(maxChars = MAX_CHARS, file = null, opts = {}) {
+  /* 【不许写盘】显式 false 才关；传任何别的东西（undefined/1/'x'）都按默认允许写 */
+  const allowWrite = !(opts && opts.write === false);
   /**
    * 【2026-11-28 加·预算兜底】在函数**第一行**就把非法预算挡掉。
    *
@@ -1344,7 +1374,17 @@ export function composeMemory(maxChars = MAX_CHARS, file = null) {
    * 现在两批一起归档、一起写回，详细区超员和滚动条超员一个待遇。
    */
   const _allEvicted = [...evicted, ...evictedDetailSnap, ...evictedDetail];
-  if (_allEvicted.length) {
+  /**
+   * 【只读预览：按预算截断，但一个字节都不落盘】
+   *
+   * 走到这里说明超预算了。`allowWrite === false` 时**跳过归档、跳过写回** ——
+   * 因为调用方只是想"按小预算看看现在长什么样"（群聊就是），
+   * 让它顺手改本子是把副作用强加给一个读取动作。
+   *
+   * 跳过后 `text` 仍然是按预算截断的版本（下面的 render 早就拼好了），
+   * 所以调用方拿到的内容完全一样，只是磁盘不动。
+   */
+  if (_allEvicted.length && allowWrite) {
     try {
       const day = new Date().toISOString().slice(0, 10);
       /**
@@ -1724,7 +1764,31 @@ export function appendFixed(section, text) {
  *
  * @param {{id?:string,name?:string}|null} [who] 不给就按当前人设
  */
-export function memoryText(who = null) {
+/**
+ * 组装"我看到的记忆本"那段文本。
+ *
+ * @param {object|null} who 按哪个身份那本（null = 当前人设那本）
+ * @param {number} [maxChars] 预算。不传就是 MAX_CHARS（12000），主路行为一个字节不变。
+ *
+ * 【2026-11-28 加 maxChars 参数 —— 群聊要用，但绝不能复制第二份实现】
+ *
+ * 起因：`group.mjs` 的群聊路径原来只调 `buildSystemPrompt()`，压根没有记忆本。
+ * 我第一版在 group.mjs 里自己写了一段「composeMemory(4000) 加个横幅」——
+ * **这就是计划书里反复记的「同一件事两条实现」病**（P0-5 那个 bug 的同一个形状）。
+ *
+ * 那条自造的路漏了三样 `memoryText()` 本来就有的东西：
+ *   ① `memoryOff()` 的「关着只能看」警告 —— 主人关掉长期记忆后，群聊照样把本子塞进去，
+ *      而且不告诉她"现在不能写"，她只会在群里一遍遍试 memory_add；
+ *   ② 「文件：<路径>」（她要更新本子得知道往哪写）；
+ *   ③ 空本子时的引导语。
+ *
+ * 所以正确做法是**这个函数多收一个预算**，让群聊也走它 —— 一份实现，两处用。
+ * 传非法值时退回 MAX_CHARS（跟 composeMemory 同一个兜底口径）。
+ */
+export function memoryText(who = null, maxChars = MAX_CHARS) {
+  /* 预算兜底：跟 composeMemory 同一口径，非法值退回默认，绝不把坏预算传下去 */
+  const _b = Number(maxChars);
+  const _budget = Number.isFinite(_b) && _b >= MIN_COMPOSE_BUDGET ? Math.floor(_b) : MAX_CHARS;
   /**
    * 【关着的时候：本子照给，但先说清「只能看不能写」】—— 2026-10-28
    *
@@ -1745,9 +1809,21 @@ export function memoryText(who = null) {
    * 那会顺手把默认人设那本建出来，等于替主人写了一本他不要的本子。
    */
   const targetFile = who && (who.id || who.name) ? memoryFileFor(who) : null;
+  /**
+   * 【2026-11-28 修·缩小预算的调用不许写盘】
+   *
+   * `composeMemory` 超预算会把挤出去的条目归档并**写回本子**。
+   * 主路（`_budget === MAX_CHARS`）每轮都跑，那个写回是必要的 —— 挤出不留档就是真丢。
+   * 但**缩预算的调用不该有副作用**：传 4000 只是想"少看点"，不是想把本子改小。
+   *
+   * 我本轮真栽了一次：群聊按 4000 取记忆 → 54 条里 42 条被归档、本子 16700→7779 字节。
+   * 判据很简单：`_budget < MAX_CHARS` 就是"缩预算预览"，一律只读。
+   * 主路预算没变，行为逐字不变。
+   */
+  const _isPreview = _budget < MAX_CHARS;
   const { text } = targetFile
-    ? composeMemory(MAX_CHARS, targetFile)
-    : composeMemory();
+    ? composeMemory(_budget, targetFile, { write: !_isPreview })
+    : composeMemory(_budget, null, { write: !_isPreview });
   /**
    * 【自建身份的空本子要去把文件建出来】
    * 走 `memoryText()` 老路时 `composeMemory()` 内部有 `ensureFile()`；

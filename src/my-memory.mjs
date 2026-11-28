@@ -960,11 +960,39 @@ function frameFixed(fixed, budget) {
  * 同样搜不到 —— 所以她"想不起来以前定过的规矩"还有第二个来源。
  * 这里一并搜，命中标注是哪一本。
  */
-const ARCHIVE_SCAN_DAYS = 30;
+/**
+ * 【2026-11-28 修·「更早的用 memory_search 查」又说谎了（第 5 次）】
+ *
+ * 上面这一大段解释「加归档阅读时怎么不拖慢查询」，做法是
+ * `recentArchiveFiles()` 只取**最近 30 天**（`ARCHIVE_SCAN_DAYS`）。
+ * 可横幅对她说的是「**更早的**用 memory_search 查」—— 没加任何时间限定。
+ *
+ * 实测（造 60 天归档，每天一条带独特标记）：
+ *   第 31~60 天（较新）→ 搜得到
+ *   **第 1~30 天（更早）→ 0 条**
+ * 而记忆本是**长期**的。一个月前定下的规矩，正是她最需要想起来的那种。
+ * 这跟第 16 轮「假指针」、第 22 轮「参数假指针」是同一个病族的第 5 次复发：
+ * **让她去查一个部分查不到的地方**。
+ *
+ * ── 修法：不按天数切，按「扫描预算」分级 ──
+ *
+ * 「只扫 30 天」和「扫全部」都不是对的答案：
+ *   · 只扫 30 天 → 老记录永远搜不到（上面实测）
+ *   · 一上来扫全部 → 三年后每天 1MB 归档，光读盘就卡死（第 14 条那个形状）
+ *
+ * 所以改成**两段式**：先扫最近 `ARCHIVE_HOT_DAYS` 天（够快，覆盖绝大多数查询）；
+ * 这一段一条都没搜到时，再往前补扫更老的（`ARCHIVE_COLD_MAX_FILES` 封顶）。
+ * 判据是「有没有命中」，而不是「今天几号」——
+ * 只要记忆里真有这个词，就一定翻得到；没有的话最多多花一次读盘。
+ */
+const ARCHIVE_HOT_DAYS = 30;
+/* 冷段最多再翻多少个文件 —— 挡住「三年归档一次全读」那种极端情况。
+   一天一个文件，600 天 ≈ 两年，对短句搜索够用了。 */
+const ARCHIVE_COLD_MAX_FILES = 600;
 const ARCHIVE_MAX_BYTES = 4 * 1024 * 1024;
 
-/** 归档目录里最近的若干天，按日期倒序（文件名就是 YYYY-MM-DD.md，字符串序 == 日期序）。 */
-function recentArchiveFiles(maxDays = ARCHIVE_SCAN_DAYS) {
+/** 归档目录里的全部日期文件，按日期**倒序**（文件名就是 YYYY-MM-DD.md，字符串序 == 日期序）。 */
+function allArchiveFiles() {
   const dir = join(STATE(), 'memory-archive');
   let names = [];
   try { names = readdirSync(dir); } catch { return []; }
@@ -972,8 +1000,12 @@ function recentArchiveFiles(maxDays = ARCHIVE_SCAN_DAYS) {
     .filter((n) => /^\d{4}-\d{2}-\d{2}\.md$/.test(n))
     .sort()
     .reverse()
-    .slice(0, Math.max(1, maxDays))
     .map((n) => ({ day: n.slice(0, 10), path: join(dir, n) }));
+}
+
+/** 兼容老名字：只取最近若干天（热段）。 */
+function recentArchiveFiles(maxDays = ARCHIVE_HOT_DAYS) {
+  return allArchiveFiles().slice(0, Math.max(1, maxDays));
 }
 
 /**
@@ -1043,29 +1075,49 @@ export function searchMemory(query, limit = 8) {
    * 归档按天分文件，越新的天分数略高一点点 —— 但那点分数不能盖过"命中词多"，
    * 否则搜一个只在三个月前记过的词，会被一条只命中一个词的新记录压掉。
    * 所以：分数主体仍是 `hit*10`，天数只做同分时的次级排序（`order`）。
+   *
+   * 【2026-11-28 改·两段式，老记录也要搜得到】
+   * 原来只扫最近 30 天 → 第 1~30 天的记录搜不到（实测 0 条），
+   * 而横幅说的是「**更早的**用 memory_search 查」，又一个假指针。
+   * 现在：先扫热段（最近 30 天，快）；**热段一条没命中就往前补扫**，
+   * 封顶 `ARCHIVE_COLD_MAX_FILES` 个文件，挡住「三年归档一次全读」。
+   * 判据是「有没有命中」而不是「今天几号」。
    */
-  const days = recentArchiveFiles();
-  for (let di = 0; di < days.length; di += 1) {
-    const d = days[di];
-    let st = null;
-    try { st = statSync(d.path); } catch { continue; }
-    if (!st || st.size > ARCHIVE_MAX_BYTES) continue;
-    let raw = '';
-    try { raw = readTextNoBom(d.path); } catch { continue; }
-    const lines = raw.split('\n').filter((l) => /^-\s*R?\d*\s*\[/.test(l.trim()) || /^-\s+\S/.test(l.trim()));
-    for (let i = 0; i < lines.length; i += 1) {
-      const t = lines[i].trim();
-      const hit = hitOf(t);
-      if (!hit) continue;
-      scored.push({
-        kind: '归档·' + d.day,
-        text: t,
-        /* 天数归一化到 0~5：越新的天加成越高，但最多 +5，压不过一个命中词（+10） */
-        score: hit * 10 + Math.round((1 - di / Math.max(1, days.length)) * 5),
-        /* 同分时：归档内部按行序，越靠后越新 */
-        order: 100000 + (days.length - di) * 1000 + i,
-      });
+  const scanArchiveRange = (files, orderBase) => {
+    let found = 0;
+    for (let di = 0; di < files.length; di += 1) {
+      const d = files[di];
+      let st = null;
+      try { st = statSync(d.path); } catch { continue; }
+      if (!st || st.size > ARCHIVE_MAX_BYTES) continue;
+      let raw = '';
+      try { raw = readTextNoBom(d.path); } catch { continue; }
+      const lines = raw.split('\n').filter((l) => /^-\s*R?\d*\s*\[/.test(l.trim()) || /^-\s+\S/.test(l.trim()));
+      for (let i = 0; i < lines.length; i += 1) {
+        const t = lines[i].trim();
+        const hit = hitOf(t);
+        if (!hit) continue;
+        found += 1;
+        scored.push({
+          kind: '归档·' + d.day,
+          text: t,
+          /* 天数归一化到 0~5：越新的天加成越高，但最多 +5，压不过一个命中词（+10） */
+          score: hit * 10 + Math.round((1 - di / Math.max(1, files.length)) * 5),
+          /* 同分时：归档内部按行序，越靠后越新 */
+          order: orderBase + (files.length - di) * 1000 + i,
+        });
+      }
     }
+    return found;
+  };
+
+  const allDays = allArchiveFiles();
+  const hot = allDays.slice(0, ARCHIVE_HOT_DAYS);
+  const hotHits = scanArchiveRange(hot, 100000);
+  if (hotHits === 0 && allDays.length > hot.length) {
+    /* 热段没命中 → 往前翻，但封顶，避免「三年归档一次全读」 */
+    const cold = allDays.slice(hot.length, ARCHIVE_COLD_MAX_FILES);
+    scanArchiveRange(cold, 200000);
   }
 
   scored.sort((a, b) => (b.score - a.score) || (a.order - b.order));

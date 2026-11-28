@@ -241,7 +241,23 @@ export function moveMemoryOnRename(fromName, to) {
   }
 }
 
-/** 两本本子合到一起：固定记忆各自保留，滚动摘要按编号接上并重新编号。 */
+/**
+ * 两本本子合到一起：固定记忆各自保留，滚动摘要按编号接上并重新编号。
+ *
+ * 【2026-11-28 修·滚动区超员在合并这条路上也静默蒸发（同形第五处）】
+ *
+ * 原来这里是 `[...a.roll, ...a.roll+重编号的 b.roll].slice(-TURN_LIMIT)` ——
+ * 两本各 60 条、合并后 120 条，`slice(-80)` 把最前面 40 条**直接扔掉**：
+ * 不进归档、`memory_search` 也搜不到、连提示都没有。
+ *
+ * 实测：两本各 60 条 → 本子 80 条 + 归档 0 条 = 80，**蒸发 40 条**。
+ *
+ * 跟 2026-11-27 修过的「滚动区净蒸发 58 条」、本轮修的详细区四处是同一个形状：
+ * 「超出上限就 slice，slice 掉的那部分没人管」。改名合并是最容易撞上的操作
+ * —— 改一次名、两本加起来超过 80 条，最老的一批就没了。
+ *
+ * 修法和 `appendRolling` 一个待遇：**被挤出去的进归档**。
+ */
 function mergeMemoryText(primary, secondary) {
   const a = parseMemory(primary);
   const b = parseMemory(secondary);
@@ -249,16 +265,19 @@ function mergeMemoryText(primary, secondary) {
   const fixedParts = [a.fixed, b.fixed].filter((x) => x && x.trim());
   const fixed = fixedParts.join('\n\n');
 
-  const allRoll = [...a.roll, ...b.roll];
   const base = a.roll.reduce((m, r) => Math.max(m, Number(r.num) || 0), 0);
-  const roll = [
+  const mergedRoll = [
     ...a.roll,
     ...b.roll.map((r, i) => ({
       id: 'R' + String(base + i + 1).padStart(4, '0'),
       num: base + i + 1,
       text: String(r.text).replace(/^-\s*R\d+/, '- R' + String(base + i + 1).padStart(4, '0')),
     })),
-  ].slice(-TURN_LIMIT);
+  ];
+  const rollOverflow = mergedRoll.length > TURN_LIMIT
+    ? mergedRoll.slice(0, mergedRoll.length - TURN_LIMIT)
+    : [];
+  const roll = mergedRoll.slice(-TURN_LIMIT);
 
   /**
    * 【2026-11-28 修】两本的详细区直接拼起来，最多 10 行，
@@ -272,7 +291,30 @@ function mergeMemoryText(primary, secondary) {
     DETAIL_LIMIT,
   );
   let archive = [...a.archive, ...b.archive];
-  if (_dt.hook) archive = mergeArchiveIndex(archive, _dt.hook);
+
+  /**
+   * 滚动超员和详细超员一起归档，索引里那个「（N 条）」才是真数。
+   * 归档失败不许静默 —— 这批真的会没，留一行痕。
+   */
+  const evicted = [...rollOverflow, ..._dt.overflow];
+  if (evicted.length) {
+    try {
+      const day = new Date().toISOString().slice(0, 10);
+      const hook = archiveOverflow(evicted, day);
+      if (hook) archive = mergeArchiveIndex(archive, hook);
+      else {
+        try {
+          console.warn('[my-memory] 合并两本时挤出去的 ' + evicted.length
+            + ' 条没存进归档（本子照样合并，但这批只能从原文里找回来了）');
+        } catch {}
+      }
+    } catch (e) {
+      try {
+        console.warn('[my-memory] 合并两本时挤出去的 ' + evicted.length
+          + ' 条归档失败：' + String((e && e.message) || e));
+      } catch {}
+    }
+  }
 
   return renderMemory({ fixed, roll, detail: _dt.kept, archive });
 }
@@ -502,6 +544,27 @@ export function parseMemory(raw) {
 
 /** 拼回整份文件。 */
 export function renderMemory({ fixed = '', roll = [], detail = '', archive = [] } = {}) {
+  /**
+   * 【2026-11-28 加·滚动区超 TURN_LIMIT 也要喊】
+   *
+   * 跟下面详细区那条同一个道理：renderMemory 是**纯渲染函数**，
+   * 没有 day、不该有落盘副作用（上一轮就是「只读函数偷偷写盘」把真实记忆本写坏了），
+   * 所以它自己不做归档，**只在收到超出上限的东西时喊一声**。
+   *
+   * 各调用点该做的是「先把超员的归档、再传 ≤80 条进来」：
+   *   · appendRolling —— 超 80 条的走 `overflow` 进归档（早就是这么写的）
+   *   · mergeMemoryText —— 合并两本可能超，2026-11-28 已补归档
+   *   · composeMemory  —— 走 `untouched + keptRoll`，天然 ≤80
+   * 万一哪天新加一个调用点忘了，这行日志是唯一的线索。
+   */
+  if (Array.isArray(roll) && roll.length > TURN_LIMIT) {
+    try {
+      console.warn('[my-memory] renderMemory 收到 ' + roll.length
+        + ' 条滚动摘要，只渲染最近 ' + TURN_LIMIT
+        + ' 条 —— 另外 ' + (roll.length - TURN_LIMIT)
+        + ' 条调用方没归档就没了，请先调 archiveOverflow');
+    } catch {}
+  }
   const rollLines = roll.slice(-TURN_LIMIT).map((r) => (typeof r === 'string' ? r : r.text));
   // detail 可能是字符串（从文件里解析出来的），也可能是数组（appendRolling 直接传数组进来）。
   // 数组走 String() 会被转成「a,b,c」连成一行 —— 所以先分流，从写这一端就别粘。

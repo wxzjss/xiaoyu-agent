@@ -158,6 +158,64 @@ const findLost = (book, arch, tag) => {
   return Array.from({ length: 8 }, (_, i) => String(i + 1)).filter((n) => !a.has(n) && !b.has(n));
 };
 
+/* ────────────────────────────────────────────────────────────
+ * ③b 合并两本时**滚动区**超员也要归档（同形第五处）
+ *
+ * 这条是修完详细区四处之后「再严检一次」抓到的：
+ * `mergeMemoryText` 里 `[...a.roll, ...b.roll].slice(-TURN_LIMIT)` ——
+ * 两本各 60 条、合并 120 条、只留 80，**最前面 40 条直接扔掉**，
+ * 不进归档、搜索也搜不到。跟详细区那四处是同一个形状。
+ * ──────────────────────────────────────────────────────────── */
+console.log('\n【三b】合并两本：滚动区超员（120 条 → 80）也必须进归档');
+{
+  const TMP = fs.mkdtempSync(path.join(TMPROOT, 'merge-roll-'));
+  const mkBook = (tag, n) => {
+    const roll = Array.from({ length: n }, (_, i) =>
+      '- R' + String(i + 1).padStart(4, '0') + ' [2026-11-01 00:00] 摘要：' + tag + '第' + (i + 1) + '条').join('\n');
+    return ['# 固定记忆（永久保留）', '', '## 待办', '- 干活', '',
+      '# 滚动摘要（最多 80 条）', '', roll, '',
+      '# 最近详细区（最近 5 轮）', '', '- R0001 [2026-11-01 00:00] ' + tag + '细节', '',
+      '# 归档索引', '', '（暂无）', ''].join('\n');
+  };
+  const sub = `
+import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+process.env.MINI_AGENT_DATA = ${JSON.stringify(TMP)};
+const M = await import(pathToFileURL(${JSON.stringify(SRC)}).href);
+const st = join(${JSON.stringify(TMP)}, '.state');
+mkdirSync(join(st, 'my-memory'), { recursive: true });
+const mkBook = ${mkBook.toString()};
+const OLD = { id: 'mr-old', name: '滚动旧名' };
+const NEW = { id: 'mr-new', name: '滚动新名' };
+const from = M.memoryFileFor(OLD), target = M.memoryFileFor(NEW);
+writeFileSync(from, mkBook('旧甲', 60), 'utf8');
+writeFileSync(target, mkBook('新乙', 60), 'utf8');
+const mv = M.moveMemoryOnRename('滚动旧名', NEW);
+const book = readFileSync(target, 'utf8');
+const rollSec = (book.split('# 滚动摘要')[1] || '').split('# 最近详细区')[0];
+let arch = '';
+try { for (const f of readdirSync(join(st, 'memory-archive'))) arch += readFileSync(join(st, 'memory-archive', f), 'utf8'); } catch {}
+console.log(JSON.stringify({
+  merged: !!(mv && mv.merged),
+  kept: (rollSec.match(/摘要：/g) || []).length,
+  archRoll: (arch.match(/摘要：/g) || []).length,
+}));
+`;
+  try {
+    const raw = execFileSync(process.execPath, ['--input-type=module', '-e', sub],
+      { cwd: ROOT, encoding: 'utf8', timeout: 90000 });
+    const r = JSON.parse(String(raw).trim().split('\n').pop());
+    ok(r.merged === true, '⑨b 滚动合并分支确实跑到了', r.merged ? '' : '没走 merge，这条断言没意义');
+    ok(r.kept === 80, '⑨c 合并后滚动区留 80 条（TURN_LIMIT）', '实际 ' + r.kept);
+    ok(r.kept + r.archRoll === 120,
+      '⑨d ★两本各 60 条合并，120 条必须一条不少（本子 ' + r.kept + ' + 归档 ' + r.archRoll + '）',
+      (r.kept + r.archRoll) === 120 ? '' : '★蒸发了 ' + (120 - r.kept - r.archRoll) + ' 条');
+  } catch (e) {
+    ok(false, '⑨b 合并滚动区的子进程没跑起来', String((e && e.message) || e).slice(0, 200));
+  }
+}
+
 /* 每条路径单独跑一个子进程：模块级常量 / 文件句柄都干净，互不干扰。 */
 function runPath(label, body, tag) {
   const TMP = fs.mkdtempSync(path.join(TMPROOT, label + '-'));
@@ -278,7 +336,13 @@ const BOOK = f;`,
     },
     {
       label: 'mergeMemoryText',
-      needle: '  const _dt = trimDetailKeepingArchive(\n    [a.detail, b.detail].filter((x) => x && x.trim()).join(\'\\n\'),\n    DETAIL_LIMIT,\n  );',
+      /**
+       * 【必须用正则，不能写字面量】
+       * 这个文件在 Windows 上是 **CRLF**（`\r\n`），我照编辑器里看到的写
+       * `'...(\n    [a.detail...'` 实参只有 `\n` → 一个字都匹配不上 →
+       * ⑩-mergeMemoryText 报「锚点失效」。改成 `\r?\n` 才两边都吃。
+       */
+      needle: /const _dt = trimDetailKeepingArchive\(\s*\r?\n\s*\[a\.detail, b\.detail\][\s\S]*?\r?\n\s*\);/,
       repl: '  const _dt = { kept: (a.detail + "\\n" + b.detail).split("\\n").filter((l) => l.trim() !== "").slice(-DETAIL_LIMIT), overflow: [], hook: null };',
       tag: '独有C',
       drive: `const OLD = { id: 'rv-old', name: '反向旧名' };

@@ -1029,8 +1029,26 @@ function slimArgsKeepingJson(orig, { head, tail, note }) {
   const cut = (v) => clipMiddle(v, head, tail) + mark;
   const minLen = head + tail + 40;
   let touched = 0;
+  /**
+   * ══ 【2026-11-28 修·固定深度上限 6 会让深嵌套参数完全压不动】══
+   *
+   * 原判据是 `depth > 6` 就放弃。边界严检实测：一层套一层的参数
+   * （`{a:{b:{c:{...}}}}` 里塞 30000 字）**一个字都没压**，30050 字原样留在上下文。
+   * 深度限制本意是防「宽而深的对象把 walk 拖慢」，可它挡住的是**真的需要压的那类**：
+   * 工具参数天然爱嵌套（`edits[].old_string`、`steps[].files[]`、MCP 的 `params.args`）。
+   *
+   * 修法：判据改成**节点预算**而不是固定层数。
+   *   · 深层但窄 → 照样走到底（这种不费时间）；
+   *   · 宽又深   → 预算耗尽就停（这才是原判据真正想拦的）。
+   * 上限 20000 个节点，正常参数几百个，实际不会触发；
+   * 触发说明参数异常巨大，那时停手也合理 —— 而且此时通常已经 touched 过了。
+   */
+  const MAX_NODES = 20000;
+  let nodes = 0;
   const walk = (o, depth) => {
-    if (!o || typeof o !== 'object' || depth > 6) return;
+    if (!o || typeof o !== 'object') return;
+    if (depth > 40 || nodes > MAX_NODES) return;   // 40 层足够真实数据
+    nodes += 1;
     if (Array.isArray(o)) {
       for (let i = 0; i < o.length; i += 1) {
         const v = o[i];
@@ -1059,7 +1077,8 @@ function slimArgsKeepingJson(orig, { head, tail, note }) {
   if (!touched) {
     let biggest = null;
     const find = (o, depth) => {
-      if (!o || typeof o !== 'object' || depth > 6) return;
+      if (!o || typeof o !== 'object') return;
+      if (depth > 40 || nodes > MAX_NODES) return;
       if (Array.isArray(o)) {
         if (o.length > 6 && (!biggest || o.length > biggest.length)) biggest = o;
         for (const v of o) if (v && typeof v === 'object') find(v, depth + 1);

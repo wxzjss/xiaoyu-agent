@@ -468,4 +468,31 @@ function wipeSlim(sid) {
   t.ok('⑭ 出口兜底没改内存里的历史（只动发出去那一份）', JSON.stringify(m3) === snapshot);
 }
 
+/* ══ ⑮ 深嵌套参数必须也能压（固定深度上限 6 会整条放过）══
+ *
+ * 边界严检实测发现的：`depth > 6` 就放弃 → 一层套一层的参数（12 层里塞 30000 字）
+ * **一个字都没压**，30074 字原样留在上下文。
+ * 这类参数不是特例，工具参数天然爱嵌套：`edits[].old_string`、`steps[].files[]`、
+ * MCP 的 `params.args`。原来的判据等于对它们完全不设防。
+ *
+ * 修法用**节点预算**代替固定层数：深层但窄的照样走到底，宽又深的才停。 */
+{
+  const deep = { a: { b: { c: { d: { e: { f: { g: { h: { i: { j: { k: { l: 'X'.repeat(30000) } } } } } } } } } } } };
+  const orig = JSON.stringify(deep);
+  const msgs = [
+    { role: 'user', content: '嵌套' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'mcp_args', arguments: orig } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+  ];
+  for (let i = 0; i < 30; i++) { msgs.push({ role: 'user', content: 'u' + i }); msgs.push({ role: 'assistant', content: 'a' + i }); }
+  CC.slimHistory(msgs, { sessionId: 't15', keepTail: 4 });
+  const after = argsOf(msgs);
+  let legal = true;
+  try { JSON.parse(after); } catch { legal = false; }
+  t.ok('⑮ 前置：样本确实有 10 层以上嵌套', orig.length > 30000, orig.length + ' 字');
+  t.ok('⑮ 深嵌套参数被压下来了（固定深度上限 6 会整条放过）',
+    after.length < orig.length / 3, orig.length + ' → ' + after.length);
+  t.ok('⑮ 压完仍是合法 JSON', legal, after.length + ' 字');
+}
+
 t.done();

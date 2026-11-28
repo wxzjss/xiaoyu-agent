@@ -8230,6 +8230,7 @@
         out.push({ kind: "note", key, text: String(it.t || ""), isLive: true });
       }
     }
+    _flushThink();
     return out;
   }
   function applySteerSplits(items) {

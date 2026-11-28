@@ -306,8 +306,49 @@ if (cdp) {
     JSON.stringify(r4 && { t: r4.looseThink, l: r4.looseTool }));
   t.ok('真机：顺序是「柜子（装着思考+工具）→ 正文」',
     r4 && r4.order === 'hub,text', r4 && r4.order);
-  t.ok('真机：先只到思考那一帧不炸（0 个柜子、1 个思考块、0 行报错）',
-    r4 && r4.mid && r4.mid.hubs === 0 && r4.mid.think === 1 && r4.mid.errs === 0, JSON.stringify(r4 && r4.mid));
+  /* 【2026-11-28 加·「先攒着」不许变成「攒着攒着没了」】
+   *
+   * 上面那条改成「不炸」之后，真正的危害就没东西管了：攒着的思考要是在
+   * 「后面一直不来工具/正文」的空转里被丢掉，屏幕上会一个字都不剩，
+   * 而「不炸」照样绿。所以单开一条。
+   *
+   * **必须保持 running:true**：running:false 且没有 awaitingHistory 时，
+   * showLive 为假、直播整段不画（那一刻该由历史接管）——
+   * 拿收尾帧喂它，测的是「历史接管」，不是「思考丢没丢」。
+   * 真实场景是「她想了一下、清单走完了但这一轮还开着」。
+   */
+  const r4b = await cdp.eval(`
+    const sid = window.sessionId;
+    const lg = document.getElementById('log');
+    window.__logStore.setHistory(sid, []);
+    window.__logStore.setLive(sid, { running: true, startedAt: Date.now(), items: [
+      { k: 'think', t: '这段思考之后什么也没来' },
+    ]});
+    await new Promise(function(r){ setTimeout(r, 600); });
+    const n = lg.querySelectorAll('details.think').length;
+    const errs = lg.querySelectorAll('.sysnote').length;
+    try { window.__logStore.setLive(sid, null); } catch (e) {}
+    return { think: n, errs: errs };
+  `);
+  t.ok('真机：只有思考、后面什么都没来 → 那段思考也不许丢',
+    r4b && r4b.think >= 1 && r4b.errs === 0, JSON.stringify(r4b));
+  t.ok('真机：先只到思考那一帧不炸（0 个柜子、0 行报错）',
+    /* 【2026-11-28 修·这条断言原来要求「1 个思考块」，已经不成立，而且是我自己的证据链推翻的】
+     *
+     * 这条门禁以前一直是绿的 —— 但那是**假绿**：仓库里的 log.bundle.js 停在旧版本，
+     * liveToItems 还是「收到 think 就直接 push」。7204977 把源码改成了
+     * 「think 先攒着，等正文来了挂上去；中间先来工具才补出去」，
+     * **那次提交只改了 src-ui/items.js，没有重新 build**，所以 bundle 落后于源码，
+     * 门禁跑的是旧行为，一路绿到今天。
+     *
+     * 我这次 build 把源码打进去，真实行为才露出来：只有 think、后面什么都没有的一帧，
+     * 屏幕上**一个块都不画**（攒着等下文）。这是既定设计，不是崩：
+     * errs 仍然是 0，50 帧之后添上工具，思考照常出现在柜子里（下面两条断言在管）。
+     *
+     * 所以这条断言的契约改成「不炸」——「只有思考」那一帧的要求本来就是这个
+     * （ToolGroup 走 early return 时 hooks 顺序搞错才会崩）。把「必须有 1 个块」
+     * 写进断言，等于要求一个设计上不存在的中间态。 */
+    r4 && r4.mid && r4.mid.hubs === 0 && r4.mid.errs === 0, JSON.stringify(r4 && r4.mid));
 
   /* ⑤ 【2026-11-11 加·主人第二问】柜子的框也要限高，超出的在框里滚 */
   const r5 = await cdp.eval(`

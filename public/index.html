@@ -6592,6 +6592,58 @@ function toBottomEl() {
 }
 
 /** 跳底按钮的可见性与未读数：只在计数变化的那一刻算一次，没有监听器。 */
+/**
+ * 【2026-11-28 加·主线程冻结看门狗】
+ *
+ * 为什么要有它：长会话里点「再往前看」偶发冻结 15~23 秒（已复现 3 次，隔离复现率约 1/3）。
+ * 已经查清是**布局**（Script 38ms / Layout 17045ms），但**开着 Tracing 就不复现**（12 次 0 次），
+ * 所以常规抓法抓不到现场。主人真机上再犯时，如果什么都没有留下，就只能再等下一次。
+ *
+ * 这里做一个极轻的「事后记录」：每 250ms 心跳一次，两拍之间隔得异常久（>2s）就说明主线程被卡住过，
+ * 立刻记一条现场：卡了多久、当时 DOM 有多少节点、#log 多高、滚动位置、这段时间里 #log 发生了几次变更。
+ * 这些数足够判断「是不是插入了大批历史」「是不是某块内容变高」。
+ *
+ * 只在真的卡住时才写（平时只跑一个 setInterval 和一次时间差），不产生任何界面元素；
+ * 读法：window.__xyFreeze.list（最近 20 条）/ .count；关掉：window.__xyFreeze.off = true。
+ */
+window.__xyFreeze = window.__xyFreeze || { list: [], count: 0, limit: 20, off: false, installed: false };
+(function installFreezeWatchdog() {
+  const W = window.__xyFreeze;
+  if (W.installed) return;
+  W.installed = true;
+  let last = performance.now();
+  let mut = 0;
+  try {
+    const logEl = document.getElementById('log');
+    if (logEl && typeof MutationObserver === 'function') {
+      const mo = new MutationObserver((list) => { mut += list.length; });
+      mo.observe(logEl, { childList: true, subtree: true, characterData: true });
+    }
+  } catch (e) { /* 观察失败不影响主流程 */ }
+  setInterval(() => {
+    const now = performance.now();
+    const gap = now - last;
+    last = now;
+    if (W.off) { mut = 0; return; }
+    if (gap < 2000) { mut = 0; return; }
+    const logEl = document.getElementById('log');
+    const rec = {
+      at: Date.now(),
+      gap: Math.round(gap),
+      nodes: document.getElementsByTagName('*').length,
+      logNodes: logEl ? logEl.getElementsByTagName('*').length : 0,
+      logScrollH: logEl ? logEl.scrollHeight : 0,
+      logScrollTop: logEl ? Math.round(logEl.scrollTop) : 0,
+      mutations: mut,
+    };
+    mut = 0;
+    W.count += 1;
+    W.list.push(rec);
+    if (W.list.length > W.limit) W.list.shift();
+    try { console.warn('[freeze] 主线程被卡住 ' + rec.gap + 'ms', rec); } catch (e) { /* 忽略 */ }
+  }, 250);
+})();
+
 function paintToBottom() {
   const btn = toBottomEl();
   if (!btn) return;

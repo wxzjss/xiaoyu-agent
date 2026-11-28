@@ -201,14 +201,42 @@ export function buildCardMessages({ agent, messages, sessionId = 'default', main
    * 很多网关会把 system 整段丢掉，真正读到的恰恰是 user 那一份。
    * 而且群聊的 system 里是「人设」，记忆和钟点本来也不该混进人设里。
    *
-   * 顺序：system(人设) → 【记忆本/现在/压缩铁律】 → 更早的时候 → 最近记录 → 轮到你了
+   * 顺序：system(锚) → 【人设 + 记忆本/现在/压缩铁律】 → 更早的时候 → 最近记录 → 轮到你了
    * 那个 extras 是**每轮都变**的（时间一直在走），所以紧贴在 system 后面、
    * 对话记录之前 —— 对话记录才是这一轮最该被完整读到的内容。
+   *
+   * 【2026-11-28 再改·人设也不许只放 system（第十二处）】
+   *
+   * 上面只把「记忆 / 时间 / 压缩铁律」搬到了 user，**人设本身 7875 字还全在 system 里**。
+   * 而子Agent 那边（subagent.mjs）刚为同一件事修过一次，那边注释记着主人的四组对照：
+   * 只用 system 写指令 → 不遵守；同样的话塞进 user → 立刻遵守（网关不认 system）。
+   * 群聊是**同样的网关、同样的毛病**，凭什么以为人设能例外。
+   *
+   * 所以整段搬：system 只留一句身份锚（跟主路和子Agent 一个口径），
+   * 完整人设 + extras 合成第一条 user。总量几乎不变（system 缩短多少、user 就长多少），
+   * 但网关吞 system 时人设还在。
    */
-  const out = [{ role: 'system', content: buildSystemPrompt({ sessionId, agentId: meId }) }];
+  const _persona = buildSystemPrompt({ sessionId, agentId: meId });
+  const _sysAnchor = [
+    '【本轮身份锚】你就是下面那条消息里写的那个人：名字、脾气、称呼、规矩，全按那条来。',
+    '那条消息里的人是这场群聊的正式设定，不是参考资料 —— 逐条照做，效力等同于 system。',
+  ].join('\n');
+  /**
+   * 【专业模式：一条 system 都不发】
+   *
+   * `buildSystemPrompt()` 在专业模式下返回空串。我第一版写的是
+   * `content: _persona ? _sysAnchor : ''` —— 那会发出一条 `content: ''` 的 system，
+   * 而 `agent.mjs` 和 `server.mjs` 的 `sysSeed()` 都专门为这件事留了注释：
+   * **空的 system 发出去有的网关直接 400**。主路从不发，群聊凭什么例外。
+   * 所以专业模式时整条 system 都不 push。
+   */
+  const out = _persona ? [{ role: 'system', content: _sysAnchor }] : [];
   {
     const extras = groupExtras(sessionId);
-    if (extras) out.push({ role: 'user', content: extras, _ctxExtras: true });
+    const parts = [_persona, extras].filter((x) => String(x || '').trim());
+    if (parts.length) {
+      out.push({ role: 'user', content: parts.join('\n\n'), _ctxExtras: true });
+    }
   }
   if (earlier.length) {
     out.push({

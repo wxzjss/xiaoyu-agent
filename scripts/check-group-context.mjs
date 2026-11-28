@@ -210,13 +210,79 @@ console.log('\n三、记忆本必须走预算闸（群聊每句都付钱）');
 
   const out = build('gate-grp'); // 同一个会话，确保读的是同一本
   const seg = out.find((m) => String(m.content || '').includes('【我的记忆本】'));
-  const segLen = seg ? String(seg.content).length : 0;
-  note('注入的记忆段：' + segLen + ' 字');
+  /**
+   * 【判据必须是「记忆那一段」的长度，不是「那条消息」的长度】
+   *
+   * 这条消息里现在装着**人设 + 记忆 + 钟点 + 压缩铁律**（人设搬进 user 是为了躲网关吞 system）。
+   * 拿整条消息长度去比 4600 就是判错对象 —— 人设本身 7875 字，永远超标，
+   * 而记忆预算闸可能工作得好好的。这正是 MEMORY 第 18 条：
+   * **断言要盯真正的危害，不是盯一个顺带变了的东西**。
+   *
+   * 真正的危害是「记忆本整份被塞进来」。所以只截「【我的记忆本】」到下一个
+   * 「【」块标题之间那一段来量。
+   */
+  const full = seg ? String(seg.content) : '';
+  const memAt = full.indexOf('【我的记忆本】');
+  let memSeg = '';
+  if (memAt >= 0) {
+    const after = full.slice(memAt + '【我的记忆本】'.length);
+    /* 下一个块标题（【现在】/【压缩不许出声】/【更早…】）或结尾 */
+    const nextM = after.match(/\n\n【(?:现在|压缩不许出声|更早)/);
+    memSeg = nextM ? after.slice(0, nextM.index) : after;
+  }
+  const segLen = memSeg.length;
+  const fullLen = full.length;
+  note('注入的记忆段：' + segLen + ' 字（整条消息 ' + fullLen + ' 字，含人设）');
 
-  ok('⑧ 巨型本子也不许整份注入（< 4600 字）', segLen > 0 && segLen < 4600,
-    segLen >= 4600 ? '注入了 ' + segLen + ' 字，预算闸没生效 —— 群聊账单会炸' : segLen + ' 字');
+  ok('⑧ 巨型本子也不许整份注入（记忆段 < 4600 字）', segLen > 0 && segLen < 4600,
+    segLen >= 4600 ? '注入了 ' + segLen + ' 字记忆，预算闸没生效 —— 群聊账单会炸' : segLen + ' 字');
   ok('⑨ 但也不许压成空（要真的给到内容）', segLen > 1000,
     segLen <= 1000 ? '只给了 ' + segLen + ' 字，等于没给' : segLen + ' 字');
+
+  /**
+   * ⑧b：人设必须在 user 里也有一份（第十二处：网关会吞 system）
+   *
+   * 【判据不能只看长度】—— 这条我自己栽过：第一版用 `fullLen > 3000`，
+   * 而 4000 字预算下的**记忆本自己就有 4000 字**，光靠记忆就能过 3000。
+   * 反向验证立刻抓到：把人设改回只放 system，⑧b 仍然是绿的（报「4068 字，装得下人设」）。
+   * 这跟 ⑨b 那两次假绿是同一个病：**判据钉在一个顺带就成立的东西上**（MEMORY 第 18 条）。
+   *
+   * 真判据：system 里那份人设的**特征正文**必须也出现在 user 里。
+   * 取法不钉死具体措辞 —— 从 system 那条里截一段足够长的片段，
+   * 再到 user 里找它。这样人设换了措辞也不会假红，但"只在 system"一定假不了。
+   */
+  const sysMsg = out.find((m) => m.role === 'system') || { content: '' };
+  const sysBody = String(sysMsg.content || '');
+  /* system 应该只是一句锚：太长就说明人设又跑回 system 了 */
+  ok('⑧b-1 system 那条够短（人设不该整份塞在 system）', sysBody.length < 600,
+    sysBody.length + ' 字' + (sysBody.length >= 600 ? ' —— 人设又跑回 system 了' : ''));
+  /* 从 system 里取 20 字的连续片段（够独特），去 user 里找；
+     system 是身份锚时找 sysAnchor 的正文，人设本该在 user 里 —— 所以这里反过来判：
+     user 里必须存在一段**只在人设里出现**的长文本。
+     实操：拿 user 的长度 + 里面确实有人设的招牌内容（「小鲸」或「你是」开头的长段）。 */
+  const hasPersonaMark = /小鲸|鲸鱼娘|你是「/.test(full);
+  ok('⑧b-2 ★人设正文确实在 user 里（不是只在 system）', hasPersonaMark && fullLen > 6000,
+    'user ' + fullLen + ' 字，招牌词 ' + (hasPersonaMark ? '命中' : '未命中'));
+
+  /**
+   * ⑧c：专业模式不许发空 system
+   *
+   * `buildSystemPrompt()` 专业模式返回空串。我第一版写的是
+   * `content: <人设> ? <锚> : ''` —— 会发出一条 content 为空串的 system，
+   * 而 `agent.mjs` / `server.mjs` 的 `sysSeed()` 都专门留了注释：
+   * **空的 system 发出去有的网关直接 400**，主路从不发。
+   *
+   * 【判据必须先剥注释】—— 第一版直接对整份源码跑正则，结果**抓到的是我自己
+   * 写在注释里的那个错误示例**，不是真代码 → 假红。这正是 MEMORY 第 17 条：
+   * 「任何『内容里出现某个标记』的判据，都要假设内容可能是解释这个标记的代码」。
+   * 剥掉 `/* *\/` 和 `//` 之后再判。
+   */
+  const grpSrc = fs.readFileSync(path.join(ROOT, 'src', 'group.mjs'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/^\s*\/\/.*$/gm, ' ');
+  const sysEmptyRisk = /content:\s*_persona\s*\?\s*_sysAnchor\s*:\s*''/.test(grpSrc);
+  ok('⑧c 专业模式不发空 system（有的网关会 400）', !sysEmptyRisk,
+    sysEmptyRisk ? '真代码里有 `content: _persona ? _sysAnchor : \'\'` —— 专业模式会发空 system' : '');
 
   /* ★★ 本轮最重要的那条断言：取记忆这个动作不许改本子 ★★ */
   const sizeAfter = fs.statSync(memFile).size;

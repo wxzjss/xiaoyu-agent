@@ -255,6 +255,65 @@ const reviewDoc = read('docs/frontend-candidate-a-review.md');
   }
 }
 
+/* ── 11. 主动拍一张屏幕（§1.7） ────────────────────────────────── */
+{
+  /* 【要防的危害，逐条对应】
+   *   ① 菜单里没入口 = 主人根本发现不了这个能力（等于没做）
+   *   ② 打错接口/打错方法 = 按了没反应，还查不出为什么
+   *   ③ 拍到了却不挂附件 = 主人以为拍上了，发出去模型什么都没看到（最阴的一种）
+   *   ④ 失败静默 = 按了按钮毫无反应，比报错更糟
+   *   ⑤ 不复用 addAttachment = 另开一条链路，早晚跟手动选图走偏
+   *   ⑥ 后端接口回的是 dataUrl 而不是 path = 附件链路只认 path，挂不上 */
+  const srvNC = stripComments(read('src/server.mjs'));
+
+  t.ok('① 加号菜单里有「拍一张屏幕」入口',
+    /id="pickScreen"/.test(htmlNC) && /拍一张/.test(htmlNC));
+  t.ok('① 入口有子标题说明干什么（不然跟「图片」分不清）',
+    /id="pickScreen"[\s\S]{0,220}?<span class="sub">/.test(htmlNC));
+
+  t.ok('② 前端打的是 POST /api/screen/capture',
+    /fetch\('\/api\/screen\/capture'[\s\S]{0,200}?method:\s*'POST'/.test(htmlNC));
+  t.ok('② 后端真有这条路由，且限 POST',
+    /req\.method === 'POST'[\s\S]{0,80}?url\.pathname === '\/api\/screen\/capture'/.test(srvNC));
+
+  /* 【第二次踩坑，也写在这儿】
+   * 收紧到 `/addAttachment\(\{\s*path:\s*r\.path\s*,\s*name:\s*r\.name/` 之后
+   * **还是全绿**：因为**粘贴图片**那条路写的是
+   *     addAttachment({ path: r.path, name: r.name, kind: 'image', size: r.size, dataUrl });
+   * 形状一模一样，断言测到的是粘贴那条，跟截图毫无关系。
+   *
+   * 教训：同一屏里有两个形状相同的调用时，**必须先把范围夹到「我这一段函数体」**，
+   * 再在里面断言。否则测的永远是先出现的那一个。 */
+  const shotBody = (() => {
+    const i = htmlNC.indexOf("getElementById('pickScreen')");
+    if (i < 0) return '';
+    /* 从这个入口往后取一段：够装下整个 onclick（含 try/catch/finally），
+     * 又不会长到把后面的粘贴链路卷进来。 */
+    return htmlNC.slice(i, i + 2200);
+  })();
+  const callRe = /addAttachment\(\{\s*path:\s*r\.path\s*,\s*name:\s*r\.name/;
+  t.ok('③ 拍到了会挂成附件（不挂等于白拍）', callRe.test(shotBody));
+  t.ok('③ 挂的 kind 是 image（不是当文件塞进去）',
+    /addAttachment\(\{[\s\S]{0,120}?kind:\s*'image'/.test(shotBody));
+
+  t.ok('④ 失败会如实说出来（不许静默什么都不发生）',
+    /toast\('没拍成：'/.test(htmlNC));
+  t.ok('④ 失败两路都说了（接口回错 / 网络抛错）',
+    (htmlNC.match(/没拍成：/g) || []).length >= 2);
+
+  t.ok('⑤ 复用 addAttachment，不另写一套挂附件的路', callRe.test(shotBody));
+
+  t.ok('⑥ 后端回的是本地路径 path（附件链路只认这个）',
+    /path:\s*r\.full/.test(srvNC) && /name:\s*'屏幕截图/.test(srvNC));
+  t.ok('⑥ 后端复用的是 screen-capture 的 capture，没另写截屏',
+    /capture as captureScreen/.test(srvNC) && /await captureScreen\(/.test(srvNC));
+
+  /* 别把「最近看过」那条路搞混：它读的是 /api/screen/frames（历史帧），
+   * 这条是现场拍。两条同时存在才对。 */
+  t.ok('⑦ 「最近看过」那条路没被这次改动弄坏（两条路各在各的）',
+    /\/api\/screen\/frames/.test(htmlNC) && /openScreenFramesDlg/.test(htmlNC));
+}
+
 /* ── 评审文档本身 ──────────────────────────────────────────── */
 {
   t.ok('评审文档存在且含分级结论',

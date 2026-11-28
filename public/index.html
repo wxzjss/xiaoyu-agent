@@ -6205,6 +6205,11 @@
             <span class="ico">🖼️</span><span>手机相册</span><span class="sub">上传</span>
           </button>
           <input type="file" id="phonePhotoInput" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" hidden>
+          <!-- 【2026-11-28 加·主动拍一张】跟「最近看过」不是一回事：那个是回看她
+               以前看过的帧，这个是主人让她现在看一眼，拍完直接挂成附件。 -->
+          <button type="button" role="menuitem" id="pickScreen" title="让她看一眼你现在的屏幕，拍下来的图会挂到这条消息上">
+            <span class="ico">📷</span><span>拍一张屏幕</span><span class="sub">给她看</span>
+          </button>
           <button type="button" role="menuitem" id="logDownload" class="logItem" title="把这个会话的原始记录和附件打成一个压缩包下载">
             <span class="ico">📦</span><span>下载日志</span><span class="sub">.zip</span>
           </button>
@@ -7329,6 +7334,47 @@ async function commitPick() {
 
 document.getElementById("pickFile").onclick = () => openPicker("file");
 document.getElementById("pickImage").onclick = () => openPicker("image");
+
+/**
+ * 【2026-11-28 加】加号菜单里的「拍一张屏幕」—— 让她看一眼你现在的屏幕。
+ *
+ * 为什么不做成工具调用：主人按按钮是「我让你看」，不该在对话里凭空多一张工具卡。
+ * 这里只做一件事：调后端截一张 → 拿到本地路径 → 走**跟手动选图完全同一条路**
+ * （addAttachment），后面发送/落盘/给模型看全都复用，不另开一条链路。
+ *
+ * 失败要如实说：截不了（非 Windows / 被安全软件拦）就说截不了，
+ * 别悄悄什么都不发生 —— 主人按了按钮没反应是最糟的反馈。
+ */
+{
+  const btn = document.getElementById('pickScreen');
+  if (btn) {
+    btn.onclick = async () => {
+      setMenu(false);
+      const tip = btn.querySelector('.sub');
+      const before = tip ? tip.textContent : '';
+      if (tip) tip.textContent = '正在拍…';
+      btn.disabled = true;
+      try {
+        const r = await fetch('/api/screen/capture', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: window.sessionId || '' }),
+        }).then((x) => x.json());
+        if (!r || !r.ok) {
+          toast('没拍成：' + ((r && r.error) || '不知道什么原因'));
+          return;
+        }
+        addAttachment({ path: r.path, name: r.name || '屏幕截图.png', kind: 'image' });
+        toast('拍好了，已经挂在这条消息上');
+      } catch (e) {
+        toast('没拍成：' + (e && e.message ? e.message : e));
+      } finally {
+        if (tip) tip.textContent = before || '给她看';
+        btn.disabled = false;
+      }
+    };
+  }
+}
 if (/XiaoyuMobile/i.test(navigator.userAgent)) {
   const photoButton = document.getElementById('pickPhonePhoto');
   const photoInput = document.getElementById('phonePhotoInput');

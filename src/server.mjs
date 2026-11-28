@@ -210,7 +210,7 @@ import { recentFrames, turnOffScreen, turnOnScreen } from './tools-screen.mjs';
 import { forgetSession as forgetReadTrack } from './read-track.mjs';
 /* 【增强提示词】输入框那颗星星的一次性改写调用（src/enhance-prompt.mjs，2026-11-11） */
 import { enhancePrompt } from './enhance-prompt.mjs';
-import { frameDir as screenFrameDir, prune as pruneFrames } from './screen-capture.mjs';
+import { frameDir as screenFrameDir, prune as pruneFrames, capture as captureScreen } from './screen-capture.mjs';
 import { getFeatures, featureNameOfTool, getEnabledMap, featureOnFor, setFeatureScoped, GLOBAL_ONLY_FEATURES, TOOL_FEATURE, TOOL_OWNERS, exportFeatures, exportFeaturesTo, importFeatures, removeCustomFeature, featureNumber, setFeatureNumber, metaToolNames } from './features.mjs';
 import {
   identityState,
@@ -7453,6 +7453,44 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true, note: '显示已恢复' });
     } catch (e) {
       return json(res, 500, { error: String(e?.message ?? e) });
+    }
+  }
+
+  /**
+   * 【主动截一张】2026-11-28 加（前端移植第一批·第 11 项）
+   *
+   * 跟「最近看过」是两件事，别混：
+   *   · 「最近看过」= 她自己抬头看屏幕时留下的帧，主人事后回看
+   *   · 这里 = **主人主动**让她看一眼，拍完就把这张塞进当前对话
+   *
+   * 【为什么单独一条接口，而不是复用工具 screen_look】
+   * 工具那条路是给模型自己调的，会进 tool_calls、要在柜子里画一张卡。
+   * 主人按按钮是「我让你看」，不该在对话里凭空多一次工具调用 ——
+   * 所以这里只落一个文件，把 id 交回前端，由前端决定怎么塞。
+   *
+   * 【关着也允许拍】
+   * 「陪看屏幕」那个开关管的是**她自作主张看**；主人亲手按的那一下不受它管，
+   * 否则主人想看还得先去功能面板开开关，等于用开关惩罚自己。
+   */
+  if (req.method === 'POST' && url.pathname === '/api/screen/capture') {
+    try {
+      const r = await captureScreen({ width: 1600, quality: 78, tag: 'manual' });
+      if (!r || !r.ok) return json(res, 500, { ok: false, error: (r && r.error) || '截屏失败' });
+      return json(res, 200, {
+        ok: true,
+        id: r.id,
+        /* path 要回：前端的附件链路（appendAttach → runTurn）认的是**本地路径**，
+         * 不是 dataUrl。截图本来就落在这台机器的帧目录里，直接把路径给它，
+         * 点「拍一张」等于从盘上挑了一张图，跟手动选图走完全同一条路。 */
+        path: r.full,
+        name: '屏幕截图.png',
+        /* 只回 id 不回 small 绝对路径：前端看图统一走 /api/frames/<id>?size=... */
+        width: (r.meta && r.meta.small && r.meta.small.width) || 0,
+        height: (r.meta && r.meta.small && r.meta.small.height) || 0,
+        title: (r.meta && r.meta.title) || '',
+      });
+    } catch (e) {
+      return json(res, 500, { ok: false, error: String(e?.message ?? e) });
     }
   }
 

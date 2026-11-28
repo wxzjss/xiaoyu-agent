@@ -157,7 +157,23 @@ export function ToolGroup({ items }) {
      * 秒数的省略号也一起去掉（见下面 hubSecs）。 */
     const statusCls = 'status ' + (running ? 'run live' : 'ok');
     const statusTxt = running ? '运行中' : '';
-    return { name, statusCls, statusTxt, running, thinkCount: thinks.length };
+    /* 【2026-11-28 加·柜门右上补「完成数」】
+     * 柜门左边写「调了 N 次工具」，只说了多少次，没说多少次成了。
+     * 一段活干完（柜子收起），主人看到的是「调了 7 次工具」——这 7 次里
+     * 有没有失败的、失败几个，柜门上一个字都没有，得点开一张张看。
+     * 现在补成「3 个完成 · 1 个失败」（都成了就只写完成数）。
+     * 只数「跑完的」：还在跑的不能算完成，不然柜门会边说「运行中」边说「完成」。 */
+    const okCount = tools.filter((t) => t.status === 'ok').length;
+    const errCount = tools.filter((t) => t.status === 'err').length;
+    let subTxt = '';
+    if (n > 1 || okCount || errCount) {
+      const bits = [];
+      if (okCount) bits.push(okCount + ' 个完成');
+      if (errCount) bits.push(errCount + ' 个失败');
+      if (runList.length) bits.push(runList.length + ' 个在跑');
+      if (bits.length) subTxt = bits.join(' · ');
+    }
+    return { name, statusCls, statusTxt, running, thinkCount: thinks.length, subTxt };
   }, [list]);
 
   /* 跑着的卡带 startedAt 时，柜门名后面跟着已耗时秒数（没有就维持原样） */
@@ -238,6 +254,12 @@ export function ToolGroup({ items }) {
           ? <span className="hubStatus">{SPIN[tick % SPIN.length]} 正在跑 · {doorSecs}s</span>
           : <span className={stat.statusCls}>{stat.statusTxt}</span>}
         <GrayPeek text={stat.running ? '' : niceTool(last.name, last.args)} />
+        {/* 【2026-11-28】柜子收起来之后右边本来什么也不写，
+           正好放「N 个完成 · N 个失败」。跑着的时候不放 —— 那会儿
+           右边已经被「⠋ 正在跑 · 12s」占着，再挤一句就是两个状态打架。
+           **必须挂在 hubpeek 之后**：check-toolpeek-gap 量的是
+           hubname → hubpeek 的间隔，中间插元素会把那把尺子弄歪。 */}
+        {!stat.running && stat.subTxt ? <span className="hubSub">{stat.subTxt}</span> : null}
       </summary>
       {/* 【2026-11-11 加·hubBody】柜子里可能塞很多东西（思考块 + 十几张工具卡），
           以前是「内容多长柜子就多高」，长活一张柜子能顶满几屏。

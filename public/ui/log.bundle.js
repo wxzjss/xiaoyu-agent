@@ -7556,6 +7556,7 @@
     const changedScreen = String(st.sid || "") !== _sid;
     st.sid = _sid;
     st.turns = Array.isArray(turns) ? turns : [];
+    if (!changedScreen && st.live && st.live.running !== true) st.live = null;
     if (changedScreen) {
       const _pad = restoreLiveFor(_sid || effectiveSid());
       st.live = _pad;
@@ -7961,6 +7962,11 @@
       return out;
     }
     const reasoning = !turn.whale ? String(turn.reasoning || "") : "";
+    const _textEarly = String(turn.text || "");
+    const _attachReasoning = hasText(_textEarly) ? reasoning : "";
+    if (hasText(reasoning) && !_attachReasoning) {
+      out.push({ kind: "think", key: key + "-th", text: reasoning, running: false, isLive: false });
+    }
     const tools = Array.isArray(turn.tools) ? turn.tools : [];
     const outs = Array.isArray(turn.out) ? turn.out.filter((f) => f && (f.path || f.key)) : [];
     const text = String(turn.text || "");
@@ -7986,7 +7992,8 @@
             key,
             who: String(turn.who || "").trim() || mainAgentName(),
             bubbles: [text],
-            reasoning,
+            reasoning: _attachReasoning,
+            /* 有正文时挂在这里；没正文时思考走独立 think 条 */
             rewindId: numOrNull(turn.rewindId),
             ts: numOrNull(turn.ts),
             edited: Boolean(turn.edited),
@@ -8009,7 +8016,8 @@
            * （文件卡由下面的循环单独画，不靠这个壳落脚 —— 那本来就是这个分支的本意。）
            * 现在入口就要求真有正文；纯文件轮只画文件卡，绝不留空壳。 */
           bubbles: [text],
-          reasoning,
+          reasoning: _attachReasoning,
+          /* 有正文时挂在这里；没正文时思考走独立 think 条 */
           rewindId: numOrNull(turn.rewindId),
           ts: numOrNull(turn.ts),
           edited: Boolean(turn.edited),
@@ -8084,9 +8092,23 @@
     const T = Number(startedAt) > 0 ? Number(startedAt) : null;
     const out = [];
     const speaker = turnSpeaker();
+    let _pendingThink = "";
+    const _flushThink = () => {
+      const t = _pendingThink;
+      _pendingThink = "";
+      if (t.trim()) out.push({ kind: "think", key: "lth-" + out.length, text: t, running: false, isLive: true });
+    };
+    const _takeThink = (base) => {
+      const extra = _pendingThink;
+      _pendingThink = "";
+      const b = String(base || "");
+      if (!b) return extra;
+      return extra ? b + "\n\n" + extra : b;
+    };
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (!it || !it.k) continue;
+      if (it.k !== "think" && it.k !== "text") _flushThink();
       const key = "l-" + i;
       if (it.k === "text") {
         if (!String(it.t || "").trim()) continue;
@@ -8099,7 +8121,7 @@
               key,
               who: speaker,
               bubbles: [String(it.t || "")],
-              reasoning: String(it.reasoning || ""),
+              reasoning: _takeThink(it.reasoning),
               rewindId: null,
               ts: T,
               edited: false,
@@ -8114,7 +8136,7 @@
           key,
           who: speaker,
           bubbles: [String(it.t || "")],
-          reasoning: String(it.reasoning || ""),
+          reasoning: _takeThink(it.reasoning),
           rewindId: null,
           ts: T,
           edited: false,
@@ -8124,7 +8146,7 @@
       } else if (it.k === "think") {
         const thinkText = String(it.t || "");
         if (!thinkText.trim()) continue;
-        out.push({ kind: "think", key, text: thinkText, running: running !== false, isLive: true });
+        _pendingThink += thinkText;
       } else if (it.k === "tool") {
         if (String(it.name || "") === "compress") continue;
         if (typeof window !== "undefined" && typeof window.__xyToolVisible === "function" && !window.__xyToolVisible(key)) continue;
@@ -8439,8 +8461,7 @@
         if (segHasTool) {
           kept.push(...seg);
         } else if (segThinks.length && end < list.length && list[end].kind === "assistant") {
-          const as = list[end];
-          as.reasoning = [as.reasoning].concat([segThinks.map((x) => x.text).filter(Boolean).join("\n\n")]).filter(Boolean).join("\n\n");
+          kept.push(...seg);
         } else {
           kept.push(...seg);
         }
@@ -8531,9 +8552,7 @@
   var MATE_DEFAULT_COLOR = "#e6e6e6";
   var BUILTIN_MATE_COLORS = {
     "\u5C0F\u9C7C": "#f0a6a0",
-    "\u5C0F\u9CB8": "#5b9bd5",
-    "\u5C0F\u767D\u66E6": "#e6e6e6",
-    "\u65C1\u767D": "#c8a8e8"
+    "\u5C0F\u9CB8": "#5b9bd5"
   };
   var CACHE_KEY = "xy_mateColors.v1";
   function readColorCache() {
@@ -9041,7 +9060,7 @@
       }
     );
   }
-  function AssistantBubble({ it, ask, streaming }) {
+  function AssistantBubble({ it, ask, streaming, modelBadge }) {
     const wrap = (0, import_react4.useRef)(null);
     const bubbles = Array.isArray(it.bubbles) ? it.bubbles : [];
     const who = String(it.who || "\u5C0F\u9C7C");
@@ -9137,7 +9156,10 @@
         "data-rewind-id": it.rewindId == null ? void 0 : String(it.rewindId),
         "data-at": it.rewindId == null ? void 0 : String(it.rewindId),
         children: [
-          hideRole ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "role", style: color ? { color } : void 0, children: who }),
+          hideRole ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "role", style: color ? { color } : void 0, children: [
+            who,
+            modelBadge ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "modelTag", title: "\u8FD9\u4E00\u8F6E\u7528\u7684\u6A21\u578B\uFF1A" + modelBadge, children: modelBadge }) : null
+          ] }),
           editing ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(EditArea, { text: bubbles.join("\n\n"), at: it.rewindId, msgAt: it.ts }) : bubbles.map((t, i) => {
             const cls2 = "bubble" + (i > 0 ? " cont" : "");
             if (reasoning && i === lastIdx && showReasoning) {
@@ -10053,7 +10075,17 @@
       }
       const statusCls = "status " + (running ? "run live" : "ok");
       const statusTxt = running ? "\u8FD0\u884C\u4E2D" : "";
-      return { name, statusCls, statusTxt, running, thinkCount: thinks.length };
+      const okCount = tools.filter((t) => t.status === "ok").length;
+      const errCount = tools.filter((t) => t.status === "err").length;
+      let subTxt = "";
+      if (n > 1 || okCount || errCount) {
+        const bits = [];
+        if (okCount) bits.push(okCount + " \u4E2A\u5B8C\u6210");
+        if (errCount) bits.push(errCount + " \u4E2A\u5931\u8D25");
+        if (runList.length) bits.push(runList.length + " \u4E2A\u5728\u8DD1");
+        if (bits.length) subTxt = bits.join(" \xB7 ");
+      }
+      return { name, statusCls, statusTxt, running, thinkCount: thinks.length, subTxt };
     }, [list]);
     const _startedAt = stat.running ? Number(stat.running.startedAt) || 0 : 0;
     const spinOn = !!stat.running && _startedAt > 0;
@@ -10098,7 +10130,7 @@
           " \u6B63\u5728\u8DD1 \xB7 ",
           doorSecs,
           "s"
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: stat.statusCls, children: stat.statusTxt })
+        ] }) : stat.statusTxt ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: stat.statusCls, children: stat.statusTxt }) : stat.subTxt ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "hubSub", children: stat.subTxt }) : null
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "hubBody", ref: bodyRef, onScroll: onBodyScroll, children: list.map((t) => t.kind === "think" ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ThinkBlock, { it: t }, t.key) : /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ToolCard, { it: t }, t.key)) })
     ] });
@@ -10151,6 +10183,7 @@
       for (let j = i + 1; j < rows.length; j++) {
         const n = rows[j];
         if (!n || drop.has(n)) continue;
+        if (n.type === "day") break;
         const nTag = n.type === "group" ? n.tag || "" : turnTagOf(n.it);
         if (nTag !== tag) break;
         if (n.type !== "group" || !n.items.some((x) => x && x.kind === "tool")) continue;
@@ -10163,6 +10196,7 @@
       for (let j = i - 1; j >= 0; j--) {
         const n = rows[j];
         if (!n || drop.has(n)) continue;
+        if (n.type === "day") break;
         if (n.type === "item") {
           const k = n.it && n.it.kind;
           if (k === "user" || k === "mate" || k === "say") break;
@@ -10178,10 +10212,31 @@
     return drop.size ? rows.filter((r) => !drop.has(r)) : rows;
   }
   var HUB_MAX_ITEMS = 100;
+  function dayKeyOf(ts) {
+    const n = Number(ts) || 0;
+    if (!n) return "";
+    const d = new Date(n);
+    if (isNaN(d.getTime())) return "";
+    return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate();
+  }
+  function dayLabelOf(ts) {
+    const d = new Date(Number(ts));
+    if (isNaN(d.getTime())) return "";
+    const p = (n) => String(n).padStart(2, "0");
+    const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    const now = /* @__PURE__ */ new Date();
+    const yest = new Date(now.getTime() - 864e5);
+    const ymd = d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+    if (sameDay(d, now)) return "\u4ECA\u5929 \xB7 " + ymd;
+    if (sameDay(d, yest)) return "\u6628\u5929 \xB7 " + ymd;
+    return ymd;
+  }
   function toRows(items) {
     const rows = [];
     let run = null;
     let lastAsk = null;
+    let lastDay = "";
+    let lastModel = "";
     for (const it of items) {
       if (it.kind === "tool" || it.kind === "think") {
         const tag = turnTagOf(it);
@@ -10197,7 +10252,18 @@
       if ((it.kind === "user" || it.kind === "mate") && !it.isLive) {
         lastAsk = { at: it.rewindId, text: it.text };
       }
-      rows.push({ type: "item", key: it.key, it, ask: lastAsk });
+      let modelBadge = "";
+      if (it.kind === "assistant") {
+        const m = String(it.model || "").trim();
+        if (m && m !== lastModel) modelBadge = m;
+        lastModel = m || lastModel;
+      }
+      const dk = dayKeyOf(it.ts);
+      if (dk && dk !== lastDay) {
+        lastDay = dk;
+        rows.push({ type: "day", key: "day-" + dk + "-" + it.key, label: dayLabelOf(it.ts) });
+      }
+      rows.push({ type: "item", key: it.key, it, ask: lastAsk, modelBadge });
     }
     return hoistTurnThinks(rows);
   }
@@ -10206,6 +10272,41 @@
     const snap = getSnapshot();
     const merged = (0, import_react16.useMemo)(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
     const rows = (0, import_react16.useMemo)(() => toRows(merged.items), [merged]);
+    const __renderT0 = (0, import_react16.useRef)(0);
+    if (typeof performance !== "undefined" && performance.now) __renderT0.current = performance.now();
+    (0, import_react16.useLayoutEffect)(() => {
+      try {
+        const w = window;
+        const cur = w.__xyFrameCost || (w.__xyFrameCost = {
+          last: 0,
+          avg: 0,
+          max: 0,
+          n: 0,
+          rows: 0,
+          hist: [],
+          reset: function() {
+            this.last = 0;
+            this.avg = 0;
+            this.max = 0;
+            this.n = 0;
+            this.hist = [];
+          }
+        });
+        const dt = performance.now() - __renderT0.current;
+        if (Number.isFinite(dt) && dt >= 0) {
+          const v = Math.round(dt * 100) / 100;
+          cur.last = v;
+          if (v > cur.max) cur.max = v;
+          cur.sum = (cur.sum || 0) + v;
+          cur.n += 1;
+          cur.avg = Math.round(cur.sum / cur.n * 100) / 100;
+          cur.rows = rows.length;
+          if (cur.hist.length >= 240) cur.hist.shift();
+          cur.hist.push(v);
+        }
+      } catch (e) {
+      }
+    }, [rows]);
     const listRef = (0, import_react16.useRef)(null);
     const atBottomRef = (0, import_react16.useRef)(true);
     const userScrolledRef = (0, import_react16.useRef)(false);
@@ -10460,13 +10561,14 @@
   }
   function renderRow(r, running, lastItem, sid) {
     {
+      if (r.type === "day") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("div", { className: "daySep", role: "separator", children: r.label });
       if (r.type === "group") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ToolGroup, { items: r.items });
       const it = r.it;
       if (it.kind === "user") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(UserBubble, { it });
       if (it.kind === "say" || it.kind === "mate") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(MateBubble, { it, ask: r.ask });
       if (it.kind === "assistant") {
         const streaming = Boolean(running && it.isLive && lastItem && lastItem.key === it.key);
-        return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(AssistantBubble, { it, ask: r.ask, streaming });
+        return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(AssistantBubble, { it, ask: r.ask, streaming, modelBadge: r.modelBadge });
       }
       if (it.kind === "think") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ThinkBlock, { it });
       if (it.kind === "worker") {

@@ -102,7 +102,7 @@ function TypedText({ text, animate, streaming, segKey, className, attrs }) {
  * 「续接进同气泡」的口径一致），所以这里只负责：一段一个 `.bubble`，
  * 署名只写在最上面一次。
  */
-export default function AssistantBubble({ it, ask, streaming }) {
+export default function AssistantBubble({ it, ask, streaming, modelBadge }) {
   const wrap = useRef(null);
   const bubbles = Array.isArray(it.bubbles) ? it.bubbles : [];
   const who = String(it.who || '小鱼');
@@ -195,6 +195,10 @@ export default function AssistantBubble({ it, ask, streaming }) {
       {hideRole ? null : (
         <div className="role" style={color ? { color } : undefined}>
           {who}
+          {/* 【2026-11-28 加·这一轮换过模型才写】名字由 LogView 的 toRows 算好传进来
+              （它才看得到「上一条是什么模型」）。续接段 roleHidden，天然不重复画；
+              老数据没有 usage.model 就是空串，一个像素都不多。 */}
+          {modelBadge ? <span className="modelTag" title={'这一轮用的模型：' + modelBadge}>{modelBadge}</span> : null}
         </div>
       )}
       {editing ? (

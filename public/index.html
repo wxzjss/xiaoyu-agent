@@ -179,6 +179,23 @@
       color: #1a0f06; background: #f0b06a; border-color: #f0b06a; font-weight: 600;
     }
     header button#taskBtn.on:hover { background: #f6c489; border-color: #f6c489; color: #1a0f06; }
+    /* 【2026-11-28 加·对话流按天分隔】
+       一行居中的小灰字，跨天处才出现（见 src-ui/LogView.jsx 的 dayKeyOf）。
+       左右两条短横用伪元素画，不占额外 DOM：
+       它跟 #log 的 flex 列同一个节奏，用 align-self 居中而不是 margin:auto ——
+       后者在 flex 容器里会把宽撑满，横线就顶到边上了。
+       role="separator" 是给读屏的：它念「分隔」，不会把这行日期当成一句话读。 */
+    .daySep {
+      align-self: center;
+      display: flex; align-items: center; gap: 10px;
+      margin: 6px 0 2px; padding: 0 2px;
+      font-size: 11.5px; color: var(--dim); opacity: .7;
+      user-select: none;
+    }
+    .daySep::before, .daySep::after {
+      content: ""; height: 1px; width: 26px;
+      background: var(--border);
+    }
     #log {
       flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
       /* 【2026-11-11 修·横向可滚 32px】.rewindBtn 平时停在 .msg 右边界外侧
@@ -382,6 +399,25 @@
       color: #f0a6a0;
       font-weight: 600;
       letter-spacing: 0.02em;
+    }
+    /* 【2026-11-28 加·署名右边的模型徽标】只在「这一轮换过模型」时才出现。
+       用 mono + 半透明底，跟正文分得开又不抢戏；颜色全走主题变量，
+       亮底主题下也不会糊在背景里。（暗夜候选稿里那种写死 #7aa8e8 的写法不用。） */
+    .role .modelTag {
+      display: inline-block;
+      margin-left: 7px;
+      padding: 0 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 400;
+      letter-spacing: 0;
+      line-height: 1.5;
+      color: var(--dim);
+      background: color-mix(in srgb, var(--text) 7%, transparent);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      vertical-align: 1px;
+      user-select: none;
     }
     /* 小鲸的名字：冷色，跟她的气泡竖线一个调子（下面 .whale .role 有更细的设定，这里只兜底） */
     .whale .role {
@@ -746,9 +782,32 @@
     }
     details.tool[open] > summary::before { transform: rotate(90deg); }
     details.tool > summary .name { color: var(--accent); }
-    details.tool > summary .status.ok { color: var(--ok); }
-    details.tool > summary .status.err { color: var(--err); }
-    details.tool > summary .status.warn { color: #d9a45b; }
+    /* 【2026-11-28 加·状态胶囊】原来是纯文字改色，柜子里一列工具横着扫，
+       绿字红字挨在一起还得逐个读字才分得清。给状态套个圆角小底：
+       色走的还是 --ok/--err/--warn，没有新增色号，换主题照样跟着走。
+       padding 只加在水平方向 + 1px 垂直，不撑高行；
+       柜门的 .status 和子Agent卡的 .status 不动（它们各自有换行/截断规则，
+       动 padding 会牵到 check-toolpeek-gap 量的那把尺子）。 */
+    details.tool > summary .status {
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--dim) 16%, transparent);
+    }
+    /* 底色一律 color-mix 自语义色：14 套主题里 --ok/--err 不是同一个绿/红，
+       写死 rgba(63,185,80,.14) 只在石墨下对，换到陶土/炭红就偏。
+       （这条是 §4.2 的规矩，别为了省事抄候选稿的硬编码。） */
+    details.tool > summary .status.ok {
+      color: var(--ok);
+      background: color-mix(in srgb, var(--ok) 16%, transparent);
+    }
+    details.tool > summary .status.err {
+      color: var(--err);
+      background: color-mix(in srgb, var(--err) 16%, transparent);
+    }
+    details.tool > summary .status.warn {
+      color: #d9a45b;
+      background: color-mix(in srgb, #d9a45b 16%, transparent);
+    }
 
     /* 【只调一次工具时不套柜子】这时抽屉一个人直挂 #log，得自己有卡的样子 */
     #log > details.tool {
@@ -1928,6 +1987,15 @@
        柜门原来拆成 标题/运行中/·/秒数 四段、金蓝混杂。现在结构照抄：
        标题就是 .hubname（蓝），跑着的整串状态是 .hubStatus（琥珀，同卡色）。 */
     details.toolhub > summary .hubStatus { color: #d9a45b; }
+    /* 【2026-11-28 加·柜门右端「N 个完成 · N 个失败」】
+       只在柜子收起、且确实跑完过工具的时候出现（跑着时右端让给 hubStatus）。
+       比灰字再淡一档：它是统计，不该跟「她正在干什么」抢眼睛。
+       不收缩、不换行 —— 柜门本来就靠 hubpeek 一个元素让路（见 1910 那段注释），
+       这里再冒一个会伸缩的元素，压力就分到两个身上，hubpeek 的省略号会先失效。 */
+    details.toolhub > summary .hubSub {
+      flex: 0 0 auto; white-space: nowrap;
+      font-size: 12px; color: var(--dim); opacity: .72;
+    }
     .hubpeek:empty { display: none; }
     /* 【2026-11-07 主人要的金色「运行中」】
        工具在跑的时候柜门右边写「运行中」，用工具卡标题那个金色（#f0b954），
@@ -2096,6 +2164,16 @@
       cursor: pointer; white-space: nowrap; max-width: 260px;
       transition: border-color .15s, color .15s;
     }
+    /* 【2026-11-28 加·顶栏两颗配置钮改成 pill】
+       原来是 8px 圆角的方框，跟顶栏那排同样方角的按钮挤在一起，看不出
+       「这俩是当前状态、旁边那排是入口」。改成全圆角 + 比面板亮一档的底，
+       形态上就跟按钮区分开了 —— 这是「状态」不是「动作」。
+       颜色全走主题变量，14 套主题跟着换；不用写死 #0f1319 之外的色号。 */
+    .cfgBox {
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--raise) 92%, transparent);
+    }
+    .cfgBox:hover { background: color-mix(in srgb, var(--accent) 10%, var(--raise)); }
     .cfgBox:hover { border-color: var(--accent); color: var(--accent); }
     .cfgBox.open { border-color: var(--accent); color: var(--accent); }
     .cfgBox .caret { font-size: 10px; color: var(--dim); flex: 0 0 auto; }
@@ -2292,6 +2370,19 @@
     body.skin dialog::backdrop { background: rgba(0, 0, 0, .62); backdrop-filter: blur(3px); }
     dialog .dlgHead b { letter-spacing: 1.5px; }
     /* 会话列表项：死灰底换成微填充 + 轻上浮 */
+    /* 【2026-11-28 加·按天分组标题】
+       分组只在「全部」这一档出现（见 public/ui/sessions.js 的 wantGroups）。
+       .sessList 是纵向 flex，标题跟行同宽；sticky 顶住 ——
+       列表本身 max-height:52vh 会滚，标题跟着滚上去就没用了。 */
+    .sessGroupHead {
+      position: sticky; top: 0; z-index: 1;
+      padding: 6px 4px 4px;
+      font-size: 11px; letter-spacing: .5px;
+      color: var(--dim); opacity: .8;
+      background: var(--panel);
+      display: flex; align-items: center; gap: 8px;
+    }
+    .sessGroupHead::after { content: ""; flex: 1; height: 1px; background: var(--border); }
     .sessRow { transition: background .12s ease, border-color .12s ease, transform .12s ease, box-shadow .12s ease; }
     .sessRow:hover {
       background: rgba(255, 255, 255, .05); border-color: rgba(255, 255, 255, .16);
@@ -3037,6 +3128,20 @@
       padding: 12px;
       display: grid; grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
       gap: 9px; align-content: start;
+    }
+    /* 【2026-11-28 加·插件列表的分组标题】
+       .featList 是 auto-fill 网格，标题必须跨满全部列 —— 不然它只占一格，
+       缩在左边缘，看着像某张卡片的附属文字。
+       上下留白比 gap 大一点，让「换组」这件事在视觉上真成为一道分界。 */
+    .featGroupHead {
+      grid-column: 1 / -1;
+      margin: 6px 0 -2px;
+      font-size: 11.5px; letter-spacing: .5px;
+      color: var(--dim); opacity: .8;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .featGroupHead::after {
+      content: ""; flex: 1; height: 1px; background: var(--border);
     }
   .naLab { display: block; margin: 8px 0; font-size: 13px; }
   .naLab input, .naLab textarea { display: block; width: 100%; margin-top: 4px; }
@@ -4869,6 +4974,35 @@
     #fishPersonaDlg #personaOpeningHint { font-size: 11.5px; color: var(--dim); min-height: 14px; }
     /* 【2026-11-14】工具卡「中断」态：被重启/掐断的命令，灰字，不再冒充运行中 */
     details.tool > summary .status.stopped { color: var(--muted); }
+
+    /**
+     * 【2026-11-28 加·系统级「少动点」开关】
+     *
+     * 一直缺这一条：Windows「设置 → 辅助功能 → 视觉效果 → 动画效果」关掉之后，
+     * 系统会给浏览器回一个 prefers-reduced-motion: reduce，而我们从没读过它。
+     * 结果是对动效敏感的人（前庭功能敏感、偏头痛、部分自闭谱系）一打开就被
+     * 打字机吐字、柜门三角旋转、hover 渐变、弹窗 pop 一起招呼。
+     *
+     * 只关「会动」的东西，不关「看得见」：
+     *   · transition/animation 压到 1ms —— 不是 `none`，因为有些地方靠 transitionend
+     *     收尾（`.sheet` 那种淡出后 display:none）；直接 none 会让元素永远不消失。
+     *   · 打字机吐字不受影响 —— 那是 JS 逐字 setState，不归 CSS 管，得单独看（见下面注）。
+     *   · scroll-behavior 压成 auto —— 平滑滚动是最容易被抱怨的一类动效。
+     *
+     * 刻意**不**用 `*{animation:none!important}` 那种一把梭：会把「进度条一直在走」
+     * 这类有信息量的动效也停掉，主人反而看不懂「它到底还在跑吗」。
+     */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 1ms !important;
+        transition-delay: 0ms !important;
+        animation-duration: 1ms !important;
+        animation-delay: 0ms !important;
+      }
+      html, body, #log, .hubBody, .thinkBody, .dlgBody {
+        scroll-behavior: auto !important;
+      }
+    }
 </style>
 </head>
 <body>
@@ -17061,6 +17195,27 @@ function paintCronList(list) {
       (t.repeat === 'every' ? ' · 每天' : ' · 一次') +
       (t.runCount ? ' · 跑过' + t.runCount + '次' : '');
 
+    /* 【2026-11-28】停 / 继续：后端 POST /api/cron/toggle 一直都有（server.mjs 那段），
+       可前端从来没接过 —— 于是想临时停一条只能整个删掉再重建。
+       按钮只在「停」这个方向补偿：继续的时候当恢复原样。
+       文案用「停」/「开」，跟旁边的「删」一样短，一行装得下。 */
+    const on = t.enabled !== false;
+    const tgl = document.createElement('button');
+    tgl.type = 'button';
+    tgl.className = 'ghost';
+    tgl.textContent = on ? '停' : '开';
+    tgl.title = on ? '先停掉这条（不删，随时能再开起来）' : '重新开起来';
+    tgl.onclick = async () => {
+      try {
+        await fetch('/api/cron/toggle', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: t.id, on: !on }),
+        });
+      } catch {}
+      loadCron();
+    };
+
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'ghost';
@@ -17070,7 +17225,7 @@ function paintCronList(list) {
       loadCron();
     };
 
-    row.append(nm, wh, del);
+    row.append(nm, wh, tgl, del);
     box.appendChild(row);
   }
 }
@@ -17500,7 +17655,32 @@ paintFeatNow();
     paintFeatNow();
     return;
   }
+  /* 【2026-11-28 加·系统 / 自己加 两组标题】
+   *
+   * hint 那行早就写「38 个插件（系统 35 · 自己加 3）」，可列表里两者平铺在一起，
+   * 想让主人对上账还得自己一个个认。
+   *
+   * 三条约束（都是踩过的坑）：
+   *   ① **不改顺序**。featRows() 的次序是后面跟的代码认可的，重排会让某些
+   *      「按位置插卡片」的补丁错位。所以只在 custom 状态**第一次变化**时插一个
+   *      标题，同类再出现就不插（交错的情况下最多两个标题，不会满屏重复）。
+   *   ② **搜索时不分组**。筛出来的几条混着两半，硬分组会出现两个只有一张卡的
+   *      「一组」，比不分组还乱。
+   *   ③ 标题走 `grid-column: 1 / -1`，因为 .featList 是 auto-fill grid——
+   *      不跨列它会缩成一个小格，粘在某个卡片左边。
+   */
+  const showGroups = !featQuery.trim() && (all.some((f) => f.custom) || featApPlugins.length > 0);
+  let seenCustom = null;
+  const pushGroupHead = (isCustom) => {
+    if (seenCustom === isCustom) return;
+    seenCustom = isCustom;
+    const h = document.createElement('div');
+    h.className = 'featGroupHead';
+    h.textContent = isCustom ? '自己加的' : '系统自带';
+    featList.appendChild(h);
+  };
   for (const f of rows) {
+    if (showGroups) pushGroupHead(Boolean(f.custom));
     const row = document.createElement('div');
     row.className = 'featRow';
     row.dataset.id = f.id;
@@ -17785,6 +17965,9 @@ paintFeatNow();
     featList.appendChild(row);
   }
   /* 【2026-11-13 合并·mac 侧】外观插件（主题/壁纸/目录功能）跟在功能行后面 */
+  /* 【2026-11-28】插件目录里的每一条也都是主人自己装的，跟 custom 归同一组。
+     循环里最后一条如果本来就是 custom，这里就不必再插一个标题。 */
+  if (showGroups && apAll.length) pushGroupHead(true);
   for (const p of apAll) featList.appendChild(apPlugCard(p));
   const off = rows.filter((f) => !f.enabled).length;
   /* 总数一律从 features 现算，不读 featState.total —— 后端那份 total 会随

@@ -215,6 +215,34 @@ function sessFilterPass(s) {
   return true;
 }
 
+/**
+ * 【2026-11-28 加·会话列表按天分组】
+ *
+ * 主人翻旧会话时要的是「昨天那间」这种说法，而现在列表只有「N 分钟前」，
+ * 十间以上就得一条条算日期。
+ *
+ * 只分三段：今天 / 昨天 / 更早。**不按日历天逐一分组** ——
+ * 会话没有消息流那么密，一天开不了几间，按天分会出来一堆只有一行的标题，
+ * 反而更难扫。（消息流那边跨天必须精确分，因为要标出「这是哪天说的」。）
+ *
+ * 置顶的单独一组：置顶本身就是「我要一直看到它」，把它塞进「更早」里
+ * 会让置顶这件事白做。
+ */
+function sessDayBucket(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return 'earlier';
+  const d = new Date(n);
+  if (isNaN(d.getTime())) return 'earlier';
+  const now = new Date();
+  const same = (a, b) => a.getFullYear() === b.getFullYear()
+    && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (same(d, now)) return 'today';
+  if (same(d, new Date(now.getTime() - 86400e3))) return 'yesterday';
+  return 'earlier';
+}
+
+const SESS_BUCKET_LABEL = { pinned: '置顶', today: '今天', yesterday: '昨天', earlier: '更早' };
+
 export function renderSessList() {
   window.sessList.classList.toggle('bulk', window.bulkMode);
   document.getElementById('sessBulkBar').hidden = !window.bulkMode;
@@ -269,14 +297,38 @@ export function renderSessList() {
     : `${view.length}/${window.sessionsCache.length} 个`;
 
   // 现存行按 key 收好（没有 dataset.id 的杂节点——比如 sessEmpty——不参与 diff）
+  /* 【2026-11-28 分组】旧的分组标题也一并清掉。
+     必须先清：下面用 `anchor` 边遍历边插，标题要是留在原地，
+     anchor 会停在标题上，后面的行就被倒着插进标题**前面**了。
+     标题不带 dataset.id，本来就不参与 keyed diff，所以清掉零成本。 */
+  for (const node of [...window.sessList.children]) {
+    if (node.classList && node.classList.contains('sessGroupHead')) node.remove();
+  }
   const oldRows = new Map();
   for (const node of [...window.sessList.children]) {
     if (node.dataset && node.dataset.id) oldRows.set(node.dataset.id, node);
   }
   const seen = new Set();
   let anchor = window.sessList.firstChild;
+  /* 分组只在「全部」这一档做：筛选到「置顶 / 今天 / 7天」时结果本来就只有一组，
+     再顶一个标题纯属占位。开着批量删时光有分组容易误勾到别的天，也一起关掉。 */
+  const wantGroups = sessFilterMode === 'all' && !window.bulkMode;
+  let curBucket = null;
   for (const s of view) {
     seen.add(s.id);
+    if (wantGroups) {
+      const b = s.pinned ? 'pinned' : sessDayBucket(s.updatedAt);
+      if (b !== curBucket) {
+        curBucket = b;
+        const h = document.createElement('div');
+        h.className = 'sessGroupHead';
+        h.textContent = SESS_BUCKET_LABEL[b] || '更早';
+        /* 标题插在 anchor 之前，然后把 anchor 挪到标题后面 ——
+           不挪的话下一行会插到标题前面去。 */
+        window.sessList.insertBefore(h, anchor);
+        anchor = h.nextSibling;
+      }
+    }
     const old = oldRows.get(s.id);
     let row;
     if (old && old.__sessSig === sessRowSig(s)) {

@@ -1092,7 +1092,25 @@ export function searchMemory(query, limit = 8) {
       if (!st || st.size > ARCHIVE_MAX_BYTES) continue;
       let raw = '';
       try { raw = readTextNoBom(d.path); } catch { continue; }
-      const lines = raw.split('\n').filter((l) => /^-\s*R?\d*\s*\[/.test(l.trim()) || /^-\s+\S/.test(l.trim()));
+      /**
+       * 【2026-11-28 修·裸行归档了却搜不到（第七处）】
+       *
+       * 原来只认两种形状：`- R0001 [时间] …` 和 `- 任意文字`。
+       * 可归档里的条目**不一定带 `- `** —— `splitDetailOverflow` 挤出来的
+       * 详细区行是原样搬过去的，而详细区可能存在裸行：
+       *   · 主人手工编辑过本子
+       *   · 别的会话「整文件写回」把格式冲掉了（这条是常事，见长期记忆）
+       *   · 老版本写入、后续格式改过
+       * 实测：详细区 8 行里混 2 行裸文本 → 被挤进归档文件里**明明有**，
+       * `memory_search` 却返回 0 条（归档里 `RAWDET02` 逐字节都在）。
+       * **写进去了、搜不出来**，比根本没写进去更坏：看归档索引会以为"记着了"。
+       *
+       * 现在只跳过真正无意义的行：标题（`#`）、引用（`>`）、空行。
+       * 宁可多搜几行无关文字，也不能把真有内容的行过滤掉。
+       */
+      const lines = raw.split('\n')
+        .map((l) => l.trim())
+        .filter((t) => t !== '' && !t.startsWith('#') && !t.startsWith('>'));
       for (let i = 0; i < lines.length; i += 1) {
         const t = lines[i].trim();
         const hit = hitOf(t);
@@ -1389,7 +1407,17 @@ function archiveOverflow(overflow, day) {
   // 而且写失败被 catch 静默吞掉，事后完全查不出为什么。
   const rows = overflow
     .map((r) => (typeof r === 'string' ? r : r && r.text))
-    .filter((x) => typeof x === 'string' && x.trim() !== '');
+    .filter((x) => typeof x === 'string' && x.trim() !== '')
+    /**
+     * 【2026-11-28 修·统一成列表项】归档文件是给人看也给她读的清单，
+     * 里面混进裸文本行时，`memory_search` 的行过滤曾经把整行丢掉
+     * （搜索侧已放宽，但**存的时候就存整齐**才是根上的做法）。
+     * 裸行补 `- `，已有前缀的原样保留，多行内容每行都补。
+     */
+    .flatMap((x) => String(x).split('\n'))
+    .map((l) => l.replace(/\s+$/, ''))
+    .filter((l) => l.trim() !== '')
+    .map((l) => (/^\s*[-*+]\s/.test(l) ? l : '- ' + l.trim()));
   if (!rows.length) return null;
   try {
     if (!existsSync(p)) appendFileSync(p, `# 记忆归档 · ${day}\n\n`, 'utf8');

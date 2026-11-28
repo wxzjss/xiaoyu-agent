@@ -244,6 +244,110 @@ if (subOut) {
 }
 rmSync(TMP2, { recursive: true, force: true });
 
+// ---------------------------------------------------------------- 9b 归档里的裸行也得搜得到
+/**
+ * 【2026-11-28 第七处·写进归档了却搜不出来】
+ *
+ * 上面 ㉖~㉛ 只测了 `appendRolling` 那条路 —— 它写详细区时自带 `- R0001 [时间] ` 前缀，
+ * 归档里形状规整，所以一直是绿的。
+ *
+ * 可 `splitDetailOverflow` 挤出来的详细区行是**原样搬**进归档的。
+ * 详细区出现裸行（没有 `- `）是常事：主人手工编辑本子、别的会话整文件写回把格式冲掉、
+ * 老版本写入后格式改过。而搜索的行过滤只认 `- ` 开头两种形状 →
+ * **归档文件里逐字节都有，`memory_search` 返回 0 条**。
+ *
+ * 比根本没写进去更坏：归档索引写着（N 条），看着像"记着了"。
+ *
+ * 这里守两条：①新写进去的裸行要补成列表项；②存量裸行（修复前落进去的）也要能搜到。
+ */
+const TBARE = join(ROOT, '.tmp-gate-mem-bare');
+rmSync(TBARE, { recursive: true, force: true });
+mkdirSync(TBARE, { recursive: true });
+const bareScript = `
+import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const ROOT = ${JSON.stringify(ROOT)};
+const TMP = ${JSON.stringify(TBARE)};
+process.env.MINI_AGENT_DATA = TMP;
+const { config } = await import(pathToFileURL(join(ROOT, 'src/config.mjs')).href);
+const mem = await import(pathToFileURL(join(ROOT, 'src/my-memory.mjs')).href);
+const st = join(config.dataDir, '.state');
+const ad = join(st, 'memory-archive');
+mkdirSync(ad, { recursive: true });
+const out = { ok: true };
+
+/* 存量归档：模拟修复前落进去的裸行 */
+writeFileSync(join(ad, '2026-09-01.md'),
+  ['# 记忆归档 · 2026-09-01', '',
+   '- R0001 [2026-09-01 10:00] 摘要：正常老行 BAREOK01',
+   '老版本写进来的裸行 BAREBARE02',
+   '> 引用块 BAR EQUOTE03',
+   '# 标题行 BAREHEAD04'].join('\\n'), 'utf8');
+
+/* 写入口：详细区混裸行，压爆预算让它被挤进归档 */
+const detail = [
+  '- R0001 [2026-11-01 10:00] 带前缀 NEWDET01',
+  'R0002 没有前缀的裸行 NEWDET02',
+  '纯文字一行 NEWDET03',
+  '- R0004 [2026-11-01 10:00] 带前缀 NEWDET04',
+  '- R0005 [2026-11-01 10:00] 带前缀 NEWDET05',
+  '- R0006 [2026-11-01 10:00] 带前缀 NEWDET06',
+  '- R0007 [2026-11-01 10:00] 带前缀 NEWDET07',
+  '- R0008 [2026-11-01 10:00] 带前缀 NEWDET08',
+];
+writeFileSync(mem.memoryPath(), [
+  '# 固定记忆（永久保留）', '', '## 待办', '- 干活', '',
+  '# 滚动摘要（最多 80 条）', '',
+  ...Array.from({ length: 80 }, (_, i) => '- R' + String(i + 1).padStart(4, '0') + ' [2026-11-01 00:00] 摘要：第' + (i + 1) + '条'),
+  '', '# 最近详细区（最近 5 轮写细一点，不占上面的名额）', '', detail.join('\\n'), '',
+  '# 归档索引', '', '（暂无）', ''].join('\\n'), 'utf8');
+
+mem.composeMemory(4000);
+
+let archAll = '';
+for (const f of readdirSync(ad)) archAll += readFileSync(join(ad, f), 'utf8');
+
+out.newArch = archAll.includes('NEWDET02') ? '有' : '无';
+out.newHit = mem.searchMemory('NEWDET02').length;
+out.newHit3 = mem.searchMemory('NEWDET03').length;
+out.newHit1 = mem.searchMemory('NEWDET01').length;
+out.oldBare = mem.searchMemory('BAREBARE02').length;
+out.oldOk = mem.searchMemory('BAREOK01').length;
+out.oldQuote = mem.searchMemory('BAREQUOTE03').length;
+out.oldHead = mem.searchMemory('BAREHEAD04').length;
+/* 归档里裸行是否被补成列表项（看 NEWDET02 那一行的样子） */
+const m = /^(.*NEWDET02.*)$/m.exec(archAll);
+out.newLine = m ? m[1] : '';
+console.log(JSON.stringify(out));
+`;
+let bare = null;
+try {
+  const raw = execFileSync(process.execPath, ['--input-type=module', '-e', bareScript], {
+    cwd: ROOT, encoding: 'utf8', timeout: 60000,
+  });
+  bare = JSON.parse(String(raw).trim().split('\n').pop());
+} catch (e) {
+  /* 把子进程的 stderr 也打出来 —— 只打 e.message 会被「Command failed」吞掉真因 */
+  const errTxt = String((e && (e.stderr || e.message)) || e).replace(/\s+/g, ' ').slice(0, 400);
+  t.ok(false, '㉛b 裸行子进程没跑起来', errTxt);
+}
+if (bare) {
+  t.ok(bare.newArch === '有', '㉛c 前提：裸行确实被挤进归档了（不然下面等于白测）', '归档里 = ' + bare.newArch);
+  t.ok(bare.newLine.trim().startsWith('- '),
+    '㉛d ★写进归档的裸行要补成列表项（存的时候就存整齐）', '实际 = ' + JSON.stringify(bare.newLine));
+  t.ok(bare.newHit >= 1, '㉛e ★裸行被挤进归档后必须搜得到', '实际 ' + bare.newHit + ' 条');
+  t.ok(bare.newHit3 >= 1, '㉛f ★纯文字行同理（连 R 编号都没有的）', '实际 ' + bare.newHit3 + ' 条');
+  t.ok(bare.newHit1 >= 1, '㉛g 对照：带前缀的那行照常搜得到', '实际 ' + bare.newHit1 + ' 条');
+  t.ok(bare.oldBare >= 1,
+    '㉛h ★存量归档里的裸行也要搜得到（修复前落进去的，不能只修新数据）', '实际 ' + bare.oldBare + ' 条');
+  t.ok(bare.oldOk >= 1, '㉛i 对照：存量正常行照常搜得到', '实际 ' + bare.oldOk + ' 条');
+  t.ok(bare.oldQuote === 0 && bare.oldHead === 0,
+    '㉛j 引用块和标题行仍然跳过（放宽不等于把整份文件倒出来）',
+    '引用 ' + bare.oldQuote + ' 条 / 标题 ' + bare.oldHead + ' 条');
+}
+rmSync(TBARE, { recursive: true, force: true });
+
 // ---------------------------------------------------------------- 10 composeMemory 挤掉 detail 也不许丢
 /**
  * 【第三轮严检抓到的第三个隐式丢失，同一族】

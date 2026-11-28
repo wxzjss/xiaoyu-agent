@@ -45,19 +45,23 @@ const TMPROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'memnova-'));
   t.ok('①写回时把「没被碰过的前段」拼回去', /untouched/.test(body),
     /untouched/.test(body) ? '' : '只写 keptRoll 就会净蒸发（80-22=58 条）');
   /**
-   * 【2026-11-27 修·这条断言原来钉死在字面量上，假红过一次】
+   * 【2026-11-28 修·这条第二次假红，同一个坑再踩一次】
    *
-   * 原来写的是 `/archiveOverflow\s*\(\s*evicted/` —— 要求第一个参数**必须**紧挨着
-   * `evicted` 这四个字母。后来 `composeMemory` 里第二圈挤详细区也得一起归档，
-   * 参数变成了 `archiveOverflow([...evicted, ...evictedDetail], day)`，
-   * 语义一模一样（甚至更全：滚动条的也被归档了），这条却当场红了。
+   * 第一次假红：原来钉死 `/archiveOverflow\s*\(\s*evicted/`，要求第一个参数
+   * 紧挨着 `evicted`。后来参数变成 `[...evicted, ...evictedDetail]` 就红了。
+   * 改成判语义「实参里出现了 evicted」。
    *
-   * 这跟计划书第 14 条「门禁钉字面量」是同一个坑。改成判语义：
-   * **archiveOverflow 的实参里出现了 evicted**，不管外面包没包数组、有没有别的项。
+   * 第二次假红（本轮）：详细区超员的第二批也要一起归档，攒成一个合并批
+   * `_allEvicted` 再传进去 —— 语义完全一样（甚至更全），可
+   * `/\bevicted\b/` **区分大小写**，`_allEvicted` 里是大写 E，匹配不上，当场又红。
+   *
+   * 病根是「拿变量名当语义」。这次把大小写去掉，并容许前后有下划线/单词前缀：
+   * 只要实参里出现 evicted 这个词（不分大小写）就算过 —— 它表示的仍然是
+   * 「被挤出去的那批东西确实被交给归档函数了」。
    */
   const archCall = /archiveOverflow\s*\(([^)]*)\)/.exec(body);
   const archArg = archCall ? archCall[1] : '';
-  t.ok('②淘汰的条目确实走了归档', /\bevicted\b/.test(archArg),
+  t.ok('②淘汰的条目确实走了归档', /evicted/i.test(archArg),
     archArg ? '' : '淘汰了却不归档 = 悄悄扔');
   t.ok('③归档失败也要写回（不是 if(hook) 才写）', !/if\s*\(\s*hook\s*\)\s*\{\s*\n?\s*\/\/.*\n?\s*const nextArchive/.test(body),
     '');

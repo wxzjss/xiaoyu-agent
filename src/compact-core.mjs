@@ -1047,14 +1047,26 @@ function slimArgsKeepingJson(orig, { head, tail, note }) {
   let nodes = 0;
   const walk = (o, depth) => {
     if (!o || typeof o !== 'object') return;
-    if (depth > 40 || nodes > MAX_NODES) return;   // 40 层足够真实数据
-    nodes += 1;
+    /* ══ 【2026-11-28 再修·节点预算不能连「当前层」一起放弃】══
+     *
+     * 上一版写的是 `if (depth > 40 || nodes > MAX_NODES) return;`
+     * —— 超额就整个 return，连**当前这层的字符串**都不处理了。
+     * 极端形状实测：一个 5000 键、227781 字的宽对象 **一个字都没压**。
+     * 而「宽」恰恰是大参数最常见的形态（配置对象、批量 map）。
+     *
+     * 正确语义：预算管的是「还能不能往下钻」，不是「这一层还处不处理」。
+     *   · 层深超限 → 不再深入子对象
+     *   · 预算耗尽 → 不再深入子对象
+     *   · **但当前层的字符串照样截**（这步与深度无关，成本是 O(本层键数)）
+     * 截断本身很便宜（就是 slice），真正的成本在递归。 */
+    const canDescend = depth <= 40 && nodes <= MAX_NODES;
+    if (canDescend) nodes += 1;
     if (Array.isArray(o)) {
       for (let i = 0; i < o.length; i += 1) {
         const v = o[i];
         if (typeof v === 'string') {
           if (v.length > minLen) { o[i] = cut(v); touched += 1; }
-        } else if (v && typeof v === 'object') {
+        } else if (canDescend && v && typeof v === 'object') {
           walk(v, depth + 1);
         }
       }
@@ -1064,43 +1076,75 @@ function slimArgsKeepingJson(orig, { head, tail, note }) {
       const v = o[k];
       if (typeof v === 'string') {
         if (v.length > minLen) { o[k] = cut(v); touched += 1; }
-      } else if (v && typeof v === 'object') {
+      } else if (canDescend && v && typeof v === 'object') {
         walk(v, depth + 1);
       }
     }
   };
   walk(obj, 0);
 
-  /* 没有够长的字符串字段，但整体还是很长 —— 多半是「一大串短元素」的数组
-   * （plan 的 steps、edit_file 的 edits）。砍中间几项、留一句标记，
-   * **仍然是一个合法 JSON 数组**。不砍的话这类参数永远压不动。 */
+  /* 没有够长的字符串字段，但整体还是很长 —— 两种形状，各有各的砍法：
+   *
+   *   ① 「一大串短元素」的数组（plan 的 steps、edit_file 的 edits）
+   *      → 砍中间几项、留一句标记，**仍然是合法 JSON 数组**。
+   *   ② 「一大堆中等长度值」的对象（配置对象、批量 map）
+   *      → 每个值几十字，够不到 minLen，可几百个加起来几十万字。
+   *        这种以前**完全没有处理**：极端形状实测 5000 键 / 227781 字、
+   *        800 键 / 247891 字，**一个字都没压**，原样占着上下文。
+   *        砍法：只留前若干个小键，其余换成一个 _note —— 仍是合法 JSON 对象。
+   *
+   * 两种都不处理的话，「宽」类参数永远压不动，而宽正是大参数最常见的形态。 */
   if (!touched) {
-    let biggest = null;
-    const find = (o, depth) => {
-      if (!o || typeof o !== 'object') return;
-      if (depth > 40 || nodes > MAX_NODES) return;
-      if (Array.isArray(o)) {
-        if (o.length > 6 && (!biggest || o.length > biggest.length)) biggest = o;
-        for (const v of o) if (v && typeof v === 'object') find(v, depth + 1);
-        return;
+    /* ② 先试宽对象（键多、值是标量）—— 这类的绝对损失通常更大 */
+    const keys = Object.keys(obj);
+    const scalarish = keys.filter((k) => {
+      const v = obj[k];
+      return !(v && typeof v === 'object');
+    });
+    if (scalarish.length > 12) {
+      /* 留前 8 个标量键，其余全折进一句说明。数字要报清丢了多少。
+       * 用 _note 而不是数组标记 —— 它是对象，得加在对象里。 */
+      const droppedKeys = scalarish.slice(10);
+      let saved = 0;
+      for (const k of droppedKeys) {
+        try { saved += JSON.stringify(obj[k]).length + k.length + 4; } catch { /* 忽略 */ }
       }
-      for (const k of Object.keys(o)) {
-        const v = o[k];
-        if (v && typeof v === 'object') find(v, depth + 1);
-      }
-    };
-    find(obj, 0);
-    if (biggest) {
-      const keepN = 3;
-      const headPart = biggest.slice(0, keepN);
-      const tailPart = biggest.slice(-keepN);
-      const dropped = biggest.length - keepN * 2;
-      if (dropped > 0) {
-        const marker = '\n' + note;
-        const nextArr = [...headPart, marker, ...tailPart];
-        biggest.length = 0;
-        biggest.push(...nextArr);
+      const keepNote = '\n' + note;
+      if (saved > keepNote.length + 80) {
+        for (const k of droppedKeys) delete obj[k];
+        obj._dropped_note = note;
         touched += 1;
+      }
+    }
+    /* ① 再试宽数组 */
+    if (!touched) {
+      let biggest = null;
+      const find = (o, depth) => {
+        if (!o || typeof o !== 'object') return;
+        if (depth > 40 || nodes > MAX_NODES) return;
+        if (Array.isArray(o)) {
+          if (o.length > 6 && (!biggest || o.length > biggest.length)) biggest = o;
+          for (const v of o) if (v && typeof v === 'object') find(v, depth + 1);
+          return;
+        }
+        for (const k of Object.keys(o)) {
+          const v = o[k];
+          if (v && typeof v === 'object') find(v, depth + 1);
+        }
+      };
+      find(obj, 0);
+      if (biggest) {
+        const keepN = 3;
+        const headPart = biggest.slice(0, keepN);
+        const tailPart = biggest.slice(-keepN);
+        const dropped = biggest.length - keepN * 2;
+        if (dropped > 0) {
+          const marker = '\n' + note;
+          const nextArr = [...headPart, marker, ...tailPart];
+          biggest.length = 0;
+          biggest.push(...nextArr);
+          touched += 1;
+        }
       }
     }
   }

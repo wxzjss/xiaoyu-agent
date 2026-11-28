@@ -313,17 +313,21 @@ function wipeSlim(sid) {
   t.ok('⑩ 边界地带一条都没膨账', grew === 0, '膨胀 ' + grew + ' 条 / 共 ' + sizes.length + ' 条');
 }
 
-/* ══ ⑪ 没有「长字段」也没有「大数组」的参数，兜底不许破坏 JSON ══
+/* ══ ⑪ 真·压不动的参数，兜底不许破坏 JSON ══
  *
  * 上一组 ⑨ 只覆盖了「有东西可截」的情况，于是 `touched === 0` 那条兜底
  * 哪怕退化成 `clipMiddle(orig) + mark` 也照样全绿 —— **反向验证把它抓出来了**。
  *
- * 真实场景：几十个字段、每个几十字、总长过万的参数（一个宽配置对象、
- * 一串小对象数组）。它没有单个长字段可截，兜底一退化就产出半截 JSON。
- * 这种参数正确行为是**原样不动**（压不动就不压），不是硬砍。 */
+ * 【2026-11-28 换样本·原来的样本已经「压得动」了】
+ * 原来这里用的是 120 个键、每个 54 字的宽对象。后来补了宽对象兜底（见 ⑯），
+ * 这类参数现在**能被正当压掉**，于是「原样留着」这条断言的前提消失了
+ * —— 那一版跑出来是红的，但红得对：断言的前提过时了，不是代码坏了。
+ *
+ * 换成真正压不动的形状：**键少、值短、总长刚过门槛**。
+ * 这种没有任何一个可截点，正确行为就是原样不动。 */
 {
   const wide = JSON.stringify(Object.fromEntries(
-    Array.from({ length: 120 }, (_, i) => ['k' + i, 'v' + i + 'x'.repeat(50)]),
+    Array.from({ length: 8 }, (_, i) => ['k' + i, 'v' + i + 'x'.repeat(20)]),
   ));
   const msgs = [
     { role: 'user', content: '配一下' },
@@ -493,6 +497,39 @@ function wipeSlim(sid) {
   t.ok('⑮ 深嵌套参数被压下来了（固定深度上限 6 会整条放过）',
     after.length < orig.length / 3, orig.length + ' → ' + after.length);
   t.ok('⑮ 压完仍是合法 JSON', legal, after.length + ' 字');
+}
+
+/* ══ ⑯ 「宽」对象必须也能压（5000 个中等长度值，每个都够不到单字段门槛）══
+ *
+ * 边界严检的第二轮发现：兜底只处理「宽数组」，**完全没管宽对象**。
+ * 实测：5000 键 / 227781 字、800 键 / 247891 字，**一个字都没压**。
+ * 原因是每个值几十到几百字，够不到 `minLen`（head+tail+40），
+ * 单个字段截不了；而几百个加起来就是几十万字。
+ *
+ * 宽是**大参数最常见的形态**（配置对象、批量 map、MCP 的 params），
+ * 不管它等于对这整类不设防。修法：键数 > 12 且都是标量时，
+ * 留前 10 个、其余折成一句 _note（仍是合法 JSON 对象）。 */
+{
+  const wide = {};
+  for (let i = 0; i < 5000; i += 1) wide['k' + i] = 'v' + i + 'x'.repeat(30);
+  const orig = JSON.stringify(wide);
+  const msgs = [
+    { role: 'user', content: '配置' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'configure', arguments: orig } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+  ];
+  for (let i = 0; i < 30; i++) { msgs.push({ role: 'user', content: 'u' + i }); msgs.push({ role: 'assistant', content: 'a' + i }); }
+  CC.slimHistory(msgs, { sessionId: 't16', keepTail: 4 });
+  const after = argsOf(msgs);
+  let legal = true;
+  try { JSON.parse(after); } catch { legal = false; }
+  t.ok('⑯ 前置：样本确实是「宽对象」（5000 键，每个值都够不到单字段门槛）',
+    Object.keys(wide).length === 5000 && orig.length > 200000, orig.length + ' 字');
+  t.ok('⑯ 宽对象被压下来了（兜底只管宽数组时它一个字都不压）',
+    after.length < orig.length / 10, orig.length + ' → ' + after.length);
+  t.ok('⑯ 压完仍是合法 JSON 对象', legal, after.length + ' 字');
+  t.ok('⑯ 留下的部分仍然可读（不是整个掏空）',
+    after.length > 100 && after.includes('k0'), after.slice(0, 100));
 }
 
 t.done();

@@ -557,6 +557,28 @@ export function renderMemory({ fixed = '', roll = [], detail = '', archive = [] 
    *   · composeMemory  —— 走 `untouched + keptRoll`，天然 ≤80
    * 万一哪天新加一个调用点忘了，这行日志是唯一的线索。
    */
+/**
+   * 【2026-11-28 加·roll 传错形状不许崩】
+   *
+   * `renderMemory` 是导出的，`check-*` 脚本、以后的代码都可能直接调。
+   * 实测传 `roll: '- R0001 [t] 单条'`（字符串）+ detail 空 → 
+   * `roll.slice(...).map is not a function` **直接抛错**，整次渲染失败。
+   * 而它上一行 `detail` 早就做了「可能是字符串也可能是数组」的分流 ——
+   * 同一件事只给 detail 做了、没给 roll 做，又是「两份实现修了一份」的形状。
+   *
+   * 现在把 roll 也分流：非数组就当空（宁可渲染出空滚动区，也不抛）。
+   * 目前四个调用点传的全是数组，这条只是兜底 —— 但兜底不写，
+   * 下次谁传错就是「整份记忆渲染崩掉」而不是「少一块」。
+   */
+  if (!Array.isArray(roll)) {
+    if (roll !== undefined && roll !== null && roll !== '') {
+      try {
+        console.warn('[my-memory] renderMemory 的 roll 不是数组（' + typeof roll
+          + '），已按空处理 —— 调用方应该传 [{id,num,text}] 或 [string]');
+      } catch {}
+    }
+    roll = [];
+  }
   if (Array.isArray(roll) && roll.length > TURN_LIMIT) {
     try {
       console.warn('[my-memory] renderMemory 收到 ' + roll.length

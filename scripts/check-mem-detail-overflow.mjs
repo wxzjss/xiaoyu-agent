@@ -105,7 +105,13 @@ for (const arg of [undefined, '记忆正文', NaN, 0, -5, null, Infinity, 1, 999
   out.push({ arg: String(arg), before, after, text, err });
 }
 const r2 = (() => { try { return M.composeMemory(12000, 12345).text.length; } catch (e) { return -1; } })();
-console.log(JSON.stringify({ out, secondArg: r2, MIN: M.MIN_COMPOSE_BUDGET }));
+/* renderMemory 的 roll 传错形状：不许抛错 */
+let renderBadRoll = false; let renderBadRollErr = '';
+try {
+  const out = M.renderMemory({ fixed: '## 待办\\n- x', roll: '- R0001 [t] 单条', detail: '', archive: [] });
+  renderBadRoll = typeof out === 'string' && out.length > 0;
+} catch (e) { renderBadRollErr = String(e && e.message || e); }
+console.log(JSON.stringify({ out, secondArg: r2, MIN: M.MIN_COMPOSE_BUDGET, renderBadRoll, renderBadRollErr }));
 `;
   try {
     const raw = execFileSync(process.execPath, ['--input-type=module', '-e', sub],
@@ -118,6 +124,14 @@ console.log(JSON.stringify({ out, secondArg: r2, MIN: M.MIN_COMPOSE_BUDGET }));
       r.out.filter((x) => !(x.text > 0)).map((x) => '传 ' + x.arg).join(','));
     ok(r.secondArg > 0, '⑦ file 参数传错也要能读（不许静默变成「没有记忆」）', '长度 ' + r.secondArg);
     ok(typeof r.MIN === 'number' && r.MIN >= 3000, '⑧ 有明确的预算下限常量', 'MIN_COMPOSE_BUDGET=' + r.MIN);
+    /**
+     * 【renderMemory 的 roll 传错形状不许崩】
+     * 实测传 `roll: '- R0001 [t] 单条'`（字符串）→ `roll.slice(...).map is not a function`
+     * 直接抛错，整份记忆渲染崩掉。detail 早就做过「可能是字符串也可能是数组」的分流，
+     * roll 没做 —— 又是「同一件事只修了一份」。
+     */
+    ok(r.renderBadRoll === true, '⑧b ★renderMemory 收到非数组 roll 不许抛错（按空处理 + 留日志）',
+      r.renderBadRoll === true ? '' : ('抛错：' + (r.renderBadRollErr || '')));
   } catch (e) {
     ok(false, '⑤ 子进程没跑起来', String((e && e.message) || e).slice(0, 200));
   }

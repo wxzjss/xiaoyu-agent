@@ -43,9 +43,15 @@ import { startIsolated } from './_test-instance.mjs';
     ['undoEdit 也登记了当前指纹（撤销时对称）',
       /const _curKey = messageKey\(m\);[\s\S]{0,600}session\._deletedKeys/.test(edit)],
   ];
+  /* 【2026-11-28 修·计分写反了】
+   * 原来是 `else { gp--; }` —— 失败不但不计数，还**倒扣**。
+   * 5 条全失败时打印出来是 `-5/5`，看着像"比零分还差"，实际只是
+   * "通过 0 条 / 共 5 条"。判失败的 `gp !== guards.length` 没受影响，
+   * 但人看日志会被这个负数绕进去（我第一次就以为算错了个数）。
+   * 现在只统计通过条数。 */
   let gp = 0;
-  for (const [n, c] of guards) { if (c) { gp++; console.log('  [src] ✅ ' + n); } else { gp--; console.log('  [src] ❌ ' + n); } }
-  console.log('  [src] ' + gp + '/' + guards.length);
+  for (const [n, c] of guards) { if (c) { gp++; console.log('  [src] ✅ ' + n); } else { console.log('  [src] ❌ ' + n); } }
+  console.log('  [src] 通过 ' + gp + ' / ' + guards.length);
   if (gp !== guards.length) { console.log('\n源码守卫挂了，先修源码再跑行为测试。'); process.exit(1); }
 }
 

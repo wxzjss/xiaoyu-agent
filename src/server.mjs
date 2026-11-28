@@ -41,7 +41,7 @@ import { preludeContextMessage, preludeInfo, addPreludeFromPath } from './prelud
 import { ensureMemory, copyMemory, trashMemory, memoryInfo, readMemory, writeMemory, appendDigest, appendFixed, wipeMemory, snapMemory, SKELETON, saveTurnThink, lastTurnThink, digTurnThink } from './session-memory.mjs';
 // 记忆本整本界面：小鲸那本是跨会话的，也要给主人看（见 /api/memory/book）
 import { readWhaleMemory, memoryPath as whaleMemoryPath } from './whale-memory.mjs';
-import { editMessage, undoEdit, editInfo, editDigest, digestLines, syncMemoryAfterEdit, unsyncMemoryAfterEdit, locateByMsgAt } from './edit.mjs';
+import { editMessage, undoEdit, editInfo, editDigest, digestLines, syncMemoryAfterEdit, unsyncMemoryAfterEdit, locateByMsgAt, purgeMemoryForMessages } from './edit.mjs';
 // 整份数据备份：会话 / 人设 / 模型配置 / 设置，换电脑或重装时救命用。
 import { backupSummary, buildBackup, restoreBackup } from './backup.mjs';
 // 进行中那一轮的草稿：边跑边落，进程被杀也不会把已经说出来的话全丢。
@@ -10526,6 +10526,10 @@ const server = createServer(async (req, res) => {
     const msg = session.messages[i];
     // 该条本身保留（含它挂着的工具消息），只砍 i 之后的所有
     const removed = session.messages.length - (i + 1);
+    /* 【2026-11-28 加·砍掉的尾巴在记忆本子里还留着】
+     * 只删 messages 不够 —— 记忆本子里那句摘要照样在，下一句她还记得。
+     * 删除前先把要砍的那些消息抓出来（删完就没有了），删完再按正文清记忆。 */
+    const _goneMsgs = removed > 0 ? session.messages.slice(i + 1) : [];
     if (removed > 0) {
       /* 【2026-11-15 修·同 message-delete】砍掉的尾巴也要先登记指纹，
        * 否则 saveSession 合流会把它们当成「没落盘的插话」一条条接回来（复活 + 乱序）。 */
@@ -10546,6 +10550,16 @@ const server = createServer(async (req, res) => {
       });
     }
     saveSession(session);
+    /* 【2026-11-28】回退砍掉的那些，记忆里的小结也要清掉。
+     * 不静默吞错：清了 0 行是正常的（本子里本来就没提过），清的时候报错要留痕。 */
+    if (_goneMsgs.length) {
+      try {
+        const _pg = purgeMemoryForMessages(id, _goneMsgs);
+        if (_pg.changed) console.log('[rewind-hard] 记忆里清掉 ' + _pg.changed + ' 行对应的小结');
+      } catch (e) {
+        console.warn('[rewind-hard] 清记忆失败（对话已删、本子里可能还留着）：' + String((e && e.message) || e));
+      }
+    }
     console.log('[rewind-hard] session=' + id + ' at=' + i + ' kept=' + (msg && msg.role) + ' removed=' + removed);
     return json(res, 200, { ok: true, session: publicSession(session), removed });
   }
@@ -10612,6 +10626,11 @@ const server = createServer(async (req, res) => {
       session._deletedKeys = [..._dead];
     }
     // 真删：splice 出数组
+    /* 【2026-11-28 加·删掉的那句，记忆本子里还留着】
+     * 上一段只解决了「盘上复活」，没解决「本子里还记着」——
+     * 主人删完界面上确实没了，可下一句她照样接得上，因为记忆摘要还在。
+     * 删除前先抓下来（splice 之后就没了），删完按正文清本子。 */
+    const _goneMsgs = drops.map((k) => all[k]).filter(Boolean);
     for (let i = drops.length - 1; i >= 0; i--) all.splice(drops[i], 1);
     // ② 已有回退点/快照下标重映射：删掉的位置之后全部前移
     const shift = (x) => { let v = x; for (const d of drops) { if (v >= d) v--; } return v; };
@@ -10625,6 +10644,15 @@ const server = createServer(async (req, res) => {
     session.rewinds = list;
     session.updatedAt = Date.now();
     saveSession(session);
+    /* 【2026-11-28】把记忆里对应的小结也清掉；清失败要留痕，不许静默。 */
+    if (_goneMsgs.length) {
+      try {
+        const _pg = purgeMemoryForMessages(id, _goneMsgs);
+        if (_pg.changed) console.log('[msg-delete] 记忆里清掉 ' + _pg.changed + ' 行对应的小结');
+      } catch (e) {
+        console.warn('[msg-delete] 清记忆失败（对话已删、本子里可能还留着）：' + String((e && e.message) || e));
+      }
+    }
     return json(res, 200, { ok: true, deleted: drops, session: publicSession(session) });
   }
 

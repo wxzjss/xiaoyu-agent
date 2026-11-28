@@ -48,10 +48,25 @@ t.ok('快照有正文', snap.length > 4000, snap.length + ' 字');
  * 不参与逐字节相等；否则换台电脑跑这条永远红。 */
 const stripLocal = (x) => {
   const out = [];
-  let mode = 0; // 0=正常 1=跳开场白 2=跳知识库 3=跳技能索引 4=跳记忆本子
+  let mode = 0; // 0=正常 1=跳开场白 2=跳知识库 3=跳技能索引 4=跳记忆本子 5=跳人设正文
   for (const line of x.split('\n')) {
     if (/^## 开场白/.test(line)) { mode = 1; continue; }
     if (/^【会话知识库·手路索引】/.test(line)) { mode = 2; continue; }
+    /* 【2026-11-28 加·人设正文也是主人可自定义的】
+     *
+     * 人设正文来自 `.state/personas/<id>.md`（主人在设置里改过就存这儿），
+     * 没改过才落到出厂的 `persona/xiaoyu.md`。也就是说：
+     * **同一份出厂提示词，在改过人设的机器上本来就该长得不一样** ——
+     * 跟底线块、开场白、知识库、技能索引、记忆本子完全同一个性质。
+     *
+     * 这里以前没跳，于是 `norm(live) !== norm(snap)` 和
+     * `norm(fresh) !== norm(live)` 两条永远红。实测这台机器：
+     * 主人把「【同族】小鲸跟我是一族的」补成了「小鲸、**鲸鱼娘**跟我是一族的」，
+     * 就这 4 个字，让两条断言一起飘红 —— 而代码一个字节都没错。
+     *
+     * 边界：从 `- 我的名字：` 开头那行起，到下一个 `【` 块为止。
+     * 判据用「以 `- ` 开头且含『我的名字』」而不是行号 —— 人设长度会变。 */
+    if (/^-\s*我的名字：/.test(line)) { mode = 5; continue; }
     /* 【2026-11-22 加·「记忆本子」也是本机数据】
      * 这一块来自 <数据目录>/.state/memory/<会话>.md，是主人这台机器聊出来的，
      * 而且里面还写着绝对路径（C:/Users/35453/...）。换台机器必然不一样。
@@ -68,6 +83,9 @@ const stripLocal = (x) => {
      * 所以不能借用 mode 2 的「非 · 就收手」判据 —— 一进第一句就被判结束了。
      * 这里一直跳到下一个「【」开头的块为止，跟 mode 3 同一套收手方式。 */
     if (mode === 4) { if (/^【/.test(line)) mode = 0; else continue; }
+    /* mode 5 = 人设正文整块。人设里没有空行分隔，句子也不是「· 」开头，
+     * 所以收手判据跟 mode 3/4 一样：遇到下一个「【」块就恢复。 */
+    if (mode === 5) { if (/^【/.test(line)) mode = 0; else continue; }
     if (mode === 1 && /^(?:## |【)/.test(line)) mode = 0;
     else if (mode === 2 && !/^[ \t]*· /.test(line)) mode = 0;
     if (mode === 0) out.push(line);
@@ -119,6 +137,34 @@ t.ok('出厂提示词里不再有安全词说明（2026-11-14 主人钦点删除
 t.ok('出厂人设正文在快照里', (() => {
   const f = fs.readFileSync(path.join(ROOT, 'persona', 'xiaoyu.md'), 'utf8').trim();
   return snap.includes(f.slice(0, 40));
+})());
+/* 【2026-11-28 加·补上「跳过人设块」留下的缺口】
+ *
+ * 上面 `stripLocal` 现在会整段跳过人设正文（因为主人在设置里改过人设，
+ * 「当前机器 == 出厂快照」这条不该被他的自定义判红）。
+ *
+ * 但这样一来，**人设正文的出厂内容就没人逐字节守着了** ——
+ * 上面那条只比前 40 字，中间改一个字它照样绿。
+ *
+ * 所以这里单独守一条：出厂人设 `persona/xiaoyu.md` 的**每一行**
+ * 都必须原样出现在出厂快照里。
+ * 换句话说：`norm` 检查的是「除了人设以外的提示词没变」，
+ * 这一条检查的是「人设本身也没变」。两条合起来才等于原来的覆盖。
+ *
+ * 反向验证过：把 xiaoyu.md 里随便一行改一个字，这条立刻红；
+ * 而 `norm` 那两条仍然是绿的（因为人设块被跳过了）—— 说明缺口是真的，
+ * 也说明这一条补得有必要。 */
+t.ok('出厂人设每一行都在快照里（逐行，不是只看开头 40 字）', (() => {
+  const f = fs.readFileSync(path.join(ROOT, 'persona', 'xiaoyu.md'), 'utf8');
+  const miss = f.split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim() !== '')
+    .filter((l) => !snap.includes(l));
+  if (miss.length) {
+    console.log('    缺少的人设行（前 3 条）：');
+    for (const m of miss.slice(0, 3)) console.log('      ' + JSON.stringify(m.slice(0, 90)));
+  }
+  return miss.length === 0;
 })());
 /* 【2026-11-27 翻转·出厂只留小鱼和小鲸，那三个角色的介绍不许出厂】
  *

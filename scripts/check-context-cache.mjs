@@ -164,7 +164,127 @@ console.log('\n三、记忆本变化的影响（不判红，只报告 + 设一�
   try { fs.rmSync(memFile, { force: true }); } catch {}
 }
 
-console.log('\n四、源码层面的护栏（防以后有人改坏）');
+console.log('\n四、★恒定块不许排在易变块后面（2026-11-28 新增·这条才是量真危害）');
+/**
+ * 【为什么要单开这一节】
+ *
+ * 上一节守的是「清单勾一步只影响尾部」—— 那是**一个**易变块的局部问题。
+ * 它守不住另一类，而且这类真的发生过：
+ *
+ *   压缩铁律（175 字，永远不变）和项目说明（默认预算 16384 字节，很少改）
+ *   被排在记忆本（她随时可能写一条）**后面**。
+ *   后果：写一条记忆 = 这两个块后面的缓存全作废。
+ *   实测 context 16934 字里，压缩铁律原本落在 16578 —— 几乎贴在最尾部。
+ *
+ * 原注释还写着「接在最后（最靠后最被当回事）」，而代码跟那句理由正好相反。
+ * 门禁当时全绿，因为没有任何一条断言在看「谁排在谁前面」。
+ *
+ * 判据用**实际位置**，不用「代码里有没有出现这两个变量」——
+ * 后者只能证明它们还在，证明不了顺序。
+ */
+{
+  const K = '__order_guard__';
+  plan.planAction(K, { action: 'clear' });
+
+  /* 造一个会变的东西：清单（每勾一步变）+ 记忆本（写一条就变） */
+  plan.planAction(K, { action: 'add', goal: '顺序护栏用', steps: ['第一步', '第二步', '第三步'] });
+
+  const ctx = agent.contextMessage(K, {});
+
+  /** 每块的锚点：用块自己独一无二的标题，不用变量名 */
+  const ANCHORS = [
+    ['压缩铁律', '【压缩不许出声】'],
+    ['项目说明', '【项目说明'],
+    ['会话记忆本子', '【这个会话的记忆本子】'],
+    ['长期记忆本', '【我的记忆本】'],
+    ['清单进度', '【正在办】'],
+    ['现在时间', '【现在】'],
+  ];
+
+  /**
+   * 变化频率分级（数字越小越稳定）。判据是「多久变一次」，不是「重不重要」：
+   *   0 = 基本永不变（出厂规矩、铁律）
+   *   1 = 很少变（项目说明文件，用户改文件才变）
+   *   2 = 偶尔变（她写一条记忆）
+   *   3 = 每完成一步就变（清单）
+   *   4 = 每轮必变（时钟、电量）
+   */
+  const RANK = { '压缩铁律': 0, '项目说明': 1, '会话记忆本子': 2, '长期记忆本': 2, '清单进度': 3, '现在时间': 4 };
+
+  const found = [];
+  for (const [name, anchor] of ANCHORS) {
+    const at = ctx.indexOf(anchor);
+    if (at >= 0) found.push({ name, at, rank: RANK[name] });
+  }
+  found.sort((a, b) => a.at - b.at);
+
+  note('实际顺序：' + found.map((f) => f.name + '(' + f.at + ')').join(' → '));
+
+  /* 断言①：位置必须按 rank 单调不减 —— 也就是稳定的一定在前面 */
+  const inversions = [];
+  for (let i = 1; i < found.length; i++) {
+    if (found[i].rank < found[i - 1].rank) {
+      inversions.push(found[i - 1].name + '(rank ' + found[i - 1].rank + ') 排在了 '
+        + found[i].name + '(rank ' + found[i].rank + ') 前面');
+    }
+  }
+  ok('★恒定块没有排在易变块后面（按变化频率单调不减）',
+    inversions.length === 0,
+    inversions.join('；') || '顺序正确：' + found.map((f) => f.name).join(' → '));
+
+  /* 断言②：本条最直接守的那个危害 —— 压缩铁律必须在记忆本之前 */
+  const silAt = ctx.indexOf('【压缩不许出声】');
+  const memAt = Math.min(...['【这个会话的记忆本子】', '【我的记忆本】']
+    .map((s) => ctx.indexOf(s)).filter((i) => i >= 0).concat([ctx.length + 1]));
+  if (silAt >= 0 && memAt <= ctx.length) {
+    ok('★压缩铁律排在记忆本之前（写记忆不许废掉它）', silAt < memAt,
+      '铁律 ' + silAt + ' / 记忆本 ' + memAt);
+  }
+
+  /* 断言③：项目说明在清单之前 —— 勾一步不许废掉 16KB 项目说明 */
+  const docAt = ctx.indexOf('【项目说明');
+  const planAt = ctx.indexOf('【正在办】');
+  if (docAt >= 0 && planAt >= 0) {
+    ok('★项目说明排在清单之前（勾一步不许废掉它）', docAt < planAt,
+      '项目说明 ' + docAt + ' / 清单 ' + planAt);
+  }
+
+  /* 断言④：现在时间必须是最后一块 —— 它每轮必变，没有例外。
+   * 【判据别看「后面还有没有字」】——【现在】块自己就有 200 多字正文，
+   * 那当然"后面还有字"。要看的是「后面还有没有**另一个块标题**」，
+   * 而且不能把【现在】自己的正文里那些行当成块标题。 */
+  const nowAt = ctx.indexOf('【现在】');
+  if (nowAt >= 0) {
+    const afterNow = ctx.slice(nowAt + '【现在】'.length);
+    /* 块标题的形态：整行只有一个【xxx】，我们自己拼的块全是这个形状。
+       只认「行首的【…】且到行尾」—— 正文里的【…】不会独占一行。 */
+    const otherBlocks = afterNow.split(/\r?\n/)
+      .filter((l) => /^【[^】]{2,30}】$/.test(l.trim()));
+    ok('★【现在】是最后一块（它每轮都变）', otherBlocks.length === 0,
+      otherBlocks.length ? '【现在】后面还有块：' + otherBlocks.join(' / ') : '');
+  }
+
+  /* 断言⑤：反向验证 —— 这套判据真的能抓到顺序排错吗？
+   * 用纯文本模拟「铁律排在记忆本后面」，喂给同一个判据逻辑，必须判错。
+   * 不做这一步的话，「全绿」只证明判据没报错，不证明判据有效。 */
+  {
+    const mockBad = '【我的记忆本】记忆内容\n\n【压缩不许出声】铁律';
+    const mockOk = '【压缩不许出声】铁律\n\n【我的记忆本】记忆内容';
+    const rankOf = (txt) => {
+      const order = ['【压缩不许出声】', '【我的记忆本】'].map((a) => ({ a, i: txt.indexOf(a) }))
+        .filter((x) => x.i >= 0).sort((x, y) => x.i - y.i);
+      return order.map((x) => x.a).join('|');
+    };
+    ok('★反向验证：判据能抓出「铁律排在记忆本后面」',
+      rankOf(mockBad) === '【我的记忆本】|【压缩不许出声】'
+      && rankOf(mockOk) === '【压缩不许出声】|【我的记忆本】',
+      '坏例子识别为 ' + rankOf(mockBad) + '，好例子识别为 ' + rankOf(mockOk));
+  }
+
+  plan.planAction(K, { action: 'clear' });
+}
+
+console.log('\n五、源码层面的护栏（防以后有人改坏）');
 {
   const p = fs.readFileSync(path.join(ROOT, 'src', 'persona.mjs'), 'utf8');
   const a = fs.readFileSync(path.join(ROOT, 'src', 'agent.mjs'), 'utf8');

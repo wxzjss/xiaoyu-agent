@@ -518,10 +518,15 @@ export function contextMessage(sessionId = 'default', opts = {}) {
    */
   const _rules = retargetOwnerText(rules, _who);
   /**
-   * 记忆本也在这一趟里（memoryText() 的横幅/提示行里也有「主人」），
-   * 一起过卡口 —— 它是紧贴在 rules 后面、离这一轮说话最近的位置之一。
+   * 【2026-11-28 改·这里不再生成 _mem】
+   *
+   * 原来这里 `const _mem = retargetOwnerText(memory, _who)`，紧跟着塞进
+   * `_tail = [_rules, _adm, _mem]`，注释还写着「它是紧贴在 rules 后面、
+   * 离这一轮说话最近的位置之一」—— 位置是挺近，但**代价是每写一条记忆
+   * 就把后面所有恒定块（压缩铁律、项目说明）的缓存全废掉**。
+   *
+   * 记忆本的处理挪到 return 那一刻统一做（见下面 _memT 那段）。
    */
-  const _mem = retargetOwnerText(memory, _who);
   /**
    * 【管理员权限 · 2026-11-01】
    *
@@ -530,7 +535,24 @@ export function contextMessage(sessionId = 'default', opts = {}) {
    */
   let _adm = '';
   try { _adm = adminPromptBlock(sessionId); } catch { _adm = ''; }
-  const _tail = [_rules, _adm, _mem].filter(Boolean).join('\n\n');
+  /**
+   * 【2026-11-28 修·记忆本被塞进了恒定块里，把后面的恒定块全拖成易变】
+   *
+   * 原来是 `_tail = [_rules, _adm, _mem]`，然后 `_silent` 又接在 `_tail` 后面。
+   * 拼出来的实际顺序是：
+   *   _rules → _adm → _mem → _silent → _plan → _docs → _now
+   *
+   * 坏在「_mem 会变」：她写一条记忆（memory_add / write_file 改本子）后面所有
+   * 恒定内容的缓存前缀全部作废 —— 包括只有 175 字、永远不动的【压缩不许出声】，
+   * 还有项目说明（默认预算 16384 字节）。实测 16934 字里，压缩铁律落在 16578，
+   * 记忆本落在 10710 —— **恒定块排在易变块后面**，注释里那句
+   * 「接在最后（最靠后最被当回事）」根本没实现。
+   *
+   * 现在把 _mem 从 _tail 里摘出来，挪到 _silent/_docs 之后 ——
+   * 顺序见下面 return 那段（恒定块在前，易变块在后）。
+   * 原则：**一个块只要会变，就不许排在恒定块前面。**
+   */
+  const _tail = [_rules, _adm].filter(Boolean).join('\n\n');
   /* 【2026-11-07 根治】压缩规矩跟着规矩走，接在最后（最靠后最被当回事）。
    * 原来它挂在 system 末尾；现在完整规矩只在 user 这一份，它也得跟着搬过来，
    * 否则「压就悄悄压」这条铁律会随着 system 一起被网关吞掉。 */
@@ -541,13 +563,17 @@ export function contextMessage(sessionId = 'default', opts = {}) {
    * 一有清单，从那个位置往后（记忆本、管理员块、压缩铁律）的 KV-cache 全部作废。
    * 实测：14138 字符里前 8208（58%）本来是稳定的，清单一来就从 8208 整段失效。
    *
-   * 现在顺序改成：
-   *   _head(身份锚) → _rules(规矩) → _adm(管理档) → 压缩铁律 → _mem(记忆本) → 清单
+   * 【2026-11-28 再排一次·这回按「会不会变」严格从稳到易】
    *
-   * 这样除了最后那几十到一两百字的清单，前面全部稳定 —— 稳定区从 58% 提到约 99%。
+   * 真实顺序以下面 return 那一行为准（这里不再抄一份，抄了就对不上）：
+   * 恒定在前、易变在后。判据不是「谁更重要」，是「谁多久变一次」：
+   *   · 压缩铁律（175 字）／项目说明（很少改）：几乎不变 → 往前放
+   *   · 记忆本：她随时可能写一条 → 中间
+   *   · 清单：每勾一步变 → 靠后
+   *   · 现在（时钟/电量）：每轮必变，必须最后
    *
-   * 顺带把压缩铁律往前挪了一句：原来它是全篇最后一句。位置变了，内容没变；
-   * 它靠的是自己在规矩堆里的分量，不靠"最后一句"这个位置。
+   * 上一版的错误是把记忆本排在压缩铁律和项目说明前面，等于「写一条记忆就废掉
+   * 后面所有恒定内容的缓存」。**恒定块不许排在易变块后面**，这条现在是门禁。
    */
   let _plan = '';
   try { _plan = progressBlock(sessionId); } catch { _plan = ''; }
@@ -601,16 +627,39 @@ export function contextMessage(sessionId = 'default', opts = {}) {
     } catch {}
     _now = _lines.join('\n');
   } catch { _now = ''; }
-  /* 【2026-11-26 加·项目说明（AGENTS.md 分层）】放在 _plan 之后、_now 之前：
-   * _now（时钟/电量）每轮都变，必须留在最后；项目说明很少变，放它前面能多保住一截前缀缓存。
-   * 没有文件时返回空串 → filter(Boolean) 滤掉，未配置的项目前缀一个字节都不变。 */
+  /* 【2026-11-26 加·项目说明（AGENTS.md 分层）】
+   *
+   * 【2026-11-28 修·位置跟它自己的理由反了】
+   *
+   * 注释原来写「项目说明很少变，放它前面能多保住一截前缀缓存」，
+   * 但代码把 `_docs` 排在 `_plan`（每勾一步就变）**之后** ——
+   * 结果每勾一步就把项目说明（默认预算 16384 字节）的缓存一起废掉，
+   * 正好和那句理由相反。
+   *
+   * 现在挪到 `_plan` 之前：恒定块在前、易变块在后。
+   * 没有文件时返回空串 → filter(Boolean) 滤掉，未配置的项目前缀一个字节都不变。
+   */
   let _docs = '';
   try { _docs = projectDocsBlock({ sessionId }); } catch (e) {
     console.warn('[project-docs] 项目说明读失败，按没有处理：' + String((e && e.message) || e));
     _docs = '';
   }
-
-  return [_head, _tail, _silent, _plan, _docs, _now].filter(Boolean).join('\n\n');
+  /**
+   * 【最终顺序·2026-11-28 按「变化频率」严格从稳到易】
+   *
+   *   _head → _rules → _adm → _silent(压缩铁律) → _docs(项目说明) → _mem(记忆本) → _plan(清单) → _now
+   *
+   * 为什么 _mem 在 _plan 前面（不是后面）：清单**每勾一步就变**，记忆本只是偶尔写一条。
+   * 变化更勤的必须更靠后 —— 否则每勾一步就把前面整段（记忆本 5868 字）的缓存废掉。
+   * 反过来，写一条记忆只废掉它后面的清单那 100 多字，几乎不疼。
+   *
+   * 真正被修掉的错是：_silent/_docs 这两个**恒定块**原来排在 _mem（会变）**后面**，
+   * 于是「写一条记忆」= 「压缩铁律和 16KB 项目说明的缓存全作废」。
+   * 实测 16934 字里压缩铁律原本落在 16578（几乎压在她眼皮底下的最尾部），
+   * 而它只有 175 字、一个字都不会变 —— 恒定块不许排在易变块后面，这条现在是门禁。
+   */
+  const _memT = retargetOwnerText(memory, _who);
+  return [_head, _tail, _silent, _docs, _memT, _plan, _now].filter(Boolean).join('\n\n');
 }
 
 /**

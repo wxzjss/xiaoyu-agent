@@ -101,13 +101,37 @@ console.log('\n三、防退化：别把今天这两条改回去');
   /* 【2026-11-18 判据更新】后来产品在末尾又追加了 `_now`（当前时间那段），
      清单仍然是靠前于它的稳定块；这里只要求 plan 紧跟 silent 之后、排在任何时间块之前即可。
      别退回去卡死字面量 [`_head,_tail,_silent,_plan`]。 */
-  /* 【2026-11-26 改·加可选的项目说明段】
-   * 原来只允许 [_head,_tail,_silent,_plan,(,_now)]。本轮在 plan 与 now 之间插入
-   * _docs（AGENTS.md 项目说明）—— 插入位置是刻意的：now（时钟/电量）必须留在最后，
-   * 因为它是唯一每轮都变的块；项目说明很少变，放在 now 之前能多保住一截前缀缓存。
-   * 断言本身的不变量没变：head 在最前、plan 在 silent 之后、now 若存在必须在最后。 */
-  ok(/_plan\b/.test(agentSrc) && /\[_head,\s*_tail,\s*_silent,\s*_plan(?:,\s*_docs)?(?:,\s*_now)?\]/.test(agentSrc.replace(/\s+/g, ' ')),
-    '拼接顺序是 head → tail → silent → plan → （可选项目说明）→ （可选时间块在最后）');
+  /* 【2026-11-28 改·这条断言自己也犯着它注释里警告的毛病】
+   *
+   * 它上面那段注释写着「别退回去卡死字面量 [`_head,_tail,_silent,_plan`]」，
+   * 然后紧接着就用一个字面量正则把这串锁死了 —— 加一个变量就得改门禁。
+   * 今天正是因为「记忆本从 _tail 里挪出来、位置换到后面」把这条撞红，
+   * 而那次挪动是对的（恒定块不许排在易变块后面），是门禁在拦真修复。
+   *
+   * 现在改成守**真正的不变量**（从拼装表达式里解析出实际顺序再判）：
+   *   ① _head 在最前
+   *   ② _plan 在 _silent 之后
+   *   ③ _now 若存在必须是最后一个
+   * 这三条才是产品的意图；中间允许有别的块（以后还会加）。
+   */
+  {
+    const flat = agentSrc.replace(/\s+/g, ' ');
+    const m = flat.match(/return \[([^\]]+)\]\.filter\(Boolean\)\.join/);
+    const seq = m ? m[1].split(',').map((x) => x.trim()).filter(Boolean) : [];
+    ok(seq.length >= 3, '能解析出 contextMessage 的拼装序列',
+      '解析到 ' + seq.length + ' 项：' + seq.join(' → '));
+    if (seq.length >= 3) {
+      const at = (n) => seq.indexOf(n);
+      ok(seq[0] === '_head', '① _head 在最前', '实际 ' + seq[0]);
+      ok(at('_plan') > at('_silent') && at('_silent') >= 0 && at('_plan') >= 0,
+        '② 清单排在任何时间块之前（_plan 在 _silent 之后）',
+        '_silent ' + at('_silent') + ' / _plan ' + at('_plan'));
+      const nowIdx = at('_now');
+      ok(nowIdx < 0 || nowIdx === seq.length - 1,
+        '③ 时间块若存在必须是最后一个（它每轮都变）',
+        '_now 在第 ' + nowIdx + ' 位 / 共 ' + seq.length);
+    }
+  }
 
   const planSrc = fs.readFileSync(path.join(ROOT, 'src', 'plan.mjs'), 'utf8');
   ok(/同时只能有一个 doing/.test(planSrc), '唯一 doing 的约束还在');

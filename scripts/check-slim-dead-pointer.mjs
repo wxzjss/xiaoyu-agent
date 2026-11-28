@@ -195,11 +195,32 @@ const deadNote = (origLen, fakeIdx) =>
 {
   const src = fs.readFileSync(join(here, '..', 'src', 'compact-core.mjs'), 'utf8');
   ok('⑧sweepDeadPointers 是 export 的', /export function sweepDeadPointers/.test(src));
-  /* sweep 的函数体里不许出现 slimHistory —— 那会让「独立于闸门」变成空话 */
+  /* sweep 的函数体里不许**调用** slimHistory —— 那会让「独立于闸门」变成空话。
+   *
+   * ══ 【2026-11-28 修·又把「注释里提到」判成「真的调用」】（MEMORY 第 17/18 条）══
+   *
+   * 原断言是 `!body.includes('slimHistory')`。今天我在 sweep 里加注释解释
+   * 「slimHistory 那条路只解决以后新产生的、存量得靠这里擦」——
+   * 一句**解释为什么不能依赖它**的注释，把这条门禁判红了。
+   *
+   * 这就是第 18 条问过的那句话：这条断言在防「危害」，还是在防「我不习惯的变化」？
+   * 真正的危害是**函数体里出现对 slimHistory 的调用**，不是出现这四个字。
+   * 所以先剥注释再看。 */
+  /* 【2026-11-28 修·这两行自己丢了】上面那段注释写清了「剥注释再判」，
+   * 可算 body 起止的两行在改注释时被一起删掉了 —— 门禁一跑就 ReferenceError，
+   * 后面 ⑧ 那几条断言一条都没跑到（红是崩，不是判据不过）。这里补回来：
+   * 起点 = 函数声明处，终点 = 下一个顶层 export（没有就收到文件尾）。 */
   const bodyStart = src.indexOf('export function sweepDeadPointers');
-  const bodyEnd = src.indexOf('\n}', bodyStart);
+  const bodyEnd = (() => {
+    if (bodyStart < 0) return src.length;
+    const next = src.indexOf('\nexport ', bodyStart + 10);
+    return next < 0 ? src.length : next;
+  })();
   const body = src.slice(bodyStart, bodyEnd);
-  ok('⑧sweepDeadPointers 内部不调用 slimHistory', !body.includes('slimHistory'), body.slice(0, 120));
+  const codeOnly = body
+    .replace(/\/\*[\s\S]*?\*\//g, '')     // 块注释
+    .replace(/^\s*\/\/.*$/gm, '');        // 行注释
+  ok('⑧sweepDeadPointers 内部不调用 slimHistory', !codeOnly.includes('slimHistory'), codeOnly.slice(0, 120));
 
   const agent = fs.readFileSync(join(here, '..', 'src', 'agent.mjs'), 'utf8');
   ok('⑧agent.mjs 引入了 sweepDeadPointers', /import \{[^}]*sweepDeadPointers[^}]*\} from '\.\/compact-core\.mjs'/.test(agent));

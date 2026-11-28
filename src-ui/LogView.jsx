@@ -198,6 +198,40 @@ export default function LogView() {
   const snap = getSnapshot();
   const merged = useMemo(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
   const rows = useMemo(() => toRows(merged.items), [merged]);
+  /**
+   * 【2026-11-28 加·帧耗时打点（FR-06 / B1-4 前端一半）】
+   *
+   * 为什么加在这儿：整个对话区只有这一个组件在画（`屏幕 = f(turns, liveItems)`），
+   * 所以「一次重画花了多久」在这里量最贴近主人感受到的卡顿 ——
+   * 从 render 开始到 DOM 提交完（useLayoutEffect）之间的毫秒数。
+   *
+   * 只做观测：不改变任何渲染行为，算不出/抛错就静默跳过。
+   * 暴露 window.__xyFrameCost：{ last, avg, max, n, rows, hist[] }，
+   * 供 check-frame-cost 在真机里读；hist 保留最近 240 帧便于看分布。
+   */
+  const __renderT0 = useRef(0);
+  if (typeof performance !== 'undefined' && performance.now) __renderT0.current = performance.now();
+  useLayoutEffect(() => {
+    try {
+      const w = window;
+      const cur = w.__xyFrameCost || (w.__xyFrameCost = {
+        last: 0, avg: 0, max: 0, n: 0, rows: 0, hist: [],
+        reset: function () { this.last = 0; this.avg = 0; this.max = 0; this.n = 0; this.hist = []; },
+      });
+      const dt = performance.now() - __renderT0.current;
+      if (Number.isFinite(dt) && dt >= 0) {
+        const v = Math.round(dt * 100) / 100;
+        cur.last = v;
+        if (v > cur.max) cur.max = v;
+        cur.sum = (cur.sum || 0) + v;
+        cur.n += 1;
+        cur.avg = Math.round((cur.sum / cur.n) * 100) / 100;
+        cur.rows = rows.length;
+        if (cur.hist.length >= 240) cur.hist.shift();
+        cur.hist.push(v);
+      }
+    } catch (e) { /* 打点失败绝不影响渲染 */ }
+  }, [rows]);
 
   const listRef = useRef(null);
   const atBottomRef = useRef(true);

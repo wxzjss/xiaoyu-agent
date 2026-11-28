@@ -11567,9 +11567,13 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
      */
     const __nc = (window.__xyNetCost = window.__xyNetCost || {
       chunks: 0, bytes: 0, decode: 0, evts: 0, evBytes: 0, parse: 0, dispatch: 0,
+      /* 【2026-11-28 补·帧间隔】相邻两个事件到达的间隔（含网络等待 + 上一帧派发），
+       * 用来分开「客户端处理慢」和「服务端发得慢」—— 这是同一时刻能拿到的两个独立信号。 */
+      gapMax: 0, gapSum: 0, gapN: 0,
       reset: function () {
         this.chunks = 0; this.bytes = 0; this.decode = 0;
         this.evts = 0; this.evBytes = 0; this.parse = 0; this.dispatch = 0;
+        this.gapMax = 0; this.gapSum = 0; this.gapN = 0;
       },
     });
     let __prevAfterParse = 0;
@@ -11593,7 +11597,13 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
         __nc.evts += 1;
         __nc.evBytes += raw.length;
         // 派发耗时：上一个事件 parse 完 → 这一个开始 parse，中间就是上面那一长串 if/else
-        if (__prevAfterParse) __nc.dispatch += __tParse - __prevAfterParse;
+        if (__prevAfterParse) {
+          const __gap = __tParse - __prevAfterParse;
+          __nc.dispatch += __gap;
+          __nc.gapSum += __gap;
+          __nc.gapN += 1;
+          if (__gap > __nc.gapMax) __nc.gapMax = __gap;
+        }
         __prevAfterParse = performance.now();
 
         /**

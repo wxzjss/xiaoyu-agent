@@ -126,8 +126,28 @@ const reviewDoc = read('docs/frontend-candidate-a-review.md');
 
 /* ── 3. 柜门完成数 ───────────────────────────────────────────── */
 {
-  t.ok('柜门摘要算出了完成/在跑/失败的分项文案',
-    /subTxt\s*=\s*bits\.join\(/.test(toolcardNC) && /' 个完成'|个完成/.test(toolcardNC));
+  /* 【2026-11-28 改】算法搬进 src-ui/hubSub.js 变成纯函数，这里直接喂数据跑它，
+   * 而不是在 ToolCard 里搜 `subTxt = bits.join(` —— 搜写法改个拼法就假绿了。 */
+  const grabFn = (src, name) => {
+    const i = src.indexOf('function ' + name + '(');
+    if (i < 0) throw new Error('找不到 ' + name);
+    const j = src.indexOf('{', i);
+    let d = 0;
+    for (let k = j; k < src.length; k++) {
+      if (src[k] === '{') d++;
+      else if (src[k] === '}') { d--; if (d === 0) return src.slice(i, k + 1); }
+    }
+    throw new Error(name + ' 大括号没配平');
+  };
+  const hubSubSrc = readFileSync(join(ROOT, 'src-ui/hubSub.js'), 'utf8').replace(/\r\n/g, '\n');
+  const { hubSubTxt } = new Function(grabFn(hubSubSrc, 'hubSubTxt') + '\nreturn { hubSubTxt };')();
+
+  t.ok('柜门摘要数对了完成数（3 个跑完 → 写 3 个完成）',
+    hubSubTxt([{ status: 'ok' }, { status: 'ok' }, { status: 'ok' }]) === '3 个完成');
+  t.ok('柜门摘要真有失败会报出来（主人要的：失败不许藏）',
+    hubSubTxt([{ status: 'ok' }, { status: 'err' }]) === '1 个完成 · 1 个失败');
+  t.ok('柜门摘要不把在跑的算成完成',
+    hubSubTxt([{ status: 'run' }, { status: 'run' }]) === '');
   t.ok('柜门摘要真的渲染 subTxt（算了不画等于没做）',
     /className="hubSub"/.test(toolcardNC) && /stat\.subTxt/.test(toolcardNC));
   t.ok('subTxt 跟回来了（不只算不返回）',

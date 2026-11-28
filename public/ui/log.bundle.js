@@ -9989,6 +9989,20 @@
 
   // src-ui/ToolCard.jsx
   var import_react14 = __toESM(require_react());
+
+  // src-ui/hubSub.js
+  function hubSubTxt(tools) {
+    const list = Array.isArray(tools) ? tools : [];
+    const ok = list.filter((x) => x && x.status === "ok").length;
+    const err = list.filter((x) => x && x.status === "err").length;
+    if (!ok && !err) return "";
+    const bits = [];
+    if (ok) bits.push(ok + " \u4E2A\u5B8C\u6210");
+    if (err) bits.push(err + " \u4E2A\u5931\u8D25");
+    return bits.join(" \xB7 ");
+  }
+
+  // src-ui/ToolCard.jsx
   var import_jsx_runtime12 = __toESM(require_jsx_runtime());
   function statusText(s, ms) {
     const dur = fmtDur(Number(ms) || 0);
@@ -10076,16 +10090,7 @@
       }
       const statusCls = "status " + (running ? "run live" : "ok");
       const statusTxt = running ? "\u8FD0\u884C\u4E2D" : "";
-      const okCount = tools.filter((t) => t.status === "ok").length;
-      const errCount = tools.filter((t) => t.status === "err").length;
-      let subTxt = "";
-      if (n > 1 || okCount || errCount) {
-        const bits = [];
-        if (okCount) bits.push(okCount + " \u4E2A\u5B8C\u6210");
-        if (errCount) bits.push(errCount + " \u4E2A\u5931\u8D25");
-        if (runList.length) bits.push(runList.length + " \u4E2A\u5728\u8DD1");
-        if (bits.length) subTxt = bits.join(" \xB7 ");
-      }
+      const subTxt = hubSubTxt(tools);
       return { name, statusCls, statusTxt, running, thinkCount: thinks.length, subTxt };
     }, [list]);
     const _startedAt = stat.running ? Number(stat.running.startedAt) || 0 : 0;

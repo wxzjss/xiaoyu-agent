@@ -49,6 +49,12 @@ function grab(src, name) {
 
 const { thinkPeekTail } = new Function(grab(HUB, 'thinkPeekTail') + '\nreturn { thinkPeekTail };')();
 
+/* 【2026-11-28】柜门统计文案抽成纯函数住 src-ui/hubSub.js。这里把它整段抠出来
+ * 真跑（跟上面 thinkPeekTail 同一个手法），不去 import 那个文件 ——
+ * 仓库 package.json 没有 "type": "module"，.js 被当 ESM 重新解析会刷一路警告。 */
+const HUBSUB = fs.readFileSync(path.join(ROOT, 'src-ui/hubSub.js'), 'utf8').replace(/\r\n/g, '\n');
+const { hubSubTxt } = new Function(grab(HUBSUB, 'hubSubTxt') + '\nreturn { hubSubTxt };')();
+
 console.log('\n一、思考完了，灰字必须还是长的（不许缩回 30 字）');
 
 const longThought = '我先看看这个文件里到底有没有那段逻辑，如果没有就得从头加一个判断，'
@@ -79,9 +85,36 @@ console.log('\n二、柜门那一行由数据算（ToolCard.jsx），不再扫 D
 {
   t.ok('柜门标题：在跑的时候写「正在X…」', /'正在'\s*\+\s*\(niceTool\(running\.name, running\.args\)/.test(TOOLCARD));
   t.ok('柜门标题：平常写「调了 N 次工具」', /'调了 '\s*\+\s*n\s*\+\s*' 次工具'/.test(TOOLCARD));
-  /* 【2026-11-12 主人】状态词是「运行中」，不带省略号（见 check-think-display 那条注释） */
-  t.ok('柜门不挂「N 个失败」，改亮「运行中」',
-    !/\+ ' 个失败'/.test(TOOLCARD) && /statusTxt = running \? '运行中'/.test(TOOLCARD));
+  /* 【2026-11-28 改·判据从「搜写法」改成「真跑函数」】
+   *
+   * 老判据是 `!/\+ ' 个失败'/.test(TOOLCARD)` —— 它验的是**写法**不是**行为**：
+   * 柜门只要换个方式拼字符串（比如 `bits.push(err + ' 个失败')`）就绕过去了，
+   * 而主人在同一行改一句注释也可能被误判。2026-11-28 补「完成数」时正是这样红的。
+   *
+   * 要害的行为只有三条（主人 2026-11-12 定的口径，见提交 ebddd9c：
+   * 「柜门上别动不动挂一颗金色『N 个失败』（没失败时太吵）……**真有失败才报数**，
+   *   不然失败被你藏了，等于信息丢失」）：
+   *   ① 0 个失败时**一个字都不许出现**「失败」（这才是主人反感的那个吵）
+   *   ② 真有失败时必须报出来（不许藏）
+   *   ③ 还在跑的不许算进完成数
+   * 直接喂数据跑函数，这三条才咬得住。 */
+  const subOf = (arr) => hubSubTxt(arr);
+  const allOk = subOf([{ status: 'ok' }, { status: 'ok' }, { status: 'ok' }]);
+  t.ok('全成功 → 只写「3 个完成」，一个「失败」字都没有',
+    allOk === '3 个完成', '实际：' + JSON.stringify(allOk));
+  const oneFail = subOf([{ status: 'ok' }, { status: 'err' }]);
+  t.ok('真有 1 个失败 → 必须报出来（不许藏）',
+    oneFail === '1 个完成 · 1 个失败', '实际：' + JSON.stringify(oneFail));
+  const runningOnly = subOf([{ status: 'run' }]);
+  t.ok('只有还在跑的 → 一个字都不写（不许边说运行中边说完成）',
+    runningOnly === '', '实际：' + JSON.stringify(runningOnly));
+  const mixed = subOf([{ status: 'ok' }, { status: 'run' }]);
+  t.ok('完成 + 在跑 → 只数完成那个，在跑的个数不写（左边 name 已经说了）',
+    mixed === '1 个完成', '实际：' + JSON.stringify(mixed));
+  const none = subOf([]);
+  t.ok('空柜子 → 空串（不画空壳）', none === '', '实际：' + JSON.stringify(none));
+  t.ok('柜门状态词仍是「运行中」（不带省略号）',
+    /statusTxt = running \? '运行中'/.test(TOOLCARD));
   t.ok('灰字组件从 bridge 借 thinkPeek（同一个来源，不会两处各算一套）',
     /import \{ thinkPeek \} from '\.\/bridge\.js'/.test(GRAY) && /thinkPeek\(flat\)/.test(GRAY));
   t.ok('灰字组件 memo 住了（文案不变就不重渲染）', /memo\(function GrayPeek/.test(GRAY));

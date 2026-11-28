@@ -36,6 +36,23 @@ const GRAY = rd('src-ui/GrayText.jsx');
 const TOOLCARD = rd('src-ui/ToolCard.jsx');
 const HUB = rd('public/ui/hub.js');
 
+/* 【2026-11-28】柜门统计文案（src-ui/hubSub.js）抽出来真跑。
+ * 不 import 那个文件：package.json 没有 "type": "module"，.js 被当 ESM
+ * 重新解析会刷 MODULE_TYPELESS_PACKAGE_JSON 警告。 */
+const grabFn = (src, name) => {
+  const i = src.indexOf('function ' + name + '(');
+  if (i < 0) throw new Error('找不到 ' + name);
+  const j = src.indexOf('{', i);
+  let d = 0;
+  for (let k = j; k < src.length; k++) {
+    if (src[k] === '{') d++;
+    else if (src[k] === '}') { d--; if (d === 0) return src.slice(i, k + 1); }
+  }
+  throw new Error(name + ' 大括号没配平');
+};
+const { hubSubTxt } = new Function(
+  grabFn(rd('src-ui/hubSub.js'), 'hubSubTxt') + '\nreturn { hubSubTxt };')();
+
 // ── 1. 不截断 ─────────────────────────────────────────────────────
 t.ok('没有 38 字标题截断', !ui.includes('slice(0, 38)') && !THINK.includes('slice(0, 38)'));
 t.ok('没有 400 字悬停截断', !ui.includes('slice(0, 400)') && !THINK.includes('slice(0, 400)'));
@@ -62,7 +79,20 @@ t.ok('useOpen 把状态记在按 key 的表里', /openMap\.set\(key, v\)/.test(r
 // ── 2b. 柜门那一行 ────────────────────────────────────────────────
 t.ok('柜门在跑的时候写「正在X…」', /'正在'\s*\+\s*\(niceTool\(running\.name, running\.args\)/.test(TOOLCARD));
 t.ok('柜门平常写「调了 N 次工具」', /'调了 '\s*\+\s*n\s*\+\s*' 次工具'/.test(TOOLCARD));
-t.ok('柜门不再挂金色「N 个失败」', !/\+ ' 个失败'/.test(TOOLCARD));
+/* 【2026-11-28 改·判据从「搜写法」改成「真跑函数」】
+ *
+ * 老判据 `!/\+ ' 个失败'/.test(TOOLCARD)` 验的是写法不是行为 —— 换个拼法就绕过，
+ * 改句注释也可能误判。主人 2026-11-12 的真实口径（提交 ebddd9c 原话）是：
+ * 「柜门上别动不动挂一颗金色『N 个失败』（没失败时太吵）……**真有失败才报数**，
+ *   不然失败被你藏了，等于信息丢失」。
+ * 所以守的是：0 个失败不许出现「失败」二字、真有失败必须报、在跑的不算完成。 */
+{
+  const allOk = hubSubTxt([{ status: 'ok' }, { status: 'ok' }]);
+  t.ok('柜门 0 个失败时一个字都不提「失败」', allOk === '2 个完成', '实际：' + JSON.stringify(allOk));
+  const hasErr = hubSubTxt([{ status: 'ok' }, { status: 'err' }]);
+  t.ok('柜门真有失败必须报出来（不许藏）', hasErr === '1 个完成 · 1 个失败', '实际：' + JSON.stringify(hasErr));
+  t.ok('柜门在跑的不算完成', hubSubTxt([{ status: 'run' }, { status: 'ok' }]) === '1 个完成');
+}
   /* 【2026-11-12 主人】柜门那颗状态词改成「运行中」，**不带省略号** ——
    * 它就是一句状态（柜子里那张卡写「正在跑」也不带省略号），带「…」看着像还有下文。 */
   t.ok('柜门标题自己也写一份「运行中」（不带省略号）', /statusTxt = running \? '运行中'/.test(TOOLCARD));

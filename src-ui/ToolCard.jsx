@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useOpen, closeOpenKeys } from './useOpen.js';
 import { GrayPeek } from './GrayText.jsx';
 import { formatArgs, niceTool, tidyToolText } from './bridge.js';
+/* 【2026-11-28】柜门右上那句「N 个完成 · N 个失败」的算法单独一个纯函数文件 */
+import { hubSubTxt } from './hubSub.js';
 import ThinkBlock from './ThinkBlock.jsx';
 
 function statusText(s) {
@@ -163,16 +165,11 @@ export function ToolGroup({ items }) {
      * 有没有失败的、失败几个，柜门上一个字都没有，得点开一张张看。
      * 现在补成「3 个完成 · 1 个失败」（都成了就只写完成数）。
      * 只数「跑完的」：还在跑的不能算完成，不然柜门会边说「运行中」边说「完成」。 */
-    const okCount = tools.filter((t) => t.status === 'ok').length;
-    const errCount = tools.filter((t) => t.status === 'err').length;
-    let subTxt = '';
-    if (n > 1 || okCount || errCount) {
-      const bits = [];
-      if (okCount) bits.push(okCount + ' 个完成');
-      if (errCount) bits.push(errCount + ' 个失败');
-      if (runList.length) bits.push(runList.length + ' 个在跑');
-      if (bits.length) subTxt = bits.join(' · ');
-    }
+    /* 【2026-11-28 改·算法搬进 hubSub.js 成纯函数】
+     * 只数跑完的；「N 个在跑」一个字不写（左边 name 已在写「正在跑 N 个工具…」、
+     * 右边 statusTxt 在写「运行中」，再说第三遍是浪费那行）；
+     * 有失败才写失败数（主人 2026-11-12：0 个失败不许挂，真失败不许藏）。 */
+    const subTxt = hubSubTxt(tools);
     return { name, statusCls, statusTxt, running, thinkCount: thinks.length, subTxt };
   }, [list]);
 

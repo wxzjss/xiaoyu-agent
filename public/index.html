@@ -11420,17 +11420,47 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
+    /**
+     * 【2026-11-28 加·收包耗时打点（只观测）】
+     *
+     * 为什么加在这儿：实测「帧耗时」从 1.5ms 涨到 11.4ms，可数据准备 0.1ms、markdown 0.1ms、
+     * DOM 节点数恒定、空闲时 0 次重画 —— 剩下唯一没被排除的嫌疑是**每帧收到的数据本身在变重**：
+     * 会话越长，服务端每帧推的增量/快照越大，解码 + JSON.parse 越贵，把 React 的提交一路往后推。
+     *
+     * 三个量：① 每帧字节数（evBytes/chunks）；② decode + JSON.parse 耗时；
+     * ③ 派发耗时（用「上一个事件 parse 完 → 下一个事件开始 parse」的间隔反推，不改原有结构）。
+     * 读法：window.__xyNetCost；清零：window.__xyNetCost.reset()。
+     */
+    const __nc = (window.__xyNetCost = window.__xyNetCost || {
+      chunks: 0, bytes: 0, decode: 0, evts: 0, evBytes: 0, parse: 0, dispatch: 0,
+      reset: function () {
+        this.chunks = 0; this.bytes = 0; this.decode = 0;
+        this.evts = 0; this.evBytes = 0; this.parse = 0; this.dispatch = 0;
+      },
+    });
+    let __prevAfterParse = 0;
 
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      const __tDec = performance.now();
       buf += dec.decode(value, { stream: true });
+      __nc.decode += performance.now() - __tDec;
+      __nc.chunks += 1;
+      __nc.bytes += value ? (value.byteLength || 0) : 0;
       let i;
       while ((i = buf.indexOf('\n\n')) >= 0) {
         const raw = buf.slice(0, i);
         buf = buf.slice(i + 2);
         if (!raw.startsWith('data:')) continue;
+        const __tParse = performance.now();
         const ev = JSON.parse(raw.slice(5).trim());
+        __nc.parse += performance.now() - __tParse;
+        __nc.evts += 1;
+        __nc.evBytes += raw.length;
+        // 派发耗时：上一个事件 parse 完 → 这一个开始 parse，中间就是上面那一长串 if/else
+        if (__prevAfterParse) __nc.dispatch += __tParse - __prevAfterParse;
+        __prevAfterParse = performance.now();
 
         /**
          * 小鱼被请出去了：服务端一个字都没发给她，也不会发任何内容回来。

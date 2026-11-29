@@ -13546,22 +13546,71 @@ document.addEventListener('keydown', (e) => {
  * 剪贴板里的图没有路径，所以先 POST 到 /api/attach/upload 落一份盘，
  * 拿到绝对路径再走正常的 addAttachment（发送、预览、历史重画全都复用现有逻辑）。
  *
- * 纯文本粘贴不拦：如果剪贴板里没有图片，直接 return，让浏览器按原生行为来。
+ * 纯文本粘贴不拦：如果剪贴板里没有文件，直接 return，让浏览器按原生行为来。
+ *
+ * 【2026-11-30 扩·粘贴文件（不只是图）】
+ *
+ * 主人报「从资源管理器复制的文件，Ctrl+V 没反应」。
+ * 原来这里写死 `it.type.startsWith('image/')`，非图片的 file 条目直接跳过，
+ * 于是 PDF/docx/zip 一个都进不来。
+ *
+ * 剪贴板里的 file 其实分两种，必须分开走：
+ *   ① **本机文件**（资源管理器里 Ctrl+C 的文件）—— File 对象能拿到真实磁盘路径，
+ *      拿到路径就**一个字节都不用读**，直接走 addAttachment 就完事。
+ *      这条完全复用 dragDrop 的 intakeDropped（它也认任意类型），不另写一套。
+ *   ② **内存里的图**（截图工具、网页里复制的图）—— 没有路径，只能读成 dataUrl
+ *      上传落盘。这条路只对图片有意义（文本类东西读成 dataUrl 也没法当附件用）。
+ *
+ * 顺序不能反：先问 {@link window.desktop.pathForFile}（免费、无损），
+ * 拿不到再退到"读内存 + 上传"（要读全量、要占带宽）。
+ * 反过来做的话，一张 5MB 的本地图片会被白白读成 dataUrl 再上传一遍。
  */
 input.addEventListener('paste', async (e) => {
-  const items = e.clipboardData && e.clipboardData.items;
+  const cdt = e.clipboardData;
+  const items = cdt && cdt.items;
   if (!items || !items.length) return;
-  const pics = [];
+  /* 先把剪贴板里的 file 条目全收出来（不分图片/文件）。 */
+  const files = [];
   for (const it of items) {
-    if (it.kind === 'file' && String(it.type || '').startsWith('image/')) {
-      const f = it.getAsFile();
-      if (f) pics.push(f);
-    }
+    if (it.kind !== 'file') continue;
+    const f = it.getAsFile();
+    if (f) files.push(f);
   }
-  if (!pics.length) return;
+  if (!files.length) return;   // 纯文本 → 交回浏览器原生行为
   e.preventDefault();
-  for (const f of pics) {
+
+  const hasPathForFile = !!(window.desktop && window.desktop.pathForFile);
+
+  /* ① 全都有本机路径 → 整批交给拖拽那条路（任意类型都吃） */
+  if (hasPathForFile) {
+    const allLocal = files.every((f) => {
+      try { return Boolean(window.desktop.pathForFile(f)); } catch { return false; }
+    });
+    if (allLocal) { await intakeDropped(cdt); return; }
+  }
+
+  /* ② 混着来的 / 拿不到路径的图 → 一张一张处理 */
+  for (const f of files) {
+    let path = '';
+    if (hasPathForFile) {
+      try { path = window.desktop.pathForFile(f) || ''; } catch { path = ''; }
+    }
     try {
+      if (path) {
+        /* 有路径：跟拖拽同一个口径（图片补一张缩略图，别的类型不预览） */
+        const kind = isImg(path) ? 'image' : 'file';
+        let dataUrl;
+        if (kind === 'image') {
+          try {
+            const r = await fetch(`/api/attach/preview?path=${encodeURIComponent(path)}`).then((x) => x.json());
+            if (r && r.dataUrl) dataUrl = r.dataUrl;
+          } catch {}
+        }
+        addAttachment({ path, name: f.name || baseName(path), kind, size: f.size, dataUrl });
+        continue;
+      }
+      /* 没路径：只有图片能落盘（文本类没法当附件） */
+      if (!String(f.type || '').startsWith('image/')) continue;
       const dataUrl = await new Promise((ok, no) => {
         const rd = new FileReader();
         rd.onload = () => ok(String(rd.result || ''));
@@ -13576,7 +13625,7 @@ input.addEventListener('paste', async (e) => {
       if (r && r.error) throw new Error(r.error);
       addAttachment({ path: r.path, name: r.name, kind: 'image', size: r.size, dataUrl });
     } catch (err) {
-      try { addSysNote('⚠ 粘贴的图没存上：' + String(err && err.message ? err.message : err)); } catch (e2) {}
+      try { addSysNote('⚠ 粘贴的文件没加进去：' + String(err && err.message ? err.message : err)); } catch (e2) {}
     }
   }
 });

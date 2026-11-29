@@ -940,7 +940,27 @@ const _truncIds = new Map();
          * 于是被当成「旧副本」整条踢掉。实测：账本明明记着 run_command 在跑，
          * 提示也拼进了 wire，模型收到的 messages 里就是没有它 → 她又把命令跑了一遍。
          * 现在给这类「这一轮才生成的临时说明」一个专属标记，重建时放过。 */
-        const withoutCtx = rest.filter((m) => !m.context || isSummary(m) || (m && m.resumeNote === true));
+        /**
+         * 【2026-11-29 修·已压缩的会话每轮静默丢掉前情和开场提示】
+         *
+         * `withoutCtx` 只放行「摘要」和「续跑警告」，别的 context 消息一律当旧副本摘掉。
+         * 这在**未压缩**会话里没问题 —— 那种会话 messages[1] 是上轮的设定副本，
+         * 走上面那个「只覆盖 content」的分支，数组原样不动。
+         *
+         * 但**已压缩**的会话 messages[1] 是摘要，走的是 else 这条重建分支，
+         * 于是另外两条同样是 context:true 的活消息被一起干掉：
+         *   · 前情（prelude，server 拼的「之前聊过的对话」）
+         *   · 开场提示（`_turnStartHint`，「判断闲聊还是工作」「该起名了」都在里面）
+         * 实测（隔离复现）：未压缩会话前情/开场都在；已压缩会话两条全丢，
+         * 只留下摘要 —— 也就是说这个会话一旦压过，之后每轮都在**没有前情、
+         * 没有开场定调**的状态下跑，而且一句日志都不打。
+         *
+         * 修法跟 resumeNote 同一套：给它们各自一个专属标记，重建时放行。
+         * 标记在生成处打（server.mjs 的 prelude / 开场提示），不在这里猜。
+         */
+        const withoutCtx = rest.filter((m) => !m.context || isSummary(m) || (m && m.resumeNote === true)
+          || (m && m._prelude === true)
+          || (m && m._turnStartHint === true));
         messages.length = 0;
         messages.push(...sys, { role: 'user', content: ctx, context: true }, ...withoutCtx);
       }

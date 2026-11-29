@@ -117,7 +117,16 @@ export function preludeContextMessage() {
     '',
     p.text,
   ].join('\n');
-  return { role: 'user', content: body, context: true };
+  /**
+   * 【2026-11-29 加·`_prelude` 标记】
+   *
+   * runAgent 每轮重建 messages 时，会把所有 `context:true` 的旧消息当「上轮留下的副本」
+   * 摘掉重拼。前情不是副本 —— 它是 server 侧这一轮才拼出来的真内容。
+   * 没有专属标记的话，**已压缩的会话**（messages[1] 是摘要，走重建分支）会把前情整条丢掉，
+   * 而且是静默的：界面上看不出来，模型只是从此不知道「之前聊过什么」。
+   * 判据见 agent.mjs 的 withoutCtx。
+   */
+  return { role: 'user', content: body, context: true, _prelude: true };
 }
 
 /** 给界面/接口用的状态：有哪些前情、在哪、多少字。别把正文一起吐出去。 */

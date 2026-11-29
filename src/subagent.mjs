@@ -700,6 +700,23 @@ const progressReports = [];
       );
     }
     const allowed = allowedWhale;
+    /**
+     * 【2026-11-29 查过一遍·这里**故意**不做存根化，理由是有证据的，不是偷懒】
+     *
+     * 主线（agent.mjs → toolSchemasForRequest）会走 applyDeferral：常驻工具给全量、
+     * 长尾工具只给「名字 + 参数骨架」，省下约 15% 体积。子智能体这条路原来没接，
+     * 我一度以为是漏的 —— 实测后发现**接了会更糟**：
+     *
+     *   · 只读分支的白名单（READONLY_TOOLS + WRITE_TOOLS）**不含 `expand_tools`**。
+     *     存根上写着「写法拿不准就先调 expand_tools」，可这个子智能体根本没有那个工具 ——
+     *     等于给了一张「详情请见背面」的卡片，背面对他永远是空白。
+     *   · 而且子智能体是一次性任务（跑完就交结果），它没有主循环那种「下一轮再展开」的余量。
+     *     让它为一份参数说明多跑一轮请求，省下的那点体积还不够多出来的这一轮花销。
+     *
+     * 所以这里保留全量表。真要接裁剪，前提是**先**把 expand_tools 加进白名单 ——
+     * 那是一次单独的决定（多给一个元工具 vs 省几百 token），不该顺手裹在这轮修复里。
+     * 门禁 check-tool-deferral 里钉了这条：子智能体若走存根，白名单必须有 expand_tools。
+     */
     const toolSchemas = noTools ? [] : enabledToolSchemas(gateSessionId).filter((t) => allowed.has(t.function.name));
 
 

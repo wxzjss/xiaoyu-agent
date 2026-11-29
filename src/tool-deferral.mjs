@@ -38,9 +38,25 @@
 /** 常驻工具：这些一轮里随时可能用到，剥掉 schema 得不偿失。 */
 export const CORE_TOOLS = new Set([
   /* 读 */
-  'read_file', 'list_dir', 'search_files', 'glob_files', 'grep_files', 'find_files',
+  /* 【2026-11-29 修·两个幽灵名】原来这行写的是
+   *     'read_file', 'list_dir', 'search_files', 'glob_files', 'grep_files', 'find_files'
+   * 其中 `glob_files` / `grep_files` **根本不存在**（真实的叫 `find_files` / `search_files`，
+   * 已经在这一行里了）。留着无害 —— 不存在的名字永远命中不了 —— 但它说明
+   * 这张表从来没跟真实工具表对过一次账。哪天有人照着它去找 `glob_files`，
+   * 会以为工具丢了。现在由 check-tool-deferral 对账钉死。 */
+  'read_file', 'list_dir', 'search_files', 'find_files',
   /* 写 */
-  'write_file', 'run_command',
+  /**
+   * 【2026-11-29 补·edit_file 必须在常驻里】
+   *
+   * 它是最高频的改文件手段，而 CORE 里原来只有 `write_file`。
+   * 后果不是"不能用"，是**被迫绕路**：模型要改一处，要么先花一轮 expand_tools
+   * 把参数展开，要么退化成 write_file 整份重写 —— 后者既费 token 又容易
+   * 把没打算动的部分改坏，正是这个项目反复骂过的毛病。
+   *
+   * 判据：凡是「一轮里会被反复用到、且参数不看就会写错」的，都该常驻。
+   */
+  'edit_file', 'write_file', 'run_command',
   /* 进程 */
   'plan', 'note',
   /* 记忆 */

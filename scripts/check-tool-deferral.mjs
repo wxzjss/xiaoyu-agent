@@ -18,6 +18,8 @@ import { enabledToolSchemas, toolSchemasForRequest, deferredToolNames, tools, ru
 import { isToolEnabled } from '../src/features.mjs';
 import { CORE_TOOLS, EXPAND_TOOL } from '../src/tool-deferral.mjs';
 import { expandTools, forgetSession } from '../src/tool-expand-book.mjs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const SID = '__check_deferral__';
 let pass = 0, fail = 0;
@@ -31,6 +33,54 @@ console.log('── 工具 schema 渐进加载 ──');
 forgetSession(SID);
 const full = enabledToolSchemas(SID);
 const slim = toolSchemasForRequest(SID);
+
+/**
+ * ⓪ CORE_TOOLS 里每一个名字都必须是**真实存在**的工具。
+ *
+ * 【2026-11-29 加·这张表从来没对过账】
+ * 原来 CORE_TOOLS 里写着 `'glob_files'`、`'grep_files'` —— 这两个工具**根本不存在**
+ * （真实的叫 `find_files` / `search_files`，而且早就在同一行里了）。
+ *
+ * 留着不是"无害"，是**误导**：下次有人要查"文件搜索是不是常驻的"，
+ * 会看见 `glob_files` 在那儿，以为已经覆盖了；而真正的名字是另一个。
+ * 这张表是一份承诺书，承诺书里的名字必须对得上户口本。
+ */
+{
+  const real = new Set(tools.map((x) => x.name));
+  const ghosts = [...CORE_TOOLS].filter((n) => !real.has(n));
+  t('⓪ CORE_TOOLS 里没有幽灵名（每个都真实存在）',
+    ghosts.length === 0, ghosts.length ? '不存在的：' + ghosts.join('、') : '');
+}
+
+/**
+ * ⓪b 高频改文件的 edit_file 必须常驻。
+ *
+ * 它一度不在 CORE 里（CORE 只有 write_file）。后果不是"不能用"，是**被迫绕路**：
+ * 要改一处，要么先花一轮 expand_tools，要么退化成 write_file 整份重写 ——
+ * 后者既费 token 又容易改坏没打算动的部分。
+ */
+t('⓪b edit_file 在常驻名单里（改一处不该被迫整份重写）', CORE_TOOLS.has('edit_file'));
+
+/**
+ * ⓪c 子智能体那条路若改走存根，白名单里必须有 expand_tools。
+ *
+ * 现在是"子智能体拿全量表"（理由写在 subagent.mjs 那段注释里：
+ * 只读白名单不含 expand_tools，接了存根等于给一张永远翻不到的背面）。
+ * 这条断言守的是**将来**：谁要是把子智能体也接上 applyDeferral，
+ * 却不给 expand_tools，这里先叫。
+ */
+{
+  const SUB = readFileSync(join(import.meta.dirname, '..', 'src', 'subagent.mjs'), 'utf8');
+  const usesDeferral = /applyDeferral\s*\(/.test(SUB);
+  if (!usesDeferral) {
+    t('⓪c 子智能体没走存根（所以不要求它有 expand_tools）', true);
+  } else {
+    const roMatch = /const READONLY_TOOLS = new Set\(\[([\s\S]*?)\]\)/.exec(SUB);
+    const roNames = roMatch ? [...roMatch[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]) : [];
+    t('⓪c 子智能体走存根了 → 白名单必须含 expand_tools',
+      roNames.includes('expand_tools'), 'READONLY_TOOLS 里没有 expand_tools');
+  }
+}
 
 /* ① 元工具必须常驻可用 */
 t('expand_tools 注册在工具表里', tools.some((x) => x.name === EXPAND_TOOL.name));

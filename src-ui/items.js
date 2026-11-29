@@ -84,6 +84,37 @@ export function trimTurnsForLive(turns, opts = {}) {
     while (turns[boundary]?.role === 'user' && turns[boundary].turn === turnId && !turns[boundary].steer) {
       boundary += 1;
     }
+    /**
+     * 【2026-11-29 修·续跑轮「本轮已提交的正文被吞」——turnId 分支把 11-13 的修复推翻了】
+     *
+     * 现场（check-merged-keeps-user-msg 场景六，纯函数复现）：
+     *   历史 [U1, A1, U(本轮), 「被打断前说到的这半截」(本轮, ts=开工前)]
+     *   直播 [「续上之后接着说的」(新内容)]
+     *   → 按 turnId 裁：boundary 停在 U 之后 → slice(0,3) → **半截被切掉**
+     *   → 屏幕只剩「续上之后接着说的」，主人看着就是「她刚才说的话被截断了」。
+     *
+     * 由来：11-13 给这条兜底路径加过「ts < startedAt 的 assistant 一律不裁」的判据
+     * （续跑轮的直播里根本没有开工前那半截，裁了就是永久丢失）；
+     * 11-18 新加的 turnId 分支**跑在最前面**，它不知道 startedAt 这回事，
+     * 于是那个修复在这条更准的路径上直接失效 —— 越"准"的判据越容易把老的补丁架空。
+     *
+     * 现在：turnId 定出本轮范围之后，再看这个范围内有没有「开工前就已落盘」的 assistant
+     * （ts 有值且 < startedAt）。有就把 boundary 推到它后面 —— 那半截历史里留着，
+     * 本轮新流出来的（ts >= startedAt 或没有 ts）才交给直播。
+     * startedAt 缺失（老数据 / 老服务端）时行为完全不变。
+     */
+    const _startedAt2 = Number(opts && opts.startedAt) || 0;
+    if (_startedAt2 > 0) {
+      let lastOld = boundary - 1;
+      for (let i = boundary; i < turns.length; i++) {
+        const _t = turns[i];
+        if (!_t || _t.turn !== turnId) break;      // 只在本轮范围内找
+        if (_t.role !== 'assistant') continue;
+        const _ts = Number(_t.ts) || 0;
+        if (_ts > 0 && _ts < _startedAt2) lastOld = i;   // 开工前已提交的 → 属历史
+      }
+      if (lastOld >= boundary) return turns.slice(0, lastOld + 1);
+    }
     return turns.slice(0, boundary);
   }
   /**

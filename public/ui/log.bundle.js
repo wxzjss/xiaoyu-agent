@@ -7867,6 +7867,18 @@
       while (turns[boundary]?.role === "user" && turns[boundary].turn === turnId && !turns[boundary].steer) {
         boundary += 1;
       }
+      const _startedAt2 = Number(opts && opts.startedAt) || 0;
+      if (_startedAt2 > 0) {
+        let lastOld = boundary - 1;
+        for (let i = boundary; i < turns.length; i++) {
+          const _t = turns[i];
+          if (!_t || _t.turn !== turnId) break;
+          if (_t.role !== "assistant") continue;
+          const _ts = Number(_t.ts) || 0;
+          if (_ts > 0 && _ts < _startedAt2) lastOld = i;
+        }
+        if (lastOld >= boundary) return turns.slice(0, lastOld + 1);
+      }
       return turns.slice(0, boundary);
     }
     if (opts && opts.hasPending && !opts.pendingLanded) return turns;

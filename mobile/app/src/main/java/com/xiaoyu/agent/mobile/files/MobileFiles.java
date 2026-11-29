@@ -43,6 +43,8 @@ public final class MobileFiles {
     private static final long MAX_READ = 8L * 1024 * 1024;
     /** 写文件上限：4 MB。手机上的上下文本来也装不下更大的。 */
     private static final long MAX_WRITE = 4L * 1024 * 1024;
+    /** 【2026-11-23 加】下载落盘上限：64 MB。整文件存，跟"写文本"不是一回事。 */
+    public static final long MAX_DOWNLOAD = 64L * 1024 * 1024;
 
     private MobileFiles() {
     }
@@ -90,81 +92,131 @@ public final class MobileFiles {
 
     /* ─────────────────────── 工具声明 ─────────────────────── */
 
-    public static JSONArray toolDefinitions() {
-        JSONArray tools = new JSONArray();
-        try {
-            tools.put(fn("list_files",
-                    "看看手机文件区里有哪些文件（名字、大小、修改时间）。要读或改某个文件之前先看这个。"
-                            + "这里是你自己在手机上的一块专属空间，主人导入的文件也在里面。",
-                    new JSONObject(), new JSONArray()));
-            tools.put(fn("read_file",
-                    "读手机文件区里的一个文本文件，返回内容（最多 8 MB）。"
-                            + "路径就是 list_files 里看到的名字，可以带子目录。",
-                    new JSONObject().put("path", new JSONObject()
-                            .put("type", "string").put("description", "文件区里的相对路径，例如 notes/todo.md")),
-                    new JSONArray().put("path")));
-            tools.put(fn("write_file",
-                    "在手机文件区里写一个文本文件（覆盖同名文件，子目录会自动建）。"
-                            + "写好之后可以用 send_file 交给主人。",
-                    new JSONObject()
-                            .put("path", new JSONObject()
-                                    .put("type", "string").put("description", "文件区里的相对路径，例如 notes/todo.md"))
-                            .put("content", new JSONObject()
-                                    .put("type", "string").put("description", "要写进去的完整文本")),
-                    new JSONArray().put("path").put("content")));
-            /**
-             * 【2026-11-23 加·主人要的「发送给我」】
-             *
-             * 这是整个文件能力里唯一「有副作用」的工具：一调就会在主人屏幕上弹出
-             * 系统的「保存到…」面板。所以描述里把话说清楚 —— 让模型知道
-             * 「这是给主人用的，不是给自己看的」，别一写完就无脑调用。
-             */
-            tools.put(fn("send_file",
-                    "把文件区里的一个文件交给主人（会在手机上弹出「保存到…」面板，"
-                            + "主人自己选存到哪儿）。写完东西想让主人拿到，就用它。",
-                    new JSONObject().put("path", new JSONObject()
-                            .put("type", "string").put("description", "文件区里的相对路径")),
-                    new JSONArray().put("path")));
-        } catch (Exception ignored) {
-        }
-        return tools;
-    }
+    /**
+     * 【2026-11-23 改·交给注册表】
+     *
+     * 原来这里是「自己拼一个 JSONArray 再塞进 ToolLoop」，加一个能力就要改 ToolLoop。
+     * 现在返回注册表里的 Tool，由 ToolRegistry 统一拼成 JSON。
+     *
+     * 【2026-11-23 加·删文件】
+     * 主人问「除了文件读写与发送还能删除吗」。能，但删除是这个文件区里唯一
+     * 不可逆的操作，所以它跟另外四个不是同等地位：
+     *   · 只许删文件区里的东西（resolve() 挡越界），不许删目录
+     *   · 一次只删一个路径，没有通配符、没有批量 —— 批量误删最难收场
+     *   · 删之前先 stat 一次，把「删的是什么、多大」写进结果，主人事后能对照
+     * 不做回收站：这块地本来就是我们自己的临时区，绕一圈反而更脏。
+     */
+    public static java.util.List<com.xiaoyu.agent.mobile.net.ToolRegistry.Tool> tools(
+            final android.content.Context ctx) {
+        java.util.List<com.xiaoyu.agent.mobile.net.ToolRegistry.Tool> list = new ArrayList<>();
 
-    private static JSONObject fn(String name, String desc, JSONObject props, JSONArray required)
-            throws Exception {
-        JSONObject parameters = new JSONObject().put("type", "object").put("properties", props);
-        if (required.length() > 0) parameters.put("required", required);
-        return new JSONObject().put("type", "function").put("function",
-                new JSONObject().put("name", name).put("description", desc).put("parameters", parameters));
-    }
+        list.add(new ToolSpec() {
+            public String name() { return "list_files"; }
 
-    /** 执行一个文件工具，返回回填给模型的话。 */
-    public static String run(Context c, String name, JSONObject args) {
-        try {
-            if ("list_files".equals(name)) return list(c);
-            if ("read_file".equals(name)) return read(c, args.optString("path", ""));
-            if ("write_file".equals(name)) return write(c, args.optString("path", ""), args.optString("content", ""));
-            /**
-             * 【2026-11-23 注意】send_file 在这里**不真导出**。
-             *
-             * 导出要弹系统面板（Activity 的事），这个静态方法拿不到。
-             * 这里只做「文件在不在」的检查，真正的面板由界面那边在收到
-             * Listener.onSendFile 之后弹。所以这里返回的是一句「准备发送」，
-             * 让模型知道这一步已经受理，它会接着说「给你了」。
-             */
-            if ("send_file".equals(name)) {
+            public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("list_files",
+                        "看看手机文件区里有哪些文件（名字、大小、修改时间）。要读或改某个文件之前先看这个。"
+                                + "这里是你自己在手机上的一块专属空间，主人导入的文件也在里面。",
+                        new org.json.JSONObject());
+            }
+
+            public String run(org.json.JSONObject args) { return list(ctx); }
+        });
+
+        list.add(new ToolSpec() {
+            public String name() { return "read_file"; }
+
+            public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("read_file",
+                        "读手机文件区里的一个文本文件，返回内容（最多 8 MB）。"
+                                + "路径就是 list_files 里看到的名字，可以带子目录。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(
+                                "path", com.xiaoyu.agent.mobile.net.ToolRegistry.str(
+                                        "文件区里的相对路径，例如 notes/todo.md")),
+                        "path");
+            }
+
+            public String run(org.json.JSONObject args) throws Exception {
+                return read(ctx, args.optString("path", ""));
+            }
+        });
+
+        list.add(new ToolSpec() {
+            public String name() { return "write_file"; }
+
+            public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("write_file",
+                        "在手机文件区里写一个文本文件（覆盖同名文件，子目录会自动建）。"
+                                + "写好之后可以用 send_file 交给主人。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(
+                                "path", com.xiaoyu.agent.mobile.net.ToolRegistry.str(
+                                        "文件区里的相对路径，例如 notes/todo.md"),
+                                "content", com.xiaoyu.agent.mobile.net.ToolRegistry.str(
+                                        "要写进去的完整文本")),
+                        "path", "content");
+            }
+
+            public String run(org.json.JSONObject args) throws Exception {
+                return write(ctx, args.optString("path", ""), args.optString("content", ""));
+            }
+        });
+
+        /**
+         * 【2026-11-23 加·主人要的「发送给我」】
+         *
+         * 这是整个文件能力里唯一有副作用的工具：一调就会在主人屏幕上弹出
+         * 系统的保存面板。所以描述里把话说清楚，让模型知道
+         * 「这是给主人用的，不是给自己看的」，别一写完就无脑调用。
+         */
+        list.add(new ToolSpec() {
+            public String name() { return "send_file"; }
+
+            public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("send_file",
+                        "把文件区里的一个文件交给主人（会在手机上弹出保存面板，"
+                                + "主人自己选存到哪儿）。写完东西想让主人拿到，就用它。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(
+                                "path", com.xiaoyu.agent.mobile.net.ToolRegistry.str(
+                                        "文件区里的相对路径")),
+                        "path");
+            }
+
+            public String run(org.json.JSONObject args) {
+                /* 真正的面板由界面层在收到 onSendFile 之后弹，这里只做存在性检查 */
                 String path = args.optString("path", "");
-                File f = resolve(c, path);
-                if (f == null || !f.exists() || f.isDirectory()) {
-                    return "失败：文件区里没有 " + path;
-                }
+                File f = resolve(ctx, path);
+                if (f == null) return "失败：路径不合法（只能是文件区里的相对路径）";
+                if (!f.exists()) return "失败：文件区里没有 " + path;
+                if (f.isDirectory()) return "失败：这是目录，不是文件";
                 return "已准备好发送：" + path + "（主人的屏幕上会弹出保存面板）";
             }
-            return "失败：没有这个工具（" + name + "）";
-        } catch (Exception e) {
-            String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            return "失败：" + msg;
-        }
+        });
+
+        list.add(new ToolSpec() {
+            public String name() { return "delete_file"; }
+
+            public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("delete_file",
+                        "删掉文件区里的一个文件（不可恢复）。只能删文件，不能删目录；"
+                                + "一次只删一个，没有通配符。主人明确让你清理时才用，"
+                                + "不确定就先 list_files 看一眼。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(
+                                "path", com.xiaoyu.agent.mobile.net.ToolRegistry.str(
+                                        "文件区里的相对路径")),
+                        "path");
+            }
+
+            public String run(org.json.JSONObject args) throws Exception {
+                return delete(ctx, args.optString("path", ""));
+            }
+        });
+
+        return list;
+    }
+
+    /** 少写点样板：Tool 接口只有三个方法，匿名类继承它就不用每个都 @Override。 */
+    private abstract static class ToolSpec
+            implements com.xiaoyu.agent.mobile.net.ToolRegistry.Tool {
     }
 
     /* ─────────────────────── 三个动作 ─────────────────────── */
@@ -221,6 +273,28 @@ public final class MobileFiles {
         return "《" + path + "》共 " + text.length() + " 字：\n\n" + text;
     }
 
+    /**
+     * 【2026-11-23 加·删一个文件】
+     *
+     * 三条自制约束，比「能不能删」更重要：
+     *   ① 只删文件，不删目录 —— 删目录一句 recursive 就能把整块文件区清空，
+     *      那种损失是主人找不回来的，而「批量清理」的需求用不到删目录；
+     *   ② 路径必须过 resolve()，越界直接拒（跟读写同一道防线）；
+     *   ③ 结果里带上「删掉的是什么、多大」，让人事后能核对到底删了啥。
+     */
+    private static String delete(Context c, String path) throws Exception {
+        File f = resolve(c, path);
+        if (f == null) return "失败：路径不合法（只能是文件区里的相对路径）";
+        if (!f.exists()) return "失败：文件区里没有 " + path + "。先用 list_files 看一眼。";
+        if (f.isDirectory()) {
+            return "失败：这是目录，不能删。要清掉里面的文件就一个一个删。";
+        }
+        long size = f.length();
+        boolean ok = f.delete();
+        if (!ok) return "失败：删不掉（可能还被别的程序占着）";
+        return "删掉了：" + path + "（" + human(size) + "）";
+    }
+
     private static String write(Context c, String path, String content) throws Exception {
         File f = resolve(c, path);
         if (f == null) return "失败：路径不合法（只能是文件区里的相对路径）";
@@ -239,6 +313,29 @@ public final class MobileFiles {
     }
 
     /* ─────────────────────── 交给主人 ─────────────────────── */
+
+    /**
+     * 【2026-11-23 加】写二进制（内置浏览器下载文件用）。
+     *
+     * 和 write() 分开是因为配额不一样：write 是模型用文本工具写的，
+     * 4MB 够用且防误伤；下载是整文件落盘，给到 64MB。
+     */
+    public static String writeBytes(Context c, String path, byte[] data) throws Exception {
+        File f = resolve(c, path);
+        if (f == null) return "失败：路径不合法（只能是文件区里的相对路径）";
+        if (data == null) return "失败：没有拿到内容";
+        if (data.length > MAX_DOWNLOAD) {
+            return "失败：文件太大（" + human(data.length) + "），单次最多存 64 MB";
+        }
+        File parent = f.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            return "失败：建不出目录 " + parent.getName();
+        }
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(data);
+        }
+        return "存好了：" + path + "（" + human(data.length) + "）。要交给主人就用 send_file。";
+    }
 
     /**
      * 【2026-11-23 加】把文件区里的一个文件读到内存，交给界面去走系统「保存到…」面板。

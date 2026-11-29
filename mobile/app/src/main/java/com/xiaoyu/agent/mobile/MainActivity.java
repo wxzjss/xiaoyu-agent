@@ -239,10 +239,18 @@ public class MainActivity extends Activity {
 
         col.addView(Ui.spacer(this, 10));
 
-        TextView scan = Ui.text(this, "有二维码的话点这里扫一下，两样都自动填", 13, Ui.ACCENT, true);
-        scan.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
-        scan.setOnClickListener(v -> startScan(addr, tok));
-        col.addView(scan);
+        /**
+         * 【2026-11-23 主人钦点·删掉扫码】
+         *
+         * 这里原来是一行「有二维码的话点这里扫一下，两样都自动填」，
+         * 点进来是相机扫码。主人要求「不用扫码，只能手输配对码」，
+         * 所以整个入口删掉，只留上面的地址 + 配对码两个输入框。
+         *
+         * 为什么不是"留个隐藏入口"：留着就还是要维护 ScanActivity、
+         * 相机权限、QrDecode 那一套（那一套有 700 多行解码逻辑），
+         * 而它的唯一用途就是这个入口。主人说不要，就一起收掉。
+         * 相机权限本身还留着 —— 聊天里的「拍照」要用。
+         */
 
         col.addView(Ui.spacer(this, 18));
 
@@ -361,27 +369,16 @@ public class MainActivity extends Activity {
         android.widget.Button btn;
     }
 
-    private void startScan(EditText addr, EditText tok) {
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
-            Toast.makeText(this, "给了相机权限再点一次", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        String why = null;
-        try {
-            Intent i = new Intent(this, ScanActivity.class);
-            startActivityForResult(i, REQ_SCAN);
-        } catch (Throwable e) {
-            // 以前这里把真实原因吞了，只说「没有可用的扫码界面」，
-            // 结果真正的毛病（AndroidManifest 里漏声明 ScanActivity）查了很久。
-            why = e.getClass().getSimpleName() + (e.getMessage() == null ? "" : "：" + e.getMessage());
-            Log.w("xiaoyu", "打不开扫码界面", e);
-            Toast.makeText(this, "打不开扫码界面：" + why + "\n可以直接手填地址和配对码",
-                    Toast.LENGTH_LONG).show();
-        }
-    }
-
-    private static final int REQ_SCAN = 4244;
+    /**
+     * 【2026-11-23 删·扫码连接】
+     *
+     * 原来这里是 startScan()：申请相机权限 → 起 ScanActivity → 扫出
+     * xiaoyu://<token> 或 http://host:port/?token=... → 自动填两个输入框。
+     *
+     * 主人要求「改成只能输入配对码连接」，所以整条路（含相机权限申请、
+     * 扫码结果回调、applyPairingText 解析）一并删除。
+     * 相机权限本身没撤 —— 聊天里的「拍照」还要用。
+     */
 
     // ────────────────────────────── 聊天 ──────────────────────────────
 
@@ -1017,36 +1014,6 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        if (req == REQ_SCAN && res == RESULT_OK && data != null) {
-            String text = data.getStringExtra("text");
-            applyPairingText(text);
-        }
-    }
-
-    /** 扫码结果：要么是整条 http://host:port/?token=xxx，要么是 xiaoyu://token */
-    private void applyPairingText(String text) {
-        if (text == null || text.isEmpty()) return;
-        String token = null;
-        String base = null;
-        String t = text.trim();
-        if (t.startsWith("xiaoyu://")) {
-            token = Prefs.tokenFromUri(t);
-        } else if (t.startsWith("http")) {
-            base = Prefs.normalize(t);
-            try {
-                android.net.Uri u = android.net.Uri.parse(t);
-                token = u.getQueryParameter("token");
-            } catch (Exception ignore) {
-            }
-        }
-        if (base == null && token == null) {
-            Toast.makeText(this, "没认出这个码", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (token != null) Prefs.save(this, base != null ? base : Prefs.base(this), token, "");
-        if (base != null) Prefs.save(this, base, token != null ? token : Prefs.token(this), "");
-        Toast.makeText(this, "填好了，点「连上」", Toast.LENGTH_SHORT).show();
-        showConnectScreen(false);
     }
 
     @Override
@@ -1058,8 +1025,5 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int req, String[] p, int[] g) {
         super.onRequestPermissionsResult(req, p, g);
-        if (req == REQ_CAMERA && g.length > 0 && g[0] == PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "再点一次「扫一下」", Toast.LENGTH_SHORT).show();
-        }
     }
 }

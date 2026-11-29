@@ -133,6 +133,18 @@ public final class Ui {
         return (byteA << 24) | (BG & 0x00FFFFFF);
     }
 
+    /**
+     * 【2026-11-23 加】出厂默认背景暗度（百分比）。
+     *
+     * 主人 2026-11-23 连着改过两次：先说 40%，随后定成 15%。
+     * 15% 意味着背景几乎原样透出来 —— 配套的那个内置默认背景是浅色系插画，
+     * 压得太狠反而糊成一片灰，15% 刚好让字看得清、画面也还在。
+     *
+     * 集中成常量而不是散在各处写 15 / 85：这东西以前在 4 个地方各写一次，
+     * 改默认值要改 4 处，只要有 1 处漏了就会出现「滑杆显示 15% 但实际 85%」。
+     */
+    public static final int DEFAULT_VEIL = 15;
+
     /** 面板色（带透明度），道理同 bgAlpha */
     public static int panelAlpha(int alpha0to100) {
         int a = Math.max(0, Math.min(100, alpha0to100));

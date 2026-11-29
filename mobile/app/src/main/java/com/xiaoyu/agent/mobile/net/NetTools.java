@@ -50,48 +50,69 @@ public final class NetTools {
     /* ─────────────────────── 工具声明（发给模型） ─────────────────────── */
 
     /**
-     * 给模型看的工具定义，形态照 OpenAI function calling。
+     * 【2026-11-23 改·交给注册表】
      *
-     * 描述文案直接从桌面端 src/tools.mjs 的 web_search / fetch_url 抄过来 ——
+     * 原来是「自己拼一个 JSONArray 再塞进 ToolLoop」，加一个能力就要改 ToolLoop。
+     * 现在返回的是注册表里的 Tool，由 {@link ToolRegistry#definitions()} 统一拼。
+     *
+     * 描述文案照抄桌面端 src/tools.mjs 的 web_search / fetch_url ——
      * 那两句话是调过的：先说「什么时候该用」，再说「拿到什么」。
      * 自己另写一遍很容易写成「搜索网页」这种，模型就不太会用。
      */
+    public static ToolRegistry.Tool searchTool() {
+        return new ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return "web_search";
+            }
+
+            @Override
+            public JSONObject definition() {
+                return ToolRegistry.define("web_search",
+                        "上网搜，拿回一串带编号的结果（标题、网址、摘要）。答案要看最新情况就先用它，"
+                                + "再拿 fetch_url 打开最合适的那条看细节。",
+                        ToolRegistry.props(
+                                "query", ToolRegistry.str("搜索关键词"),
+                                "limit", ToolRegistry.num("要几条结果，默认 8，最多 20")),
+                        "query");
+            }
+
+            @Override
+            public String run(JSONObject args) throws Exception {
+                return search(args.optString("query", "").trim(), args.optInt("limit", 8));
+            }
+        };
+    }
+
+    public static ToolRegistry.Tool fetchTool() {
+        return new ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return "fetch_url";
+            }
+
+            @Override
+            public JSONObject definition() {
+                return ToolRegistry.define("fetch_url",
+                        "打开一个网页，把正文抽出来给你看（去掉 HTML 标签，大约 6000 字以内）。"
+                                + "想读某篇文章、某个文档页就用它。",
+                        ToolRegistry.props("url", ToolRegistry.str("http(s) 网址")),
+                        "url");
+            }
+
+            @Override
+            public String run(JSONObject args) throws Exception {
+                String url = args.optString("url", "").trim();
+                if (!url.matches("(?i)^https?://.*")) return "失败：只支持 http(s) 网址";
+                return fetchText(url);
+            }
+        };
+    }
+
+    /** 老接口保留：返回纯 JSONArray，给还在用它的人用。 */
     public static JSONArray toolDefinitions() {
-        JSONArray tools = new JSONArray();
-        try {
-            tools.put(new JSONObject().put("type", "function").put("function",
-                    new JSONObject()
-                            .put("name", "web_search")
-                            .put("description",
-                                    "上网搜，拿回一串带编号的结果（标题、网址、摘要）。答案要看最新情况就先用它，"
-                                            + "再拿 fetch_url 打开最合适的那条看细节。")
-                            .put("parameters", new JSONObject()
-                                    .put("type", "object")
-                                    .put("properties", new JSONObject()
-                                            .put("query", new JSONObject()
-                                                    .put("type", "string")
-                                                    .put("description", "搜索关键词"))
-                                            .put("limit", new JSONObject()
-                                                    .put("type", "integer")
-                                                    .put("description", "要几条结果，默认 8，最多 20")))
-                                    .put("required", new JSONArray().put("query")))));
-            tools.put(new JSONObject().put("type", "function").put("function",
-                    new JSONObject()
-                            .put("name", "fetch_url")
-                            .put("description",
-                                    "打开一个网页，把正文抽出来给你看（去掉 HTML 标签，大约 6000 字以内）。"
-                                            + "想读某篇文章、某个文档页就用它。")
-                            .put("parameters", new JSONObject()
-                                    .put("type", "object")
-                                    .put("properties", new JSONObject()
-                                            .put("url", new JSONObject()
-                                                    .put("type", "string")
-                                                    .put("description", "http(s) 网址")))
-                                    .put("required", new JSONArray().put("url")))));
-        } catch (Exception ignored) {
-            // JSONObject 构造不会失败，这里只是不想让 throws 污染调用方
-        }
-        return tools;
+        ToolRegistry reg = new ToolRegistry().add(searchTool()).add(fetchTool());
+        return reg.definitions();
     }
 
     /** 执行一个工具调用，返回要回填给模型的字符串。异常一律转成「失败：…」，别让整轮对话挂掉。 */
@@ -125,23 +146,41 @@ public final class NetTools {
         if (query.isEmpty()) return "失败：搜索词是空的";
         int want = Math.max(1, Math.min(20, limit));
         boolean zh = query.matches(".*[\\u4e00-\\u9fff].*");
+
+        /**
+         * 【2026-11-23 改·国内外全引擎】
+         *
+         * 主人原话「必须让联网能力涵盖国内外所有引擎」。
+         *
+         * 实测（本机网络）：
+         *   · 国内 baidu / sogou / 360 / shenma 纯 HTTP 能拿；
+         *   · toutiao、google、duckduckgo、brave 的结果是 JS 渲染的，纯 HTTP 只能拿到空壳；
+         *   · 大陆网络下这些站还经常整体不通。
+         *
+         * 所以：**定义全保留**（换个网络环境就能用），但**顺序按"实测能拿"排**，
+         * 拿不到的自然被冷却，不拖累别的。真正要抓 JS 站时走内置浏览器（renderer）。
+         */
         String[] order = zh
-                ? new String[]{"baidu", "sogou", "360", "bing"}
-                : new String[]{"bing", "baidu", "sogou", "360"};
+                ? new String[]{"baidu", "sogou", "360", "shenma", "bing", "toutiao", "duckduckgo", "google", "mojeek", "brave", "yandex", "ecosia"}
+                : new String[]{"bing", "duckduckgo", "google", "mojeek", "brave", "yandex", "ecosia", "baidu", "sogou", "360", "shenma", "toutiao"};
 
         List<Result> got = new ArrayList<>();
         List<String> errors = new ArrayList<>();
         for (String engine : order) {
             if (got.size() >= want) break;
+            /* 冷却中的引擎直接跳过：刚撞过墙，再撞也是撞 */
+            if (cooling(engine)) continue;
             try {
                 List<Result> rows = parseEngine(engine, query);
                 if (rows.isEmpty()) {
                     errors.add(engine + ": 没解析出结果");
+                    coolDown(engine);
                 } else {
                     got.addAll(rows);
                 }
             } catch (Exception e) {
                 errors.add(engine + ": " + (e.getMessage() == null ? "出错" : e.getMessage()));
+                coolDown(engine);
             }
         }
         if (got.isEmpty()) return "失败：搜索失败（" + join(errors, "；") + "）";
@@ -181,7 +220,7 @@ public final class NetTools {
         List<Result> rows = new ArrayList<>();
         if ("baidu".equals(engine)) {
             page = get("https://www.baidu.com/s?wd=" + q, "https://www.baidu.com/");
-            /* 百度的结果块：<h3 class="t"><a href="…">标题</a></h3> + 摘要 div */
+            /* 百度的结果块：<h3 class="t"><a href="...">标题</a> + 摘要 div */
             Matcher m = Pattern.compile(
                     "<h3[^>]*class=\"[^\"]*t[^\"]*\"[^>]*>\\s*<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>",
                     Pattern.DOTALL).matcher(page);
@@ -191,7 +230,7 @@ public final class NetTools {
         } else if ("bing".equals(engine)) {
             page = get("https://www.bing.com/search?q=" + q + "&setlang=zh-CN&count=20",
                     "https://www.bing.com/");
-            /* 必应：<li class="b_algo"><h2><a href="…">标题</a></h2><p>摘要</p> */
+            /* 必应：<li class="b_algo"><h2><a href="...">标题</a></h2><p>摘要</p> */
             Matcher m = Pattern.compile(
                     "<li[^>]*class=\"[^\"]*b_algo[^\"]*\"[^>]*>.*?<h2[^>]*>\\s*<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>",
                     Pattern.DOTALL).matcher(page);
@@ -205,15 +244,106 @@ public final class NetTools {
             while (m.find() && rows.size() < 20) {
                 rows.add(new Result(m.group(2), m.group(1), nearbyText(page, m.end(), 400)));
             }
-        } else {
+        } else if ("360".equals(engine)) {
             page = get("https://www.so.com/s?q=" + q, "https://www.so.com/");
             Matcher m = Pattern.compile(
                     "<h3[^>]*>\\s*<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL).matcher(page);
             while (m.find() && rows.size() < 20) {
                 rows.add(new Result(m.group(2), m.group(1), nearbyText(page, m.end(), 400)));
             }
+        } else if ("duckduckgo".equals(engine)) {
+            /* DDG 纯 HTML 版：锚点是 class="result__a"，真地址藏在 uddg= 参数里 */
+            page = get("https://html.duckduckgo.com/html/?q=" + q, "https://duckduckgo.com/");
+            Matcher m = Pattern.compile(
+                    "<a[^>]*class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>",
+                    Pattern.DOTALL).matcher(page);
+            while (m.find() && rows.size() < 20) {
+                String url = m.group(1);
+                Matcher u = Pattern.compile("uddg=([^&]+)").matcher(url);
+                if (u.find()) url = java.net.URLDecoder.decode(u.group(1), "UTF-8");
+                if (!url.matches("(?i)^https?://.*")) continue;
+                rows.add(new Result(m.group(2), url, ""));
+            }
+        } else if ("mojeek".equals(engine)) {
+            page = get("https://www.mojeek.com/search?q=" + q, "https://www.mojeek.com/");
+            Matcher m = Pattern.compile(
+                    "<h2[^>]*>\\s*<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL).matcher(page);
+            while (m.find() && rows.size() < 20) {
+                rows.add(new Result(m.group(2), m.group(1), ""));
+            }
+        } else {
+            /* 剩下这些统一走通用 h3 解析：
+             * shenma / toutiao / google / brave / yandex / ecosia。
+             *
+             * 为什么不逐个写专用正则：Google 的 class 名是随机串，
+             * Yandex/Brave 三天两头改版，专用正则活不过一个月。
+             * 而「搜索结果 = 三级标题包链接」是所有引擎的共同点，用它最耐用。 */
+            String url = engineUrl(engine, q);
+            if (url == null) return rows;
+            page = get(url, url);
+            rows.addAll(parseGenericH3(page));
         }
         return rows;
+    }
+
+    /** 各引擎的搜索地址。放在一处，加引擎只改这张表。 */
+    private static String engineUrl(String engine, String q) {
+        switch (engine) {
+            case "shenma": return "https://m.sm.cn/s?q=" + q;
+            case "toutiao": return "https://so.toutiao.com/search?keyword=" + q;
+            case "google": return "https://www.google.com/search?q=" + q + "&num=20";
+            case "brave": return "https://search.brave.com/search?q=" + q;
+            case "yandex": return "https://yandex.com/search/?text=" + q;
+            case "ecosia": return "https://www.ecosia.org/search?q=" + q;
+            default: return null;
+        }
+    }
+
+    /**
+     * 通用解析：抓页面上所有 h3 里的第一个外链。
+     *
+     * 「搜索结果 = 三级标题包链接」是各家的共同点，正文里极少用 h3，
+     * 误抓概率低，改版也不容易失效 —— 这是覆盖长尾引擎最划算的做法。
+     */
+    private static List<Result> parseGenericH3(String page) {
+        List<Result> rows = new ArrayList<>();
+        if (page == null) return rows;
+        Matcher m = Pattern.compile("<h3[^>]*>(.{0,600}?)</h3>", Pattern.DOTALL).matcher(page);
+        while (m.find() && rows.size() < 20) {
+            Matcher a = Pattern.compile("<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL)
+                    .matcher(m.group(1));
+            if (!a.find()) continue;
+            String url = a.group(1).trim();
+            /* Google 的 /url?q= 跳转链，解出真地址 */
+            if (url.startsWith("/url?q=")) {
+                try {
+                    url = java.net.URLDecoder.decode(url.substring(7).split("&")[0], "UTF-8");
+                } catch (Exception ignored) {
+                    /* 解不开就原样留着，总比整条结果丢掉强 */
+                }
+            } else if (url.startsWith("/")) {
+                continue;
+            }
+            if (!url.matches("(?i)^https?://.*")) continue;
+            String title = stripTags(a.group(2)).trim();
+            if (title.length() < 2) continue;
+            rows.add(new Result(title, url, ""));
+        }
+        return rows;
+    }
+
+    /* ── 引擎冷却：撞过墙的 5 分钟内不再打，免得多打几次把 IP 打死 ── */
+    private static final long COOLDOWN_MS = 5 * 60 * 1000L;
+    private static final java.util.Map<String, Long> COOLDOWN =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static boolean cooling(String engine) {
+        Long until = COOLDOWN.get(engine);
+        return until != null && until > System.currentTimeMillis();
+    }
+
+    private static void coolDown(String engine) {
+        COOLDOWN.put(engine, System.currentTimeMillis() + COOLDOWN_MS);
     }
 
     /** 从某个位置往后取一段，剥成纯文本当摘要。取一小段就够，全页正文当摘要没意义。 */
@@ -243,8 +373,11 @@ public final class NetTools {
      * 比桌面端 src/html.mjs 那套糙，但手机上没有 DOM 解析器可用，纯正则也只能这样。
      * 顺序很重要：先砍 script/style（不然里面的代码会当正文），再换块级标签成换行，
      * 最后才去掉剩下的尖括号 —— 反过来的话 script 里的代码已经混进正文了。
+     *
+     * 【2026-11-23 改 public】自造工具（self/ToolForge）也要剥 HTML，
+     * 它在另一个包里，包内可见拿不到。
      */
-    static String htmlToText(String html) {
+    public static String htmlToText(String html) {
         if (html == null) return "";
         String s = html;
         s = s.replaceAll("(?is)<script[^>]*>.*?</script>", " ");
@@ -291,6 +424,21 @@ public final class NetTools {
      * 表现为「所有网址都打不开」。
      */
     private static String get(String url, String referer) throws Exception {
+        return decode(fetchBytes(url, referer, 4 * 1024 * 1024));
+    }
+
+    /**
+     * 下载二进制（给内置浏览器下载文件用）。
+     *
+     * 单独开一个入口是因为「读网页」和「下文件」的上限差一个量级：
+     * 网页 4MB 已经封顶，而一个视频/安装包动辄几十兆，用网页那套会把文件截断成半个。
+     * 这里只负责拿字节，落盘交给 MobileFiles。
+     */
+    public static byte[] getBytes(String url, int maxBytes) throws Exception {
+        return fetchBytes(url, null, maxBytes);
+    }
+
+    private static byte[] fetchBytes(String url, String referer, int maxBytes) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try {
             c.setRequestMethod("GET");
@@ -320,11 +468,11 @@ public final class NetTools {
             while ((n = in.read(chunk)) > 0) {
                 buf.write(chunk, 0, n);
                 total += n;
-                /* 上限 4MB：再大的页面也不是「文章」，多半是视频页或者压缩包 */
-                if (total > 4 * 1024 * 1024) break;
+                /* 超过上限就停：调用方按自己的场景给额度（网页 4MB / 文件 64MB） */
+                if (total > maxBytes) break;
             }
             in.close();
-            return decode(buf.toByteArray());
+            return buf.toByteArray();
         } finally {
             c.disconnect();
         }

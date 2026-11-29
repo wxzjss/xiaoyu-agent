@@ -9,6 +9,27 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!--
+        【2026-11-23 加·自动更新】装自己下下来的 APK 必须要这个权限。
+        注意它只是"允许发起安装请求"，实际安装还是要用户在系统弹窗里点确认 ——
+        Android 从 8.0 起就不允许普通应用静默安装了，我们也不走那条路。
+    -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!--
+        【2026-11-23 加·发语音】按住说话要录麦克风。
+        运行时权限（API 23+），Manifest 里声明是前置条件，没这条连申请都弹不出来。
+    -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!--
+        【2026-11-23 加·语音转文字】想让小鱼「听懂」主人发的语音，就得调系统识别服务。
+        少数机型上没有这个服务（会走降级），声明它对没有的机器无影响。
+    -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -49,12 +70,6 @@
             漏了它 startActivity 会抛 ActivityNotFoundException，被 catch 住之后
             用户看到的就是「这台手机没有可用的扫码界面」——手机明明有相机。
         -->
-        <activity
-            android:name=".ScanActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
-            android:exported="false"
-            android:screenOrientation="portrait"
-            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
 
         <!--
             不连电脑时的本地模式：手机上自己填模型地址/密钥，直接跟模型说话。

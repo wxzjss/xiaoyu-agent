@@ -89,15 +89,16 @@ public final class ToolLoop {
     private final Progress progress;
     private final Thinking thinking;
     private final Listener listener;
-    /** 手机文件区的执行器。为 null 就不给文件工具（比如没传进来）。 */
-    private final FileExecutor files;
+    /** 所有可用工具。为 null 就只给联网那两件（老行为）。 */
+    private final ToolRegistry registry;
 
     /**
-     * 【2026-11-23 加】文件工具的执行入口。
+     * 【2026-11-23 改造】原来的 FileExecutor 接口已经由 {@link ToolRegistry} 取代。
      *
-     * 抽成接口是为了让这个类不直接依赖 android.content.Context ——
-     * 它现在只做协议和循环，具体「怎么读那个文件」交给调用方。
+     * 保留这个类型名只是为了少改调用方；它现在是「一堆 Tool」的容器，
+     * 加浏览器/视频/子 Agent 只要往注册表里 add，循环本身不用动。
      */
+    @Deprecated
     public interface FileExecutor {
         /** 文件工具的完整定义（list_files / read_file / write_file …） */
         JSONArray definitions();
@@ -112,12 +113,25 @@ public final class ToolLoop {
      */
     public ToolLoop(String url, String key, JSONArray messages, boolean enableTools,
                     CancelCheck cancel, Progress progress, Thinking thinking, Listener listener) {
-        this(url, key, messages, enableTools, cancel, progress, thinking, listener, null);
+        this(url, key, messages, enableTools, cancel, progress, thinking, listener, (ToolRegistry) null);
     }
 
     public ToolLoop(String url, String key, JSONArray messages, boolean enableTools,
                     CancelCheck cancel, Progress progress, Thinking thinking, Listener listener,
-                    FileExecutor files) {
+                    ToolRegistry registry) {
+        this(url, key, messages, enableTools, cancel, progress, thinking, listener, registry, null);
+    }
+
+    /**
+     * 【2026-11-23 加】带 extraBody 的版本 —— 给子 Agent 用。
+     *
+     * 子 Agent 是**另一条独立的请求链**，主对话的 thinking 档位得跟着它一起走：
+     * 主对话选了「关」，子 Agent 也不该偷偷开思考（既慢又烧 token）。
+     * 所以把主对话那份 extraBody 原样传进来，每轮都带上。
+     */
+    public ToolLoop(String url, String key, JSONArray messages, boolean enableTools,
+                    CancelCheck cancel, Progress progress, Thinking thinking, Listener listener,
+                    ToolRegistry registry, JSONObject extraBody) {
         this.url = url;
         this.key = key;
         this.messages = messages;
@@ -126,7 +140,8 @@ public final class ToolLoop {
         this.progress = progress;
         this.thinking = thinking;
         this.listener = listener;
-        this.files = files;
+        this.registry = registry;
+        this.extraBody = extraBody;
     }
 
     /**
@@ -198,14 +213,11 @@ public final class ToolLoop {
                 : lastText;
     }
 
-    /** 把联网工具和文件工具拼成一张表发给模型。 */
+    /** 把注册表里的工具拼成 tools 数组发给模型。 */
     private JSONArray allTools() {
-        JSONArray tools = NetTools.toolDefinitions();
-        if (files != null) {
-            JSONArray more = files.definitions();
-            if (more != null) for (int i = 0; i < more.length(); i++) tools.put(more.optJSONObject(i));
-        }
-        return tools;
+        if (registry != null) return registry.definitions();
+        /* 没注册表时退回老行为：只给联网两件 */
+        return NetTools.toolDefinitions();
     }
 
     /** 一次请求：连带工具定义发出去，解析 SSE，把工具调用攒进 outCalls。 */
@@ -404,10 +416,18 @@ public final class ToolLoop {
             return "失败：工具参数不是合法 JSON（" + rawArgs + "）";
         }
         String result;
-        if ("web_search".equals(name) || "fetch_url".equals(name)) {
+        ToolRegistry.Tool tool = registry == null ? null : registry.find(name);
+        if (tool != null) {
+            try {
+                result = tool.run(args);
+            } catch (Exception e) {
+                /* 工具自己抛了 —— 别让整轮对话挂掉，把它当成一次工具失败回填 */
+                String msg = e.getMessage();
+                result = "失败：" + (msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg);
+            }
+            if (result == null) result = "（这个工具没有返回内容）";
+        } else if ("web_search".equals(name) || "fetch_url".equals(name)) {
             result = NetTools.run(name, args);
-        } else if (files != null) {
-            result = files.run(name, args);
         } else {
             result = "失败：没有这个工具（" + name + "）";
         }
@@ -423,6 +443,43 @@ public final class ToolLoop {
             JSONObject args = new JSONObject(rawArgs);
             if ("web_search".equals(name)) return "搜：" + args.optString("query", "");
             if ("fetch_url".equals(name)) return "看：" + args.optString("url", "");
+            if ("browser_open".equals(name)) return "开网页：" + args.optString("url", "");
+            if ("browser_js".equals(name)) return "在页面里跑代码";
+            if ("browser_click".equals(name)) return "点：" + args.optString("selector", "");
+            if ("browser_type".equals(name)) return "填：" + args.optString("selector", "");
+            if ("browser_scroll".equals(name)) return "滚动页面";
+            if ("browser_videos".equals(name)) return "找页面上的视频";
+            if ("browser_screenshot".equals(name)) return "看一眼页面";
+            if ("browser_download".equals(name)) return "下载：" + args.optString("url", "");
+            if ("list_files".equals(name)) return "看文件区";
+            if ("read_file".equals(name)) return "读：" + args.optString("path", "");
+            if ("write_file".equals(name)) return "写：" + args.optString("path", "");
+            if ("delete_file".equals(name)) return "删：" + args.optString("path", "");
+            if ("send_file".equals(name)) return "发给主人：" + args.optString("path", "");
+            if ("use_skill".equals(name)) return "翻自己的本事：" + args.optString("name", "");
+            if ("save_skill".equals(name)) {
+                String nm = args.optString("name", "").trim();
+                return "记下一套做法" + (nm.isEmpty() ? "" : "：" + nm);
+            }
+            if ("list_skills".equals(name)) return "看看自己会些什么";
+            if ("forge_tool".equals(name)) {
+                String nm = args.optString("name", "").trim();
+                return "给自己造工具" + (nm.isEmpty() ? "" : "：" + nm);
+            }
+            if ("list_forged_tools".equals(name)) return "看看自己造过哪些工具";
+            if ("drop_forged_tool".equals(name)) return "删掉自造工具：" + args.optString("name", "");
+            if ("spawn_agents".equals(name)) {
+                org.json.JSONArray list = args.optJSONArray("tasks");
+                int n = list == null ? 0 : list.length();
+                if (n <= 0) return "派子 Agent";
+                if (n == 1) {
+                    JSONObject one = list.optJSONObject(0);
+                    String t = one == null ? "" : one.optString("task", "");
+                    if (t.length() > 24) t = t.substring(0, 24) + "…";
+                    return "派子 Agent：" + t;
+                }
+                return "派 " + n + " 个子 Agent 并行干活";
+            }
         } catch (Exception ignored) {
         }
         return name;

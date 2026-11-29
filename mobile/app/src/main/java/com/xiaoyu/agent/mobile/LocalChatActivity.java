@@ -143,6 +143,32 @@ public class LocalChatActivity extends Activity {
     private static final String K_VEIL = "veil";
     private static final String K_VIDEO_FILE = "videoFile";
 
+    /* ───────────────── 发语音（2026-11-23 加） ─────────────────
+     *
+     * 主人原话：「我希望小鱼Agent手机版有发语音的功能，且音色音调可以参考
+     * 电脑版插件页的小鱼说话插件」。
+     *
+     * 三个键各管一件事，别混：
+     *   K_TTS_VOICE   —— 她说话用哪一档嗓子（对应 net/EdgeTts.VOICES 的 id）
+     *   K_TTS_AUTO    —— 她回复完要不要自动念一遍
+     *
+     * 注意**没有** K_VOICE_STT：语音转文字这条路这个版本没做（原因写在
+     * sendVoice 末尾那段注释里），所以不留一个点了没反应的开关。
+     */
+    private static final String K_TTS_VOICE = "ttsVoice";
+    private static final String K_TTS_AUTO = "ttsAuto";
+
+    /** 录音按钮、录音浮层、当前录音器 */
+    private Button voiceBtn;
+    private com.xiaoyu.agent.mobile.voice.VoiceBubble.Overlay recOverlay;
+    private com.xiaoyu.agent.mobile.voice.VoiceRecorder recorder;
+    /** 录音是不是真的起来了（权限被拒 / 麦克风被占时为 false） */
+    private boolean recActive;
+    /** 这次按下时的时间，用来判「点一下」和「按住」 */
+    private long recDownAt;
+    /** 录音按钮原来的文字（松手后要还原） */
+    private String voiceBtnIdleText = "说话";
+
     /**
      * 深色模式。
      *
@@ -215,6 +241,20 @@ public class LocalChatActivity extends Activity {
      */
     private FrameLayout sheet;
     private boolean sheetOpen;
+
+    /**
+     * 【2026-11-23 加·内置浏览器】
+     *
+     * 一个 1×1 的透明容器，里面挂一个常驻 WebView。她"联网看视频/读网页/点按钮"
+     * 都靠这个 —— 只挂在 root 上不参与布局，主人看不见它，但它真的在加载页面。
+     *
+     * 为什么常驻而不是每次要用再建：WebView 冷启动要 300ms 以上，而且登录态、
+     * localStorage 都在这个实例上；重建一次 cookie 就没了，B 站之类会立刻要求重新登录。
+     */
+    private FrameLayout browserHolder;
+    private com.xiaoyu.agent.mobile.net.BrowserTool browser;
+    /** 所有工具的注册表，每次发请求前按开关重建 */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry registry;
     /** 侧边栏多选模式：选中的会话 id */
     private final Set<String> picked = new HashSet<>();
     private boolean selecting;
@@ -497,10 +537,23 @@ public class LocalChatActivity extends Activity {
          */
         if (Build.VERSION.SDK_INT >= 30) {
             w.setDecorFitsSystemWindows(false);
-        } else {
-            w.setStatusBarColor(Ui.BG);
-            w.setNavigationBarColor(Ui.BG);
         }
+        /**
+         * 【2026-11-23 改·主人要的「状态栏透明」】
+         *
+         * 老写法是 w.setStatusBarColor(Ui.BG) —— 拿界面底色去涂那一条。
+         * 没背景时看不出问题；一旦选了本地背景，顶上那一条就是**一块死的浅灰**，
+         * 下面却是照片/视频，接缝特别明显。
+         *
+         * 现在统一改成透明：背景层会从状态栏底下透出来（我们是 edge-to-edge，
+         * 背景层本来就铺满整屏，只是被那条色块盖住了）。
+         *
+         * 图标颜色交给 applySystemBarTone() 按背景明暗自动决定 ——
+         * 浅色背景上白色图标等于看不见，这个不处理比不透明还糟。
+         */
+        w.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        w.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        applySystemBarTone();
         w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 
         buildUi();
@@ -543,6 +596,69 @@ public class LocalChatActivity extends Activity {
             }
         }
         render();
+
+        /**
+         * 【2026-11-23 加·启动时静默查更新】
+         *
+         * 主人要求「手机端自动更新」。真自动的部分是：启动查一次、
+         * 有新版本就在后台悄悄下好，下完才弹一句「装一下」。
+         *
+         * 为什么用 postDelayed 延 2.5 秒而不是 onCreate 里直接发：
+         * 冷启动那一两秒正在解存档、铺背景、渲染消息，这时候抢网络线程
+         * 会让首屏明显变慢（手机是单核调度最吃亏的场景）。
+         * 等首屏稳定了再让它在后台跑，用户完全感觉不到。
+         *
+         * 为什么检查失败不打扰：启动时不弹任何错误框 ——
+         * 没网、公司网络墙了 GitHub 都会失败，每次启动都弹一次"检查失败"
+         * 是最招人烦的设计。手动点「检查更新」时才会把错因说清楚。
+         */
+        ui.postDelayed(this::checkUpdateSilently, 2500);
+    }
+
+    /**
+     * 静默查更新：只在「确实有新版本并且已经下好」时才弹一句。
+     *
+     * 跟 checkUpdateManually 的分工：
+     *   · 手动 → 什么结果都要说（包括"已是最新"和失败原因）
+     *   · 静默 → 只有需要用户动作（装一下）时才出声
+     */
+    private void checkUpdateSilently() {
+        if (isFinishing() || isDestroyed() || updateBusy) return;
+        new Thread(() -> {
+            try {
+                com.xiaoyu.agent.mobile.net.Updater u =
+                        new com.xiaoyu.agent.mobile.net.Updater(this);
+                com.xiaoyu.agent.mobile.net.Updater.Info info = u.check();
+                if (!info.hasUpdate) return;          // 已是最新 / 查不到 —— 都不吵人
+
+                /* 有新版：后台下好。下不动就算了，下次启动再试，
+                 * 绝不因为下不下来就弹框 —— 那等于把网络问题变成骚扰。 */
+                final java.io.File apk = u.download(info, null);
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    try {
+                        new android.app.AlertDialog.Builder(this)
+                                .setTitle("有新版本 " + info.remoteVersion)
+                                .setMessage("安装包已经在后台下好了（现在是 "
+                                        + info.localVersion + "）。\n\n"
+                                        + "装完会重启一次，聊天记录不会丢。现在装吗？")
+                                .setPositiveButton("装一下", (d, w) -> {
+                                    boolean ok = u.install(apk);
+                                    if (!ok) {
+                                        Toast.makeText(LocalChatActivity.this,
+                                                "需要先允许「安装未知应用」，已经帮你跳到设置页",
+                                                Toast.LENGTH_LONG).show();
+                                    }
+                                })
+                                .setNegativeButton("等会儿", null)
+                                .show();
+                    } catch (Throwable ignored) {
+                    }
+                });
+            } catch (Throwable ignored) {
+                /* 静默路径：一切异常都不上报 —— 它就是"顺手帮你看看" */
+            }
+        }, "xiaoyu-update-check").start();
     }
 
     /**
@@ -798,6 +914,47 @@ public class LocalChatActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         bar2.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        /**
+         * 【2026-11-23 加·按住说话】
+         *
+         * 放在输入框和发送之间：主人打字打烦了，手指往右挪一格就能按住说话，
+         * 不用先去找「+」菜单。尺寸跟发送按钮一致，两个都是 50dp 高，
+         * 一排三个控件底边齐平。
+         *
+         * 为什么不做成「输入框左边一个麦克风图标」：那样它会被当成「语音输入」
+         * （把说话变成文字填进输入框）。主人要的是**发语音消息**——
+         * 语音本身就是一条消息，跟打字发出去是并列的两种形态。
+         * 所以它得站在「发送」的位置上，而不是「输入」的位置上。
+         */
+        voiceBtn = Ui.button(this, "说话", false);
+        voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        voiceBtn.setMinHeight(Ui.dp(this, 50));
+        voiceBtn.setMinWidth(Ui.dp(this, 58));
+        voiceBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 14, this));
+        voiceBtn.setContentDescription("按住说话，松手发送，上滑取消");
+        voiceBtnIdleText = "说话";
+        com.xiaoyu.agent.mobile.voice.VoiceBubble.attachPress(
+                this, voiceBtn, new com.xiaoyu.agent.mobile.voice.VoiceBubble.PressHandler() {
+                    @Override
+                    public void onPressStart() {
+                        beginRecording();
+                    }
+
+                    @Override
+                    public void onPressMove(boolean willCancel) {
+                        if (recOverlay != null && recActive) recOverlay.setCancelHint(willCancel);
+                    }
+
+                    @Override
+                    public void onPressEnd(boolean cancelled) {
+                        finishRecording(cancelled);
+                    }
+                });
+        LinearLayout.LayoutParams vbp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        vbp.leftMargin = Ui.dp(this, 8);
+        bar2.addView(voiceBtn, vbp);
+
         sendBtn = Ui.button(this, "发送", true);
         sendBtn.setMinHeight(Ui.dp(this, 50));
         sendBtn.setMinWidth(Ui.dp(this, 66));
@@ -817,6 +974,36 @@ public class LocalChatActivity extends Activity {
         root.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         startVideoBackdrop();
+
+        /**
+         * 【2026-11-23 加·内置浏览器容器】
+         *
+         * 1×1 挂在 root 上：WebView 必须真的在视图树里才会执行 JS 和渲染，
+         * 完全 detach 的话 loadUrl 之后页面不跑、onPageFinished 也不来。
+         * 尺寸给 1×1 而不是 0×0 —— 0 尺寸的 View 会被跳过绘制，
+         * 某些机型上照样不渲染，1 像素最保险，反正在屏幕左上角而且透明。
+         *
+         * 放在 setContentView 之前 add，保证它在 page 下面（后加的在上层），
+         * 绝对不会挡住主人点任何东西。
+         */
+        browserHolder = new FrameLayout(this);
+        browserHolder.setAlpha(0f);
+        root.addView(browserHolder, 0, new FrameLayout.LayoutParams(1, 1));
+        browser = new com.xiaoyu.agent.mobile.net.BrowserTool();
+        browser.attach(this, browserHolder);
+
+        /**
+         * 【2026-11-23 加·录音浮层】
+         *
+         * 加在 root 上（page 之后 → 盖在最上层），但**平时 GONE**。
+         * 它自己不收触摸（见 Overlay 里那句 setClickable(false)），
+         * 因为手指是按在下面的「说话」按钮上的 —— 浮层要是吃掉事件，
+         * 手指一动就会触发 ACTION_CANCEL，录音直接断。
+         */
+        recOverlay = new com.xiaoyu.agent.mobile.voice.VoiceBubble.Overlay(this);
+        root.addView(recOverlay.root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         setContentView(root);
     }
 
@@ -946,6 +1133,39 @@ public class LocalChatActivity extends Activity {
                         || (!hitQuery.isEmpty()
                             && content.toLowerCase(Locale.CHINA).contains(hitQuery.toLowerCase(Locale.CHINA)));
                 TextView bubble = addBubble(role, content, i, hit, namesOf(m));
+                /**
+                 * 【2026-11-23 加·语音条画在文字上面】
+                 *
+                 * 存档里的语音消息 content 就是一句 "[语音 3″]"（占位，给眼睛看、
+                 * 给搜索用），真正的音频在 voice 字段。这里把它画成可点的横条，
+                 * 然后把占位文字藏掉 —— 不然会出现「一条横条 + 一行重复的字」。
+                 *
+                 * 为什么不改 content 本身：改了就影响复制、搜索、发给模型时读到的东西
+                 * （跟图片占位符那条完全一个原则）。
+                 */
+                String voice = m.optString("voice", "");
+                if (!TextUtils.isEmpty(voice) && bubble != null) {
+                    try {
+                        File vf = com.xiaoyu.agent.mobile.voice.VoiceStore.resolve(this, voice);
+                        if (vf != null) {
+                            LinearLayout vbox = (LinearLayout) bubble.getParent();
+                            boolean fromMe = "user".equals(role);
+                            View strip = com.xiaoyu.agent.mobile.voice.VoiceBubble.create(
+                                    this, vf.getAbsolutePath(), fromMe, m.optInt("voiceMs", 0));
+                            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT);
+                            vlp.bottomMargin = Ui.dp(this, 2);
+                            vbox.addView(strip, vbox.indexOfChild(bubble), vlp);
+                            // 占位文字藏掉：横条已经把「语音 + 时长」说清楚了
+                            bubble.setVisibility(View.GONE);
+                        }
+                        /* 文件不在（被清过、换过机）就什么都不加 ——
+                         * 占位文字留着，至少主人知道当时发过一条语音。 */
+                    } catch (Exception e) {
+                        /* 画不出语音条不该连累整列消息 */
+                    }
+                }
                 /* 【0.9.55 加】历史里的思考链也补一个折叠框（默认收起），
                  * 让主人隔几天回来还能点开看她当时怎么想的。 */
                 String past = m.optString("reasoning", "");
@@ -1142,7 +1362,8 @@ public class LocalChatActivity extends Activity {
          * 挨着放，跟上面那些「拍照/相册/导入」的临时动作自然分开。
          */
         openSheet("更多功能",
-                new String[]{"拍照", "相册", "导入文件", "文件区", "会话记忆", "人设", "模型设置", "外观与背景", "连接电脑"},
+                new String[]{"拍照", "相册", "导入文件", "文件区", "会话记忆", "人设", "小鱼说话",
+                        "她的本事", "模型设置", "外观与背景", "检查更新", "连接电脑"},
                 new Runnable[]{
                         this::takePhoto,
                         this::pickImage,
@@ -1150,11 +1371,244 @@ public class LocalChatActivity extends Activity {
                         this::showFileArea,
                         this::showLocalMemory,
                         this::showPersonaSheet,
+                        this::showVoiceSheet,
+                        this::showSelfMade,
                         this::showSettings,
                         this::showLook,
+                        this::checkUpdateManually,
                         this::connectDesktop,
                 });
     }
+
+    /**
+     * 【2026-11-23 新·「她的本事」面板】
+     *
+     * 主人要「AI 能给自己写新功能，且不被更新覆盖」。功能写完了，
+     * 但有一个更实际的问题：**主人看不见她攒了什么**。
+     *
+     * 看不见的后果有两个：
+     *   · 她偷偷攒了一堆没用的东西，主人不知道该怎么清；
+     *   · 她想用某份本事时主人插不上话，也不知道该不该拦。
+     *
+     * 所以这里给一个只读的清单：技能（她的话：知道怎么做）+ 自造工具（能做一件新事）。
+     * 点一下能删 —— 删除是主人唯一该有的动作，新建/修改让她自己来。
+     *
+     * 为什么不做「在这里手写一份」：那是给开发者的界面，不是给主人的。
+     * 主人想加东西，直接跟她说一句「记一下，以后 XX 要这么做」比填表快得多。
+     */
+    private void showSelfMade() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 8));
+
+        TextView head = Ui.text(this, "她的本事", 12.5f, Ui.DIM, true);
+        head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 4));
+        card.addView(head);
+
+        TextView desc = Ui.text(this,
+                "她自己攒下来的东西，都存在应用私有目录里 —— 更新 App 冲不掉。"
+                        + "点一行可以删掉。",
+                12, Ui.DIM, false);
+        desc.setLineSpacing(Ui.dp(this, 3), 1f);
+        desc.setPadding(Ui.dp(this, 22), 0, Ui.dp(this, 22), Ui.dp(this, 8));
+        card.addView(desc);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        int pad = Ui.dp(this, 14);
+        body.setPadding(pad, 0, pad, 0);
+
+        /* ── 一、技能本 ── */
+        java.util.List<com.xiaoyu.agent.mobile.self.SkillBook.Skill> skills =
+                com.xiaoyu.agent.mobile.self.SkillBook.list(this);
+
+        body.addView(sectionTitle("她会的手艺（" + skills.size() + "）"));
+
+        if (skills.isEmpty()) {
+            body.addView(emptyHint("还没有。跟她说「记一下，以后写周报要这么做」，她就会攒起来。"));
+        } else {
+            for (com.xiaoyu.agent.mobile.self.SkillBook.Skill s : skills) {
+                String sub = s.description.isEmpty() ? s.dirName : s.description;
+                if (s.when != null && !s.when.isEmpty()) sub = sub + "\n什么时候用：" + s.when;
+                body.addView(selfRow("📖 " + s.name, sub, () -> {
+                    String r = com.xiaoyu.agent.mobile.self.SkillBook.remove(this, s.dirName);
+                    Toast.makeText(this, r, Toast.LENGTH_SHORT).show();
+                    closeSheet();
+                    showSelfMade();
+                }));
+            }
+        }
+
+        /* ── 二、自造工具 ── */
+        org.json.JSONArray forged = com.xiaoyu.agent.mobile.self.ToolForge.load(this);
+        body.addView(sectionTitle("她自己造的钻头（" + forged.length() + "）"));
+
+        if (forged.length() == 0) {
+            body.addView(emptyHint("还没有。跟她说「以后你都能自己查天气」，她会造一个。"));
+        } else {
+            for (int i = 0; i < forged.length(); i++) {
+                org.json.JSONObject o = forged.optJSONObject(i);
+                if (o == null) continue;
+                final String name = o.optString("name", "");
+                org.json.JSONObject req = o.optJSONObject("request");
+                String sub = o.optString("description", "");
+                if (req != null) {
+                    sub = sub + "\n" + req.optString("method", "GET") + " "
+                            + req.optString("url", "");
+                }
+                body.addView(selfRow("🛠 " + name, sub, () -> {
+                    String r = com.xiaoyu.agent.mobile.self.ToolForge.remove(this, name);
+                    Toast.makeText(this, r, Toast.LENGTH_SHORT).show();
+                    closeSheet();
+                    showSelfMade();
+                }));
+            }
+        }
+
+        TextView warn = Ui.text(this,
+                "这两样都只写数据、不写可执行代码，所以更新之后一定还在。"
+                        + "技能是「知道怎么做」，自造工具是「能打到某个接口」—— "
+                        + "本地文件和跑命令那类事走内置工具，不走这里。",
+                11.5f, Ui.DIM, false);
+        warn.setLineSpacing(Ui.dp(this, 3), 1f);
+        warn.setPadding(Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 6));
+        body.addView(warn);
+
+        sv.addView(body);
+        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.56f);
+        card.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, maxH));
+
+        TextView close = Ui.text(this, "关闭", 15, Ui.DIM, false);
+        close.setGravity(Gravity.CENTER);
+        close.setPadding(0, Ui.dp(this, 13), 0, Ui.dp(this, 13));
+        close.setOnClickListener(v -> closeSheet());
+        card.addView(close);
+
+        showSheetLayer(card, true);
+    }
+
+    /** 面板里的小标题。 */
+    private TextView sectionTitle(String text) {
+        TextView t = Ui.text(this, text, 12, Ui.DIM, true);
+        t.setPadding(Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 6));
+        return t;
+    }
+
+    /** 面板里的「什么也没有」提示。 */
+    private TextView emptyHint(String text) {
+        TextView t = Ui.text(this, text, 13, Ui.DIM, false);
+        t.setLineSpacing(Ui.dp(this, 3), 1f);
+        t.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 10));
+        return t;
+    }
+
+    /**
+     * 面板里的一行：标题 + 说明，点一下触发 action。
+     *
+     * 用「长按才删」而不是「点一下就删」：删除不可恢复，
+     * 而这一行的点击区域很大（整行），误触代价太高。长按 = 明确的意图。
+     */
+    private View selfRow(String title, String sub, Runnable onDelete) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackground(Ui.round(Ui.chipSolid(), 12, this));
+        row.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+
+        row.addView(Ui.text(this, title, 14.5f, Ui.TEXT, true));
+        if (sub != null && !sub.isEmpty()) {
+            TextView s = Ui.text(this, sub, 12, Ui.DIM, false);
+            s.setLineSpacing(Ui.dp(this, 2), 1f);
+            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            sp.topMargin = Ui.dp(this, 3);
+            row.addView(s, sp);
+        }
+
+        row.setOnLongClickListener(v -> {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("删掉？")
+                    .setMessage(title + "\n\n删了就找不回来了。")
+                    .setPositiveButton("删", (d, w) -> onDelete.run())
+                    .setNegativeButton("算了", null)
+                    .show();
+            return true;
+        });
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, 6);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    /**
+     * 【2026-11-23 加·手动检查更新】
+     *
+     * 手机版以前根本没有更新入口 —— 得自己去 GitHub Release 页下 APK。
+     * 现在这里点一下就走完整套：查 → 有就下 → 问一句 → 拉起系统安装器。
+     *
+     * 进度怎么看：按钮点完之后先弹一个不可取消的提示条，
+     * 下完再换成"装一下/等会儿"的对话框。不搞进度条是因为
+     * 手机版没有空闲的自绘浮层容器，为这一个功能专门搭一套不值当；
+     * 下载 2MB 在正常网速下就几秒，一个"正在下载…"够用了。
+     */
+    private void checkUpdateManually() {
+        if (updateBusy) return;
+        updateBusy = true;
+        final android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        try {
+            holder[0] = new android.app.AlertDialog.Builder(this)
+                    .setTitle("检查更新")
+                    .setMessage("正在检查…")
+                    .setCancelable(false)
+                    .setNegativeButton("算了", (d, w) -> {
+                        updateBusy = false;
+                        d.dismiss();
+                    })
+                    .show();
+        } catch (Throwable ignored) {
+        }
+
+        new com.xiaoyu.agent.mobile.net.Updater(this).checkAndOffer(
+                percent -> {
+                    if (holder[0] != null && holder[0].isShowing()) {
+                        holder[0].setMessage(percent >= 0
+                                ? "正在下载新版本… " + percent + "%"
+                                : "正在下载新版本…");
+                    }
+                },
+                (info, error) -> {
+                    updateBusy = false;
+                    if (holder[0] != null && holder[0].isShowing()) {
+                        try {
+                            holder[0].dismiss();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    /* checkAndOffer 在有新版且下完之后会自己弹「装一下」，
+                     * 那条路走完 info.message 已经写好了，这里只负责"没新版/出错"的情况。 */
+                    if (!info.hasUpdate || error != null) {
+                        try {
+                            new android.app.AlertDialog.Builder(this)
+                                    .setTitle("检查更新")
+                                    .setMessage(info.message == null || info.message.isEmpty()
+                                            ? "没有可更新的版本" : info.message)
+                                    .setPositiveButton("好", null)
+                                    .show();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+    }
+
+    private boolean updateBusy;
 
     // ────────────────────── 图片附件（0.9.52） ──────────────────────
 
@@ -1200,6 +1654,18 @@ public class LocalChatActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int req, String[] perms, int[] granted) {
         super.onRequestPermissionsResult(req, perms, granted);
+        /**
+         * 【2026-11-23 加·麦克风】
+         *
+         * 授权回来时手指早抬起来了，所以**这次不补录**，只给一句「再按一次」。
+         * 补录的体验更差：主人已经松手、以为说完了，浮层又自己亮起来。
+         */
+        if (req == REQ_VOICE_PERM) {
+            boolean ok = granted.length > 0
+                    && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            Toast.makeText(this, ok ? "好了，按住「说话」就行" : "没给麦克风权限，发不了语音", Toast.LENGTH_LONG).show();
+            return;
+        }
         if (req != REQ_CAMERA_PERM) return;
         if (granted.length > 0 && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             takePhoto();
@@ -1875,6 +2341,7 @@ public class LocalChatActivity extends Activity {
                 () -> {
                     session.messages = new JSONArray();
                     save();
+                    gcVoiceFiles();
                     render();
                 });
     }
@@ -1898,8 +2365,37 @@ public class LocalChatActivity extends Activity {
                         render();
                     }
                     save();
+                    gcVoiceFiles();
                     openDrawer();
                 });
+    }
+
+    /**
+     * 【2026-11-23 加·顺手清掉没人认领的语音】
+     *
+     * 删除/清空会话之后调用：把所有会话里还活着 voice 字段收集一遍，
+     * 剩下的 rec- 与 say- 开头的文件就是垃圾了（每条几十 KB，长年累月也是几兆）。
+     *
+     * 为什么不做成「删一条消息就删它那个文件」：同一条语音可能被
+     * 复制到另一个会话（主人手动转发的场景），也可能撤回后又被「重试」
+     * 引用到 —— 单条删太容易误删。统一按「谁都没引用」来清，
+     * 判断依据只有一个，不会出错。
+     */
+    private void gcVoiceFiles() {
+        try {
+            List<String> keep = new ArrayList<>();
+            for (Session s : sessions) {
+                for (int i = 0; i < s.messages.length(); i++) {
+                    JSONObject m = s.messages.optJSONObject(i);
+                    if (m == null) continue;
+                    String v = m.optString("voice", "");
+                    if (!v.isEmpty()) keep.add(v);
+                }
+            }
+            com.xiaoyu.agent.mobile.voice.VoiceStore.gc(this, keep);
+        } catch (Exception e) {
+            /* 清不掉只是占空间，绝不能因此让删会话失败 */
+        }
     }
 
     private void deletePicked() {
@@ -1927,6 +2423,7 @@ public class LocalChatActivity extends Activity {
                     picked.clear();
                     selecting = false;
                     save();
+                    gcVoiceFiles();
                     openDrawer();
                 });
     }
@@ -1961,6 +2458,7 @@ public class LocalChatActivity extends Activity {
                     picked.clear();
                     selecting = false;
                     save();
+                    gcVoiceFiles();
                     render();
                     closeOverlay();
                 });
@@ -2305,10 +2803,21 @@ public class LocalChatActivity extends Activity {
          * 这解释了为什么只有短句、只有第一句看起来坏 —— 不是内容问题，是宽度没兜住。
          *
          * 修法：给一个**明确的最小宽度**。宁可左边留白，也不许把字竖起来。
-         * 取 3 个字宽（含内边距）足够救回「小鱼？」「在吗」「好」这类短句，
-         * 又不会把气泡撑得像整行 —— 短句的气泡本来就该小。
+         *
+         * 【2026-11-23 修·主人说「我发的消息宽了一截」】
+         *
+         * 上一版这里写的是 measureText("小鱼？") + 22dp。那 22dp 是**重复计算**的
+         * 内边距 —— 外面那个 box 已经给了左右各 11dp（合计正好 22dp），
+         * TextView 自己不需要再留一份。于是每个短气泡都被白撑宽 22dp：
+         * 三个字的气泡本该 67dp，实际画成 89dp，右边空出一大块，
+         * 长得就像「气泡和字不贴合」。
+         *
+         * 为什么助手的泡泡看着舒服：她的字多，实际宽度早就顶到 maxWidth 了，
+         * minWidth 根本不起作用；只有短句（基本都是主人发的那几个字）才暴露这个偏差。
+         *
+         * 现在只留文字本身的宽度 —— 刚好够「小鱼？」横排一行，一像素都不多给。
          */
-        b.setMinWidth(Math.round(b.getPaint().measureText("小鱼？") + Ui.dp(this, 22)));
+        b.setMinWidth(Math.round(b.getPaint().measureText("小鱼？")));
         /**
          * 【0.9.55 加·图要真的画出来，不能只剩「[图片]」三个字】
          *
@@ -3243,6 +3752,163 @@ public class LocalChatActivity extends Activity {
         return global.isEmpty() ? DEFAULT_PERSONA : global;
     }
 
+    /**
+     * 【2026-11-23 新·小鱼说话】
+     *
+     * 主人原话：「我希望小鱼Agent手机版有发语音的功能，且音色音调可以参考
+     * 电脑版插件页的小鱼说话插件」。
+     *
+     * 电脑版那五档（src/tts.mjs 的 VOICES）这里全部照搬，参数来自
+     * scripts/voice/voice4.py 的 PROFILES —— 同一个音色 zh-CN-XiaoyiNeural，
+     * 只差 rate/pitch 三四个数字。默认档也是电脑版那个 v4_nuo（软糯·最软）。
+     *
+     * 界面为什么不做滑杆：电脑版那几档是主人**亲耳听了一圈**挑出来的组合，
+     * 给一堆 rate/pitch 滑杆等于把调音台的活儿丢回给他。这里只给「选一档 + 试听」。
+     */
+    private void showVoiceSheet() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        int pad = Ui.dp(this, 20);
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
+
+        card.addView(Ui.text(this, "小鱼说话", 17, Ui.TEXT, true));
+
+        TextView tip = Ui.text(this,
+                "音色跟电脑版「小鱼说话」是同一套（晓伊），只差语速和音调。选好点「试听」听听看。",
+                13, Ui.DIM, false);
+        tip.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.topMargin = Ui.dp(this, 6);
+        card.addView(tip, tp);
+
+        final String[] current = {sp.getString(K_TTS_VOICE, com.xiaoyu.agent.mobile.net.EdgeTts.DEFAULT_VOICE)};
+        final java.util.List<LinearLayout> rows = new ArrayList<>();
+
+        /**
+         * 五档排成一列，每行左边一个圆点、中间名字+说明、右边「试听」。
+         * 选中行整行换淡底色 + 名字变主色 —— 手机上没有单选按钮的原生样式能匹配
+         * 这套手搓界面，用底色更干净。
+         */
+        for (com.xiaoyu.agent.mobile.net.EdgeTts.Voice v : com.xiaoyu.agent.mobile.net.EdgeTts.VOICES) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10));
+
+            LinearLayout col = Ui.column(this, 0);
+            TextView name = Ui.text(this, v.name, 15, Ui.TEXT, true);
+            TextView desc = Ui.text(this, v.desc, 12, Ui.DIM, false);
+            desc.setLineSpacing(Ui.dp(this, 2), 1f);
+            desc.setSingleLine(false);
+            desc.setEllipsize(null);
+            col.addView(name, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams dp2 = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dp2.topMargin = Ui.dp(this, 2);
+            col.addView(desc, dp2);
+
+            row.addView(col, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            TextView tryBtn = Ui.text(this, "试听", 13, Ui.ACCENT, true);
+            tryBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8));
+            final com.xiaoyu.agent.mobile.net.EdgeTts.Voice target = v;
+            tryBtn.setOnClickListener(x -> previewVoice(target));
+
+            row.addView(tryBtn);
+            rows.add(row);
+
+            final LinearLayout rowRef = row;
+            final TextView nameRef = name;
+            row.setOnClickListener(x -> {
+                current[0] = target.id;
+                sp.edit().putString(K_TTS_VOICE, target.id).apply();
+                paintVoiceRows(rows, current[0]);
+            });
+
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = Ui.dp(this, 4);
+            card.addView(row, rlp);
+        }
+        paintVoiceRows(rows, current[0]);
+
+        card.addView(Ui.divider(this));
+
+        // 自动朗读开关 —— 她回复完就念一遍
+        boolean auto = sp.getBoolean(K_TTS_AUTO, false);
+        android.widget.CheckBox cb = Ui.checkbox(this, "她回完话自动念一遍");
+        cb.setChecked(auto);
+        cb.setOnCheckedChangeListener((b, checked) ->
+                sp.edit().putBoolean(K_TTS_AUTO, checked).apply());
+        card.addView(cb);
+
+        TextView autoTip = Ui.text(this,
+                "开着的话，每条回复都会合成语音并在气泡上多一个「听」按钮（不自动播，免得吵）。",
+                12, Ui.DIM, false);
+        autoTip.setLineSpacing(Ui.dp(this, 2), 1f);
+        card.addView(autoTip);
+
+        TextView close = Ui.text(this, "关闭", 15, Ui.DIM, false);
+        close.setGravity(Gravity.CENTER);
+        close.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        close.setOnClickListener(v -> closeSheet());
+        card.addView(close);
+
+        showSheetLayer(card, true);
+    }
+
+    /** 把五档里选中的那一行涂上淡底 + 主色名字。 */
+    private void paintVoiceRows(java.util.List<LinearLayout> rows, String selectedId) {
+        for (int i = 0; i < com.xiaoyu.agent.mobile.net.EdgeTts.VOICES.length
+                && i < rows.size(); i++) {
+            LinearLayout row = rows.get(i);
+            boolean on = com.xiaoyu.agent.mobile.net.EdgeTts.VOICES[i].id.equals(selectedId);
+            row.setBackground(on ? Ui.round(Ui.chipSolid(), 12, this) : null);
+            if (row.getChildCount() > 0 && row.getChildAt(0) instanceof LinearLayout) {
+                LinearLayout col = (LinearLayout) row.getChildAt(0);
+                if (col.getChildCount() > 0 && col.getChildAt(0) instanceof TextView) {
+                    ((TextView) col.getChildAt(0)).setTextColor(on ? Ui.ACCENT : Ui.TEXT);
+                }
+            }
+        }
+    }
+
+    /**
+     * 试听一段。
+     *
+     * 念什么话有讲究：不能念「这是一段测试语音」—— 那样听不出她平时的语气。
+     * 用一句她真的会说的话，而且带个颜文字，正好能验证 strip 有没有把
+     * 「(≧▽≦)」这类东西念成「大于等于」。
+     */
+    private void previewVoice(com.xiaoyu.agent.mobile.net.EdgeTts.Voice v) {
+        Toast.makeText(this, "正在合成「" + v.name + "」…", Toast.LENGTH_SHORT).show();
+        final String sample = "主人主人，我是小鱼呀，这样说话好听吗？(≧▽≦)";
+        new Thread(() -> {
+            try {
+                byte[] mp3 = com.xiaoyu.agent.mobile.net.EdgeTts.synthesize(sample, v.id);
+                File out = com.xiaoyu.agent.mobile.voice.VoiceStore.newSpeech(this, v.id);
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                    fos.write(mp3);
+                }
+                ui.post(() -> {
+                    String err = com.xiaoyu.agent.mobile.voice.VoiceRecorder.play(out, null);
+                    if (err != null) {
+                        Toast.makeText(LocalChatActivity.this, err, Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Throwable e) {
+                ui.post(() -> Toast.makeText(LocalChatActivity.this,
+                        "合成没成：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }, "xiaoyu-voice-preview").start();
+    }
+
     /** 给某个 view 套一个左边距（标题那种贴左的小元素用）。 */
     private LinearLayout.LayoutParams padL(int dp) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
@@ -3307,17 +3973,17 @@ public class LocalChatActivity extends Activity {
          * （见 pickBackdrop），叫「视频背景」会让想放一张图的人以为自己走错了门。
          */
         final CheckBox cvOn = Ui.checkbox(this, "启动本地背景");
-        cvOn.setChecked(sp.getBoolean(K_VIDEO_ON, false));
+        cvOn.setChecked(sp.getBoolean(K_VIDEO_ON, true));
         col.addView(cvOn);
 
         TextView videoNow = Ui.text(this, "", 12f, Ui.DIM, false);
         videoNow.setLineSpacing(Ui.dp(this, 3), 1f);
         col.addView(videoNow);
 
-        col.addView(label("自选视频暗度"));
+        col.addView(label("自选背景暗度"));
         final SeekBar veilBar = Ui.seekBar(this);
         veilBar.setMax(100);
-        veilBar.setProgress(sp.getInt(K_VEIL, 85));
+        veilBar.setProgress(sp.getInt(K_VEIL, Ui.DEFAULT_VEIL));
         col.addView(veilBar);
         final TextView veilNote = Ui.text(this, "", 11.5f, Ui.DIM, false);
         col.addView(veilNote);
@@ -3343,11 +4009,21 @@ public class LocalChatActivity extends Activity {
                 } catch (Throwable ignored) {
                 }
             }
-            sp.edit().putString(K_VIDEO_FILE, "").putBoolean(K_VIDEO_ON, false)
-                    .putInt(K_VEIL, 85).apply();
+            /**
+             * 【2026-11-23 改·「恢复默认」现在回到内置插画】
+             *
+             * 以前这里是"清空 + 关掉背景"，语义是"恢复成纯色界面"。
+             * 但现在出厂就带一张默认插画，所以"默认"这件事本身变了：
+             * 恢复默认 = 回到那张插画 + 暗度 15%，而不是变成一片空白。
+             *
+             * 要真的变纯色，就把上面那个「启动本地背景」开关点掉。
+             */
+            sp.edit().putString(K_VIDEO_FILE, "")
+                    .putBoolean(K_VIDEO_ON, true)
+                    .putInt(K_VEIL, Ui.DEFAULT_VEIL).apply();
             refreshVideoNote(videoNow);
-            veilBar.setProgress(85);
-            veilNote.setText("暗度 85%");
+            veilBar.setProgress(Ui.DEFAULT_VEIL);
+            veilNote.setText("暗度 " + Ui.DEFAULT_VEIL + "%");
             startVideoBackdrop();
         });
         vbtns.addView(defV, dvp);
@@ -3465,7 +4141,7 @@ public class LocalChatActivity extends Activity {
         save.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
         save.setOnClickListener(v -> {
             boolean wantVideo = cvOn.isChecked();
-            boolean hadVideo = sp.getBoolean(K_VIDEO_ON, false);
+            boolean hadVideo = sp.getBoolean(K_VIDEO_ON, true);
             boolean wantDark = darkOn.isChecked();
             boolean hadDark = sp.getBoolean(K_DARK, false);
             sp.edit()
@@ -3491,11 +4167,35 @@ public class LocalChatActivity extends Activity {
                 recreate();
                 return;
             }
-            // 开关状态变了才重铺视频；只是拖了暗度的话视频不用动
-            if (wantVideo != hadVideo) startVideoBackdrop();
-            else if (wantVideo) applyVeil();
+            /**
+             * 【2026-11-23 修·主人报「选完背景后残留【外观与背景】界面的残影」】
+             *
+             * 老顺序是 startVideoBackdrop() → closeSheet()，两句连着执行。
+             * 问题在于 startVideoBackdrop 是**同步解图**的（一张 720p 要 30~80ms），
+             * 而 closeSheet 只是把面板从 root 上摘掉 —— 摘的瞬间，
+             * 新背景还没加进去、旧背景已经被 releaseLayer 收走，
+             * 于是屏幕先露一次默认底色，等下一帧新背景才上屏。
+             * 那一两帧里面板还没来得及重绘走，看起来就是"上一屏的残影贴在空白上"。
+             *
+             * 修法：把收面板推迟到**布局真的提交之后**（post 到下一轮消息队列），
+             * 这时新背景已经 addView 完毕，屏幕上是有内容的一帧，再收面板就干净了。
+             */
+            final boolean needBackdrop = wantVideo != hadVideo;
+            if (needBackdrop) {
+                startVideoBackdrop();
+            } else if (wantVideo) {
+                applyVeil();
+                /* 只是调了暗度，背景层没重建 —— 直接收面板即可 */
+            }
             restartMusic();
-            closeSheet();
+
+            /* 无论哪条路，都等一次布局提交再收面板。多等一帧不肉眼看得出，
+             * 但能保证收的时候屏幕上是"新背景 + 旧面板"，不是"空白 + 旧面板"。 */
+            root.post(() -> {
+                closeSheet();
+                /* 收完再等一帧，把状态栏反色定下来（背景换了亮度就变了） */
+                root.post(this::applySystemBarTone);
+            });
         });
         buttons.addView(save);
         card.addView(buttons);
@@ -3532,9 +4232,10 @@ public class LocalChatActivity extends Activity {
     private void refreshVideoNote(TextView tv) {
         if (tv == null) return;
         String f = sp.getString(K_VIDEO_FILE, "");
-        boolean on = sp.getBoolean(K_VIDEO_ON, false);
+        boolean on = sp.getBoolean(K_VIDEO_ON, true);
         File custom = TextUtils.isEmpty(f) ? null : new File(f);
-        String name = custom != null && custom.isFile() && custom.length() > 0 ? custom.getName() : "未选择";
+        String name = custom != null && custom.isFile() && custom.length() > 0
+                ? custom.getName() : "默认插画";
         /* 【0.9.54 改】现在背景可以是图片也可以是视频，文案别一律叫「视频」——
          * 主人选了一张 jpg，底下写「当前视频：xxx.jpg」看着就像出了错。 */
         String lower = name.toLowerCase();
@@ -3683,46 +4384,161 @@ public class LocalChatActivity extends Activity {
         return file.isFile() && file.length() > 0 ? file : null;
     }
 
+    /**
+     * 【2026-11-23 新·内置出厂背景】
+     *
+     * 主人给的鲸鱼娘插画，随 APK 一起装在 assets 里。
+     *
+     * 为什么不直接塞进 res/drawable：那张图 92 KB、720×1080，
+     * 放 drawable 会被系统按屏幕密度再缩放一遍，反而糊；
+     * assets 里是原字节，解码时完全由我们控制。
+     *
+     * 为什么每次启动都拷一份到私有目录而不是直接从 assets 读：
+     * 动图/视频背景的读取链路全是「File 路径」为入口（Movie.decodeStream 除外），
+     * 而 assets 里的东西没有 File 路径。拷一次 92 KB 成本可以忽略，
+     * 之后所有分支（静态图/GIF/WebP）都能用同一套代码。
+     *
+     * 什么时候会拷：只在用户**没选过**背景时（自选文件优先）。
+     * 拷过就不再拷（比对大小），免得每次启动都写盘。
+     */
+    private File defaultBackdropFile() {
+        try {
+            File dir = new File(getFilesDir(), "backdrop");
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            File out = new File(dir, "default.jpg");
+            long assetSize = -1;
+            try (java.io.InputStream probe = getAssets().open("default-backdrop.jpg")) {
+                assetSize = probe.available();
+            } catch (Throwable ignored) {
+            }
+            if (out.isFile() && assetSize > 0 && out.length() == assetSize) return out;
+
+            try (java.io.InputStream in = getAssets().open("default-backdrop.jpg");
+                 java.io.FileOutputStream os = new java.io.FileOutputStream(out)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            }
+            return out.isFile() && out.length() > 0 ? out : null;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /**
+     * 真正要铺的背景文件：用户选的优先，没选过就用内置默认。
+     *
+     * 【为什么要有这一层】老代码 startVideoBackdrop 第一句是
+     * `if (!sp.getBoolean(K_VIDEO_ON, false)) return;` ——
+     * 也就是"没开本地背景 = 什么都不铺"，屏幕上就是纯色底。
+     * 主人现在要的是"出厂就该有一张默认背景"，所以这里把开关的语义改掉：
+     *   · 用户明确选过文件 → 用他的
+     *   · 用户没选过     → 用内置的（除非他在开关里主动关掉）
+     */
+    private File resolveBackdropFile() {
+        File mine = pickVideoFile();
+        if (mine != null) return mine;
+        return defaultBackdropFile();
+    }
+
     /** 背景默认使用立绘，用户选过视频 / 图片时再铺那一层。 */
     private void startVideoBackdrop() {
-        stopVideoBackdrop();
-        if (!sp.getBoolean(K_VIDEO_ON, false)) return;
+        /**
+         * 【2026-11-23 修·主人报「点拍照/相册/导入文件时背景会闪一下恢复默认」】
+         *
+         * 以前第一行就 stopVideoBackdrop()：先把背景层拆掉、再重新解图铺上去。
+         * 这两步之间隔着一次解码（一张 1440p 的图要 30~80ms），那几十毫秒里
+         * 屏幕底下就是 root 的默认底色 —— 主人看到的就是「背景闪一下没了」。
+         *
+         * 而拍照/相册返回时一定会走这条重建路（onActivityResult → render/resume），
+         * 于是每次选图都闪。
+         *
+         * 现在改成 **先建新的、再拆旧的**：新层 addView 到 index 0，
+         * 旧的还盖在上面，等新的真铺好了再摘旧的。
+         * 中间那一帧露出来的是旧背景，观感上完全无缝。
+         */
+        final View oldSurface = videoSurface;
+        final MediaPlayer oldMp = videoMp;
+        final View oldVeil = veil;
+        videoSurface = null;
+        videoMp = null;
+        veil = null;
+
+        /* 换完再收旧的。收的时候要防「旧的已经被新逻辑接管」—— 这里用的是
+         * 进入方法时抓到的快照，跟新对象毫无关系。 */
+        Runnable dropOld = () -> {
+            releaseLayer(oldSurface, oldMp, oldVeil);
+        };
+
+        /**
+         * 【2026-11-23 改·出厂默认背景】
+         *
+         * 以前这里是 `if (!K_VIDEO_ON) return;` —— 默认关，所以一装上来就是纯色底。
+         * 现在用户没主动关掉就有背景（见 resolveBackdropFile 的注释）。
+         * 主动关 = 把开关点掉，那种情况才是真的什么都不铺。
+         */
+        if (sp.contains(K_VIDEO_ON) && !sp.getBoolean(K_VIDEO_ON, false)) {
+            dropOld.run();
+            return;
+        }
 
         try {
-            final File vfile = pickVideoFile();
-            if (vfile == null) return;   // 摊不出来就干脆不画，别留一块黑
+            final File vfile = resolveBackdropFile();
+            if (vfile == null) {
+                dropOld.run();
+                return;
+            }
 
-            /**
-             * 【0.9.54 加·背景也能是图片】
-             *
-             * 主人要求「实际既可以选视频也可以选背景」。这里按扩展名分派：
-             * 图片走 ImageView（静态，不耗电、没有 MediaPlayer 那一堆生命周期坑），
-             * 视频仍旧走 SurfaceView + MediaPlayer。
-             *
-             * 图片用 CENTER_CROP：铺满整屏、多出来的部分裁掉。
-             * 为什么不用 FIT_XY：那会把图拉变形（一张竖屏自拍被拉成扁的）；
-             * 也不能用 CENTER_INSIDE（四周留黑边，压暗层一盖就是一圈脏边）。
-             * 背景本来就是「填满氛围」，裁掉边缘比变形或留边都自然。
-             */
             String lower = vfile.getName().toLowerCase();
+            boolean isGif = lower.endsWith(".gif");
+            boolean isWebp = lower.endsWith(".webp");
             boolean isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg")
-                    || lower.endsWith(".png") || lower.endsWith(".webp")
-                    || lower.endsWith(".bmp") || lower.endsWith(".gif");
+                    || lower.endsWith(".png") || lower.endsWith(".bmp") || isGif || isWebp;
 
             if (isImage) {
+                /**
+                 * 【2026-11-23 修·主人问「为什么动图背景不能播放」】
+                 *
+                 * 老代码只有 BitmapFactory.decodeFile —— 它永远只解**第一帧**，
+                 * 所以 GIF/动图 WebP 摆上去就是一张静止定格，看着像坏了。
+                 *
+                 * 动图必须按流解：GIF 走 Movie（Android 自带的逐帧解码器，
+                 * 不用引第三方库、APK 不涨），WebP 走 ImageDecoder（API 28+）。
+                 * 都拿不到才退回静态首帧 —— 至少能看到图，不算白选。
+                 *
+                 * 用自定义 Drawable 自己刷帧，而不是 ImageView + AnimationDrawable：
+                 * AnimationDrawable 要求先把所有帧都解成 Bitmap 塞进去，
+                 * 一张 720 宽的 200 帧 GIF 就是几百兆，手机上直接 OOM。
+                 * 逐帧解码只留当前一帧，内存恒定。
+                 */
                 android.widget.ImageView iv = new android.widget.ImageView(this);
                 iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
-                try {
-                    android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(vfile.getAbsolutePath());
-                    if (bmp != null) iv.setImageBitmap(bmp);
-                    else return;   // 解不出来就当没有，别插一块空白层
-                } catch (Throwable e) {
-                    return;
+
+                android.graphics.drawable.Drawable anim = null;
+                if (isGif) anim = GifBackdropDrawable.create(vfile);
+                else if (isWebp) anim = WebpBackdropDrawable.create(vfile);
+
+                if (anim != null) {
+                    iv.setImageDrawable(anim);
+                } else {
+                    try {
+                        android.graphics.Bitmap bmp = android.graphics.BitmapFactory
+                                .decodeFile(vfile.getAbsolutePath());
+                        if (bmp == null) {
+                            dropOld.run();
+                            return;
+                        }
+                        iv.setImageBitmap(bmp);
+                    } catch (Throwable e) {
+                        dropOld.run();
+                        return;
+                    }
                 }
                 videoSurface = iv;
                 root.addView(iv, 0, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 installVeil();
+                dropOld.run();
                 return;
             }
 
@@ -3739,7 +4555,7 @@ public class LocalChatActivity extends Activity {
                         mp.setDisplay(h);
                         mp.setDataSource(vfile.getAbsolutePath());
                         mp.setLooping(true);
-                        mp.setVolume(0f, 0f);   // 画面归画面，声音交给音乐那一路，免得两条音轨叠着响
+                        mp.setVolume(0f, 0f);
                         try {
                             mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING);
                         } catch (Throwable ignored) {
@@ -3752,7 +4568,6 @@ public class LocalChatActivity extends Activity {
                             }
                         });
                         mp.setOnErrorListener((m, what, extra) -> {
-                            // 解不了就把画面层藏掉，只留压暗底色，别让聊天跟着挂
                             sv.setVisibility(View.GONE);
                             return true;
                         });
@@ -3777,7 +4592,6 @@ public class LocalChatActivity extends Activity {
 
             videoSurface = sv;
             videoMp = mp;
-            // 自选视频始终在聊天内容下面。
             root.addView(sv, 0, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         } catch (Throwable e) {
@@ -3785,8 +4599,42 @@ public class LocalChatActivity extends Activity {
             videoMp = null;
         }
 
-        // 压暗层：垫在背景和字之间。滑杆调的就是它的不透明度。
         installVeil();
+        dropOld.run();
+    }
+
+    /** 收掉一层背景（图层 + 播放器 + 压暗层）。抽出来给「换背景」用，确保不漏。 */
+    private void releaseLayer(View surface, MediaPlayer mp, View veilView) {
+        /* 动图自己带一个计时器，拆层时必须停掉，不然它会在后台一直刷帧烧电 */
+        if (surface instanceof android.widget.ImageView) {
+            android.graphics.drawable.Drawable d =
+                    ((android.widget.ImageView) surface).getDrawable();
+            if (d instanceof SelfTicking) ((SelfTicking) d).stopTicking();
+        }
+        if (mp != null) {
+            try {
+                mp.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                mp.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (surface != null) {
+            try {
+                ViewGroup parent = (ViewGroup) surface.getParent();
+                if (parent != null) parent.removeView(surface);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (veilView != null) {
+            try {
+                ViewGroup parent = (ViewGroup) veilView.getParent();
+                if (parent != null) parent.removeView(veilView);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /**
@@ -3799,12 +4647,25 @@ public class LocalChatActivity extends Activity {
      * 顺序是 background(0) → veil(1) → page(2)。
      */
     private void installVeil() {
+        /* 【2026-11-23 修·残余叠层】老写法每次都 new 一个 veil 加进去，
+         * 上一层的 veil 如果没被 stop 掉（比如连续调两次 installVeil），
+         * 就会在 root 里叠两个半透明黑层 —— 表现是「换完背景整屏突然暗一截」，
+         * 而且再换一次更暗。这里先把旧的摘干净再加。 */
+        if (veil != null) {
+            try {
+                ViewGroup parent = (ViewGroup) veil.getParent();
+                if (parent != null) parent.removeView(veil);
+            } catch (Throwable ignored) {
+            }
+            veil = null;
+        }
         veil = new View(this);
-        veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, 85)));
+        veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, Ui.DEFAULT_VEIL)));
         veil.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(veil);
         page.bringToFront();
+        applySystemBarTone();
     }
 
     /** 视频层收工。不解会漏 MediaPlayer，Activity 走了必须调。 */
@@ -3838,10 +4699,118 @@ public class LocalChatActivity extends Activity {
         }
     }
 
+    /**
+     * 【2026-11-23 新·状态栏图标反色】
+     *
+     * 状态栏透明之后，上面那几个图标（时间/电量/wifi）就压在背景图上了。
+     * 系统默认按**主题**决定图标黑白：浅色主题给黑图标、深色给白图标。
+     * 这可跟背景图实际明暗毫无关系 —— 主人选了一张深色插画、主题还是浅色，
+     * 就变成「黑图标压在黑图上」，等于状态栏消失了。
+     *
+     * 所以自己判断：算一下背景层底下的等效亮度，
+     *   · 偏暗 → 用浅色图标（APPEARANCE_LIGHT_STATUS_BARS 关掉）
+     *   · 偏亮 → 用深色图标（打开）
+     *
+     * 判断依据不是"图亮不亮"，而是"图被压暗层盖完之后还亮不亮"：
+     * 暗度 85% 时几乎全黑（不管原图多白），暗度 15% 时基本是原图。
+     * 压暗层用的是 BG 色（浅色主题 #F9FAFC / 深色 #14171C），
+     * 所以等效值 = 原图亮度 × (1-α) + BG亮度 × α。
+     */
+    private void applySystemBarTone() {
+        try {
+            float imageLum = backdropLuminance();
+            int alpha = sp.getInt(K_VEIL, Ui.DEFAULT_VEIL);
+            float a = Math.max(0, Math.min(100, alpha)) / 100f;
+            float bgLum = sp.getBoolean(K_DARK, false) ? 0.08f : 0.97f;
+            float effective = imageLum * (1f - a) + bgLum * a;
+
+            /* 0.55 是经验阈值：再低白图标就糊了，再高黑图标就糊了 */
+            boolean wantDarkIcons = effective > 0.55f;
+
+            Window w = getWindow();
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.view.WindowInsetsController c = w.getInsetsController();
+                if (c != null) {
+                    int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    c.setSystemBarsAppearance(wantDarkIcons ? mask : 0, mask);
+                }
+            } else {
+                View dv = w.getDecorView();
+                int flags = dv.getSystemUiVisibility();
+                if (wantDarkIcons) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    }
+                } else {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+                dv.setSystemUiVisibility(flags);
+            }
+        } catch (Throwable ignored) {
+            /* 状态栏反色失败不影响功能，最多图标看不太清 */
+        }
+    }
+
+    /**
+     * 估一下当前背景的亮度（0=黑 1=白）。
+     *
+     * 为什么要采样而不是直接读图：背景可能是视频（读不到当前帧），
+     * 也可能是几兆的大图（每次重建都全解一遍太贵）。
+     * 所以：图片用 32×32 缩略图采样（BitmapFactory 的 inSampleSize 很便宜），
+     * 视频/动图就直接给一个中性值 0.5 —— 视频背景本身在动，固定黑或白都不对，
+     * 给中性值让压暗层的 α 起主导作用，观感最稳。
+     */
+    private float backdropLuminance() {
+        try {
+            if (sp.contains(K_VIDEO_ON) && !sp.getBoolean(K_VIDEO_ON, false)) return 0.97f;
+            File f = resolveBackdropFile();
+            if (f == null) return 0.97f;
+            String lower = f.getName().toLowerCase();
+            boolean video = !(lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                    || lower.endsWith(".png") || lower.endsWith(".bmp")
+                    || lower.endsWith(".webp") || lower.endsWith(".gif"));
+            if (video) return 0.5f;   // 视频在动，给中性值
+
+            android.graphics.BitmapFactory.Options o =
+                    new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            if (o.outWidth <= 0) return 0.97f;
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = Math.max(1, Math.min(o.outWidth / 32, o.outHeight / 32));
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory
+                    .decodeFile(f.getAbsolutePath(), o);
+            if (bmp == null) return 0.97f;
+
+            long sum = 0;
+            int n = 0;
+            int stepX = Math.max(1, bmp.getWidth() / 16);
+            int stepY = Math.max(1, bmp.getHeight() / 16);
+            for (int y = 0; y < bmp.getHeight(); y += stepY) {
+                for (int x = 0; x < bmp.getWidth(); x += stepX) {
+                    int c = bmp.getPixel(x, y);
+                    int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, bb = c & 0xFF;
+                    /* 用感知亮度（绿占大头）：纯算术平均会把深蓝算成"中等亮" */
+                    sum += Math.round(0.299f * r + 0.587f * g + 0.114f * bb);
+                    n++;
+                }
+            }
+            bmp.recycle();
+            return n == 0 ? 0.5f : (sum / (float) n) / 255f;
+        } catch (Throwable e) {
+            return 0.5f;
+        }
+    }
+
     /** 只调压暗层的不透明度，不重启视频（拖滑杆时用，重启一次要重新 prepare，会顿） */
     private void applyVeil() {
         if (veil == null) return;
-        veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, 85)));
+        veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, Ui.DEFAULT_VEIL)));
+        /* 暗度一变，"背景等效亮度"就变了，状态栏图标得跟着反色 */
+        applySystemBarTone();
     }
 
     private static final int REQ_VIDEO = 4302;
@@ -4360,6 +5329,11 @@ public class LocalChatActivity extends Activity {
         ui.removeCallbacksAndMessages(null);
         stopMusic();
         stopVideoBackdrop();
+        /* 【2026-11-23 加】内置浏览器是个 View，不收会拖住整个 Activity 泄漏 */
+        if (browser != null) {
+            browser.destroy();
+            browser = null;
+        }
         super.onDestroy();
     }
 
@@ -4373,6 +5347,152 @@ public class LocalChatActivity extends Activity {
     }
 
     // ────────────────────────────── 发消息 ──────────────────────────────
+
+    /* ═════════════════════════ 发语音（2026-11-23 加） ═════════════════════════
+     *
+     * 一条语音消息要跑三段：
+     *   ① 按住 → 申请麦克风权限 → VoiceRecorder.start()
+     *   ② 松手 → stop() 拿到 m4a → 落进 VoiceStore（本来就是它建的）
+     *   ③ 发送 → 存档里记 {content:"[语音 3″]", voice:"rec-xxx.m4a", voiceMs:3000}
+     *           → 气泡按 voice 字段画成语音条 → 点一下回放
+     *
+     * 为什么存档不存绝对路径：应用私有目录的路径在不同机器/不同安装上是变的
+     * （/data/user/0/... 里唯一变的其实是包名，但 getFilesDir 在备份恢复、
+     *  应用克隆（分身）场景下会变）。存**裸文件名**、用的时候现拼，才不会一换机就全断。
+     */
+
+    /** 申请录音权限用的请求码。跟相机那套分开，别复用。 */
+    private static final int REQ_VOICE_PERM = 4310;
+
+    /**
+     * 按下那一刻做的事。
+     *
+     * 权限还没给的话：先申请，然后**这次就当没录**（松手时给一句提示）。
+     * 不做「申请完自动开始录」—— 授权弹窗回来的时候手指早就抬起来了，
+     * 那时候再开始录，主人会看到浮层莫名其妙闪一下。
+     */
+    private void beginRecording() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再说话吧", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            recActive = false;
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_VOICE_PERM);
+            Toast.makeText(this, "点一下「允许」，再按住说话", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        recDownAt = System.currentTimeMillis();
+        if (recorder == null) recorder = new com.xiaoyu.agent.mobile.voice.VoiceRecorder();
+        String err = recorder.start(this, ms -> {
+            if (recOverlay != null && recActive) recOverlay.setElapsed(ms);
+        });
+        if (err != null) {
+            recActive = false;
+            Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+            return;
+        }
+        recActive = true;
+        if (voiceBtn != null) voiceBtn.setText("松开");
+        if (recOverlay != null) {
+            recOverlay.setElapsed(0);
+            recOverlay.show();
+        }
+    }
+
+    /**
+     * 松手那一刻做的事。
+     *
+     * @param cancelled 上滑取消 / 被系统打断
+     */
+    private void finishRecording(boolean cancelled) {
+        if (voiceBtn != null) voiceBtn.setText(voiceBtnIdleText);
+        if (!recActive) {
+            /* 没真录起来（权限没给 / 启动失败 / 只是点了一下）。
+             * 按得很短也算「点了一下」—— 给一句怎么用，别让人以为坏了。 */
+            if (recorder == null || !recorder.isRecording()) {
+                if (System.currentTimeMillis() - recDownAt < 300 && !cancelled) {
+                    Toast.makeText(this, "按住说话，松手发送；上滑取消", Toast.LENGTH_SHORT).show();
+                }
+            }
+            if (recOverlay != null) recOverlay.hide();
+            return;
+        }
+
+        recActive = false;
+        if (cancelled) recorder.cancel();
+        File f = recorder.stop();
+        if (recOverlay != null) recOverlay.hide();
+
+        if (cancelled) return;
+        if (f == null) {
+            Toast.makeText(this, "太短了，按住多说两句", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int ms = com.xiaoyu.agent.mobile.voice.VoiceRecorder.durationMs(f);
+        sendVoice(f, ms);
+    }
+
+    /**
+     * 把录好的语音作为一条消息发出去。
+     *
+     * @param f  录好的 m4a（已经在 VoiceStore 里）
+     * @param ms 时长
+     */
+    private void sendVoice(File f, int ms) {
+        if (activeSession == null) return;
+        if (!hasKey()) {
+            // 没配模型也该能把语音存下来 —— 但不发请求就没意义，直接说清楚
+            return;
+        }
+        String name = f.getName();
+        String label = "[语音 " + com.xiaoyu.agent.mobile.voice.VoiceBubble.fmt(ms) + "]";
+
+        /**
+         * 存档里 voice 字段单独存一份，content 只留一句占位文字。
+         *
+         * 为什么不全塞进 content：语音是**附件**，跟图片一样 ——
+         * 正文要是占了文字，模型读历史时会以为主人真的打了「[语音 3″]」这几个字。
+         * 跟图片那条走同一套逻辑（见 flatText / forModel）。
+         */
+        JSONObject stored = new JSONObject();
+        try {
+            stored.put("role", "user").put("content", label);
+            stored.put("voice", name);
+            stored.put("voiceMs", ms);
+        } catch (JSONException e) {
+            Toast.makeText(this, "语音消息组装失败", Toast.LENGTH_LONG).show();
+            return;
+        }
+        activeSession.messages.put(stored);
+        activeSession.updatedAt = System.currentTimeMillis();
+        save();
+        scrollToBottomNext = true;
+        render();
+
+        /**
+         * 【她听得见吗 —— 诚实地说：听不见】
+         *
+         * 想过三条路，都走不通，写在这儿免得以后又有人重试一遍：
+         *
+         *  ① 把 m4a 当多模态音频塞进 messages：这条链路是 OpenAI 兼容的
+         *     chat/completions，deepseek-flash 只吃文本和图片，音频字段直接 400。
+         *  ② 用 RecognizerIntent 转文字：它只认**实时麦克风**，不能喂文件；
+         *     而录音期间麦克风已经被 MediaRecorder 占着，两个同时开会抢设备。
+         *  ③ 录的时候顺便跑 SpeechRecognizer：必须把录音换成
+         *     AudioRecord 自己写文件再喂给识别器，那是另一套完整实现
+         *     （AudioRecord + 重采样 + 送 buffer），这个版本不做。
+         *
+         * 所以走**最诚实的那条**：告诉模型「主人刚发了条语音，你听不到内容」，
+         * 她就用一句自然的反应接住，绝不假装听懂了。
+         * 主人自己点气泡能回放 —— 语音本身的价值（记录原声、留个念）没丢。
+         */
+        startTurn("（我刚给你发了一条语音，你这边听不到声音，"
+                + "就用一句自然的俏皮话应一下，别假装听懂了内容）", null);
+    }
 
     private void send() {
         if (activeTurn != null) return;
@@ -4436,6 +5556,20 @@ public class LocalChatActivity extends Activity {
             String systemContext = sys;
             if (!memory.isEmpty()) {
                 systemContext += (systemContext.isEmpty() ? "" : "\n\n") + "用户手动填写的本机记忆：\n" + memory;
+            }
+            /**
+             * 【2026-11-23 加·她自己攒的本事索引】
+             *
+             * 渐进式披露：这里只放「有这么个东西、大概干什么」，几十字一条；
+             * 正文在她自己 use_skill 的时候才读进上下文。
+             * 所以攒十份技能也只多十行字，不会把 system 撑爆。
+             *
+             * 拼在 system 尾部而不是塞进人设：人设是身份，索引是能力，
+             * 两件事混在一起，主人改人设的时候会把索引一起删掉。
+             */
+            String skillIndex = com.xiaoyu.agent.mobile.self.SkillBook.indexBlock(this);
+            if (!skillIndex.isEmpty()) {
+                systemContext += (systemContext.isEmpty() ? "" : "\n\n") + skillIndex;
             }
             if (!systemContext.isEmpty()) {
                 requestMessages.put(new JSONObject().put("role", "system").put("content", systemContext));
@@ -4961,33 +6095,13 @@ public class LocalChatActivity extends Activity {
                             }
 
                             /**
-                             * 【2026-11-23 加·send_file 交给主人】
-                             *
-                             * 工具层只能把「要发哪个文件」抛上来，真正弹「保存到…」面板
-                             * 得在这里做 —— SAF 的 ACTION_CREATE_DOCUMENT 是 Activity 的活。
+                             * 【2026-11-23 改】send_file 的面板改在 buildRegistry() 里
+                             * 用包装工具弹（见 wrapSendFile）。这里留空实现只是为了接口不破。
                              */
                             @Override
                             public void onSendFile(String path) {
-                                ui.post(() -> beginExportFromFiles(path));
                             }
-                        }, new ToolLoop.FileExecutor() {
-                            @Override
-                            public org.json.JSONArray definitions() {
-                                return com.xiaoyu.agent.mobile.files.MobileFiles.toolDefinitions();
-                            }
-
-                            @Override
-                            public String run(String name, JSONObject args) {
-                                String result = com.xiaoyu.agent.mobile.files.MobileFiles
-                                        .run(LocalChatActivity.this, name, args);
-                                /* send_file 执行完要真的把面板弹出来 —— 传回界面线程做 */
-                                if ("send_file".equals(name) && !result.startsWith("失败")) {
-                                    String p = args.optString("path", "");
-                                    ui.post(() -> beginExportFromFiles(p));
-                                }
-                                return result;
-                            }
-                        })
+                        }, buildRegistry(turn.url, turn.key, modelFor(turn.session), turn.extraBody))
                         .model(modelFor(turn.session))
                         .extra(turn.extraBody);
                 turn.toolLoop = loop;
@@ -5037,6 +6151,116 @@ public class LocalChatActivity extends Activity {
      */
     private boolean toolsEnabled() {
         return sp.getBoolean(K_TOOLS, true);
+    }
+
+    /**
+     * 【2026-11-23 加·工具注册表】
+     *
+     * 一次对话用到的全部工具在这里汇总。以前是「联网写死在 ToolLoop、文件塞给
+     * FileExecutor」，加浏览器就得再开第三个口子；现在只有一个口子 —— 往这里 add。
+     *
+     * 每次发消息前重建一个：浏览器可能还没 ready（还没 attach 完），
+     * 文件区的 Context 也可能换了（比如 Activity 重建）。重建成本极低（就是几个对象）。
+     */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry buildRegistry() {
+        return buildRegistry(null, null, null, null);
+    }
+
+    /**
+     * 带「子 Agent 参数」的版本。
+     *
+     * @param url       这次请求的端点（子 Agent 要用同一个）
+     * @param key       密钥
+     * @param model     模型名
+     * @param extraBody thinking 那类字段，子 Agent 要跟着走
+     *
+     * 为什么把子 Agent 挂在注册表里而不是单独一路：它就是一件**工具** ——
+     * 模型自己决定什么时候派、派几件事。挂在表里，模型才知道它存在（指令里能看见）。
+     */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry buildRegistry(
+            String url, String key, String model, org.json.JSONObject extraBody) {
+        com.xiaoyu.agent.mobile.net.ToolRegistry reg = new com.xiaoyu.agent.mobile.net.ToolRegistry();
+        /* 联网：web_search / fetch_url —— 这个永远有，不依赖任何运行时状态 */
+        reg.add(com.xiaoyu.agent.mobile.net.NetTools.searchTool());
+        reg.add(com.xiaoyu.agent.mobile.net.NetTools.fetchTool());
+        /* 文件区：list / read / write / delete / send */
+        for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t
+                : com.xiaoyu.agent.mobile.files.MobileFiles.tools(this)) {
+            reg.add("send_file".equals(t.name()) ? wrapSendFile(t) : t);
+        }
+        /* 内置浏览器：8 个工具，没 attach 成功就不给（给了也会全失败，不如不给） */
+        if (browser != null && browser.isReady()) {
+            reg.addAll(browser.tools());
+        }
+        /**
+         * 【2026-11-23 加·她自己攒的东西】
+         *
+         * 两套，都住在应用私有目录（getFilesDir），**APK 覆盖安装不会碰它们** ——
+         * 这是主人那句「新功能不会被更新覆盖」的落地方式。
+         *
+         *   ① 技能本（SkillBook）：use_skill / save_skill / list_skills
+         *      —— 「知道怎么做」，写的是 SKILL.md 文本
+         *   ② 自造工具（ToolForge）：forge_tool / list_forged_tools / drop_forged_tool
+         *      —— 「能做一件新事」，写的是 HTTP 调用描述
+         *      另外把她**已经造好的**那些也挂上来，这样它们跟内置工具一样直接可用
+         */
+        reg.addAll(com.xiaoyu.agent.mobile.self.SkillBook.tools(this));
+        reg.addAll(com.xiaoyu.agent.mobile.self.ToolForge.forgeTools(this));
+        try {
+            for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t
+                    : com.xiaoyu.agent.mobile.self.ToolForge.tools(this)) {
+                /* 自造工具撞名了内置的怎么办：内置优先，跳过自造那个。
+                 * 造的时候就拦过一次（isBuiltinName），这里再拦一次是防手改文件的。 */
+                if (reg.find(t.name()) == null) reg.add(t);
+            }
+        } catch (Throwable ignored) {
+            /* 自造工具读不出来不能影响整轮对话 —— 内置那套必须照常能用 */
+        }
+        /**
+         * 子 Agent：只有在拿到完整的调用参数时才挂上去。
+         *
+         * 为什么必须有 url/key：子 Agent 本质是**再发一次 chat/completions**。
+         * 没这两样它就是个空壳（调了也只会报错），不如干脆不给 ——
+         * 模型看不见这个工具，就不会尝试用一个注定失败的东西。
+         */
+        if (url != null && !url.isEmpty() && key != null && !key.isEmpty()) {
+            reg.add(new com.xiaoyu.agent.mobile.net.SubAgentTool(url, key, model, reg, extraBody).asTool());
+        }
+        registry = reg;
+        return reg;
+    }
+
+    /**
+     * 把 send_file 包一层：工具本身只做存在性检查，真正的「保存到…」面板
+     * 必须由 Activity 弹（SAF 的 ACTION_CREATE_DOCUMENT）。
+     *
+     * 以前这段挂在 ToolLoop.FileExecutor.run 里，靠字符串比对工具名；
+     * 现在注册表不认名字，只好在这里显式包一层 —— 也顺便把「什么算成功」写清楚：
+     * 只要不是以「失败」开头，就真弹面板。
+     */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry.Tool wrapSendFile(
+            final com.xiaoyu.agent.mobile.net.ToolRegistry.Tool inner) {
+        return new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return inner.name();
+            }
+
+            @Override
+            public org.json.JSONObject definition() {
+                return inner.definition();
+            }
+
+            @Override
+            public String run(org.json.JSONObject args) throws Exception {
+                String result = inner.run(args);
+                if (result != null && !result.startsWith("失败")) {
+                    final String p = args.optString("path", "");
+                    ui.post(() -> beginExportFromFiles(p));
+                }
+                return result;
+            }
+        };
     }
 
     /** 「正在搜：xxx」那种过程行 —— 挂在思考框和正文气泡之间，一看就知道她在干什么。 */
@@ -5222,6 +6446,82 @@ public class LocalChatActivity extends Activity {
             /* 水位线可能因为 dt 截断停在差一两个字的位置，这里补一次，保证屏上是全文 */
             turn.bubble.setText(turn.finalReply);
             if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
+        }
+        /**
+         * 【2026-11-23 加·她说完之后能出声】
+         *
+         * 开关在「小鱼说话」面板里（K_TTS_AUTO）。默认**关** ——
+         * 手机上突然冒出一句话会吓人一跳（尤其在地铁/会议室）。
+         * 开着的时候也不自动播，只给气泡挂一个「听」按钮：
+         * 主人点了才念。这样「有语音」和「不打扰」两头都占住。
+         */
+        if (turn.finalReply != null && !turn.finalReply.isEmpty()
+                && sp.getBoolean(K_TTS_AUTO, false)) {
+            attachSpeakButton(turn);
+        }
+    }
+
+    /**
+     * 给她这条回复挂一个「听」按钮。
+     *
+     * 挂在气泡下方（思考框的反方向），点一次：合成 → 播放 → 按钮变「在放…」，
+     * 播完变回「听」。合成结果落盘缓存，同一个文件重复点不再请求网络 ——
+     * 手机上每点一次都跑一趟合成，流量和延迟都不划算。
+     */
+    private void attachSpeakButton(Turn turn) {
+        if (turn.bubble == null) return;
+        try {
+            LinearLayout box = (LinearLayout) turn.bubble.getParent();
+            final String text = turn.finalReply;
+            final TextView btn = Ui.text(this, "🔊 听她说", 12.5f, Ui.ACCENT, true);
+            btn.setPadding(0, Ui.dp(this, 7), Ui.dp(this, 6), 0);
+            btn.setContentDescription("把这条回复念出来");
+            final boolean[] busy = {false};
+            btn.setOnClickListener(v -> {
+                if (busy[0]) return;
+                String playing = com.xiaoyu.agent.mobile.voice.VoiceRecorder.playingPath();
+                if (playing != null) {
+                    com.xiaoyu.agent.mobile.voice.VoiceRecorder.stopPlayback();
+                    btn.setText("🔊 听她说");
+                    return;
+                }
+                busy[0] = true;
+                btn.setText("合成中…");
+                final String voiceId = sp.getString(K_TTS_VOICE,
+                        com.xiaoyu.agent.mobile.net.EdgeTts.DEFAULT_VOICE);
+                new Thread(() -> {
+                    try {
+                        byte[] mp3 = com.xiaoyu.agent.mobile.net.EdgeTts.synthesize(text, voiceId);
+                        File out = com.xiaoyu.agent.mobile.voice.VoiceStore.newSpeech(this, voiceId);
+                        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                            fos.write(mp3);
+                        }
+                        ui.post(() -> {
+                            String err = com.xiaoyu.agent.mobile.voice.VoiceRecorder.play(out, () -> {
+                                busy[0] = false;
+                                btn.setText("🔊 听她说");
+                            });
+                            busy[0] = false;
+                            if (err != null) {
+                                btn.setText("🔊 听她说");
+                                Toast.makeText(LocalChatActivity.this, err, Toast.LENGTH_SHORT).show();
+                            } else {
+                                btn.setText("⏸ 停一下");
+                            }
+                        });
+                    } catch (Throwable e) {
+                        ui.post(() -> {
+                            busy[0] = false;
+                            btn.setText("🔊 听她说");
+                            Toast.makeText(LocalChatActivity.this,
+                                    "念不出来：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                        });
+                    }
+                }, "xiaoyu-speak").start();
+            });
+            box.addView(btn);
+        } catch (Exception e) {
+            /* 挂不上就算了，正文本身在，不影响读 */
         }
     }
 

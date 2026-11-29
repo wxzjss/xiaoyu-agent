@@ -9693,7 +9693,9 @@ window.openFoldedArchive = function (sid) {
                   .then(function (x) {
                     if (x && x.ok) {
                       btn.textContent = '已恢复 ' + x.restored + ' 条（刷新会话可见）';
-                      try { if (typeof switchSession === 'function') switchSession(id); } catch (e) {}
+                      /* 【2026-11-28 修·同上】恢复历史段之后也要切会话，附件得跟着存/取。
+                       * 走 switchSessionSafe 而不是裸 switchSession，理由同搜索结果那一处。 */
+                      try { if (typeof switchSessionSafe === 'function') switchSessionSafe(id); } catch (e) {}
                     } else {
                       btn.textContent = (x && x.error) || '恢复失败';
                     }
@@ -21780,7 +21782,13 @@ async function runFind() {
     }
     row.onclick = async () => {
       setFind(false);
-      await switchSession(h.id);
+      /* 【2026-11-28 修·搜索结果也是切会话，附件要跟着存/取】
+       * 这里原来直调 switchSession，绕过了 switchSessionSafe 里那两句
+       * stashAttachments / restoreAttachments —— 结果：从搜索结果跳过去，
+       * 刚挑好的附件没了，而且再切回来也不会回来（旧会话那份早被
+       * switchSession 里那句 `window.attachments = []` 清空了）。
+       * 切会话的三条入口（点列表 / 新建 / 搜索跳转）必须走同一条路。 */
+      await switchSessionSafe(h.id);
       sessDlg.close();
       // 跳到命中的那一条：给它加一下高亮，免得找不到
       const idx = h.samples[0] ? h.samples[0].idx : -1;
@@ -22225,8 +22233,14 @@ async function createSession() {
  * 等于「用她开一个新会话」（多开）。没给就是普通新会话（小鱼）。
  * @param {{quiet?: boolean, title?: string, agentId?: string, agentIds?: string[]}} opts
  */
-/* 【调试】让外部能把界面切到某个会话，用来复现「跑动中切走再切回」 */
-try { window.__xySwitch = (id) => switchSession(id); } catch {}
+/* 【调试】让外部能把界面切到某个会话，用来复现「跑动中切走再切回」
+ * 【2026-11-28 修·调试出口也得走正门】
+ * 原来这里是裸 switchSession(id) —— 探针/外部脚本用它切会话时，
+ * 附件的「切走存、切回取」全被绕过，我在写 check-attach-per-session 时
+ * 自己就被它糊出一屏假红（附件明明没回来，可代码是对的）。
+ * 调试口存在的意义是「复现主人的路」，不是「走一条主人走不到的路」——
+ * 所以它必须跟点列表、搜索结果、恢复历史段一样走 switchSessionSafe。 */
+try { window.__xySwitch = (id) => window.switchSessionSafe(id); } catch {}
 
 async function createSessionEx(opts = {}) {
   const { quiet = false, title = '', agentId = '', agentIds = [] } = opts;

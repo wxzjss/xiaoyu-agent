@@ -346,7 +346,7 @@ function turnToItems(turn, abs, userChars) {
     return out;
   }
 
-  /* reasoning 在正文生成后附到同一条助手气泡，默认不单独占屏。 */
+  /* reasoning 有正文时附到同一条助手气泡；没正文时走独立 think 条目（见下面那段）。 */
   const reasoning = !turn.whale ? String(turn.reasoning || '') : '';
 
   /**
@@ -392,17 +392,20 @@ function turnToItems(turn, abs, userChars) {
   }
 
   /**
-   * 【2026-11-28 改·思考不再挂在气泡上】
+   * 【2026-11-29 更正·这段原来把话写反了，说的和下面的代码正好相反】
    *
-   * 思考已经在上面对独立 push 成 think 条目了（见那段「退出重进后消失」的注释）。
-   * 这里要是还往 assistant 条目上带 reasoning，屏幕上就会出两份：
-   * 一份独立思考块（上面那个 push）、一份气泡里可点开的折叠块。
+   * 旧注释写着「两个 assistant 分支里的 reasoning 一律留空，只保留独立条目」——
+   * 可下面两个 assistant 分支实际传的是 `_attachReasoning`：**有正文时它是有值的**。
+   * 照着那段话改代码会踩两种坑，而且都不会报错：
+   *   · 真把它改成 `''` → 有正文的轮次思考凭空消失（气泡里没有、独立条也没有）；
+   *   · 反过来把上面那个 `if (!_attachReasoning)` 去掉 → 同一份思考挂两处。
    *
-   * 所以两个 assistant 分支里的 `reasoning` 字段一律留空 —— 它们是同一份数据的
-   * 两个消费点，只保留「独立条目」这一条路。
+   * 现在就这么分工，两边互补、不重叠：
+   *   · 这一轮**有正文** → `_attachReasoning` 有值，挂到气泡的 reasoning 上，
+   *     不出独立 think 条（上面 push 的条件是 `!_attachReasoning`）；
+   *   · 这一轮**没正文** → `_attachReasoning` 是空串，独立思考条目照旧 push。
    *
-   * 注意：`reasoning` 这个变量本身还要用（上面那个 push 拿它判空），别删。
-   * 下面只用 `''` 覆盖掉交给气泡的那一份。
+   * `reasoning` 这个变量本身还要用（上面那个 push 拿它判空），别删。
    */
 
   const tools = Array.isArray(turn.tools) ? turn.tools : [];
@@ -1296,76 +1299,40 @@ export function buildMerged(snap) {
   }
 
   /**
-   * 将同一段活的 think 归到助手回复里，避免思考单独占屏。
-   *
-   * 【2026-11-21 修·思考被这条吞掉了，柜子里一段都看不到】
-   *
-   * 症状（真机实测 + 探针复现）：给她一串「思考 → 工具 → 思考 → 工具 → 她说一句」，
-   * 屏幕上柜子里只有 2 张工具卡，**两段思考一段都不见了** ——
-   * 不在柜子里（details.think = 0），也不在柜子外（柜外游离思考也是 0）。
-   * 也就是凭空消失，不是位置错了。
-   *
-   * 病根就在这一条：原来只要 think 后面碰到一条 assistant，就无条件
-   * 把**攒着的所有思考**塞进它的 reasoning 字段然后从清单里删掉。
-   * 可「思考」和「她说的话」之间往往隔着好几个工具调用 ——
-   * 那几段思考属于**正在干的那段活**，应该留在柜子里跟工具并排，
-   * 而不是被并进结论里当隐藏内容。
-   *
-   * 具体差在哪：只有「思考后面**再没有工具**、直接就是她的话」这种，
-   * 才真的该并进去（那才是「她想了想然后说了」）；
-   * 中间只要有工具，这段思考就归柜子。
-   *
-   * 判据换成扫一眼后面还有没有工具（到下一个说话人/结尾为止）：
-   *   · 有工具 → 留在清单里，照常被 toRows 收进柜子；
-   *   · 没有工具 → 照旧并进 reasoning，不单独占屏。
-   */
-  const attachThink = (list) => {
-    const kept = [];
-    let i = 0;
-    while (i < list.length) {
-      /* 先切出「一段活」：从当前位置到下一个说话人为止（不含说话人本身）。
-       * 说话人 = user / mate / say / assistant 之外的东西都算干活（think / tool / 文件卡）。 */
-      let end = i;
-      while (end < list.length) {
-        const k = list[end] && list[end].kind;
-        if (k === 'user' || k === 'mate' || k === 'say' || k === 'assistant') break;
-        end++;
-      }
-      const seg = list.slice(i, end);
-      const segHasTool = seg.some((x) => x && x.kind === 'tool');
-      const segThinks = seg.filter((x) => x && x.kind === 'think');
-
-      if (segHasTool) {
-        /* 这一段在干活：思考属于这段活，**原位置保留**（现在是独立 think 条目，
-         * 前端 toRows 遇到它就收口 → 屏幕上「柜子A 思考 柜子B」）。 */
-        kept.push(...seg);
-      } else if (segThinks.length && end < list.length && list[end].kind === 'assistant') {
-        /**
-         * 【2026-11-28 改·纯思考不再并进气泡，就留在原地当独立块】
-         *
-         * 原来这里把「一段纯思考 + 紧跟着她的话」的思考**并进 bubbles 的 reasoning**、
-         * 从清单里删掉，理由是「她想了想然后说了，不单独占屏」。
-         *
-         * 现在口径变了（主人 2026-11-28：「思考链不放在柜子里」，改成独立展示），
-         * 而且 11-28 那天还查清了另一半问题：历史里 `reasoning` 只在
-         * 「有正文」的气泡分支里携带，**没正文的圈（85%）整块丢**。
-         * 既然思考现在是独立条目、不再依赖气泡，就没理由再把它藏进气泡里。
-         *
-         * 所以：原样留着（`kept.push(...seg)`），不合并、不删除。
-         * 屏幕上是「思考块 → 她的那句话」，两块都看得见，谁也不吞谁。
-         */
-        kept.push(...seg);
-      } else {
-        /* 其余（纯思考后面没人说话 / 直播）原样留着，别丢。 */
-        kept.push(...seg);
-      }
-
-      if (end < list.length) { kept.push(list[end]); i = end + 1; } else { i = end; }
-    }
-    return kept;
-  };
-
-  /* 【2026-11-13 严检·主人问「一轮结束后会不会把我曾说过的消息重渲染一遍」—— 会，漏点在这】
+ * 思考链归属：最终口径（2026-11-29 收敛，别再翻回去）
+ *
+ * 主人前后下过三条互相相反的话，按时间排清楚就是一条：
+ *
+ *   ① 2026-11-28「思考链不放在柜子里」    → 思考独立成条、不参与柜子
+ *   ② 2026-11-28「柜子按思考链切分成多个」 → 一段思考一个柜子
+ *   ③ 2026-11-27「把思考链消息改回柜子里」 → **最终口径**，①② 都作废
+ *
+ * 活下来的那一版（三条落点都在这里和 LogView 的 toRows）：
+ *
+ *   A. 柜子的入口条件是 `tool || think` —— 思考跟工具一起收进同一个柜子。
+ *      一段活 = 一个柜子，屏幕上没有「柜子夹在两段思考中间」这回事。
+ *      （判据在 src-ui/LogView.jsx 的 toRows，不在这个文件。）
+ *
+ *   B. 思考只出一个地方，**绝不重复**：
+ *      · 这一轮有正文 → 挂到 assistant 条目的 reasoning 字段，
+ *        气泡里/柜里来回切着看（AssistantBubble 的 reasoningToggle），不另出 think 条；
+ *      · 这一轮没正文（有工具、只有思考）→ 独立 think 条目，跟着进柜子。
+ *      判据就是下面 `_attachReasoning = hasText(text) ? reasoning : ''` 这一行。
+ *      实测形态：61 个会话 13735 条消息里，有思考的 assistant 2938 条中
+ *      **2498 条（85%）是「有工具、有思考、没正文」** —— 少了这条，这一大半全丢。
+ *
+ *   C. 「思考跟工具谁在前」不在这里调，按落盘顺序原样摆。
+ *      历史里一条 turn 是 `思考 → 正文 → 工具`，所以常见「思考在柜子上面」；
+ *      整轮攒的思考挂在最后一条 assistant 上时就变成「思考在柜子下面」。
+ *      两种都留在原位置，由 toRows 一起收进柜子（见 hoistTurnThinks）。
+ *
+ * 【这里原来有个 attachThink，2026-11-29 删掉了】
+ * 它从 2026-11-21 起就是「把某一段活的思考归到助手回复里」，
+ * 但 11-28 之后三个分支的结果都是 `kept.push(...seg)` ——
+ * 一个什么也没决定的恒等函数，却占了 40 行注释让人以为这里有决策。
+ * 真正做决定的只有上面 B 那一行。删掉它，注意力才回到对的地方。
+ */
+/* 【2026-11-13 严检·主人问「一轮结束后会不会把我曾说过的消息重渲染一遍」—— 会，漏点在这】
    * pend（乐观气泡）原来**无条件拼接**（live 有 running 闸，pend 没有）：
    * 收尾那一拍 running:false 快照进来 → 历史全量接管（主人消息已在历史里）→
    * 而 pendingUser 的清理是异步的（dropLandedPending 只在 !st.live 时跑，
@@ -1418,6 +1385,6 @@ export function buildMerged(snap) {
     /* 【2026-11-11】历史这一份先过一道「插话劈段」：带 steerAt 的插话要把她那段话
      * 劈成两半、自己嵌在中间（见 applySteerSplits）。只对历史做 —— pend 是新发的
      * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。 */
-    items: dedupeFileCards(attachThink(applySteerSplits(items)).concat(pend, attachThink(live), noteItems)),
+    items: dedupeFileCards(applySteerSplits(items).concat(pend, live, noteItems)),
   };
 }

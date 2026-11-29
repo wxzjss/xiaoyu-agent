@@ -8458,35 +8458,6 @@
         }
       }
     }
-    const attachThink = (list) => {
-      const kept = [];
-      let i = 0;
-      while (i < list.length) {
-        let end = i;
-        while (end < list.length) {
-          const k = list[end] && list[end].kind;
-          if (k === "user" || k === "mate" || k === "say" || k === "assistant") break;
-          end++;
-        }
-        const seg = list.slice(i, end);
-        const segHasTool = seg.some((x) => x && x.kind === "tool");
-        const segThinks = seg.filter((x) => x && x.kind === "think");
-        if (segHasTool) {
-          kept.push(...seg);
-        } else if (segThinks.length && end < list.length && list[end].kind === "assistant") {
-          kept.push(...seg);
-        } else {
-          kept.push(...seg);
-        }
-        if (end < list.length) {
-          kept.push(list[end]);
-          i = end + 1;
-        } else {
-          i = end;
-        }
-      }
-      return kept;
-    };
     const _liveEnded = snap.live?.running === false && !awaitingHistory;
     const pend = _liveEnded || _pendingLanded ? [] : (snap.pendingUser || []).map((p) => ({
       kind: p.who && p.who !== "\u4E3B\u4EBA" ? "mate" : "user",
@@ -8517,7 +8488,7 @@
       /* 【2026-11-11】历史这一份先过一道「插话劈段」：带 steerAt 的插话要把她那段话
        * 劈成两半、自己嵌在中间（见 applySteerSplits）。只对历史做 —— pend 是新发的
        * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。 */
-      items: dedupeFileCards(attachThink(applySteerSplits(items)).concat(pend, attachThink(live), noteItems))
+      items: dedupeFileCards(applySteerSplits(items).concat(pend, live, noteItems))
     };
   }
 

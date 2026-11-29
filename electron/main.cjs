@@ -974,11 +974,21 @@ function clearWindowBorderColor(bw) {
       ' $col=[int]0x000a0a0a; [void][XyDwm.M]::DwmSetWindowAttribute($h,34,[ref]$col,4);' +
       ' $col=[int]0x000a0a0a; [void][XyDwm.M]::DwmSetWindowAttribute($h,35,[ref]$col,4);';
 
-    require('node:child_process').execFileSync(
-      'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { stdio: 'ignore', timeout: 8000 },
-    );
+    /* 【2026-11-28 改·同步 → 异步】
+     * 原来这里是 execFileSync：窗口正要显示的那一帧里硬等 PowerShell 起进程 +
+     * Add-Type 编译 C#（实测 656ms，机器忙时 timeout 8000 就是最长僵 8 秒）。
+     * 那一下整个主进程不转 —— 页面白、点不动、看起来像卡死。
+     * 现在跟 sweepOrphanWelcome（本文件 500 行左右）一个写法：execFile 回调式，
+     * 立刻返回，DWM 属性晚几百毫秒刷上去，视觉上没有差别（本来就是隐藏边框）。
+     * 失败只打一行日志，绝不让程序起不来。
+     * ⚠️ electron/ 目录不进 scripts/sync-live.mjs，这里改完必须重新打包才生效。 */
+    const { execFile } = require('node:child_process');
+    execFile('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps],
+      { windowsHide: true, timeout: 8000 },
+      (err) => {
+        if (!err) return;
+        try { console.log('[frame] 边框没还原成系统默认（不影响使用）：' + String(err.message || err)); } catch {}
+      });
   } catch (e) {
     try { console.log('[frame] 边框没还原成系统默认（不影响使用）：' + (e && e.message)); } catch {}
   }

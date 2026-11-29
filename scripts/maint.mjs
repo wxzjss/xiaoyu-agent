@@ -104,13 +104,30 @@ if (dryRun) {
   process.exit(0);
 }
 
-if (!r.packed && !r.failed) {
-  say('没有要清理的 —— 干净的。');
-  process.exit(0);
+/**
+ * 【2026-11-29 修·「干净的」不许提前退出，否则后面几件事全被跳过】
+ *
+ * 原来这里是：
+ *     if (!r.packed && !r.failed) { say('没有要清理的'); process.exit(0); }
+ *
+ * 而下面还挂着**两件独立的事**：归档轮转（rotateArchive）和孤儿清理（mem-gc）。
+ * 只要回收站是干净的（很常见 —— 主人不常删会话），这里一 exit，
+ * **后面两件事一个都不跑**。
+ *
+ * 我怎么发现的：隔离目录里造了 20 套 chronicle 孤儿、回收站是空的，
+ * 跑 maint.mjs 输出「没有要清理的 —— 干净的」，然后 index/docs 一个没少。
+ * 孤儿清理的代码明明接好了，就是走不到。
+ *
+ * 同样的坑其实早就在归档轮转上了 —— 只是它量小（4 个文件 28K），
+ * 没人注意到它跟着一起没跑。
+ *
+ * 判据：**回收站干净 ≠ 这一趟没活干**。三件事各自独立，
+ * 谁都没活干才算「干净的」，而那个判断必须放在最后。
+ */
+if (r.packed || r.failed) {
+  say(`完成：打包 ${r.packed} 个 → ${human(r.bytes)}，释放 ${human(r.freed)}`
+    + (r.failed ? `，⚠️ ${r.failed} 个没删掉（多半被别的进程占着）` : ''));
 }
-
-say(`完成：打包 ${r.packed} 个 → ${human(r.bytes)}，释放 ${human(r.freed)}`
-  + (r.failed ? `，⚠️ ${r.failed} 个没删掉（多半被别的进程占着）` : ''));
 
 /* ── 顺手做归档轮转 ──────────────────────────────────────
  * 11-08 停用的那一块本来是两件事：compactTrash（回收站）+ rotateArchive（归档）。
@@ -126,6 +143,49 @@ if (!dryRun) {
   } catch (e) {
     /* 归档轮转挂了不能影响回收站那边的结果，但要留痕，不许静默 */
     say('归档轮转失败: ' + (e && e.message ? e.message : e));
+  }
+}
+
+/* ── 顺手清理「孤儿档案」（chronicle / folded / slim / tool-out）──────
+ * 【2026-11-29 加·第十四处】`src/mem-gc.mjs` 写得很完整（59 条门禁全过、
+ * NEVER_TOUCH 里钉着 memory、打包成功才删），**但整个项目没有任何入口调它** ——
+ * `grep -rn "runGc" src/ scripts/` 除了它自己和门禁，一个调用方都没有。
+ *
+ * 后果实测：chronicle/index 6010 个文件里 **5950 个是孤儿**、
+ * chronicle/docs 5250 个里 5189 个孤儿 —— 加起来 117MB + 44.8MB。
+ * 整个 .state 已经 1955MB / 40554 个文件。这东西**只会涨不会跌**，
+ * 因为没有任何东西会去收它。
+ *
+ * 为什么挂在子进程这里、而不是主进程：
+ * `mem-gc` 内部是同步 IO（readFileSync / gzipSync / unlinkSync 5 处），
+ * 而本机 shim 把 unlinkSync 换成「丢回收站」每次约 200ms（MEMORY 第 5 条）。
+ * 3000 个文件 ≈ 10 分钟阻塞。在子进程里阻塞没人受影响；搬进主进程就是
+ * 2026-11-08 那次「未响应」的重演。
+ *
+ * 为什么单次上限压到 1200（mem-gc 默认 3000）：
+ * 子进程是**开机调度**跑的，不该一次占十分钟。1200 × 200ms ≈ 4 分钟，
+ * 每小时/每次启动收一截，一万个也就是八九轮的功夫。
+ * 这不是「清不完」—— 是「别一口气清完，留出可被打断的余地」。
+ */
+if (!dryRun) {
+  try {
+    const gc = await import(pathToFileURL(path.join(ROOT, 'src', 'mem-gc.mjs')).href);
+    const g = gc.runGc({
+      days: 14,
+      maxFiles: 1200,
+      onProgress: (p) => {
+        if (p && p.step === 'pack') say(`[孤儿] ${p.kind}: 打包 ${p.packed} 个`);
+      },
+    });
+    if (g && g.packed) {
+      say(`[孤儿] 打包 ${g.packed} 个（共扫到 ${g.total} 个候选）→ 释放 ${human(g.freed)}`);
+    } else if (g && g.total) {
+      /* 扫到了却没打包 —— 必须留痕，别让人以为清干净了 */
+      say(`[孤儿] 扫到 ${g.total} 个候选但一个都没打包（读不出来？看上面的警告）`);
+    }
+  } catch (e) {
+    /* 孤儿清理挂了不能影响回收站和归档的结果，但要留痕，不许静默（MEMORY 第 4 条） */
+    say('[孤儿] 清理失败: ' + (e && e.message ? e.message : e));
   }
 }
 

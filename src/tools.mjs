@@ -590,6 +590,26 @@ export function safePath(p, { tool = '' } = {}) {
   let abs = isAbsolute(p) ? resolve(p) : resolve(ROOT(), p);
   if (!abs) throw new Error(`路径不对：${p}`);
   /**
+   * 【2026-11-29 修·P0：占位里写的 `.state/...` 相对路径读不到】
+   *
+   * 压缩存档的占位行故意只写 `.state/slim/<sid>/xxx.txt`（不把本机用户名/盘符带进上下文），
+   * 但下面的相对路径解析是**按工作区**来的，会拼成 `<dataDir>/workspace/.state/...` ——
+   * 多一层 `workspace`，文件根本不在那儿。也就是说只要占位里写的是相对路径，
+   * 「要原文用 read_file 读它」就是一句做不到的承诺。
+   * （这条路径的形状由 compact-core 的 slimNote 决定：它历史上改过一次，
+   *  新格式写相对路径。真实历史里目前全是老格式的绝对路径，所以还没大面积发作 ——
+   *  但代码已经是这个形状了，一旦再压缩就全是死指针。门禁 check-slim-pointer-readable 钉死它。）
+   *
+   * 口径跟 compact-core 判「指针死没死」时完全一致：`.state/` 开头 → 相对 dataDir。
+   * 放在最前面（早于工作区、早于共享区回退），因为它是个**确定的字面量前缀**，
+   * 不该跟「本会话有没有这个相对文件」去猜。
+   * 只对**只读工具**生效 —— 写口子绝不因为一个相对路径就改到数据目录里去。
+   */
+  if (!isAbsolute(p) && READ_ONLY_TOOLS.has(tool) && isStateRelativeLiteral(p)) {
+    const mapped = resolve(join(config.dataDir, String(p)));
+    if (isStateArchiveFile(mapped)) abs = mapped;
+  }
+  /**
    * 【2026-11-18 加·相对路径的「老文件」回退】
    *
    * 工作区按会话分之后，相对路径默认落在 `sessions/<sid>/`。可主人的旧文件
@@ -683,6 +703,14 @@ export function safePath(p, { tool = '' } = {}) {
    */
   if (READ_ONLY_TOOLS.has(tool) && isToolOutFile(abs)) return abs;
   /**
+   * 【2026-11-29 补·slim / folded 也放行】tool-out 那条只管 tool-out 一个目录，
+   * 而占位指针绝大多数指向 `slim`（工具输出瘦身原文），一部分指向 `folded`（折叠存档）。
+   * 上面已经把 `.state/slim/...` 这种相对路径重映射到 dataDir，这里负责**放行**，
+   * 两处判据都用 isStateArchiveFile —— 白名单只有 slim / folded / tool-out 三个子目录，
+   * `models.json`（带 apiKey）、`plan/` 这些一概不在里面。
+   */
+  if (READ_ONLY_TOOLS.has(tool) && isStateArchiveFile(abs)) return abs;
+  /**
    * 【2026-11-18 改·工作区按会话分之后，放行范围是两块】
    *
    *   ① 这个会话自己的目录（相对路径默认落这儿）
@@ -747,6 +775,44 @@ function isToolOutFile(abs) {
     const rel = relative(root, resolve(abs));
     return !!rel && !rel.startsWith("..") && !isAbsolute(rel);
   } catch { return false; }
+}
+
+/**
+ * 这个路径是不是「压缩存档目录」里的东西 —— slim / folded / tool-out。
+ *
+ * 【为什么要这道，2026-11-29 严检抓到的 P0】
+ *
+ * 压缩留下的占位行写的是**相对路径**：
+ *     [已瘦身·仅留指针 281 字，整份 .state/slim/smvwf26l5ap3c/0038-tool-...txt]
+ * 这是故意的（不把本机用户名、盘符写进上下文 —— 那段注释见 compact-core 的 slimNote）。
+ *
+ * 可 `safePath` 把相对路径解析到 **工作区**（`sessions/<sid>/` 或共享区），
+ * 于是 `.state/slim/x/0007-tool.txt` 会变成
+ *     <dataDir>/workspace/.state/slim/x/0007-tool.txt
+ * —— 凭空多了一层 `workspace`，必 ENOENT。也就是说「要原文用 read_file 读它」
+ * 这句话，对**每一条**相对路径占位都是做不到的承诺。
+ * （2026-11-29 复核：真实历史里目前还是老格式的绝对路径，相对路径占位尚未大面积产生；
+ *  但 slimNote 现在的实现已经改成写相对路径了，这条命必须补在它发作之前。）
+ *
+ * 修法与 tool-out 那道同源，但**白名单必须更窄**：
+ * `.state` 底下躺着 `models.json`（带 apiKey）、`plan/`、`sessions 备份` 等一堆东西，
+ * 整个 `.state` 放行等于把密钥递到模型手上。这里只认三个**纯衍生存档目录**，
+ * 而且是**只读工具专用**（调用点在下面跟 isToolOutFile 挨着）。
+ */
+function isStateArchiveFile(abs) {
+  try {
+    for (const sub of ["slim", "folded", "tool-out"]) {
+      const root = resolve(join(config.dataDir, ".state", sub));
+      const rel = relative(root, resolve(abs));
+      if (rel && !rel.startsWith("..") && !isAbsolute(rel)) return true;
+    }
+    return false;
+  } catch { return false; }
+}
+
+/** `.state/` 开头的相对路径，按 dataDir 解析 —— 跟 compact-core 判指针存活时的口径对齐 */
+function isStateRelativeLiteral(p) {
+  return /^\.state[\\/]/.test(String(p || ""));
 }
 
 /**

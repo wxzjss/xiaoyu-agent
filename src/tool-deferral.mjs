@@ -170,7 +170,6 @@ export function applyDeferral(schemas, expanded = new Set()) {
 
     /* 长尾：留名字 + 一句话 + 参数骨架，参数的说明文字剥掉。
      * 骨架而不是空表，理由见上面 paramSkeleton 的注释。 */
-    saved += JSON.stringify(s).length;
     const stub = {
       type: 'function',
       function: {
@@ -179,7 +178,28 @@ export function applyDeferral(schemas, expanded = new Set()) {
         parameters: paramSkeleton(f.parameters),
       },
     };
-    saved -= JSON.stringify(stub).length;
+
+    /**
+     * 【2026-11-30 修·存根反而更长就别存根】
+     *
+     * 存根本身有固定成本：一句话描述压到 90 字（超了还要加「…」）、
+     * 再加尾巴「（参数只给了名字和类型，写法拿不准就先调 expand_tools）」约 30 字，
+     * 还得把 `parameters` 的骨架重新序列化一遍（`{}`、`type`、`required` 都在）。
+     *
+     * 而有些长尾工具**本来就是一句话、参数只有一两个**：`list_terminals`、`browser_state`、
+     * `screen_on` 这种。把它换存根，剥掉的 description 还没赔进去的多。
+     * 实测 90 个工具里 14 个是负功，最多一个 `browser_cookies` 从 154 字涨到 188 字（+34），
+     * 合计多背 291 字符 —— 跟 MEMORY 第 11 条「压缩做负功」是同一个形状。
+     *
+     * 判据跟那条一样，只用「压完确实更短」：不更短就原样放过，一个字不动。
+     * 原样放过还有个附带好处 —— 它不再是长尾，模型不用多跳一轮 expand_tools。
+     */
+    if (JSON.stringify(stub).length >= JSON.stringify(s).length) {
+      out.push(s);
+      continue;
+    }
+
+    saved += JSON.stringify(s).length - JSON.stringify(stub).length;
     out.push(stub);
     deferredNames.push(name);
   }

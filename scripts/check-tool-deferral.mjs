@@ -117,6 +117,59 @@ const a = JSON.stringify(full), b = JSON.stringify(slim);
 const saved = tok(a) - tok(b);
 t('收口后比全量省 token（实测 ' + saved + '）', saved > 1500);
 
+/**
+ * ⑤b 每一个被收成存根的，都必须**真的更短**。
+ *
+ * 【2026-11-30 加·存根会做负功】
+ * 存根有固定成本：一句话描述压到 90 字 + 尾巴约 30 字「（参数只给了名字和类型…）」
+ * + 重新序列化一遍 parameters 骨架。有些长尾工具本来就是一句话、一两个参数，
+ * 换存根剥掉的东西还没赔进去的多。
+ *
+ * 实测 90 个工具里 **14 个是负功**，最狠的 `browser_cookies` 154 → 188（+34），
+ * 合计多背 291 字符 —— 和 MEMORY 第 11 条「压缩做负功」是同一个形状。
+ *
+ * 注意这条**不是**在比「全量 vs 收口」的总账（⑤ 已经守了），
+ * 而是逐个算：任何一个工具被换长了就是 bug，哪怕总账还是省的。
+ */
+{
+  const byName = new Map(full.map((s) => [s.function.name, s]));
+  const negatives = [];
+  for (const s of slim) {
+    const n = s.function.name;
+    const f0 = byName.get(n);
+    if (!f0) continue;
+    /* 判据：参数说明被剥掉 = 它被换成了存根 */
+    const deferred = JSON.stringify(s.function.parameters) !== JSON.stringify(f0.function.parameters);
+    if (!deferred) continue;
+    const before = JSON.stringify(f0).length;
+    const after = JSON.stringify(s).length;
+    if (after >= before) negatives.push(n + ' ' + before + '→' + after);
+  }
+  t('⑤b 没有任何工具被「收口」反而变长', negatives.length === 0,
+    negatives.length ? negatives.join('; ') : '');
+}
+
+/**
+ * ⑤c 负功的修法是「原样放过」，不是「别收它、但仍算长尾」。
+ *
+ * 这条守的是实现细节里最容易写歪的一步：如果只是 `continue` 到 deferredNames
+ * 之前（即不 push 存根、却仍然记成长尾），模型会收到**完整参数**但系统认为它「没展开」——
+ * 于是 expand_tools 会说「已展开」而其实什么都没变，白跳一轮。
+ * 判据：deferredNames 里的每一个，在 slim 里都必须是**真存根**（参数与全量不同）。
+ */
+{
+  const names = deferredToolNames(SID);
+  const byName = new Map(full.map((s) => [s.function.name, s]));
+  const fake = names.filter((n) => {
+    const s = slim.find((x) => x.function.name === n);
+    const f0 = byName.get(n);
+    if (!s || !f0) return true;
+    return JSON.stringify(s.function.parameters) === JSON.stringify(f0.function.parameters);
+  });
+  t('⑤c 记为「长尾」的每个工具，参数确实被收起来了', fake.length === 0,
+    fake.length ? '仍是全量的：' + fake.join('、') : '');
+}
+
 /* ⑥ 展开之后必须恢复成完整 schema */
 const target = deferredToolNames(SID)[0];
 if (target) {

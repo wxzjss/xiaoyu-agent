@@ -28,9 +28,22 @@ t.ok('被标记的确实是「每轮开始·第一条」那一条',
   /【每轮开始·第一条】[\s\S]{0,2600}?_turnStartHint:\s*true/.test(srv));
 
 // ② agent 里跨圈累计工具数
-t.ok('有跨圈的工具计数 _toolCallCount', /let _toolCallCount = 0;/.test(agent));
-t.ok('计数器在工具循环里自增', /_toolCallCount \+= 1;/.test(agent));
-t.ok('到第 3 个工具就摘掉提示', /_toolCallCount === 3/.test(agent));
+/**
+ * 【2026-11-30 改判据·门禁锁死变量名 = 门禁在拦真修复】
+ *
+ * 原来这四条按 `_toolCallCount` 这个**字面名**写正则。而 2026-11-30 修
+ * 「三个本轮计数器跨会话串账」时，它从模块级 `let` 变成了
+ * `__turn.toolCallCount`（按 sessionId 分桶）—— 产品更对了，门禁却当场红。
+ *
+ * 这已是「门禁在拦真修复」第 3 次（第 24 轮 `check-plan-doing`、
+ * 第 30 轮 `check-tool-out-budget` 同形）。统一改成**守语义**：
+ * 只要求存在「本轮工具计数字段」，名字叫什么不管。
+ */
+const CNT = '(?:__turn\\.toolCallCount|_toolCallCount)';
+t.ok('有跨圈的工具计数（本轮工具计数字段）', new RegExp(CNT + '\\s*[=:]\\s*0\\b').test(agent),
+  '认 __turn.toolCallCount 或 _toolCallCount');
+t.ok('计数器在工具循环里自增', new RegExp(CNT + '\\s*\\+=\\s*1\\b').test(agent));
+t.ok('到第 3 个工具就摘掉提示', new RegExp(CNT + '\\s*===\\s*3\\b').test(agent));
 t.ok('摘的是带 _turnStartHint 标记那条', /messages\[_i\]\._turnStartHint/.test(agent));
 
 // ③ 计数器不能在 for(round) 里被重置（否则永远是 1）
@@ -40,16 +53,20 @@ t.ok('摘的是带 _turnStartHint 标记那条', /messages\[_i\]\._turnStartHint
    * 那是拿「离得近」猜「在循环外」，太脆：中间插一段别的代码就误红
    * （这次加工具预算闸就是被这么误判的）。改成直接比位置：
    * 声明第一次出现的位置，必须早于循环起点。 */
-  const declAt = agent.indexOf('let _toolCallCount = 0;');
+  /* 【2026-11-30】同上：不再认字面名。声明位置 = 两种写法里先出现的那个。 */
+  const declAts = ['let _toolCallCount = 0;', 'toolCallCount: 0'].map((s) => agent.indexOf(s)).filter((i) => i >= 0);
+  const declAt = declAts.length ? Math.min(...declAts) : -1;
   t.ok('计数器声明在 round 循环之外（不随圈重置）',
     declAt >= 0 && loopAt >= 0 && declAt < loopAt,
     'declAt=' + declAt + ' loopAt=' + loopAt);
 
 
-  // 循环体内不许再出现 `let _toolCallCount = 0`
+  // 循环体内不许再重置计数器
   const body = agent.slice(loopAt, loopAt + 20000);
   const resets = (body.match(/let _toolCallCount = 0;/g) || []).length;
-  t.ok('round 循环体内没有重置计数器', resets === 0, '出现了 ' + resets + ' 次');
+  /* 【2026-11-30】按会话分桶后，重置写在 runAgent 开头（`__turn.xxx = 0`）——
+   * 那种「重置自己那个桶」是对的，不该判红。这里只禁「在循环体内重新声明」。 */
+  t.ok('round 循环体内没有重新声明计数器', resets === 0, '出现了 ' + resets + ' 次');
 }
 
 // ④ 真跑一遍：模拟 3 次工具，看提示有没有被摘

@@ -833,6 +833,30 @@ const progressReports = [];
     let rosterText = '';
     try { rosterText = rosterPrompt(sessionId, { selfName: name || '' }); } catch { rosterText = ''; }
 
+    /**
+     * 【现在几点·2026-11-30 补】
+     *
+     * 查了一遍子Agent 的提示词：**整份 9.4KB 里没有一个时间信息**，
+     * `grep 'new Date' / '今天' / '星期'` 全是 0 命中。
+     *
+     * 这条路径不是「跑几秒就完」的：办事模式一轮能跑几十分钟，
+     * 中途要写文件、按日期建目录、在报告里写「今天做了 X」。
+     * 没有钟点她只能瞎猜 —— 更糟的是她**不知道自己不知道**，
+     * 会照训练语料里的年份说「今天是 2024 年某月」。
+     *
+     * 为什么只给「现在几点 + 星期」这两样，不像主路那样带电量/亮度/窗口：
+     * 那些是给「陪着主人」用的，子Agent 是干活的，多一样都是噪声。
+     */
+    let nowText = '';
+    try {
+      const _d = new Date();
+      const _p2 = (n) => String(n).padStart(2, '0');
+      const _wd = ['日', '一', '二', '三', '四', '五', '六'][_d.getDay()];
+      nowText = '【现在】' + _d.getFullYear() + '-' + _p2(_d.getMonth() + 1) + '-' + _p2(_d.getDate())
+        + ' ' + _p2(_d.getHours()) + ':' + _p2(_d.getMinutes())
+        + '（星期' + _wd + '）—— 写文件、按日期取名、说「今天」之前，以这个为准，别凭印象。';
+    } catch { nowText = ''; }
+
     const systemPrompt = [
       /**
        * 【小鲸的人设从哪儿来：只有功能页 -> 子智能体 -> 人设栏这一处】
@@ -946,6 +970,7 @@ const progressReports = [];
        * 现在把真实名单塞进来，人设里那些死名字就不会被当真。
        */
       ...(rosterText ? [rosterText, ''] : []),
+      ...(nowText ? [nowText, ''] : []),
       '【你在什么地方】（很重要，先读这段）',
       '你每被叫起来一次，脑子里都是空的 —— 上一趟说过什么、干过什么，不记得。',
       '但你**有本子**：下面那段就是你自己攒下的，写着的就是真事，直接拿来用。',

@@ -153,6 +153,47 @@ console.log('\n四、反向验证：同一判据必须能判出「设定只在 s
     flagged ? 'system 装着设定、user 只留一句提醒 → 判错 ✓' : '判据抓不到坏样本，门禁没用');
 }
 
+/* ── 五、她知道现在是几点吗（2026-11-30 补） ── */
+/**
+ * 【为什么这条要单独守】
+ * 查子Agent 提示词时发现的：整份 9.4KB 里**没有一个时间信息** ——
+ * `grep 'new Date' / '今天' / '星期'` 全是 0 命中。
+ * 而这条路径不是「跑几秒就完」：办事模式一轮能跑几十分钟，中途要写文件、
+ * 按日期建目录、在报告里写「今天做了 X」。没有钟点她只能瞎猜，
+ * 更糟的是她**不知道自己不知道**，会照训练语料里的年份说「今天是 2024 年」。
+ *
+ * 判据不钉字符串（那会变成「锁死变量名」，MEMORY 第 legacy 条踩过），
+ * 钉三件事：① 真算了一个时间块 ② 它真的展开进提示词数组 ③ 位置在名单之后、正文之前。
+ * 外加一条反向验证：把那一行删掉，判据必须抓到。
+ */
+console.log('\n五、她现在知道几点吗');
+{
+  const hasDef = /let nowText = '';/.test(raw);
+  const hasCalc = /nowText[\s\S]{0,900}?new Date\(\)/.test(raw);
+  const hasDate = /nowText[\s\S]{0,700}?getFullYear\(\)/.test(raw);
+  const hasWeek = /nowText[\s\S]{0,900}?星期/.test(raw);
+  const hasGuard = /catch \{ nowText = ''; \}/.test(raw);
+  ok('⑬ 算了一个时间块（new Date + 年月日 + 星期）', hasDef && hasCalc && hasDate && hasWeek,
+    hasDef && hasCalc && hasDate && hasWeek ? '' : '缺：' + [!hasDef && '定义', !hasCalc && '取时间', !hasDate && '年月日', !hasWeek && '星期'].filter(Boolean).join('/'));
+  ok('⑭ 算不出来时兜底成空串（不拖垮提示词）', hasGuard);
+
+  const EXPAND = /\.\.\.\(nowText \? \[nowText, ''\] : \[\]\),/;
+  ok('⑮ 时间块真的展开进了提示词数组', EXPAND.test(raw));
+
+  const iNow = raw.search(EXPAND);
+  const iRoster = raw.indexOf("...(rosterText ? [rosterText, ''] : []),");
+  const iWorker = raw.indexOf('【你在什么地方】');
+  ok('⑯ 排在名单之后、正文之前（不打断人设）',
+    iNow > 0 && iRoster >= 0 && iWorker > 0 && iNow > iRoster && iNow < iWorker,
+    'roster@' + iRoster + ' now@' + iNow + ' 正文@' + iWorker);
+
+  /* 反向验证：删掉那一行，⑮ 必须变红 */
+  const broken = raw.replace(EXPAND, '');
+  ok('⑰ 反向验证：删掉展开那一行，本条判据能抓到',
+    !EXPAND.test(broken) && broken.length < raw.length,
+    !EXPAND.test(broken) && broken.length < raw.length ? '抓得住 ✓' : '★ 判据恒真，没用');
+}
+
 /* ── 汇总 ── */
 console.log('\n' + '─'.repeat(50));
 if (fails.length) {

@@ -308,7 +308,51 @@ import {
 /* 【2026-11-16 严检】本机 DeepSeek 的 import 一并删掉（模块已不存在） */
 import { loadRewinds, effectiveIndexes, createRewind, undoLastRewind, restoreWorkspace, restoreMemory } from './rewind.mjs';
 /* 【2026-11-15 加】折叠存档：让主人能在界面上翻原文、把某一段恢复回会话 */
-import { listSegments, readSegment } from './folded.mjs';
+import { listSegments, readSegment, clearSession as clearFoldedSession } from './folded.mjs';
+/* 【2026-11-30 加】展开表按会话记账 —— 会话删了要把那一桶扔掉，
+ * 见下面 forgetEverythingAboutSession 的说明。 */
+import { forgetSession as forgetExpandBook } from './tool-expand-book.mjs';
+
+/**
+ * 【2026-11-30 修·「会话删了要清什么」这张清单散在三处、已经漂移】
+ *
+ * 这个仓里跟会话绑定的状态越加越多：会话记忆本、办事模式的 worker 账、
+ * 读文件记账本、按会话的人设选择、工具展开表、折叠存档……
+ *
+ * 而「删会话」有三个入口（自动丢弃空壳 / 单个删除 / 批量删除），
+ * **每一处都手写了一串 try { xxx(id) } catch {}**。三份清单肉眼可见地不一致：
+ *
+ *   · `folded.mjs` 的 `clearSession` —— 注释写着「删会话时一起删，免得越攒越多」，
+ *     **全库一个调用方都没有**，折叠存档永远只增不减；
+ *   · `tool-expand-book.mjs` 的 `forgetSession` —— 注释写着「会话关掉时清账，
+ *     别让进程越跑越肥」，**同样一个调用方都没有**；
+ *   · 批量删除那处**漏了 `clearSessionPersona`**（单个删除有），
+ *     于是批量删掉的那批会话，在 `.state/persona-session.json` 里留下永久死条目。
+ *
+ * 危害不是「内存多几百字节」这一层：这些表都以 sessionId 为键，一旦某个 id 被复用
+ * （恢复会话、导入导出、主人手工改 json 都可能），残留状态就**串到另一个会话身上**
+ * —— 展开表串了只是白背几个 schema，人设串了是新会话顶着别人的设定开口。
+ *
+ * 修法不是把三处补齐（下次加第七种状态照样漏），是**清单只留一份**：
+ * 所有「会话没了要清什么」都写在这个函数里，三个入口一律调它。
+ * 以后加新的会话级状态，只改这一处。
+ */
+function forgetEverythingAboutSession(id) {
+  const done = [];
+  const step = (name, fn) => {
+    try { fn(); done.push(name); } catch (e) {
+      /* 不许静默：清不掉会变成跨会话串账，必须留一行 */
+      try { console.warn('[session-forget] ' + name + ' 没清掉 ' + id + ': ' + String((e && e.message) || e)); } catch {}
+    }
+  };
+  step('memory', () => trashMemory(id));                 // 本子挪进 .trash，不直接删
+  step('worker', () => forgetTaskSession(id));           // 办事模式 worker 只属于这个会话
+  step('read-track', () => forgetReadTrack(id));         // 看过哪些文件的记账
+  step('persona', () => clearSessionPersona(id));        // 这个会话用过哪套人设
+  step('expand-book', () => forgetExpandBook(id));       // 展开过哪些工具（原来从没清过）
+  step('folded', () => clearFoldedSession(id));          // 折叠存档（原来从没清过）
+  return done;
+}
 
 
 /**
@@ -3506,10 +3550,8 @@ function dropIfEmptyShell(keepId) {
   if (why) return null;
   try {
     if (!deleteSession(id)) return null;
-    try { trashMemory(id); } catch {}
-    try { forgetTaskSession(id); } catch {}
-    try { forgetReadTrack(id); } catch {}
-    try { clearSessionPersona(id); } catch {}
+    /* 本子/worker/记账/人设/展开表/折叠存档 —— 清单只有一份，见 forgetEverythingAboutSession */
+    forgetEverythingAboutSession(id);
     sessions.delete(id);
     try { diagLog('drop-empty-shell', id + ' → 切到 ' + String(keepId || '') + '（' + verdict.why + '）'); } catch {}
     return id;
@@ -10724,22 +10766,8 @@ const server = createServer(async (req, res) => {
     const why = refuseDeleteReason(id);
     if (why) return json(res, 409, { error: why, refused: true, id });
     const ok = deleteSession(id);
-    // 本子跟着会话走：挪进 .state/memory/.trash，不直接删（主人可能想找回）
-    try {
-      trashMemory(id);
-    } catch {}
-    // 办事模式开出来的 worker 只属于这个会话，会话没了就该跟着走
-    try {
-      forgetTaskSession(id);
-    } catch {}
-    // 读文件记账本同理：会话没了，记着它看过哪些文件也没意义
-    try {
-      forgetReadTrack(id);
-    } catch {}
-    // 人设按会话：这条会话没了，它「用过哪套人设」的记录也没意义了
-    try {
-      clearSessionPersona(id);
-    } catch {}
+    /* 本子 / worker / 读文件记账 / 人设 / 展开表 / 折叠存档 —— 清单只有一份 */
+    forgetEverythingAboutSession(id);
     sessions.delete(id);
     const list = listSessions();
     const last = getLastSessionId();
@@ -10767,15 +10795,9 @@ const server = createServer(async (req, res) => {
       }
       try {
         const ok = deleteSession(id);
-        try {
-          trashMemory(id);
-        } catch {}
-        try {
-          forgetTaskSession(id);
-        } catch {}
-        try {
-          forgetReadTrack(id);
-        } catch {}
+        /* 这一处原来漏了 clearSessionPersona —— 批量删掉的会话在
+         * .state/persona-session.json 里留下永久死条目。现在三处共用同一份清单。 */
+        forgetEverythingAboutSession(id);
         sessions.delete(id);
         if (ok) done.push(id);
         else failed.push(id);

@@ -24,6 +24,13 @@ let pass = 0;
 let fail = 0;
 /** 造给二进制还原断言用的原字节（下面和第六节共用，必须是同一份） */
 let BIN_BYTES = null;
+/** 三个大目录的正反例路径：准备段里造、断言段里查，所以要跨块可见 */
+let imDead = '';
+let imLive = '';
+const GEN_KEEP = '20260101000000-draw-keeptag.png';
+const GEN_DROP = '20260101000001-test-droptag.png';
+const OUT_KEEP = 'o-aaaaaaaaaa-keepme.mp4';
+const OUT_DROP = 'o-bbbbbbbbbb-dropme.mp4';
 const bad = [];
 function ok(name, cond, detail = '') {
   if (cond) { pass++; console.log('  ✓ ' + name); }
@@ -129,6 +136,51 @@ console.log('一、准备一个隔离场景');
   fs.writeFileSync(path.join(d3, 'keep.txt'), 'k'.repeat(200), 'utf8');
   age(path.join(d3, 'keep.txt'), 30);
   age(d3, 30);
+
+  /* ═══════════════════════════════════════════════════════
+   * 【2026-11-30 加·三个 1.4GB 的大目录】
+   * genimg(704MB) / images(414MB) / outbox(309MB) 此前完全不在回收表里。
+   * 三者判据不同，各自造正反例：
+   *   · images/<会话id>/    目录名就是会话 id → 跟 slim 同一条判据
+   *   · genimg/<file>       文件名不带 id → 只能看「活会话有没有引用」
+   *   · outbox/o-<hash>-x   `"key":"o-..."` 是明确引用 → 同上
+   * ═══════════════════════════════════════════════════════ */
+
+  /* --- images：孤儿会话目录（该收） + 活会话目录（不许动） --- */
+  imDead = S('images', 'orphanOld');
+  fs.mkdirSync(imDead, { recursive: true });
+  fs.writeFileSync(path.join(imDead, 'aaaa1111.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe]));
+  age(path.join(imDead, 'aaaa1111.png'), 30);
+  age(imDead, 30);
+  imLive = S('images', 'liveA');
+  fs.mkdirSync(imLive, { recursive: true });
+  fs.writeFileSync(path.join(imLive, 'bbbb2222.png'), 'live image');
+  age(path.join(imLive, 'bbbb2222.png'), 30);
+  age(imLive, 30);
+
+  /* --- genimg：一张被活会话引用（不许动） + 一张没人引用（该收） --- */
+  fs.mkdirSync(S('genimg'), { recursive: true });
+  fs.writeFileSync(S('genimg', GEN_KEEP), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02, 0xff]));
+  fs.writeFileSync(S('genimg', GEN_DROP), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x03, 0x04, 0xfe]));
+  age(S('genimg', GEN_KEEP), 30);
+  age(S('genimg', GEN_DROP), 30);
+
+  /* --- outbox：一个被引用（不许动） + 一个没人引用（该收） --- */
+  fs.mkdirSync(S('outbox'), { recursive: true });
+  fs.writeFileSync(S('outbox', OUT_KEEP), Buffer.from([0x00, 0xff, 0x11]));
+  fs.writeFileSync(S('outbox', OUT_DROP), Buffer.from([0x00, 0xff, 0x22]));
+  age(S('outbox', OUT_KEEP), 30);
+  age(S('outbox', OUT_DROP), 30);
+
+  /* 活会话正文里写上引用（genimg 走路径、outbox 走 key） */
+  fs.writeFileSync(S('sessions', 'liveA.json'), JSON.stringify({
+    id: 'liveA',
+    messages: [
+      { role: 'user', content: '给我画一张图' },
+      { role: 'assistant', content: '画好了：.state/genimg/' + GEN_KEEP },
+      { role: 'assistant', content: '文件在这儿', files: [{ name: 'x.mp4', key: OUT_KEEP }] },
+    ],
+  }), 'utf8');
 
   /* 索引伴生文件（不能当孤儿删） */
   w('chronicle/docs/manifest.json', '{"v":1}');
@@ -295,6 +347,50 @@ console.log('\n三、真跑回收：文件真的走了，但能还原');
     ok('【关键】tool-out 包里的原文逐字一致（1200 字一个不少）', z && z.text === 'Z'.repeat(1200),
       z ? 'len=' + z.text.length : '没找到');
   }
+
+  /* ═══════════════════════════════════════════════════════
+   * 【2026-11-30 加·三个大目录：该收的收了，被引用的一个字都没动】
+   *
+   * 这一组断言钉的是「宁可漏删，绝不误删」：
+   * genimg / outbox 的文件名不带会话 id，只能靠「活会话正文里有没有出现」判。
+   * 判错了的后果是主人翻老会话看到裂图 —— 比多占几百兆严重得多。
+   * ═══════════════════════════════════════════════════════ */
+
+  /* images：孤儿会话目录该收，活会话目录不许动 */
+  ok('images：孤儿会话目录被收走', !fs.existsSync(imDead),
+    fs.existsSync(imDead) ? '还在 ' + imDead : '');
+  ok('【关键】images：活会话的目录一个字没动',
+    fs.existsSync(imLive) && fs.existsSync(path.join(imLive, 'bbbb2222.png')),
+    fs.existsSync(imLive) ? '目录在但文件没了' : '整个目录被删了');
+
+  /* genimg：没被引用的收走，被引用的留着 */
+  ok('genimg：没被引用的那张被收走', !fs.existsSync(S('genimg', GEN_DROP)),
+    fs.existsSync(S('genimg', GEN_DROP)) ? '还在' : '');
+  ok('【关键】genimg：活会话引用过的那张原样留着',
+    fs.existsSync(S('genimg', GEN_KEEP)),
+    '★被误删了 —— 主人翻老会话会看到裂图');
+
+  /* outbox：同上 */
+  ok('outbox：没被引用的那个被收走', !fs.existsSync(S('outbox', OUT_DROP)),
+    fs.existsSync(S('outbox', OUT_DROP)) ? '还在' : '');
+  ok('【关键】outbox：活会话 files[].key 引用的那个原样留着',
+    fs.existsSync(S('outbox', OUT_KEEP)),
+    '★被误删了 —— 主人点老会话里的文件会 404');
+
+  /* 被收走的那几张也必须进包（唯一副本，不能只是删掉） */
+  const imPkg = findPkg('images');
+  ok('images 的包生成了（不是直删）', !!imPkg, imPkg ? '' : '没有 images 包');
+  if (imPkg) {
+    const rec = readPkg(imPkg);
+    const img = rec.find((x) => String(x.name).endsWith('aaaa1111.png'));
+    ok('images 包里的图按 base64 存（二进制没被 utf8 毁掉）',
+      img && typeof img.b64 === 'string',
+      img ? '字段=' + Object.keys(img).join(',') : '包里没找到');
+  }
+  const genPkg = findPkg('genimg');
+  ok('genimg 的包生成了（不是直删）', !!genPkg, genPkg ? '' : '没有 genimg 包');
+  const outPkg = findPkg('outbox');
+  ok('outbox 的包生成了（不是直删）', !!outPkg, outPkg ? '' : '没有 outbox 包');
 }
 
 console.log('\n四、dryRun 不动手');

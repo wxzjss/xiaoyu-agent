@@ -106,6 +106,54 @@ const KINDS = [
     dirMode: true,
     mode: 'pack',
   },
+  /* ══════════════════════════════════════════════════════════
+   * 【2026-11-30 加·三个 1.4GB 的大目录，此前没有任何人管】
+   *
+   * 实测（2026-11-29）：genimg 704MB / images 414MB / outbox 309MB。
+   * 三者都不在上面的表里 —— 也就是说 mem-gc 从来没看过它们一眼，
+   * 磁盘就靠主人自己清。而它们的性质完全不同，得分开处理：
+   *
+   *   · images/<会话id>/   —— **按会话 id 分目录**，判据跟 slim 一样：
+   *     会话 id 不在 sessions/（含 .trash）就是孤儿。可以直接复用原有逻辑。
+   *
+   *   · genimg/<file>      —— **文件名不带会话 id**（`<时间>-<提示>-<hash>.png`），
+   *     没法按 id 判。但它是**生图结果的唯一副本**（生成一次约 40 秒，
+   *     重跑也未必同一张），所以判据必须是「活会话正文里有没有引用这个文件名」。
+   *
+   *   · outbox/<file>      —— 同样是平铺、同样不带 id，文件名 `o-<hash>-<原名>`。
+   *     会话里存的是 `"key":"o-xxx-yyy.mp4"`，属于**明确的引用关系**。
+   *     同 genimg：被引用的一律不许动。
+   *
+   * 后两者的判据都是「**活会话没引用过**」，实现见 liveReferencedNames()。
+   * 三者都走 `mode:'pack'`（不直删）：它们是唯一副本，压缩了还能翻回来。
+   * ══════════════════════════════════════════════════════════ */
+  {
+    /* 会话相关的图：.state/images/<会话id>/<hash>.<ext>
+     * 判据同 slim：目录名就是会话 id。 */
+    rel: 'images',
+    dirMode: true,
+    mode: 'pack',
+    /* 目录名是会话 id → 交给通用的「id 不在 live 里」判定 */
+    idFromDir: true,
+  },
+  {
+    /* 生图结果：平铺文件，**没有会话 id**，只能按「活会话有没有引用」判 */
+    rel: 'genimg',
+    match: /^(.+)$/,
+    mode: 'pack',
+    /* 不看 id，看引用 */
+    refCheck: true,
+    /* `_tmp` 是浏览器临时配置目录，不是图；空目录也别当条目 */
+    skip: /^(_tmp|\.)/,
+  },
+  {
+    /* 兜底箱：发出去的文件抄一份在这儿。平铺，按引用判。 */
+    rel: 'outbox',
+    match: /^o-([a-f0-9]{6,})-.*$/i,
+    mode: 'pack',
+    refCheck: true,
+    skip: /^(_|\.)/,
+  },
 ];
 
 /** 绝不自动清理的目录（写在这里是为了让人一眼看到这条硬约束） */
@@ -156,6 +204,43 @@ function liveSessions() {
     }
   }
   return set;
+}
+
+/**
+ * 【2026-11-30 加·「被活会话引用」的集合】
+ *
+ * 为什么需要这个：`genimg/` 和 `outbox/` 的文件名**不带会话 id**
+ * （`<时间>-<提示>-<hash>.png`、`o-<hash>-<原名>`），没法像 slim 那样
+ * 「看 id 在不在 sessions 里」就判定孤儿。
+ *
+ * 但它们**恰恰被会话历史按文件名引用**：outbox 是 `"key":"o-xxx-yyy.mp4"`，
+ * genimg 是正文里一行绝对路径。只要活会话里出现过这个文件名，
+ * 删了就是「主人翻老会话，图变成裂图」。
+ *
+ * 所以判据反过来：**扫一遍所有活会话的正文，把出现过的文件名收进集合**，
+ * 不在集合里的才算孤儿。宁可漏删（留着占地方），绝不误删（图没了）。
+ *
+ * 只扫活会话（含回收站），不扫已删的 —— 已删会话的引用不再有界面入口。
+ * 正文可能很大，用 `indexOf` 逐个查太慢，所以整体拼一个大串查一次。
+ */
+function liveReferencedNames(live) {
+  const names = new Set();
+  if (!live || !live.size) return names;
+  const hay = [];
+  for (const rel of ['sessions', join('sessions', '.trash')]) {
+    const dir = join(stateDir(), rel);
+    let list = [];
+    try { list = fs.readdirSync(dir); } catch { continue; }
+    for (const f of list) {
+      if (!f.endsWith('.json') || f.includes('.bak')) continue;
+      const id = f.slice(0, -5).replace(/-\d{10,}$/, '');
+      if (!live.has(id)) continue;
+      try { hay.push(fs.readFileSync(join(dir, f), 'utf8')); } catch {}
+    }
+  }
+  /* 统一小写 + 正斜杠：Windows 路径两种写法都会出现 */
+  const blob = hay.join('\n').toLowerCase().replace(/\\/g, '/');
+  return { has: (n) => blob.includes(String(n).toLowerCase()) };
 }
 
 /**
@@ -274,6 +359,9 @@ function packToGz(files, outPath) {
 export function scanGc({ days = 14, maxFiles = 3000 } = {}) {
   const base = stateDir();
   const live = liveSessions();
+  /* 【2026-11-30 加】只有存在 refCheck 类条目时才去拼那坨正文 ——
+   * 拼一次要读全部活会话，没必要为用不到的表白付这笔钱。 */
+  const REF = KINDS.some((k) => k.refCheck) ? liveReferencedNames(live) : null;
   const cutoff = Date.now() - days * 86400000;
   const found = [];
   const missing = [];
@@ -287,9 +375,12 @@ export function scanGc({ days = 14, maxFiles = 3000 } = {}) {
     for (const e of list) {
       const fp = join(dir, e.name);
 
-      /* ── 目录形态（slim/<id>/、tool-out/<id>/、folded/<id>/） ── */
+      /* ── 目录形态（slim/<id>/、tool-out/<id>/、folded/<id>/、images/<id>/） ── */
       if (e.isDirectory()) {
         if (e.name.startsWith('_')) continue;         // _packed / _gc 这些是收纳盒
+        /* images/ 的目录名就是会话 id —— 跟 slim 一样按 id 判；
+         * 其它 dirMode 表项（目前只有 images 带这个标记）走同一条路。
+         * 注意：genimg 的 `_tmp/` 是浏览器临时配置，skip 已经挡掉。 */
         if (live.has(e.name)) continue;
         let st;
         try { st = fs.statSync(fp); } catch { continue; }
@@ -306,10 +397,19 @@ export function scanGc({ days = 14, maxFiles = 3000 } = {}) {
       const m = k.match ? k.match.exec(e.name) : null;
       if (!m) continue;
       const id = m[1];
-      if (live.has(id)) continue;
+
+      /* 【2026-11-30 加·两种新的「该不该收」判据】
+       * 老逻辑只有一条：`id 不在 live 里`。它对 slim / folded / chronicle 成立
+       * （文件名/目录名就是会话 id），但 genimg / outbox 的文件名里根本没有 id。 */
+      if (k.refCheck) {
+        /* 被活会话引用过的一律不动 —— 删了就是「翻老会话看到裂图」 */
+        if (REF && REF.has(e.name)) continue;
+      } else if (!k.idFromDir) {
+        if (live.has(id)) continue;
+      }
       let st;
       try { st = fs.statSync(fp); } catch { continue; }
-      const isTest = TEST_ARTIFACT.test(id);
+      const isTest = TEST_ARTIFACT.test(id) || TEST_ARTIFACT.test(e.name);
       if (!isTest && st.mtimeMs >= cutoff) continue;
       found.push({ kind: k.rel, name: e.name, path: fp, isDir: false, size: st.size, mode: k.mode, isTest });
     }

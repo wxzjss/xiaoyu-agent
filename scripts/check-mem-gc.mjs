@@ -22,6 +22,8 @@ const ROOT = path.join(HERE, '..');
 
 let pass = 0;
 let fail = 0;
+/** 造给二进制还原断言用的原字节（下面和第六节共用，必须是同一份） */
+let BIN_BYTES = null;
 const bad = [];
 function ok(name, cond, detail = '') {
   if (cond) { pass++; console.log('  ✓ ' + name); }
@@ -95,6 +97,22 @@ console.log('一、准备一个隔离场景');
   fs.mkdirSync(d1, { recursive: true });
   fs.writeFileSync(path.join(d1, 'a.txt'), 'x'.repeat(500), 'utf8');
   fs.writeFileSync(path.join(d1, 'b.txt'), 'y'.repeat(300), 'utf8');
+  /* 【2026-11-30 加·二进制必须逐字节还原】
+   * 原来 packToGz 无条件 `readFileSync(p,'utf8')`。一旦打包目录里出现二进制
+   * （genimg 的 PNG、images 的截图、outbox 的图/PDF），非法 UTF-8 字节会被换成
+   * U+FFFD —— 包里存的已经不是原文件，而 packed 照样加一、原文件照样被删，
+   * **一点报错都没有**。实测一张 5.9MB 的 PNG：utf8 往返变 10.8MB、比对 false。
+   *
+   * 这里造一个「含非法 UTF-8 的真二进制」（PNG 头 + 0xFF 0xFE 这类组合），
+   * 打完包把它按 base64 还原出来，**必须逐字节相同**。 */
+  BIN_BYTES = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), // PNG magic
+    Buffer.from([0xff, 0xfe, 0x00, 0x01, 0x80, 0x81, 0xc0, 0xc1]), // 非法 UTF-8
+    Buffer.from('假装是一张图'.repeat(20), 'utf8'),
+    Buffer.from([0x00, 0xff, 0xfe, 0xfd]),
+  ]);
+  fs.writeFileSync(path.join(d1, 'shot.png'), BIN_BYTES);
+  age(path.join(d1, 'shot.png'), 30);
   age(path.join(d1, 'a.txt'), 30);
   age(path.join(d1, 'b.txt'), 30);
   age(d1, 30);
@@ -244,7 +262,28 @@ console.log('\n三、真跑回收：文件真的走了，但能还原');
       a ? 'len=' + a.text.length : '没找到');
     ok('【关键】slim 包里的 b.txt 逐字一致', b && b.text === 'y'.repeat(300),
       b ? 'len=' + b.text.length : '没找到');
-    ok('slim 包里带着会话 id（目录层级没丢）', rec.length === 2 && rec.every((x) => String(x.name).startsWith('orphanOld/')),
+
+    /* 【2026-11-30 加·二进制逐字节还原】
+     * 这条钉的是 packToGz 那个 `readFileSync(p,'utf8')` —— 对文本无害，
+     * 对二进制是**静默毁数据**：字节被换成 U+FFFD，包里已非原件，
+     * 而 packed 照样加一、原文件照样删掉。 */
+    const img = rec.find((x) => String(x.name).endsWith('/shot.png') || x.name === 'shot.png');
+    ok('【关键】二进制文件进了包（没被跳过）', !!img, img ? '' : '包里找不到 shot.png');
+    if (img) {
+      ok('二进制改用 b64 字段存（不再塞进 text）',
+        typeof img.b64 === 'string' && img.text === undefined,
+        '字段=' + Object.keys(img).join(','));
+      let same = false;
+      let gotLen = 0;
+      try {
+        const back = Buffer.from(String(img.b64 || ''), 'base64');
+        gotLen = back.length;
+        same = !!BIN_BYTES && back.equals(BIN_BYTES);
+      } catch {}
+      ok('【关键】二进制逐字节还原（base64 解回来 === 原文件）', same,
+        '原 ' + (BIN_BYTES ? BIN_BYTES.length : '?') + 'B / 解回 ' + gotLen + 'B');
+    }
+    ok('slim 包里带着会话 id（目录层级没丢）', rec.length === 3 && rec.every((x) => String(x.name).startsWith('orphanOld/')),
       rec.map((x) => x.name).join(' | '));
   }
 

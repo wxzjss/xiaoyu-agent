@@ -194,24 +194,53 @@ function expandToFiles(item) {
  * 日志就会虚报「释放了 X MB」。这里改成按**真正删掉的文件**累加。
  */
 function packToGz(files, outPath) {
-  if (!files.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped: 0 };
+  if (!files.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped: 0, lossy: 0 };
   const base = stateDir();
   const lines = [];
   /* 展开目录，把所有真实文件摊平 */
   const flat = [];
   for (const f of files) for (const x of expandToFiles(f)) flat.push(x);
-  if (!flat.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped: 0 };
+  if (!flat.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped: 0, lossy: 0 };
   let skipped = 0;
+  let lossy = 0;
   for (const f of flat) {
     try {
-      lines.push(JSON.stringify({
+      /**
+       * 【2026-11-30 修·二进制文件按 utf8 读会被毁掉】
+       *
+       * 原来这里无条件 `readFileSync(f.path, 'utf8')`。对纯文本没问题，
+       * 但**一旦打包目录里出现二进制（PNG/JPG/PDF…），这一步是破坏性的**：
+       * 非法 UTF-8 字节会被替换成 U+FFFD，写进包里的已经不是原文件了。
+       *
+       * 实测那张 5.9MB 的 PNG：按 utf8 读再写回 → 10.8MB，逐字节比对 false。
+       * 而且**没有任何报错** —— `packed` 照样加一、原文件照样被删。
+       * 也就是说：「打包成功」这四个字背后，图已经废了，还查不出来。
+       *
+       * 现在按**字节能不能原样往返**来判，不按扩展名（扩展名会骗人）：
+       *   · 能往返 → 还是 `text` 字段，**包格式跟以前完全一样**，老包仍能读；
+*   · 不能往返 → 改存 `b64` 字段（base64），恢复时 `Buffer.from(b64,'base64')`。
+      * 老包（纯 `text`）仍然能读；新包里的 `b64` 行要按二进制取。
+      * 目前**没有自动解包入口**（还原靠人工 `gunzip` + 逐行读），
+      * 所以这里只保证「包里存的东西逐字节等于原文件」，并把字段名写清楚，
+      * 将来真要写还原工具时认 `b64` 即可。
+       *
+       * 为什么不在 KINDS 里直接禁止二进制目录：genimg / images / outbox
+       * 恰恰是**唯一副本**（生成一张图要 40 秒，重跑也不一定同一张），
+       * 不能因为"格式不支持"就不回收，只能把格式补上。
+       */
+      const buf = fs.readFileSync(f.path);
+      const asText = buf.toString('utf8');
+      const reversible = buf.equals(Buffer.from(asText, 'utf8'));
+      const rec = {
         name: f.name,
         path: String(f.path).replace(base, ''),
-        text: fs.readFileSync(f.path, 'utf8'),
-      }));
+      };
+      if (reversible) rec.text = asText;
+      else { rec.b64 = buf.toString('base64'); lossy += 1; }
+      lines.push(JSON.stringify(rec));
     } catch { skipped += 1; /* 读不出来的跳过，不影响别的 */ }
   }
-  if (!lines.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped };
+  if (!lines.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped, lossy };
   const gz = zlib.gzipSync(Buffer.from(lines.join('\n'), 'utf8'), { level: 6 });
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   const tmp = outPath + '.tmp-' + process.pid;
@@ -234,7 +263,7 @@ function packToGz(files, outPath) {
     if (!f.isDir) continue;
     try { rmDirSafe(f.path); } catch {}
   }
-  return { packed, bytes: gz.length, freedBytes, skipped };
+  return { packed, bytes: gz.length, freedBytes, skipped, lossy };
 }
 
 /**
@@ -375,6 +404,11 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
     freed += r.freedBytes;
     if (r.skipped > 0) {
       try { console.warn('[mem-gc] ' + k.rel + ' 有 ' + r.skipped + ' 个文件读不出来，没进包也没删'); } catch {}
+    }
+    /* 【2026-11-30 加】有二进制进了包就报一声 —— 不是错误，但要让人知道
+     * 这个包里存的是 base64 而不是 text（还原时按 b64 取）。 */
+    if (r.lossy > 0) {
+      try { console.log('[mem-gc] ' + k.rel + ' 有 ' + r.lossy + ' 个二进制文件（按 base64 存进包，原字节逐字节一致）'); } catch {}
     }
     outDirs.push(target);
     if (onProgress) { try { onProgress({ step: 'pack', kind: k.rel, packed: r.packed, file: target }); } catch {} }

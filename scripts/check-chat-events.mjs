@@ -58,8 +58,26 @@ ok(!!liveSeg, '找到实时流处理段（reader 循环）');
 const cutMark = 'if (!onScreen()) continue;';
 const cutAt = liveSeg.indexOf(cutMark);
 ok(cutAt > 0, '实时流里有「不在屏幕上就跳过」这条分界');
-const recSeg = cutAt > 0 ? liveSeg.slice(0, cutAt) : liveSeg;
-const scrSeg = cutAt > 0 ? liveSeg.slice(cutAt) : '';
+/**
+ * 【2026-11-30 修·两段都必须先剥注释再数分支（第 17 条）】
+ *
+ * 现象：我只是在注释里解释了「第一稿写在 if 之前、会报 text×2」，
+ * 结果判据数出 `text×3` —— 注释里那句 `if (ev.type === 'text' || ...)`
+ * 被当成了一个真分支。
+ *
+ * 这不是我第一次栽（读自己源码被杀 / 解释标记的代码被判成残骸，都是同一类）。
+ * 判据得承认一件事：**源码里出现某段字，可能是在解释那段字**。
+ * 第 1 段（服务端 sentTypes）那边早就做了「只在注释里出现就剔除」，
+ * 屏幕段这边一直没有 —— 现在两段一起补上。
+ */
+function stripJsComments(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')            /* 块注释（含 JSDoc） */
+    .replace(/^[ \t]*\/\/.*$/gm, ' ')             /* 整行行注释 */
+    .replace(/([^:'"\\])\/\/[^\n]*/g, '$1 ');     /* 行尾行注释（不碰字符串里的 //） */
+}
+const recSeg = stripJsComments(cutAt > 0 ? liveSeg.slice(0, cutAt) : liveSeg);
+const scrSeg = stripJsComments(cutAt > 0 ? liveSeg.slice(cutAt) : '');
 
 // ── 全部认过的地方（实时 + 快照回放），两个变量名都认
 const allTypes = new Set();

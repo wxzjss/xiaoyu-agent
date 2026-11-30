@@ -11911,6 +11911,28 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
          */
         if (!onScreen()) continue;
 
+        /* 【2026-11-30 修·真增量两端都做了、中间没接线】
+         *
+         * 服务端（src/server.mjs:12311 起）从 11-27 就在 text/reasoning 帧上带
+         * `ipt = { i, len }`；store 那边 applyLiveDelta 也早写好了，还挂在
+         * window.__logStore 上。可这里一直无条件 `nudgeLive()` 拉整份快照 ——
+         * 一句话几十帧，就是几十次全量拉取 + 全量重画。
+         *
+         * 后果不只是慢：check-live-delta-render 的真机断言
+         * 「一轮里增量落账真的被用到（ok ≥ 1）」实测 ok=0 no=0 ——
+         * 一次都没调到。屏幕上字是全的（走快照当然全），所以肉眼看不出来，
+         * 只有那条门禁红着。**它红了很久，一直没人当回事。**
+         *
+         * 【为什么写成「先试增量、失败再落到下面那句 nudgeLive」而不是
+         *   在 if 链外面单开一段】（2026-11-30 第二稿）
+         * 第一稿是在大 if 之前插了一个独立的 `if (ev.type === 'text' ...)`，
+         * 里面成功就 continue。功能是对的，但 check-chat-events 会说
+         * 「屏幕段重复：text×2」—— 它按源码里出现几个 `ev.type === 'text'`
+         * 分支来判「同一个事件有没有两套画法」。我这属于**同一个分支的两次机会**，
+         * 不是两套画法，可结构上确实长成了两个分支。
+         * 与其去放宽那条门禁（第 18 条：别为了让断言闭嘴而改断言），
+         * 不如让结构本来就只有一个分支：增量成功就把下面那句 nudgeLive 跳掉。
+         */
         if (ev.type === 'text' || ev.type === 'reasoning'
           || ev.type === 'tool_start' || ev.type === 'tool_end'
           || ev.type === 'whale' || ev.type === 'agent'
@@ -11927,32 +11949,20 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
            * 跟 LogView 的「行数变多」各记各的账，一个工具计两次、一段话计三次，
            * 主人往上翻历史那会儿数字一秒蹦好几个。现在角标只有 LogView
            * 「行数变多」这一个记账人，这里不再重复记。 */
-          /* 【2026-11-30 修·真增量两端都做了、中间没接线】
-           *
-           * 服务端（src/server.mjs:12311 起）从 11-27 就在 text/reasoning 帧上带
-           * `ipt = { i, len }`；store 那边 applyLiveDelta 也早写好了，还挂在
-           * window.__logStore 上。可这里一直无条件 `nudgeLive()` 拉整份快照 ——
-           * 一句话几十帧，就是几十次全量拉取 + 全量重画。
-           *
-           * 后果不只是慢：check-live-delta-render 的真机断言
-           * 「一轮里增量落账真的被用到（ok ≥ 1）」实测 ok=0 no=0 ——
-           * 一次都没调到。屏幕上字是全的（走快照当然全），所以肉眼看不出来，
-           * 只有那条门禁红着。**它红了很久，一直没人当回事。**
-           *
-           * 现在的顺序：先增量、对不上才退回快照。
-           * 返回 false 的六种情形（没带 ipt / i 越界 / 类型不符 / len 不连续 /
-           * 不是这一屏 / 这一轮没在跑）全部原样保留 —— 宁慢一帧，不许画错。
-           * 注意：**对得上也必须 continue**，不能掉到后面去重复拉快照，
-           * 否则增量就白算了。角标那条规矩不受影响：增量路不记账，
-           * 记账人仍是 LogView 的「行数变多」。 */
-          if (ev.type === 'text' || ev.type === 'reasoning') {
-            const _st = window.__logStore;
-            if (_st && typeof _st.applyLiveDelta === 'function'
-              && _st.applyLiveDelta(turnSession, ev)) {
-              continue;   // 就地落账成功，不必拉快照
-            }
+          /* 增量能不能就地落账：
+           *   能 → 这一帧已经画完了，不必再拉全量快照（省一次拉取 + 一次整屏重绘）
+           *   不能 → 照旧 nudgeLive 拉快照（返回 false 的六种情形：没带 ipt /
+           *          i 越界 / 类型不符 / len 不连续 / 不是这一屏 / 这一轮没在跑）
+           * 宁慢一帧，不许画错 —— 所以是「先试、不行就退回」，不是「只走增量」。 */
+          let _drawnInPlace = false;
+          if (_et === 'text' || _et === 'reasoning') {
+            try {
+              const _st = window.__logStore;
+              _drawnInPlace = !!(_st && typeof _st.applyLiveDelta === 'function'
+                && _st.applyLiveDelta(turnSession, ev));
+            } catch (e) { _drawnInPlace = false; }
           }
-          nudgeLive(turnSession);
+          if (!_drawnInPlace) nudgeLive(turnSession);
           continue;
         }
 

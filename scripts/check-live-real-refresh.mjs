@@ -368,18 +368,85 @@ async function realInterject() {
   ok(cut === 0, '插话前已经说出来的字没被截断（历史里都还在）', cutDetail.join(' | '));
 
   /* 屏幕上：每一段**最多**落在一个容器里（按容器数，不按字串出现次数）。
-   * 同 ①：跑完之后历史那一份本来就该在，所以不判 liveCount === 0。 */
+   * 同 ①：跑完之后历史那一份本来就该在，所以不判 liveCount === 0。
+   *
+   * 【2026-11-30 修·判据错了：插话会把一段话**合法**劈成两段，却被当成「画了两份」】
+   *
+   * 探针实测（.tmp-inject/probe-after-interj.mjs）插话那一刻的直播清单：
+   *   [0] text "...这是本地回归模"            ← 插话前已经流出来的前半截
+   *   [1] user "QA 插话：先停一下"            ← 插话本身
+   *   [2] text "型的第一段回复。…回归结束。"   ← 插话后继续流出来的后半截
+   *
+   * 这是**主人 2026-11-10 钦点的设计**（见 src/server.mjs 的 steer 分支：
+   * 「插话自己就是 live 清单里的一条独立条目，位置 = 事件真实发生的顺序 ——
+   *   分段线，绝不并进她正在说的那段正文」）。
+   *
+   * 老判据拿 `before` 里那**一整段**（"这是本地回归模型的第一段回复。这是后续…"）
+   * 去找「几个容器包含它以 12 字为前缀」，两半各命中一次 → 报「2 份」。
+   * 可屏幕上并没有两遍：第一半在前一个气泡、第二半在后一个气泡，**合起来正好是原文一遍**。
+   *
+   * 第 18 条：断言要盯危害。危害是「同一段话在屏幕上出现两遍」，
+   * 不是「一段话被插话劈成两个气泡」。所以判据改成**拼接口径**：
+   * 把所有 assistant 容器按屏幕顺序拼起来，这段文字必须出现，且**只出现一次**。
+   * 拼起来只出现一次的，就是合法的断开；拼起来出现两次的，才是真重复。
+   */
   let dup = 0;
   const dd = [];
+  const joinedScreen = norm((fin.asstBubbles || []).map((b) => String(b.text || '')).join('\u0000'));
+  /**
+   * 【2026-11-30 再修·判据要跟「历史」对齐，不能拿「1 遍」当绝对标准】
+   *
+   * 上一版改成「拼接后恰好出现一次」，实测仍然红：「2 遍：这是本地回归模」。
+   * 调试输出把真相打出来了 —— 屏幕上是
+   *   #1[前半截] + #2[后半截]   ← 历史 h1 被插话劈成两半，拼起来正好一遍
+   *   #3[完整一遍]              ← 历史 h2
+   * 而历史里 h1、h2 **逐字相同（都 31 字）**。也就是说屏幕忠实画了历史的两条，
+   * 出现两遍是「历史本来就两条」，不是「同一条被画了两份」。
+   *
+   * 为什么历史会两条一样：本地回归桩模型对任何输入都回同一句固定文本，
+   * 插话接力轮再问一次，它原样又回一遍 → 两次真实调用各落一条。
+   * 那是**桩的行为**，不是渲染 bug（第 18 条：断言要盯危害，不是盯我不习惯的变化）。
+   *
+   * 所以正确判据：屏幕必须**忠实等于历史** ——
+   * 这一段在屏幕拼接里出现几次，就得和在历史 assistant 正文里出现几次相等。
+   * 屏幕比历史多，才是「重复渲染」；少，才是「丢段」。
+   */
+  const joinedHist = norm(turns.filter((x) => x && x.role === 'assistant').map((x) => String(x.text || '')).join('\u0000'));
+  const countIn = (hay, key) => {
+    let cnt = 0;
+    let from = 0;
+    for (;;) {
+      const at = hay.indexOf(key, from);
+      if (at < 0) break;
+      cnt += 1;
+      from = at + key.length;
+      if (cnt > 9) break;
+    }
+    return cnt;
+  };
   for (const t of before) {
-    /* 同上：比开头一小截，不比整段（流式中途 DOM 里可能只有前半截）。
-     * 判据也是「最多 1 份」：插话之后屏幕交给历史，同一段可能被并进
-     * 一个更大的气泡里（合并规则与直播那份不同），也可能因渲染差异找不到 ——
-     * 那都不是「堆两份」。多过 1 个容器才是。 */
-    const n = bubblesWithPrefix(fin.asstBubbles, t, 12);
-    if (n > 1) { dup++; dd.push(n + ' 份：' + String(t).slice(0, 14)); }
+    const key = norm(String(t));
+    if (!key) continue;
+    const screenN = countIn(joinedScreen, key);
+    const histN = countIn(joinedHist, key);
+    /* 屏幕多于历史 = 重复渲染（真危害）；少于历史 = 丢段（下面 cut 那条另管） */
+    if (screenN > histN) {
+      dup++;
+      dd.push('屏幕 ' + screenN + ' 遍 / 历史 ' + histN + ' 遍：' + String(t).slice(0, 16));
+    }
   }
-  ok(dup === 0, '插话前那几段在屏幕上各只有一个容器（没被画成两份）', dd.join(' | '));
+  if (dup) {
+    /* 排查用：把屏幕上的 assistant 容器逐个打出来，看看「两遍」到底长什么样 */
+    console.log('    [调试] 屏幕 assistant 容器 ' + (fin.asstBubbles || []).length + ' 个：');
+    (fin.asstBubbles || []).forEach((b, k) => {
+      console.log('      #' + k + '[' + String(b.text || '').length + '字] ' + String(b.text || '').replace(/\s+/g, ' ').slice(0, 70));
+    });
+    console.log('    [调试] 历史 assistant 条数：' + turns.filter((x) => x && x.role === 'assistant').length);
+    turns.filter((x) => x && x.role === 'assistant').forEach((x, k) => {
+      console.log('      h' + k + '[' + String(x.text || '').length + '字] ' + String(x.text || '').replace(/\s+/g, ' ').slice(0, 70));
+    });
+  }
+  ok(dup === 0, '插话前那几段在屏幕上没被多画（屏幕遍数 ≤ 历史遍数）', dd.join(' | '));
   ok(exactDupBubbles(fin.asstBubbles).length === 0, '插话之后没有两条一模一样的气泡',
     exactDupBubbles(fin.asstBubbles).join(' | '));
   /* 插话那条主人消息在屏幕上也只有一条 */

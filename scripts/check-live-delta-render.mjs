@@ -129,10 +129,23 @@ try {
   }
   ok(!dup, '整个流式过程任何一刻都没有「同一句出现两遍」', dup);
 
-  /* ⑥ F5：历史渲染仍然恰好一次 */
+  /* ⑥ F5：历史渲染仍然恰好一次
+   *
+   * 【2026-11-30 修·别用裸 location.reload()】
+   *
+   * 原来这里 `location.reload()`。真机实测（.tmp-inject/probe-f5.mjs）发现：
+   * reload 之后页面跑到了 Edge 的「我们现在正在你的所有设备上同步你的浏览数据」
+   * 登录页 —— body 里一行小鱼的字都没有，#log / sessionId 自然永远不就绪，
+   * 于是 waitReady() 等了 30 秒超时，报成「页面没起来」。
+   *
+   * 这不是产品坏了，是测试导航去了错误的地方：隔离 profile 是全新的 Edge 用户目录，
+   * reload 之后首启引导页抢在了前面。
+   *
+   * 所以改成**显式导航回 iso.base**（隔离实例的本地地址），这才是「F5 这一页」的本意。
+   * 顺带把等待时间放宽一点：首次加载要拉 bundle（382KB）。 */
   try {
-    await cdp.eval('location.reload(); return 1;');
-  } catch { /* reload 会断一次连接，正常 */ }
+    await cdp.eval('location.href = ' + JSON.stringify(iso.base) + '; return 1;');
+  } catch { /* 导航会断一次连接，正常 */ }
   await sleep(1200);
   cdp = await connect({ port: iso.cdpPort });
   await waitReady();

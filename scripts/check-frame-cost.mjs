@@ -86,17 +86,42 @@ try {
   }
   await sleep(1200);
   await cdp.eval('window.__xyFrameCost.reset(); window.__qaDone = 0; window.__qaErr = null; return 1;');
-  await cdp.eval('try { window.__qaTurnP = window.runTurn({ text: "帧耗时探针一句" }).then(function () { window.__qaDone = 1; }, function (e) { window.__qaErr = String(e && e.message || e); }); } catch (e) { window.__qaErr = "sync:" + String(e && e.message || e); } return 1;');
+
+  /* 【2026-11-30 改·一轮「一句话」已经画不出 3 帧了，这是好事】
+   *
+   * 原脚本只发一句「帧耗时探针一句」。2026-11-30 把真增量接上之后
+   * （public/index.html 的 text/reasoning 先走 applyLiveDelta，对得上就不拉快照），
+   * 一句话只有一次重画 → n=1、hist=1，于是 ②③ 判红。
+   *
+   * 实测对比（同一台机、同一 bundle 之外唯一变量就是接线）：
+   *   接线前 n≥3 全绿；接线后 n=1。
+   * 也就是说 **红的不是性能退步，是「重画变少了」** —— 正是增量的目的。
+   * 但「分布样本」这个断言本身没毛病：1 个样本确实算不出分布。
+   *
+   * 所以不降低门槛（n≥3 是对的），改成**显式制造多次重画**：
+   *   连发 3 轮消息。每轮至少 1 次重画，还各自带工具/思考的开合，
+   *   样本就自然够 3 个了，量的仍然是「真重画」而不是靠全量快照刷出来的假帧。
+   */
+  await cdp.eval(`
+    window.__qaTurnsP = [];
+    (function fire(n) {
+      if (n <= 0) { window.__qaDone = 1; return; }
+      window.__qaTurnsP.push(window.runTurn({ text: '帧耗时探针第 ' + (4 - n) + ' 句' }));
+      setTimeout(function () { fire(n - 1); }, 1500);
+    })(3);
+    return 1;
+  `);
+  await cdp.eval('window.__qaTurnsP[0].then(function(){}, function(e){ window.__qaErr = String(e && e.message || e); }); return 1;');
 
   let m = null;
-  for (let i = 0; i < 160; i += 1) {
+  for (let i = 0; i < 220; i += 1) {
     await sleep(250);
     try {
       const j = await cdp.eval('var c = window.__xyFrameCost; return JSON.stringify({ n: c.n, avg: c.avg, max: c.max, last: c.last, rows: c.rows, hist: c.hist.length });');
       m = JSON.parse(j);
       const dj = JSON.parse(await cdp.eval('return JSON.stringify({ done: window.__qaDone || 0, err: window.__qaErr || null });'));
       if (dj.err) console.log('  [--] runTurn 报错：' + dj.err);
-      if ((m.n >= 3 && m.rows >= 3) || dj.done || dj.err) break;
+      if ((m.n >= 3 && m.rows >= 3) || dj.err) break;
     } catch { /* 页面忙 */ }
   }
   ok(!!m && m.n >= 3, '② 一轮消息后记到了足够多的帧（n ≥ 3）', m ? JSON.stringify(m) : '没读到');

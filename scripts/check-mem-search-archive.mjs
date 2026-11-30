@@ -450,7 +450,23 @@ if (!REAL_STATE || realArchBefore < 0) {
     realArchBefore + ' → ' + realArchAfter);
 }
 
-rmSync(TMP, { recursive: true, force: true });
+/* 【2026-11-30 修·清理失败不许把整条门禁带红，也不许静默】
+ *
+ * 本机 `fs.rmSync` 被 sandbox 的 node-safe-delete-shim 换成了「丢回收站」，
+ * 一次删 58 个条目会撞 `SAFE_DELETE_BULK_CONFIRM_REQUIRED`（阈值 50）并抛错。
+ * 原来这里裸 `rmSync` → 断言全过、进程却非零退出，看着像「门禁挂了」。
+ *
+ * 两个规矩要同时守：
+ *   · 第 4 条：清理失败不许静默 —— 必须打一行日志说清楚删到哪、为什么失败；
+ *   · 收尾清理不是被测行为 —— 它失败不该改变门禁结论（上面 fail 才是结论）。
+ */
+try {
+  rmSync(TMP, { recursive: true, force: true });
+  if (existsSync(TMP)) console.log('[清理] 目录还在（shim 部分失败）：' + TMP + ' —— 可手动删');
+} catch (e) {
+  console.log('[清理] 没删干净（不影响上面的结论）：' + TMP);
+  console.log('[清理] 原因：' + String((e && e.message) || e).slice(0, 160));
+}
 
 console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败（共 ' + (pass + fail) + ' 条）\n');
 process.exit(fail === 0 ? 0 : 1);

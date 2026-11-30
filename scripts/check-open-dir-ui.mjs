@@ -40,23 +40,50 @@ try {
   /* 把按钮装上「记账假货」：
    *   ① 记下收到的 sessionId
    *   ② 用 /api/health?sid= 问服务端「这个会话的目录是哪」
-   * ———这样比的是「按钮传的到底对不对」，而不是我自己再算一遍。 */
-  const install = await cdp.eval(`
-    window.__odCalls = [];
-    const realFetch = window.fetch;
-    window.desktop = window.desktop || {};
-    window.desktop.openWorkspace = (sid) => {
-      window.__odCalls.push({ sid: String(sid ?? '') });
-      return Promise.resolve({ ok: true, path: '', perSession: false });
-    };
-    window.__odPath = async (sid) => {
-      const u = '/api/health' + (sid ? ('?sid=' + encodeURIComponent(sid)) : '');
-      const h = await realFetch(u).then(r => r.json());
-      return h.workspaceShared ? { ws: h.workspace, shared: h.workspaceShared } : { ws: h.workspace, shared: '' };
-    };
-    return true;
+   * ———这样比的是「按钮传的到底对不对」，而不是我自己再算一遍。
+   *
+   * 【2026-11-30 修·必须在页面脚本跑之前注入，不能事后改】
+   *
+   * 老写法是连上 CDP 之后才 `window.desktop = {...}`。可 index.html:8960 是
+   *   `if (window.desktop) { btn.hidden = false; btn.onclick = ... }`
+   * ——纯浏览器里没有 preload，那一刻 `window.desktop` 是 undefined，
+   * 整段直接跳过：按钮永远 hidden、onclick 永远没挂。
+   * 于是 6 条断言全红，报「按钮是 hidden 的 / 没调用」，看着像产品坏了，
+   * 实际是**门禁自己的注入时机错了**（第 8 条：先确认前提真的成立）。
+   *
+   * 现在用 Page.addScriptToEvaluateOnNewDocument 在**文档创建时**就写好
+   * window.desktop，再 reload —— 按钮的显隐和 onclick 走的是产品自己的真实路径。 */
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `
+      window.__odCalls = [];
+      (function () {
+        var realFetch = window.fetch.bind(window);
+        window.desktop = window.desktop || {};
+        window.desktop.openWorkspace = function (sid) {
+          window.__odCalls.push({ sid: String(sid === undefined || sid === null ? '' : sid) });
+          return Promise.resolve({ ok: true, path: '', perSession: false });
+        };
+        window.__odPath = function (sid) {
+          var u = '/api/health' + (sid ? ('?sid=' + encodeURIComponent(sid)) : '');
+          return realFetch(u).then(function (r) { return r.json(); }).then(function (h) {
+            return { ws: h.workspace, shared: h.workspaceShared || '' };
+          });
+        };
+      })();
+    `,
+  });
+  const reloaded = await cdp.nav(iso.base);
+  ok(reloaded, '带着 window.desktop 假货重新加载页面');
+  /* 等页面把 openDir 按钮真的放出来（这是产品自己的 gating，不是我们硬改的） */
+  const shown = await cdp.eval(`
+    for (let i = 0; i < 60; i++) {
+      const b = document.getElementById('openDir');
+      if (b && !b.hidden) return 'shown';
+      await new Promise(r => setTimeout(r, 200));
+    }
+    return 'timeout';
   `);
-  ok(install === true, '装好了记账假货');
+  ok(shown === 'shown', '产品自己把按钮放出来了（window.desktop 在就显示）', String(shown));
 
   /* 把界面切到会话 A —— 走页面里真实的切会话入口 */
   /* 【先等模块就位】ui/*.js 是 `<script type="module">` —— deferred，

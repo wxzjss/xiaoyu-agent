@@ -67,7 +67,41 @@ const ui = readUISource();
 const sched = fs.readFileSync('src/harness/scheduler.mjs', 'utf8');
 const server = fs.readFileSync('src/server.mjs', 'utf8');
 t.ok('调度器在 runTool 之前调 onStart', /try \{ onStart\(c\); \} catch \{\}/.test(sched));
-t.ok('agent 把 onStart 接成 tool_start', /onStart: \(c\) =>\s*\{\s*(?:journalTokens\.set\([^\n]*\);\s*)?onEvent\(\{\s*type: 'tool_start'/.test(agent));
+/* 【2026-11-30 修·这条判据过期了，不是代码坏了】
+ *
+ * 原判据只允许 onStart 里有一句前置语句：
+ *   `(?:journalTokens\.set\([^\n]*\);\s*)?onEvent({ type: 'tool_start'`
+ * 而 src/agent.mjs:2778-2785 现在是两句：
+ *   journalTokens.set(c.id, beginTool(sessionId, c));
+ *   toolStartedAt.set(c.id, Date.now());   // 2026-11-27 加的耗时起点
+ * 于是断言假红 —— 真正的行为（onStart 里发 tool_start）一个字没变。
+ *
+ * 第 18 条：断言要盯「危害」而不是「我不习惯的变化」。
+ * 危害是「onStart 里不再发 tool_start」，不是「onStart 里多了一句记账」。
+ * 所以放宽成：onStart 的函数体里，**在 onEvent({type:'tool_start'}) 之前
+ * 允许任意句以 .set(...) 结尾的记账语句**，但不能有 return / throw 挡在前面。
+ * 同时在最后补一条「函数体里确实还有那句 journalTokens.set」的钉，
+ * 免得哪天有人把记账整段删了这条还绿。
+ *
+ * 【注入2 又踩了第 17 条，记下来】
+ * 我把 `// toolStartedAt.set(c.id, Date.now());` 注释掉，这条**照样绿** ——
+ * 正则匹配上了注释里那行。任何「源码里出现某段字」的判据都得先剥注释。
+ * 现在先 stripComments(agent) 再匹配；类型为 'tool_start' 那半仍用原文
+ * （剥注释会误伤字符串里的 // 吗？不会 —— 这里只是判代码形状，用剥过的更准）。
+ */
+function stripComments(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/^[ \t]*\/\/.*$/gm, ' ')
+    .replace(/([^:'"\\])\/\/[^\n]*/g, '$1 ');
+}
+const agentCode = stripComments(agent);
+t.ok('agent 把 onStart 接成 tool_start',
+  /onStart: \(c\) =>\s*\{[\s\S]{0,400}?onEvent\(\{\s*type: 'tool_start'/.test(agentCode)
+  && !/onStart: \(c\) =>\s*\{[\s\S]{0,400}?(?:return|throw)\b[\s\S]{0,400}?onEvent\(\{\s*type: 'tool_start'/.test(agentCode));
+t.ok('onStart 里仍然记着时序账（journalTokens / toolStartedAt）',
+  /onStart: \(c\) =>\s*\{[\s\S]{0,400}?journalTokens\.set\(/.test(agentCode)
+  && /onStart: \(c\) =>\s*\{[\s\S]{0,400}?toolStartedAt\.set\(/.test(agentCode));
 t.ok('主循环命中缓存时跳过重复 start', /if \(!_hit\) \{[\s\S]*?onEvent\(\{ type: 'tool_start'/.test(agent));
 t.ok('服务端转发 tool_start', /if \(ev\.type === 'tool_start'\) send\(\{ type: 'tool_start'/.test(server));
 /* 【2026-11-09 换框架】原来这三条断言的是手写 DOM 的实现细节

@@ -785,6 +785,33 @@ const MID_REWARN_DELTA = 120000;
  */
 const MID_WARN_RESET_DROP = 0.90;
 
+const TURN_STATE = new Map();
+/** 会话桶太多会肥（一个会话一个对象）。超过这个数就按最久没碰的扔掉 ——
+ *  扔掉是安全的：它下次进来 `turnStateOf` 会重新造一个空的，语义仍是「这一轮」。 */
+const TURN_STATE_MAX = 64;
+
+/**
+ * 取「这个会话这一轮」的三个计数器。
+ *
+ * 【为什么 export】门禁 `check-turn-budget-isolation` 要**直接测真函数**，
+ * 而不是照着源码复刻一份 —— 复刻只能证明「我理解的实现是对的」，
+ * 不能证明「真实现在并发下是对的」。导出的代价为零（纯函数式的取桶）。
+ */
+export function turnStateOf(sessionId) {
+  const k = String(sessionId || 'default');
+  let s = TURN_STATE.get(k);
+  if (!s) {
+    if (TURN_STATE.size >= TURN_STATE_MAX) {
+      /* 按插入顺序淘汰最老的一个（Map 保序，够用且零成本） */
+      const oldest = TURN_STATE.keys().next();
+      if (!oldest.done) TURN_STATE.delete(oldest.value);
+    }
+    s = { fillerRetried: false, toolCallCount: 0, turnChars: 0 };
+    TURN_STATE.set(k, s);
+  }
+  return s;
+}
+
 export async function runAgent({
   messages,
   signal,
@@ -1194,10 +1221,11 @@ const needsRealReply = (s) => {
   /* 不是问句，但说了十来字 —— 那是在跟你讲话，不该拿「你继续说」打发 */
   return t.length >= 12;
 };
-let _fillerRetried = false;
+/* 【2026-11-30】`_fillerRetried` 已移进 `turnStateOf(sessionId).fillerRetried`，
+ * 理由同下面 TURN_STATE 那段（模块级会被并发会话互相清零）。 */
 /* 【2026-11-17】整轮累计的工具调用次数 —— 用来让开场提示在第 3 个工具后退场。
- * 跨圈累计（不随 round 重置），因为"调过三次工具"说的是这一整轮。 */
-let _toolCallCount = 0;
+ * 跨圈累计（不随 round 重置），因为"调过三次工具"说的是这一整轮。
+ * 【2026-11-30】已移进 `turnStateOf(sessionId).toolCallCount`，见下面 TURN_STATE 那段。 */
 
 /**
  * 【2026-11-17 主人查上下文时揪出的第二个洞·单条有闸、整轮没闸】
@@ -1219,10 +1247,34 @@ let _toolCallCount = 0;
 const TOOL_OUT_TURN_BUDGET = 120000;
 const TURN_HEAD = 800;
 const TURN_TAIL = 400;
-let _turnToolChars = 0;
+
+/**
+ * 【2026-11-30 修·三个「本轮计数器」是模块级的，并发会话互相清零】
+ *
+ * 原来这三样都是**模块级变量**：
+ *
+ *     let _fillerRetried = false;
+ *     let _toolCallCount = 0;
+ *     let _turnToolChars = 0;
+ *
+ * 而 `runAgent` 每次进来第一件事就是把它们清零（「语义就是这一轮」）。
+ * 单会话没问题。**可两个会话同时在跑时，A 正跑到第 5 轮、工具已经吃了 11 万字，
+ * B 这时进来一开跑 → 直接把 A 的清成 0** —— A 的整轮预算闸当场失效，
+ * 后面再进来多少大字都不压了；`_toolCallCount` 被清则让「开场提示满 3 个工具退场」
+ * 重新生效一遍。
+ *
+ * 这是 2026-11-16 那批「模块级计数器跨会话串账」的同形残留
+ * （那轮修的是 `_claimedToolIds` 和 `sessionId` 在模块加载时定死）。
+ * 危害是**静默**的：不报错、不打日志，只是上下文悄悄被顶爆，
+ * 主人感觉是「聊久了突然变慢 / 越来越笨」，查日志什么都看不到。
+ *
+ * 改法：按 sessionId 分桶。`turnStateOf()` 拿到的就是「这个会话这一轮」的三个数。
+ * `runAgent` 开头用同一个 sid 取桶再清零 —— 清的是自己的桶，动不到别人。
+ * 门禁 `check-turn-budget-isolation`（静态 3 条 + 行为 4 条）守着。
+ */
 
 /** 把一段工具结果按「头 + 尾 + 说明」压短（整轮预算用完之后的兜底） */
-function squeezeToolContent(content, name) {
+function squeezeToolContent(content, name, turnChars) {
   let text = '';
   let isArray = false;
   if (typeof content === 'string') {
@@ -1238,7 +1290,7 @@ function squeezeToolContent(content, name) {
   const out = text.slice(0, TURN_HEAD)
     + '\n\n…（这一轮工具输出总字数已超预算，本条中间省略 ' + cut + ' 字）…\n\n'
     + text.slice(-TURN_TAIL)
-    + '\n\n【整轮预算闸】这一轮所有工具结果累计 ' + _turnToolChars + ' 字，超过 ' + TOOL_OUT_TURN_BUDGET
+    + '\n\n【整轮预算闸】这一轮所有工具结果累计 ' + Number(turnChars || 0) + ' 字，超过 ' + TOOL_OUT_TURN_BUDGET
     + ' 字。本条（' + name + '）已压缩。要看全文就单独再调一次这个工具、或者用 read_file 分段读，别一次全灌。';
   if (isArray) {
     /* 【2026-11-17 关键·图片一张都不许丢】
@@ -1255,15 +1307,18 @@ function squeezeToolContent(content, name) {
 }
 
 /* 【2026-11-17 修·三个整轮计数器从来没归零】
- * _fillerRetried/_toolCallCount/_turnToolChars 都是模块级变量，声明给了初值 0，
  * 可 runAgent 每进来一次（新的一轮）谁都没清回去：
- *   · _toolCallCount 涨过 3 后永远不等于 3 —— 开场提示调满 3 个工具退场，从第二轮起失效；
- *   · _fillerRetried 不归零 —— 只回一句嗯我在的重问机会一辈子只用一次；
- *   · _turnToolChars 不归零 —— 工具预算被历史轮次吃光，新的一开口就压。
- * 每次 runAgent 开头统一清一遍，语义就是这一轮。 */
-_fillerRetried = false;
-_toolCallCount = 0;
-_turnToolChars = 0;
+ *   · toolCallCount 涨过 3 后永远不等于 3 —— 开场提示调满 3 个工具退场，从第二轮起失效；
+ *   · fillerRetried 不归零 —— 只回一句嗯我在的重问机会一辈子只用一次；
+ *   · turnChars 不归零 —— 工具预算被历史轮次吃光，新的一开口就压。
+ * 每次 runAgent 开头统一清一遍，语义就是这一轮。
+ *
+ * 【2026-11-30 再修】清零仍在每轮开头做，但**只清自己这个会话的桶**。
+ * 原来是模块级三兄弟，并发会话一开跑就把别人的清了（见上面 TURN_STATE 那段）。 */
+const __turn = turnStateOf(sessionId);
+__turn.fillerRetried = false;
+__turn.toolCallCount = 0;
+__turn.turnChars = 0;
 
 for (let round = 0; round < config.maxRounds; round++) {
     /**
@@ -2481,7 +2536,7 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 【敷衍闸】整轮只蹦一句「嗯，我在」——而主人是在问事/在说话，就别收尾，让她重答一次。
        * 判据见循环前那段（isFillerReply / needsRealReply）。只重答一次。
        */
-      if (!_fillerRetried && isFillerReply(text)) {
+      if (!__turn.fillerRetried && isFillerReply(text)) {
         let _lastUser = '';
         for (let _i = messages.length - 1; _i >= 0; _i -= 1) {
           const _m = messages[_i];
@@ -2490,7 +2545,7 @@ for (let round = 0; round < config.maxRounds; round++) {
           break;
         }
         if (needsRealReply(_lastUser)) {
-          _fillerRetried = true;
+          __turn.fillerRetried = true;
           try {
             console.warn('[filler] 只回了「' + stripAside(text).slice(0, 12) + '」，主人说的是「' + _lastUser.replace(/\s+/g, ' ').slice(0, 30) + '」→ 重问一次');
           } catch (e) {}
@@ -2814,11 +2869,11 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 它是 context 消息（不进历史、不进摘要），摘掉即彻底消失；
        * 下一轮主人说话时会重新拼一条新的，所以「下次发消息再出现」天然成立。
        */
-      _toolCallCount += 1;
+      __turn.toolCallCount += 1;
       /* 【2026-11-27 加·递话要静默】把工具名记下来，收尾时判「这一轮是不是纯递话」。
        * 记在这里是因为串行 / 并行（executeBatch 内部）/ 命中缓存三条路都会走到这一行。 */
       try { _roundToolNames.push(String(call && call.function && call.function.name || '')); } catch {}
-      if (_toolCallCount === 3) {
+      if (__turn.toolCallCount === 3) {
         try {
           for (let _i = messages.length - 1; _i >= 0; _i--) {
             if (messages[_i] && messages[_i]._turnStartHint) {
@@ -2980,13 +3035,13 @@ for (let round = 0; round < config.maxRounds; round++) {
           : (Array.isArray(toolContent)
             ? toolContent.reduce((a, p) => a + (p && p.type === 'text' ? String(p.text || '').length : 0), 0)
             : 0);
-        _turnToolChars += _len;
-        if (_turnToolChars > TOOL_OUT_TURN_BUDGET) {
+        __turn.turnChars += _len;
+        if (__turn.turnChars > TOOL_OUT_TURN_BUDGET) {
           try {
             const before = toolContent;
-            toolContent = squeezeToolContent(toolContent, call.function.name);
+            toolContent = squeezeToolContent(toolContent, call.function.name, __turn.turnChars);
             if (toolContent !== before) {
-              console.warn('[tool-budget] session=' + sessionId + ' 这一轮工具输出累计 ' + _turnToolChars
+              console.warn('[tool-budget] session=' + sessionId + ' 这一轮工具输出累计 ' + __turn.turnChars
                 + ' 字，已压缩 ' + toolCn(call.function.name) + ' 这条例结果');
             }
           } catch { /* 压不动就用原样，别因为预算闸把这一轮搞挂 */ }

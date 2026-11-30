@@ -49,11 +49,26 @@ t.ok('没 text 的对象先序列化再截', /JSON\.stringify\(out\)/.test(clipB
 t.ok('null / 空值安全放行', /if \(out == null\) return r;/.test(clipBody));
 
 /* ── ② 整轮累计预算 ── */
+/**
+ * 【2026-11-30 改·别锁死变量名】
+ *
+ * 原来这四条都是按 `_turnToolChars` 这个**字面名字**写的正则。
+ * 2026-11-30 把三个「本轮计数器」从模块级改成了按会话分桶
+ * （`turnStateOf(sessionId).turnChars`，理由见 agent.mjs 里 TURN_STATE 那段），
+ * 名字一变，这五条**当场全红 —— 而产品其实变得更对了**。
+ *
+ * 门禁锁死变量名 = 门禁在拦真修复（第 24 轮 `check-plan-doing` 同形）。
+ * 现在改成守**语义**：
+ *   · 有一个明确的整轮预算阈值；
+ *   · 工具字数被累加进某个「本轮计数」；
+ *   · 超阈值时确实调用了 squeezeToolContent。
+ * 「按会话隔离」这件事由 check-turn-budget-isolation 专门守，不在这把门禁里重复。
+ */
 t.ok('有整轮预算常量', /TOOL_OUT_TURN_BUDGET\s*=\s*\d+/.test(agentCode));
-t.ok('有整轮累计变量', /_turnToolChars/.test(agentCode));
+t.ok('有「本轮工具字数」的累计点', /(turnChars|_turnToolChars)\s*\+=\s*_len/.test(agentCode));
 t.ok('有压缩函数 squeezeToolContent', /function squeezeToolContent/.test(agentCode));
 t.ok('工具结果入 messages 前过了预算闸',
-  /_turnToolChars \+= _len/.test(agentCode) && /squeezeToolContent\(toolContent/.test(agentCode));
+  /(turnChars|_turnToolChars)\s*\+=\s*_len/.test(agentCode) && /squeezeToolContent\(toolContent/.test(agentCode));
 
 /* 图片是「看见」的唯一通道，压文字可以，压图不行 */
 t.ok('整轮预算压数组时图片原样保住',
@@ -61,9 +76,13 @@ t.ok('整轮预算压数组时图片原样保住',
   && /\[{ type: 'text', text: out }, \.\.\.keep\]/.test(agentCode));
 
 /* ── ③ 三个「整轮」计数器必须每轮归零 ── */
-t.ok('_turnToolChars 每轮归零', /_turnToolChars = 0;/.test(agentCode));
-t.ok('_toolCallCount 每轮归零', /_toolCallCount = 0;/.test(agentCode));
-t.ok('_fillerRetried 每轮归零', /_fillerRetried = false;/.test(agentCode));
+/**
+ * 同样不锁名字：守的是「每轮开头把这三样清回去」这件事。
+ * 现在清的是会话桶上的三个字段，所以判据放宽成「三样都在某处被赋回零值」。
+ */
+t.ok('本轮工具字数每轮归零', /(turnChars|_turnToolChars)\s*=\s*0\b/.test(agentCode));
+t.ok('本轮工具计数每轮归零', /(toolCallCount|_toolCallCount)\s*=\s*0\b/.test(agentCode));
+t.ok('敷衍重问标记每轮归零', /(fillerRetried|_fillerRetried)\s*=\s*false\b/.test(agentCode));
 
 /* ── ④ 真跑一遍：五种形态 ── */
 {

@@ -81,6 +81,9 @@ const MUST_CLEAR = [
   { key: 'clearSessionPersona', why: '按会话的人设' },
   { key: 'forgetExpandBook', why: '工具展开表（原来从没清过）' },
   { key: 'clearFoldedSession', why: '折叠存档（原来从没清过）' },
+  { key: 'clearOverride', why: '模型/思考强度覆盖（原来从没清过）' },
+  { key: 'forgetFishSession', why: '小鱼在不在（原来从没清过）' },
+  { key: 'forgetWhaleSession', why: '叫不叫小鲸（原来从没清过）' },
 ];
 if (hasFn) {
   for (const m of MUST_CLEAR) {
@@ -137,6 +140,9 @@ const WHERE = [
   { key: 'clearSessionPersona', file: 'src/persona-session.mjs' },
   { key: 'forgetExpandBook', file: 'src/tool-expand-book.mjs' },
   { key: 'clearFoldedSession', file: 'src/folded.mjs' },
+  { key: 'clearOverride', file: 'src/session-overrides.mjs' },
+  { key: 'forgetFishSession', file: 'src/fish-presence.mjs' },
+  { key: 'forgetWhaleSession', file: 'src/whale-presence.mjs' },
 ];
 for (const w of WHERE) {
   let src = '';

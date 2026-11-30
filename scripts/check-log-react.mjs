@@ -323,14 +323,63 @@ async function boot() {
 
 const snap = () => cdp.eval('return window.__lrSnap();');
 
-async function watch(n, gapMs) {
-  const out = [];
-  for (let i = 0; i < n; i++) {
-    try { out.push(await snap()); } catch (e) { /* 重载中可能取不到 */ }
-    await sleep(gapMs);
-  }
-  return out;
+/**
+ * 【2026-11-30 改·瞬态元素不能靠外部轮询抓】（第 4 次踩「采样窗口」）
+ *
+ * 原来 `watch(40, 100)` —— 死等 4 秒抓 40 帧。可 `cdp.eval` 本身要走一趟 CDP
+ * 往返，机器一忙每帧就变成几百毫秒甚至几秒；而桩的事件间隔只有 120ms，
+ * **工具卡从出现到被下一段正文顶掉只隔一两帧**。于是「工具卡出现了」这条
+ * 在满载时读到一整排 0 —— 而实测它真的存在过（加压时抓到过 `toolAny=2`）。
+ *
+ * 第一次修（改成「采到为止」的 watchUntil）**没能解决**：实测仍是
+ * `think=001111 / tool=000001 / hub=000001`，只有一帧命中，且采样帧数掉到 6
+ * —— 恰恰证明瓶颈是**轮询太慢**，不是窗口太短。窗口拉多长都一样会漏。
+ *
+ * 唯一可靠的办法：**把记录放进页面里**。`armRecorder()` 装一个
+ * `requestAnimationFrame` 循环，每帧记一条快照进 `window.__lrRec`。
+ * rAF 是浏览器自己调的，跟 CDP 往返无关 —— 瞬态元素一帧都跑不掉；
+ * 要读数时一次性把整个数组取回来。
+ *
+ * 这条也顺手把「整个流式过程任何一刻都没有同一段出现两遍」变准了：
+ * 以前只有 40 个采样点，现在每一帧都在看。
+ */
+async function armRecorder() {
+  await cdp.eval(`
+    return (() => {
+      window.__lrRec = [];
+      window.__lrRecOn = true;
+      if (window.__lrRecLoop) return 1;
+      const grab = () => {
+        if (!window.__lrRecOn) return;
+        try {
+          const lg = document.getElementById('log');
+          const tx = (el) => String((el && el.textContent) || '').replace(/\\s+/g, '');
+          const q = (sel) => (lg ? [].slice.call(lg.querySelectorAll(sel)) : []);
+          const live = window.__logState && window.__logState.live;
+          if (lg) {
+            window.__lrRec.push({
+              t: Date.now(),
+              text: tx(lg),
+              segs: q('.msg.assistant .bubble').map(tx),
+              qaSegs: q('.msg.assistant .bubble').map(tx).filter((x) => x.indexOf('QA') >= 0),
+              tool: q('details.tool').length,
+              hub: q('details.toolhub').length,
+              think: q('details.think').length,
+              live: !!(live && live.running),
+            });
+            if (window.__lrRec.length > 4000) window.__lrRec.shift();   // 防跑飞
+          }
+        } catch (e) { /* 重载瞬间取不到，跳过这一帧 */ }
+        window.__lrRecLoop = requestAnimationFrame(grab);
+      };
+      window.__lrRecLoop = requestAnimationFrame(grab);
+      return 1;
+    })();
+  `);
 }
+
+/** 把页面里记下来的那串快照取回来（并停掉循环，别拖累后续断言） */
+const takeRec = () => cdp.eval('window.__lrRecOn = false; return window.__lrRec || [];');
 
 async function arm(payload) {
   await cdp.eval(installStub());
@@ -379,8 +428,18 @@ async function caseNormalTurn() {
     ],
   });
 
+  /* 上一拍就把记录器装上，让页面自己逐帧记 —— 工具卡是瞬态的，外部轮询抓不住。 */
+  await armRecorder();
   await cdp.eval('window.__lrTurnP = window.runTurn({ text: "QA 主人一句" }); return 1;');
-  const series = await watch(40, 100);
+  /* 等这一轮真的跑完（busy 落回去），再一次性把逐帧记录取回来比对。
+   * 不能靠「抓够了就停」：工具卡只存在一两帧，等抓够时它早没了。 */
+  for (let i = 0; i < 120; i++) {
+    const b = await cdp.eval('return !!window.busy;');
+    if (!b) break;
+    await sleep(200);
+  }
+  await sleep(1200);
+  const series = await takeRec();
 
   let dup = null;
   for (const s of series) {
@@ -391,9 +450,23 @@ async function caseNormalTurn() {
     if (dup) break;
   }
   ok(!dup, '整个过程任何一刻都没有「同一段出现两遍」', dup || '');
-  ok(series.some((s) => s && s.tool === 1), '工具卡出现了', '工具卡数轨迹：' + series.map((s) => (s ? s.tool : 'x')).join(''));
+  /**
+   * 【2026-11-30 改判据·工具卡现在可能是 details.tool 也可能是 details.toolhub】
+   *
+   * ToolCard.jsx 的三种形态：全是思考→画思考块；**单卡且没思考**→直挂
+   * `details.tool`；其余→套柜门 `details.toolhub`。
+   *
+   * 这条夹具特意垫了一条 reasoning（为了让 tool_start 前面不是 text，见上面注释），
+   * 所以它天然落在第三种形态 —— 工具卡装在 `details.toolhub` 里，
+   * 老判据只数 `details.tool` 就永远是 0。
+   * 要守的是「工具真的画出来了」，不是「画成哪一种壳」。
+   */
+  const toolSeen = (s) => s && ((s.tool + s.hub) >= 1);
+  ok(series.some(toolSeen), '工具卡出现了',
+    '逐帧轨迹里 tool/hub 命中过的帧数：'
+      + series.filter(toolSeen).length + ' / 共 ' + series.length + ' 帧');
   ok(series.some((s) => s && s.qaSegs.length >= 2), '直播期间屏幕上真的分成了两段',
-    '段数轨迹：' + series.map((s) => (s ? s.qaSegs.length : 'x')).join(''));
+    '最大段数 ' + Math.max(0, ...series.map((s) => (s ? s.qaSegs.length : 0))));
   ok(series.every((s) => !s || s.qaSegs.length <= 2), '段数从不超过 2（没有中间态堆出来的第三段）',
     '最大 ' + Math.max(0, ...series.map((s) => (s ? s.qaSegs.length : 0))));
 

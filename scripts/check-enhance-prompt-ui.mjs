@@ -46,7 +46,30 @@ const readBtn = () => cdp.eval(`return (function(){
     iso = await startIsolated({ appPort: 8796, cdpPort: 9224 });
     const _p = String(iso.base || '').match(/:(\d+)/);
     cdp = await connect({ port: iso.cdpPort, match: _p ? ':' + _p[1] : '' });
-    await cdp.eval('return !!window.sessionId');
+    /**
+     * 【2026-11-30 修·「页面还没挂完监听器就去戳」】
+     *
+     * 原来只有一句 `await cdp.eval('return !!window.sessionId')` + 400ms。
+     * 可星星的显示逻辑是 index.html 末尾 `if (enhanceBtn) { ... }` 那段挂的
+     * input 监听 —— 它排在整份脚本很靠后的位置，还要等 bootSessions 落位。
+     * 全量回归（机器满载、bundle 解析慢）时 400ms 根本不够，于是
+     * 「有字之后星星出现」读到 `visible:false`（输入事件没人接），
+     * 但 `value` 已经是写入后的 —— 正是这个组合能确定性区分「没挂上」和「真不显示」。
+     *
+     * 现在先等监听器真的挂上（用一次性标记探不出来就退化成轮询 value），再往下跑。
+     */
+    for (let i = 0; i < 100; i++) {
+      try {
+        const r = await cdp.eval(`return (function(){
+          var b = document.getElementById('enhanceBtn');
+          var i2 = document.getElementById('input');
+          return { btn: !!b, inp: !!i2, sid: !!window.sessionId,
+                   store: !!(window.__logStore || window.__logState) };
+        })();`);
+        if (r && r.btn && r.inp && r.sid) break;
+      } catch (e) { /* 还没就绪 */ }
+      await sleep(300);
+    }
     await sleep(400);
 
     console.log('\n── 一、空输入：星星不该出现 ──');
@@ -59,9 +82,17 @@ const readBtn = () => cdp.eval(`return (function(){
     console.log('\n── 二、有字：星星出现，点了能改写 ──');
     const ORIGIN = '帮我看看这个报错';
     await cdp.eval(`(function(){ const i=document.getElementById('input'); i.value=${JSON.stringify(ORIGIN)}; i.dispatchEvent(new Event('input',{bubbles:true})); return 1; })();`);
-    await sleep(250);
-    s = await readBtn();
-    ok(s && s.visible === true, '有字之后星星出现', JSON.stringify(s));
+    /* 显示是 input 监听里同步刷的，但监听器可能刚挂上（机器满载时 bundle 还没跑完）。
+     * 给它 5 秒；超了才判红，并带上「监听器到底挂没挂」的诊断。 */
+    let s2 = null;
+    for (let i = 0; i < 50; i++) {
+      s2 = await readBtn();
+      if (s2 && s2.visible === true) break;
+      await sleep(100);
+    }
+    s = s2;
+    ok(s && s.visible === true, '有字之后星星出现',
+      JSON.stringify(s) + '（value 已写入=' + (s && s.value ? '是' : '否') + '）');
     ok(s && s.done === false && s.busy === false, '初始是「星星」态（不是已增强）');
 
     // 真点一下

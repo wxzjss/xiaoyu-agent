@@ -82,7 +82,23 @@ const ok = (name, pass, detail) => results.push({ name, pass: !!pass, detail: St
   if (at > 0) {
     const seg = src.slice(at, at + 900);
     ok('该分支把 nextReportAsk 往后推（50、60…）', /nextReportAsk\s*=/.test(seg), '');
-    ok('该分支带 REPORT_RETRY_STEP 顺延', /REPORT_RETRY_STEP/.test(seg), '');
+    /* 【2026-11-30 改判据·别锁死常量名】
+     *
+     * 原来查的是常量字面量 `REPORT_RETRY_STEP`。可「顺延步长」后来包成了
+     * `reportRetryStep()`（`envInt(process.env.SUB_REPORT_RETRY_STEP, WORKER_REPORT_RETRY_STEP)`）
+     * —— 为的是让门禁能把它调小，不然一轮真催汇报要跑 40 轮、几十分钟。
+     * 产品更好用了，门禁却因为段里找不到那个大写常量而红。
+     *
+     * 这已是同形第 4 次（check-plan-doing、check-tool-out-budget、
+     * check-turn-hint-retire 都栽过）。按第 18 条守语义：
+     * 分支里必须**真去取步长**（常量名或函数名都算），不能退化成写死的数字。
+     */
+    ok('该分支真去取顺延步长（常量或 reportRetryStep()）',
+      /REPORT_RETRY_STEP|reportRetryStep\s*\(/.test(seg),
+      '段里得出现取步长的动作');
+    /* 反向：不许在这条分支里写死 `+ 10` —— 那样 SUB_REPORT_RETRY_STEP 就失效了 */
+    ok('该分支没有把 10 写死（必须走可配置的步长）',
+      !/reportAskedAt\s*\+\s*10\b/.test(seg), '写死会让门禁的调速开关失效');
   }
 }
 

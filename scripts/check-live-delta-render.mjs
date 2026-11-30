@@ -45,11 +45,25 @@ async function waitReady() {
   throw new Error('页面没起来（#log / sessionId 一直没就绪）');
 }
 
-/** 装探针：包一层 applyLiveDelta 记「真走了几次增量」 */
-async function armProbe() {
+/**
+ * 装探针：包一层 applyLiveDelta 记「真走了几次增量」
+ *
+ * 【2026-11-30 修·「直播清单里出现过整句」别靠外部轮询碰运气】
+ *
+ * 原来这条断言靠 `series`（外部每 100ms 取一次快照）里有没有出现过 EXPECT。
+ * 可增量接线生效之后，屏幕更快出整句 → 采样循环更早 break → 窗口里正好
+ * **没抓到 items 凑齐的那一刻**，判红；而同一批次的 `sawFullScreen` 是绿的。
+ * 全量回归（机器满载、CDP 往返变慢）时这条必现，单跑却全绿 —— 典型采样窗口问题。
+ *
+ * 正确做法：**在消费点直接记账**。applyLiveDelta 每被调一次就把「合并后的
+ * live 正文」跟 EXPECT 比一下，命中就置 `liveFull = true`。
+ * 这个记录发生在页面里、紧贴着数据变化，不依赖外部什么时候来读。
+ */
+async function armProbe(expect) {
   await cdp.eval(`
     return (() => {
-      window.__qaDelta = { ok: 0, no: 0, maxLiveLen: 0, hasFn: false };
+      const EXPECT = ${JSON.stringify(expect)};
+      window.__qaDelta = { ok: 0, no: 0, maxLiveLen: 0, hasFn: false, liveFull: false, liveText: '' };
       const s = window.__logStore;
       if (!s || typeof s.applyLiveDelta !== 'function') return 1;
       window.__qaDelta.hasFn = true;
@@ -62,7 +76,11 @@ async function armProbe() {
           const live = window.__logState && window.__logState.live;
           const items = (live && Array.isArray(live.items)) ? live.items : [];
           const t = items.filter((x) => x && x.k === 'text').map((x) => String(x.t || '')).join('');
-          if (t.length > window.__qaDelta.maxLiveLen) window.__qaDelta.maxLiveLen = t.length;
+          if (t.length > window.__qaDelta.maxLiveLen) {
+            window.__qaDelta.maxLiveLen = t.length;
+            window.__qaDelta.liveText = t;          // 最长的那一版，判红时好贴证据
+          }
+          if (!window.__qaDelta.liveFull && t.indexOf(EXPECT) >= 0) window.__qaDelta.liveFull = true;
         } catch {}
         return r;
       };
@@ -92,7 +110,7 @@ try {
   await waitReady();
 
   /* ① 导出面 */
-  await armProbe();
+  await armProbe(EXPECT);
   const d0 = (await snap()).delta || {};
   ok(d0.hasFn === true, 'window.__logStore.applyLiveDelta 存在（消费端已接上）');
 
@@ -109,14 +127,19 @@ try {
   const last = series[series.length - 1] || {};
   const maxOk = Math.max(...series.map((s) => (s.delta && s.delta.ok) || 0));
   const maxNo = Math.max(...series.map((s) => (s.delta && s.delta.no) || 0));
+  /* 页内探针记下来的那一份（比外部采样可靠，见 armProbe 注释） */
+  const probe = (last.delta) || {};
+  const liveFull = probe.liveFull === true
+    || series.some((s) => String(s.liveText || '').includes(EXPECT));
 
   /* ② 增量真的被消费 */
   ok(maxOk >= 1, '一轮里增量落账真的被用到（ok ≥ 1）', 'ok=' + maxOk + ' no=' + maxNo);
 
   /* ③ 不丢字：live 清单与屏幕都要有整句 */
-  const sawFullLive = series.some((s) => String(s.liveText || '').includes(EXPECT));
+  ok(liveFull, '直播清单里出现过完整整句（一个字不丢）',
+    '页内最长的 live 正文 ' + (probe.maxLiveLen || 0) + ' 字：'
+      + JSON.stringify(String(probe.liveText || '').slice(0, 80)));
   const sawFullScreen = series.some((s) => String(s.screen || '').includes(EXPECT));
-  ok(sawFullLive, '直播清单里出现过完整整句（一个字不丢）');
   ok(sawFullScreen, '屏幕上出现过完整整句（含结尾「回归回复结束。」）');
 
   /* ④ 不重：结束时屏幕恰好一次 */

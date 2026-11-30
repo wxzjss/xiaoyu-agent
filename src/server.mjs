@@ -14,10 +14,10 @@ import { noteTurnLatency } from './harness/telemetry.mjs';
 import { TURN_IDLE_MAX_MS, TOOL_MAX_MS, LLM_IDLE_MS } from './deadline.mjs';
 // 小鲸在场的开关。必须在顶层导入：以前写在接口分支里用 await import，
 // 出了分支 whaleOn 就没了，而每轮收尾那句 if (whaleOn()) 还在 —— 每轮都崩。
-import { whaleOn, setWhaleOn, markWhaleSpoke, whaleSpokeThisTurn } from './whale-presence.mjs';
+import { whaleOn, setWhaleOn, markWhaleSpoke, whaleSpokeThisTurn, forgetWhaleSession } from './whale-presence.mjs';
 import { spectatorsOf, isSpectator, setSpectators } from './spectator.mjs';
 // 顶栏那个「小鱼」按钮：默认在场，禁用后这个会话后面的话她一个字都不发。
-import { fishOn, setFishOn } from './fish-presence.mjs';
+import { fishOn, setFishOn, forgetFishSession } from './fish-presence.mjs';
 import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
 /* 【2026-11-19 加】工具「正在跑」的落盘账。历史不是唯一证据 —— 整轮没落盘时
  * 只有这本账知道「她刚才调过什么」。见 src/tool-journal.mjs 顶部注释。 */
@@ -29,7 +29,7 @@ import { checkToolDocs, setPeerWake, setPeerDeliver, setRunningProbe, setSession
 import { checkSkills } from './skills.mjs';
 import { browse, readImageDataUrl, readImageBytes, composeUserContent, composeUserMessage, isImagePath } from './attach.mjs';
 import { mimeOf, fileKindOf, fmtSize, outboxPath, sendCheck } from './outbox.mjs';
-import { getOverride, setOverride } from './session-overrides.mjs';
+import { getOverride, setOverride, clearOverride } from './session-overrides.mjs';
 // 任务清单（界面面板用）：跟小鱼自己的 plan 工具是同一份数据，别另存一套
 import { planPublicView, planUiAction, readPlanTxt, loadPlan, planHasOpenSteps } from './plan.mjs';
 // localVersion：更新器眼里「本地该是哪一版」。跟正在跑的版本可能不是一个数 ——
@@ -336,6 +336,24 @@ import { forgetSession as forgetExpandBook } from './tool-expand-book.mjs';
  * 修法不是把三处补齐（下次加第七种状态照样漏），是**清单只留一份**：
  * 所有「会话没了要清什么」都写在这个函数里，三个入口一律调它。
  * 以后加新的会话级状态，只改这一处。
+ *
+ * ── 2026-11-30 补第二批（又是同一个病，量出来的） ──
+ *
+ * 这几张**按 sessionId 存盘**的表，全库同样一处都不清，已经积成垃圾场：
+ *
+ *   · `.state/fish-on.json`         3970 键，**3926 个死会话（98.9%）**
+ *   · `.state/whale-on.json`        4831 键，**4784 个死会话（99.0%）**
+ *   · `.state/session-overrides.json` 458 键，**409 个死会话（89.3%）**
+ *       └ 它的 `clearOverride()` 注释明写「会话没了就把它的覆盖一起删掉，别留垃圾」，
+ *         **全库 0 个调用方** —— 注释许的愿，一行代码都没兑现。
+ *
+ * 为什么这次非要清：三张表都以 sessionId 为键。id 一旦被复用（恢复会话、
+ * 导入导出、手工改 json 都可能），残留状态就串到新会话身上 ——
+ * 模型/思考强度错位、小鱼被意外静音、小鲸没被邀请却自己冒出来。
+ *
+ * chronicle（岁月史书）不进这张清单：`buildChronicle` 每次建库都按「sessions 目录
+ * 里还有没有这个 id」重算一遍，`for (const id of byId.keys()) if (!seen.has(id)) byId.delete(id)`
+ * 会把死书和 docs/index 一起撤掉，它自己就是清理者，重复清反而容易和建库抢写。
  */
 function forgetEverythingAboutSession(id) {
   const done = [];
@@ -351,6 +369,9 @@ function forgetEverythingAboutSession(id) {
   step('persona', () => clearSessionPersona(id));        // 这个会话用过哪套人设
   step('expand-book', () => forgetExpandBook(id));       // 展开过哪些工具（原来从没清过）
   step('folded', () => clearFoldedSession(id));          // 折叠存档（原来从没清过）
+  step('override', () => clearOverride(id));             // 模型 / 思考强度覆盖（原来从没清过）
+  step('fish-on', () => forgetFishSession(id));          // 小鱼在不在（原来从没清过）
+  step('whale-on', () => forgetWhaleSession(id));        // 叫不叫小鲸（原来从没清过）
   return done;
 }
 

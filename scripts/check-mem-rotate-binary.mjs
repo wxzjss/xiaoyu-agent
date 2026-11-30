@@ -190,6 +190,82 @@ function bytesOf(rec) {
     sess ? 'packed=' + sess.packed : '没这一项');
 }
 
+/* ══ 6. 三份实现的静态判据：谁都不许无条件按 utf8 读 ══════════
+ *
+ * 这个功能（把一批文件打成 .jsonl.gz、打稳了再删原件）在仓里有**三份实现**：
+ *   ① src/mem-gc.mjs        packToGz（同步，回收 KINDS 里那些目录）
+ *   ② src/mem-rotate.mjs    packToGz（同步，归档 .md + 旧的 compactTrash）
+ *   ③ src/maintenance.mjs   packBatch（异步，**生产上真跑的就是这份**）
+ *
+ * 我自己就栽过：只修了 ②、跑了 ①的门禁，以为收工了 ——
+ * 而 ③ 才是 maint 子进程实际调的那一份。
+ * 「同一件事三份实现，修了一份忘了另两份」是这个项目最常见的形状，
+ * 所以这里不去重写三遍行为测试，而是用一条静态判据把三份都钉住：
+ * **函数体里只要出现 utf8 读取，就必须同时出现「字节往返」的判据**。
+ */
+{
+  const IMPLS = [
+    { file: 'src/mem-gc.mjs', fn: 'packToGz' },
+    { file: 'src/mem-rotate.mjs', fn: 'packToGz' },
+    { file: 'src/maintenance.mjs', fn: 'packBatch' },
+  ];
+
+  /** 按花括号配平抠函数体 */
+  const bodyOf = (src, name) => {
+    const at = src.search(new RegExp('function\\s+' + name + '\\s*\\('));
+    if (at < 0) return '';
+    const start = src.indexOf('{', at);
+    if (start < 0) return '';
+    let depth = 0;
+    for (let i = start; i < src.length; i += 1) {
+      if (src[i] === '{') depth += 1;
+      else if (src[i] === '}') { depth -= 1; if (depth === 0) return src.slice(at, i + 1); }
+    }
+    return '';
+  };
+  /** 剥注释 —— 不剥的话「注释里解释这个缺陷」会被误判成缺陷（MEMORY 第 17/25 条） */
+  const strip = (s) => String(s)
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .split('\n')
+    .map((line) => {
+      const t = line.trim();
+      if (t.startsWith('*') || t.startsWith('//')) return '';
+      const i = line.indexOf('//');
+      return i >= 0 ? line.slice(0, i) : line;
+    })
+    .join('\n');
+
+  for (const im of IMPLS) {
+    const src = fs.readFileSync(path.join(ROOT, im.file), 'utf8');
+    const raw = bodyOf(src, im.fn);
+    ok('⑥' + im.file + ' 里找得到 ' + im.fn + '()', !!raw, raw ? raw.length + ' 字符' : '没找到');
+    if (!raw) continue;
+    const body = strip(raw);
+
+    /* 有 utf8 读取吗（同步或异步都算） */
+    const readsUtf8 = /readFile(?:Sync)?\s*\([^)]*['"]utf8['"]\s*\)/.test(body);
+    /* 有没有「字节往返」判据 */
+    const hasByteCheck = /\.equals\s*\(\s*Buffer\.from\s*\(/.test(body);
+    /* 有没有 b64 兜底字段 */
+    const hasB64 = /b64\s*[:=]/.test(body);
+
+    ok('⑥' + im.file + ' 不用无条件的 utf8 读取二进制',
+      !readsUtf8,
+      readsUtf8 ? '还在 readFile(..., "utf8") —— 非法字节会被换成 U+FFFD' : '没有裸 utf8 读取 ✓');
+    ok('⑥' + im.file + ' 有「字节能否原样往返」的判据', hasByteCheck,
+      hasByteCheck ? 'buf.equals(Buffer.from(asText,"utf8")) 在' : '没有 equals 比对 —— 判不出毁没毁');
+    ok('⑥' + im.file + ' 有 b64 兜底字段', hasB64,
+      hasB64 ? 'b64 在' : '没有 b64 —— 二进制无处可去');
+  }
+
+  /* 自证：判据抓得住「无条件 utf8 读」这种写法 */
+  const badSample = strip(`function packBatch(files, out) {
+    for (const f of files) lines.push({ path: f.relpath, text: await fsp.readFile(f.path, 'utf8') });
+  }`);
+  ok('⑥判据自证：无条件的 utf8 读取会被抓到',
+    /readFile(?:Sync)?\s*\([^)]*['"]utf8['"]\s*\)/.test(badSample) && !/\.equals\s*\(\s*Buffer\.from\s*\(/.test(badSample));
+}
+
 try { fs.rmSync(DIR, { recursive: true, force: true }); } catch {}
 
 console.log('');

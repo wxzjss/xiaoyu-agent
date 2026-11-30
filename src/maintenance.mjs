@@ -114,9 +114,36 @@ function uniqueOut(p) {
  */
 async function packBatch(files, outPath) {
   const lines = [];
+  /**
+   * 【2026-11-30 修·这份（第三份）packToGz 也在按 utf8 读二进制】
+   *
+   * 同一个「把一批文件打成 .jsonl.gz、打稳了再删原件」的功能，仓里存在**三份实现**：
+   *   ① `src/mem-gc.mjs`  —— 11-30 已修（认字节能否往返，不能就存 b64）
+   *   ② `src/mem-rotate.mjs` —— 11-30 已修（同上）
+   *   ③ 就是这里。**而且这一份才是生产上真跑的那一份**：
+   *      `scripts/maint.mjs` 的维护子进程调的是 `maintenance.mjs`，
+   *      `mem-rotate` 那套只剩 `rotateArchive` 还在被调（归档 .md，纯文本无害），
+   *      `compactTrash` 已经被注释成「由维护子进程接管、别在主进程调」。
+   *      换句话说：**前两份改不改，真实数据走的都是这一条。**
+   *
+   * 它管的目录是 `TARGETS = ['memory/.trash','sessions/.trash','oversize/.trash']`，
+   * 而 `oversize/.trash` 里是**超窗消息原文**，`sessions/.trash` 里实测混着
+   * 非纯文本（.png/.pdf/.zip 之类，只要主人往会话里拖过一次就会进这里）。
+   * 无条件 utf8 读 = 非法字节换成 U+FFFD → 包里已非原件，
+   * 而 packed 照样加一、原件照样 unlink，一个字都不报。
+   *
+   * 判据跟另外两份保持一致：**认字节能不能原样往返，不认扩展名**。
+   * 能 → 仍是 `text` 字段（包格式与以前完全一样，老包可读）；
+   * 不能 → `b64` 字段。同一包里两类行混着没关系，读的时候按字段名认。
+   */
   for (const f of files) {
     try {
-      lines.push(JSON.stringify({ path: f.relpath, text: await fsp.readFile(f.path, 'utf8') }));
+      const buf = await fsp.readFile(f.path);
+      const asText = buf.toString('utf8');
+      const rec = { path: f.relpath };
+      if (buf.equals(Buffer.from(asText, 'utf8'))) rec.text = asText;
+      else rec.b64 = buf.toString('base64');
+      lines.push(JSON.stringify(rec));
     } catch { /* 读不出来的跳过，不拖累这一批 */ }
   }
   if (!lines.length) return { packed: 0, failed: 0, bytes: 0, freed: 0 };

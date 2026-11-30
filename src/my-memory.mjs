@@ -1600,7 +1600,27 @@ export function appendRolling(summary, extra = {}) {
   const id = nextTurnId();
   const now = new Date();
   const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const day = stamp.slice(0, 10);
+  /**
+   * 【2026-11-30 修·同一天的归档被拆进两个文件】
+   *
+   * 归档文件按 `day` 分：`memory-archive/<day>.md`。这里原来是
+   * `stamp.slice(0, 10)` —— 取的是**本地**日期；而另外三条会归档的路径
+   * （`composeMemory` / `appendFixed` / `mergeMemoryText`）取的都是
+   * `new Date().toISOString().slice(0, 10)` —— **UTC** 日期。
+   *
+   * 本机在 UTC+8，于是本地 00:00~08:00 这 8 小时里两者不同名：
+   * 同一批「今天被挤出去的记忆」被写进两个文件（本地日期那个 + UTC 昨天那个），
+   * 归档索引里出现两行、条数各算一半，主人按天翻归档会看到内容对不上。
+   *
+   * 统一到 UTC，跟其它三条路径一致（**改这三处，不是改它们三处**）：
+   * 归档文件名是已经落盘的既有约定，跟着多数派走才不会新旧混着分叉。
+   * 注意 `stamp` 本身保持本地时间不变 —— 那是给人看的时间戳，本地才对。
+   *
+   * 这个 bug 是怎么露出来的：门禁在全量回归里（本地 07:46 / UTC 前一日 23:46）
+   * 读 `新 UTC 日.md` 读不到东西，判「丢了 1,2,3,4」；单独跑（本地 08:13 同 UTC 日）
+   * 又全绿。**偶发不是偶发，是两个日期口径撞在一起了。**
+   */
+  const day = new Date().toISOString().slice(0, 10);
 
   const line = `- ${id} [${stamp}] 摘要：${clean}`;
   const nextRoll = [...roll, { id, num: Number(id.slice(1)), text: line }];

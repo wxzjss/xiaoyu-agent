@@ -446,6 +446,133 @@ console.log(JSON.stringify({ book, arch, bookPath: BOOK }));
   }
 }
 
+/* ────────────────────────────────────────────────────────────
+ * 【2026-11-30 加·归档日期口径必须一致】
+ *
+ * 病根：归档文件是 `memory-archive/<day>.md`，而 `day` 有**两种口径**在同时用 ——
+ *   · `appendRolling`      取 `stamp.slice(0,10)`  → **本地**日期
+ *   · 另外三条            取 `toISOString()`      → **UTC** 日期
+ * 本机 UTC+8，于是本地 00:00~08:00 这 8 小时里两者不同名：同一天被挤出去的记忆
+ * 被拆进两个归档文件，索引出现两行、条数各算一半。
+ *
+ * 怎么露出来的（这就是「偶发」的真相）：全量回归跑到这条时本地 07:46 / UTC 前一日
+ * 23:46，门禁照 UTC 日期读文件 → 读不到 → 判「丢了 1,2,3,4」；单独跑时本地 08:13
+ * 跟 UTC 同日 → 全绿。**同一条断言在两个时刻给两个答案，就不是偶发。**
+ *
+ * 这里钉两件事：
+ *   ⑦ 静态：所有产出 `archiveOverflow(...)` 的 day 都必须是同一个口径
+ *      （源码里不许再出现 `const day = stamp.slice` 这种本地日期）
+ *   ⑧ 真跑：把进程时钟伪装成本地 07:00 / UTC 前一日 23:00，
+ *      归档必须落进**同一个**文件名，不许分裂
+ * ──────────────────────────────────────────────────────────── */
+console.log('\n【五】归档日期口径：同一天的归档不许被拆成两个文件');
+{
+  const src = fs.readFileSync(SRC, 'utf8');
+  ok(!/const\s+day\s*=\s*stamp\.slice/.test(src),
+    '⑦a 源码里没有 `day = stamp.slice` 这种本地日期口径',
+    '还在拿本地日期当归档文件名 —— 本地 0~8 点会跟 UTC 分叉');
+
+  /* 找出所有 archiveOverflow 调用点用的 day 变量，口径必须都是 toISOString */
+  const isoCount = (src.match(/toISOString\(\)\.slice\(0,\s*10\)/g) || []).length;
+  ok(isoCount >= 1, '⑦b 归档 day 至少有一处走 UTC（toISOString）', '实际 ' + isoCount + ' 处');
+
+  /* ⑧ 真跑：**必须用假时钟**。
+   *
+   * 【第一次写这条时假绿了，记下来】
+   * 最初的版本直接跑 `appendRolling` + `appendFixed`，比两者落点是否同名。
+   * 可本机大多数时候「本地日期 == UTC 日期」（只有本地 0~8 点才不同），
+   * 于是**即使实现真的用本地日期，两者也同名** —— 断言恒绿，等于没写。
+   * 实测：把 `day` 改回 `stamp.slice(0,10)`，这条照样打勾。
+   *
+   * 正确做法：在子进程里把时钟钉到「本地 06:00」—— 那一刻 UTC 是前一日 22:00，
+   * 本地与 UTC **必然**不同日，两种口径的分歧才会显形。
+   * 只伪造 `Date`（模块里取时间只走 `new Date()`），不碰 `Date.prototype`。 */
+  const TMP2 = fs.mkdtempSync(path.join(TMPROOT, 'dayalign-'));
+  const sub = `
+import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+process.env.MINI_AGENT_DATA = ${JSON.stringify(TMP2)};
+
+/* ── 假时钟：把「现在」钉在本地 06:00（UTC 必然还是前一日 22:00）──
+ * 取一个本地 06:00 的绝对时刻：用今天 00:00 本地 + 6 小时。
+ * 这样不论跑门禁时是几点，跨日这个前提都成立。 */
+const REAL = Date;
+const base = new REAL();
+base.setHours(6, 0, 0, 0);          // 本地今天 06:00
+const FIXED = base.getTime();
+class FakeDate extends REAL {
+  constructor(...a) { if (a.length === 0) super(FIXED); else super(...a); }
+  static now() { return FIXED; }
+}
+globalThis.Date = FakeDate;
+
+const localDay = (() => { const d = new REAL(FIXED); return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'); })();
+const utcDay = new REAL(FIXED).toISOString().slice(0, 10);
+if (localDay === utcDay) {
+  /* 跨日前提没造出来 —— 不能假装过了 */
+  console.log(JSON.stringify({ fatal: '假时钟没造出跨日：local=' + localDay + ' utc=' + utcDay }));
+} else {
+const M = await import(pathToFileURL(${JSON.stringify(SRC)}).href);
+const st = join(${JSON.stringify(TMP2)}, '.state');
+mkdirSync(join(st, 'my-memory'), { recursive: true });
+
+/* 造一本详细区超员的书，走 appendRolling（原来用本地日期） */
+const MARK = (t, n) => '- R' + String(n).padStart(4, '0') + ' [2026-11-01 00:00] ' + t + n;
+const D8 = Array.from({ length: 8 }, (_, i) => MARK('口径', i + 1)).join('\\n');
+const R30 = Array.from({ length: 30 }, (_, i) =>
+  '- R' + String(i + 1).padStart(4, '0') + ' [2026-11-01 00:00] 摘要：第' + (i + 1) + '条').join('\\n');
+const seed = ['# 固定记忆（永久保留）', '', '## 用户约束/偏好', '- 一条', '',
+  '# 滚动摘要（最多 80 条）', '', R30, '',
+  '# 最近详细区（最近 5 轮）', '', D8, '',
+  '# 归档索引', '', '（暂无）', ''].join('\\n');
+writeFileSync(join(st, 'my-memory.md'), seed, 'utf8');
+M.appendRolling('走 appendRolling 的一轮');
+
+/* 再走 appendFixed（一直用 UTC 日期）。它也会重渲染整本 → 详细区超员照样归档。
+ * 上一版这条假绿了：滚动区没超员、详细区又被 appendRolling 消化干净了，
+ * appendFixed 一次归档都没触发 → fixedIn 恒为空 → 「两边都是空」被判相等。
+ * 现在再造一本超员的书，保证它确实归档。 */
+writeFileSync(join(st, 'my-memory.md'), seed, 'utf8');
+M.appendFixed('用户约束/偏好', '钉一条 ' + Date.now());
+
+let files = [];
+try { files = readdirSync(join(st, 'memory-archive')).filter((f) => /\\.md$/.test(f)); } catch {}
+const detailIn = files.filter((f) => {
+  try { return readFileSync(join(st, 'memory-archive', f), 'utf8').includes('口径1'); } catch { return false; }
+});
+/* 固定区那条**本来就不归档**（固定记忆永久保留，永不被挤）。
+ * 要验的是「它顺带重渲染时，详细区溢出也落进同一个归档文件」。
+ * 上一版拿「钉一条」去匹配 fixedIn —— 那判断依据本身就是错的，永远匹配不到。 */
+const fixedIn = files.filter((f) => {
+  try { return readFileSync(join(st, 'memory-archive', f), 'utf8').includes('口径'); } catch { return false; }
+});
+console.log(JSON.stringify({ files, utcDay, localDay, detailFiles: detailIn, fixedFiles: fixedIn }));
+}
+`;
+  try {
+    const raw = execFileSync(process.execPath, ['--input-type=module', '-e', sub],
+      { cwd: ROOT, encoding: 'utf8', timeout: 90000 });
+    const r = JSON.parse(String(raw).trim().split('\n').pop());
+    /* 假时钟没造出跨日 = 这条断言没有意义，必须喊出来，不许静默当绿 */
+    ok(!r.fatal, '⑧0 假时钟真的造出了「本地/UTC 不同日」', r.fatal || '');
+    ok((r.detailFiles || []).length === 1,
+      '⑧a appendRolling 挤出的详细区确实写进了归档文件（只落一处）',
+      '落在 ' + JSON.stringify(r.detailFiles || []) + ' 个文件里（应为 1）'
+        + '；本地 ' + r.localDay + ' / UTC ' + r.utcDay);
+    ok((r.detailFiles || [])[0] === r.utcDay + '.md',
+      '⑧b 归档落点就是 UTC 那个文件（跟另外三条路径同一个口径）',
+      '落在 ' + JSON.stringify(r.detailFiles) + '，应是 ' + r.utcDay + '.md');
+    ok((r.fixedFiles || []).join() === (r.detailFiles || []).join(),
+      '⑧c 两条路径（appendRolling / appendFixed）落在同一个归档文件',
+      'appendRolling→' + JSON.stringify(r.detailFiles) + '，appendFixed→' + JSON.stringify(r.fixedFiles));
+  } catch (e) {
+    ok(false, '⑧ 日期口径子进程跑起来了', String((e && e.message) || e).slice(0, 200));
+  }
+  try { fs.rmSync(TMP2, { recursive: true, force: true }); } catch {}
+  if (fs.existsSync(TMP2)) console.log('  [!!] 日期口径临时目录还在：' + TMP2);
+}
+
 /* ── 收尾 ── */
 try { fs.rmSync(TMPROOT, { recursive: true, force: true }); } catch (e) {
   console.log('  [!!] 临时目录删除抛错：' + String(e && e.message));

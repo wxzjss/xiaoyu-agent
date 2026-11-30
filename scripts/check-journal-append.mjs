@@ -115,6 +115,39 @@ const SID = 'test-session';
   ok('参数不同 → 另一条，写得进去', c === true);
 }
 
+/* ══ 5b. 幂等只在**同一个会话**内生效，不许跨会话吞 ══════════════ */
+{
+  /**
+   * 【2026-11-30 加·去重键漏了 sessionId】
+   *
+   * 原来键是 `t + '|' + JSON.stringify(payload)` —— 不含会话，
+   * 而写入目标是 `journalPath(sessionId)`（每个会话一个文件）。
+   * 于是 A、B 两个会话同一轮都截断 3 条 → payload 都是 `{"count":3}`
+   * → 键相同 → **B 那条被当成重复、静默丢弃**，B 的日记里就没有这次截断。
+   *
+   * 危害不大但位置很坏：影子日志正是「出了问题才来翻」的那条路，
+   * 翻到空白还会让人误判成「没发生过」。
+   */
+  _resetJournalDedup();
+  const A = '__jnl_sid_a__';
+  const B = '__jnl_sid_b__';
+  const payload = { count: 3 };
+
+  const a1 = appendJournal(A, 'compaction/end', payload);
+  const b1 = appendJournal(B, 'compaction/end', payload);
+  ok('两条完全同形的事件，写进两个会话都成功', a1 === true && b1 === true,
+    'A=' + a1 + ' B=' + b1 + '（B 被吞掉就是去重键漏了 sessionId）');
+
+  const aRows = readJournal(A, 999).filter((r) => r.type === 'compaction/end');
+  const bRows = readJournal(B, 999).filter((r) => r.type === 'compaction/end');
+  ok('两个会话的日记文件里各有一行', aRows.length === 1 && bRows.length === 1,
+    'A 有 ' + aRows.length + ' 行 / B 有 ' + bRows.length + ' 行');
+
+  /* 同一个会话里同键仍然要被挡（别为了修跨会话把幂等弄丢） */
+  const a2 = appendJournal(A, 'compaction/end', payload);
+  ok('同一个会话内同键仍然被幂等挡掉', a2 === false, '返回=' + a2);
+}
+
 /* ══ 6. 不污染 messages（入参对象不许被改） ════════════════════ */
 {
   _resetJournalDedup();
@@ -289,6 +322,63 @@ const SID = 'test-session';
   ok('回头读也是 12 条', back.length === 12, '实际=' + back.length);
   const types = new Set(back.map((x) => x.type));
   ok('读回来的类型集合跟常量表一致', types.size === 12);
+}
+
+/* ══ 13. 全库调用点：字面量类型必须都在合法表里 ═════════════════
+ *
+ * 【2026-11-30 真缺陷】agent.mjs 原来写的是 'compaction/trimmed'，
+ * 而 JOURNAL_TYPES 是 12 个冻结类型、里没有这一个。
+ * appendJournal 第一条就是 `if (!TYPE_SET.has(t)) return false;`
+ * —— 拒写但不抛，外面又包着 catch {} → **一行日志、一个报错都没有**。
+ * 那条影子日志从上线起就从来没写进去过，全库没人发现。
+ *
+ * 所以这条判据不是「测 appendJournal 能不能写」，而是
+ * 「**每一个真实调用点传的类型字符串，都在常量表里**」。
+ */
+{
+  const SRC = path.join(ROOT, 'src');
+  const walk = (dir, out = []) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { if (e.name !== 'node_modules') walk(p, out); }
+      else if (/\.(mjs|cjs|js)$/.test(e.name)) out.push(p);
+    }
+    return out;
+  };
+  /* 只剥注释，不碰字符串 —— 否则会像 MEMORY 第 25 条那样把自己埋了 */
+  const codeOnly = (src) => String(src)
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .map((line) => {
+      const t = line.trim();
+      if (t.startsWith('*') || t.startsWith('//')) return '';
+      const i = line.indexOf('//');
+      return i >= 0 ? line.slice(0, i) : line;
+    })
+    .join('\n');
+
+  const LEGAL = new Set(JOURNAL_TYPES);
+  const sites = [];
+  for (const f of walk(SRC)) {
+    if (path.basename(f) === 'journal.mjs') continue;  /* 定义处不算调用点 */
+    const code = codeOnly(fs.readFileSync(f, 'utf8'));
+    /* appendJournal(<会话>, '<类型>' —— 只认字面量第二种参数 */
+    const re = /appendJournal\s*\(\s*[^,()]+,\s*'([^']+)'/g;
+    let m;
+    while ((m = re.exec(code))) sites.push({ f: path.relative(ROOT, f), t: m[1] });
+  }
+
+  ok('扫到的调用点不止 0 处（别把正则写歪了）', sites.length >= 1, '共 ' + sites.length + ' 处');
+  const illegal = sites.filter((s) => !LEGAL.has(s.t));
+  ok('每个调用点的字面量类型都在 JOURNAL_TYPES 里',
+    illegal.length === 0,
+    illegal.length ? illegal.map((x) => x.f + " → '" + x.t + "'").join('；') : sites.map((s) => s.t).join(', '));
+
+  /* 反向自证：故意造一个非法调用点，判据必须能抓住 */
+  const probe = codeOnly("x.appendJournal(sid, 'compaction/trimmed', {});");
+  const pm = /appendJournal\s*\(\s*[^,()]+,\s*'([^']+)'/.exec(probe);
+  ok('判据本身抓得住非法类型（自证不是恒真）',
+    !!pm && !LEGAL.has(pm[1]), pm ? "抓到 '" + pm[1] + "'" : '正则没匹配上');
 }
 
 try { fs.rmSync(DIR, { recursive: true, force: true }); } catch {}

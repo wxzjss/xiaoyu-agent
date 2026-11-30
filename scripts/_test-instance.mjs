@@ -470,10 +470,25 @@ function killByProfile(profileDir) {
   let killed = 0;
   try {
     /* WB 的 PowerShell 口径：查命令行里带这个 profile 路径的 msedge。
-     * 用 Get-CimInstance 而不是 wmic（后者在新机器上已被移除）。 */
+     * 用 Get-CimInstance 而不是 wmic（后者在新机器上已被移除）。
+     *
+     * 【2026-11-30 修·这一行让整个函数从写下来那天起就是空转】
+     *
+     * 原来写的是 `esc.replace(/\\/g, '\\\\')`，把 `D:\临时\...` 变成 `D:\\临时\\...`。
+     * 那条判断是 PowerShell 的 **`.Contains()`（纯字面比较）**，不是正则 ——
+     * 于是路径变成双反斜杠之后**永远匹配不上命令行里的真实路径**。
+     *
+     * 后果：`killByProfile` 一次都没杀到过任何 Edge 进程（返回值恒 0，没人看返回值）。
+     * 于是 stop() 里「按 profile 精确杀」这道保险完全没起作用，
+     * `pruneDir` 每次都撞上「Edge 还攥着 profile」+「400+ 条目超批量闸」双重失败。
+     * 实测现场：残留目录上**还挂着 8 个 msedge 进程**，命令行里明明白白写着这个 profile。
+     *
+     * 只保留单引号转义（这个是对的：PS 单引号字符串里 `''` 表示一个 `'`）。
+     * 反斜杠在**单引号字符串**里本来就是字面量，不需要也不应该再转义。
+     * 验证方式：改完必须看到杀掉的进程数 > 0，且残留目录上再也查不到 msedge。 */
     const esc = String(profileDir).replace(/'/g, "''");
     const ps = "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
-      + "Where-Object { $_.CommandLine -and $_.CommandLine.Contains('" + esc.replace(/\\/g, '\\\\') + "') } | "
+      + "Where-Object { $_.CommandLine -and $_.CommandLine.Contains('" + esc + "') } | "
       + 'ForEach-Object { $_.ProcessId }';
     const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
       { encoding: 'utf8', windowsHide: true, timeout: 15000 });

@@ -150,10 +150,27 @@ export function appendJournal(sessionId, type, payload) {
     const t = String(type || '');
     if (!TYPE_SET.has(t)) return false;          // 非法类型：拒写，但不抛
 
-    /* 幂等：同键不重复写。键里不含时间戳 —— 要的就是「同一条事件写两次只留一次」。 */
+    /* 幂等：同键不重复写。键里不含时间戳 —— 要的就是「同一条事件写两次只留一次」。
+     *
+     * 【2026-11-30 修·键里必须带 sessionId】
+     *
+     * 原来键是 `t + '|' + JSON.stringify(payload)`，**不含会话**，而写入目标是
+     * `journalPath(sessionId)` —— 每个会话一个文件。于是：
+     *   A、B 两个会话同一轮都截断了 3 条消息
+     *   → payload 都是 `{"count":3}`、type 都是 `compaction/trimmed`
+     *   → 键相同 → **B 那条被当成「重复」直接 return false 静默丢弃**
+     *   → B 的日记里没有这次截断记录。
+     *
+     * 危害不大但位置很坏：影子日志**正是「出了问题才来翻」的那条路**。
+     * 事后查「B 会话那轮为什么少了几条消息」时，日志是空的 ——
+     * 而且它会让人误判成「没发生过」。
+     *
+     * 这跟同一天修的另外两处（agent.mjs 的本轮计数器、ui-guard 的观察快照）
+     * 是同一个形状：**模块级状态没有把会话算进去**。
+     * （`_lastStat` 那条已经是按文件路径做 key 的，没问题。） */
     let key = '';
     try {
-      key = t + '|' + JSON.stringify(payload ?? null);
+      key = safeSessionId(sessionId) + '|' + t + '|' + JSON.stringify(payload ?? null);
     } catch {
       /* payload 循环引用 → 没法算 key，也写不出合法 JSON。这种直接拒写。 */
       return false;

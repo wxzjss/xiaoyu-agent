@@ -1780,7 +1780,15 @@ for (let round = 0; round < config.maxRounds; round++) {
     if (compressed && compressed.trimmed && !compressed.compressed) {
       try {
         console.warn('[compress] 这轮截断了 ' + (compressed.trimmedCount || 0) + ' 条超窗消息（无摘要，原文在 .state/oversize/）');
-        appendJournal(sessionId, 'compaction/trimmed', { count: compressed.trimmedCount || 0 });
+        /* 【2026-11-30 修·类型名不在合法表里，这条日志从来没写进去过】
+         * 原来写的是 `'compaction/trimmed'` —— 而 journal.mjs 的 `JOURNAL_TYPES`
+         * 是 **12 个冻结的合法类型**，里面没有这一个。`appendJournal` 第一条判断
+         * 就是 `if (!TYPE_SET.has(t)) return false;`（拒写但不抛），
+         * 外面又包了 `catch {}` → **一行日志、一个报错都没有，静默丢掉**。
+         * 「这轮截断了 N 条超窗消息」这种正是事后最想查的，却一条都没留下。
+         * 改成表里有的 `compaction/end`（语义就是「这轮压缩处理结束」）。
+         * 门禁 check-journal-append 现在会扫全部调用点，类型写错当场红。 */
+        appendJournal(sessionId, 'compaction/end', { count: compressed.trimmedCount || 0, trimmedOnly: true });
       } catch { /* 记账失败不影响干活 */ }
     }
     /* 【2026-11-27】trimmed-only 的返回也带 compressed:true（要给 llm 的 400 重发留出「历史已改」信号），

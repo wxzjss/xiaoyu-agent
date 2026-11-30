@@ -329,18 +329,49 @@ export const WORKER_REPORT_FIRST_ROUND = 40;
 export const WORKER_REPORT_RETRY_STEP = 10;
 
 /**
+ * 【2026-11-30 修·门禁设的开关，源码压根没读】
+ *
+ * `check-worker-report-nudge` 第一版就在设 `SUB_REPORT_FIRST_ROUND=3` /
+ * `SUB_REPORT_RETRY_STEP=2` / `XY_TEST_TOOL_ROUNDS=6`，注释还写着「形状跟生产环境
+ * 的 40/10 完全一致，只是压小了好跑」。
+ *
+ * 但这三个名字**全库只有那个门禁自己在设，源码里一个字都没读** ——
+ * 于是它一直在跑生产的 40 轮，而夹具只跑 7 轮，**催汇报永远到不了**。
+ * 断言②一直红，看着像「文案对不上」，实际是**这条链路从来没被验证过**。
+ * （门禁自己还有第二层坑：`SUB_REPORT_FIRST_ROUND` 设在 `startIsolated()` **之前**没问题，
+ *   但 `startIsolated` 的 env 是 `{...process.env}` 才带过去 —— 这一点侥幸是对的。）
+ *
+ * 现在真读了。判据：只在**明确设了数字**时生效，没设/设成乱七八糟就回生产值，
+ * 绝不因为环境里有个空串就把 40 变成 0（那会让第一次就催，白炸一轮）。 */
+function envInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+/** 运行时口径（门禁要压小步长就改这两个环境变量，生产不设 = 40/10） */
+export const reportFirstRound = () => envInt('SUB_REPORT_FIRST_ROUND', WORKER_REPORT_FIRST_ROUND);
+export const reportRetryStep = () => envInt('SUB_REPORT_RETRY_STEP', WORKER_REPORT_RETRY_STEP);
+
+/**
  * 下一次该在第几轮催（参数/返回都是 0 基轮序号）。
  *   · 交了进度 → 从这一轮起再数 40 轮（第 40 轮交，第 80 轮再催）；
  *   · 没交     → 顺延 10 轮（40 → 50 → 60 …）。
  * 垃圾输入回到第 40 轮，绝不返回负数。
+ *
+ * 【2026-11-30 补·first / step 可传】
+ * 原来这两个数写死成常量。可首催那一处（`nextReportAsk` 的初值）已经改成读运行时口径了 ——
+ * 门禁把首催压到 3 轮时，第 3 轮催过、交了进度，这里却还按 +40 算 → 下一次第 43 轮。
+ * 两处口径分叉，压小的门禁就只验到「第一次催」，验不到「催了之后重新计数」。
+ * 默认值仍是生产常量，所以不传第三、四参时行为跟以前一字不差（`check-worker-rounds` 不受影响）。
  */
-export function nextReportAskAfter(idx, outcome) {
+export function nextReportAskAfter(idx, outcome, first = WORKER_REPORT_FIRST_ROUND, step = WORKER_REPORT_RETRY_STEP) {
   const r = Number(idx);
   /* 垃圾输入：回到「第 40 轮该催」这个初始态，绝不返回负数，也不额外加步长。 */
-  if (!Number.isFinite(r) || r < 0) return WORKER_REPORT_FIRST_ROUND - 1;
+  if (!Number.isFinite(r) || r < 0) return first - 1;
   const base = Math.floor(r);
-  if (String(outcome || "") === "reported") return base + WORKER_REPORT_FIRST_ROUND;
-  return base + WORKER_REPORT_RETRY_STEP;
+  if (String(outcome || "") === "reported") return base + first;
+  return base + step;
 }
 /**
  * 默认总超时。
@@ -592,7 +623,7 @@ export async function runSubagent({
  *   nextReportAsk —— 下一次该在第几轮催（0 基）；
  *   reportAskedAt —— 上一次在第几轮催的（用来判「催过之后她还在干」）；
  *   reportPending —— 已经催了、正等她那条进度回复；她回的话先当进度，不当收工。 */
-let nextReportAsk = WORKER_REPORT_FIRST_ROUND - 1;
+let nextReportAsk = reportFirstRound() - 1;
 let reportAskedAt = -1;
 let reportPending = false;
 const progressReports = [];
@@ -1144,7 +1175,7 @@ const progressReports = [];
       /* 【2026-11-27 恢复】催了但她没停手（没交进度、还在干活）→ 顺延 10 轮，
        * 不能原地不动变成「只催一次」。 */
       if (reportAskedAt >= 0 && round > reportAskedAt) {
-        nextReportAsk = reportAskedAt + WORKER_REPORT_RETRY_STEP;
+        nextReportAsk = reportAskedAt + reportRetryStep();
         reportAskedAt = -1;
       }
       /* 到点了就催一份进度（只在「本轮不设上限」时才启用 —— 有上限的调用方自有它的节奏）。 */
@@ -1158,7 +1189,7 @@ const progressReports = [];
           context: true,
         });
         /* 催她交一次进度：只催进度，不收她的工 */
-        try { if (onProgress) onProgress('（系统）到第 ' + (round + 1) + ' 轮，催了一次进度汇报'); } catch {}
+        try { if (onProgress) onProgress('（系统）到第 ' + (round + 1) + ' 轮，催她交一次进度'); } catch {}
       }
 
       if (abortCtrl.signal.aborted) {
@@ -1322,7 +1353,7 @@ const progressReports = [];
               content: '（收到，进度记下了。这不是收工：接着干，剩下的做完再汇报收尾。）',
               context: true,
             });
-            nextReportAsk = nextReportAskAfter(round, 'reported');
+            nextReportAsk = nextReportAskAfter(round, 'reported', reportFirstRound(), reportRetryStep());
             continue;
           }
         }

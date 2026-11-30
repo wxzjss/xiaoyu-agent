@@ -342,16 +342,23 @@ export const WORKER_REPORT_RETRY_STEP = 10;
  *   但 `startIsolated` 的 env 是 `{...process.env}` 才带过去 —— 这一点侥幸是对的。）
  *
  * 现在真读了。判据：只在**明确设了数字**时生效，没设/设成乱七八糟就回生产值，
- * 绝不因为环境里有个空串就把 40 变成 0（那会让第一次就催，白炸一轮）。 */
-function envInt(name, fallback) {
-  const raw = process.env[name];
+ * 绝不因为环境里有个空串就把 40 变成 0（那会让第一次就催，白炸一轮）。
+ *
+ * 【2026-11-30 再修·别用间接读取】
+ * 第一版写成 `envInt('SUB_REPORT_FIRST_ROUND', 40)` —— 名字是个**字符串参数**，
+ * 源码里从头到尾没有 `process.env.SUB_REPORT_FIRST_ROUND` 这几个字。
+ * 后果是任何「静态扫一遍这个开关有没有被读」的手段全部失效：
+ * 门禁自己写了条 ⑤g 去扫 `process.env.<名字>`，当场红在自己身上。
+ * 更要紧的是下一个「我」来查「这个开关生效没有」时，grep 不到就等于没有。
+ * 改回字面读取 —— **能被 grep 到，本身就是一个可审计的性质**。 */
+function envInt(raw, fallback) {
   if (raw == null || String(raw).trim() === '') return fallback;
   const n = Number(raw);
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
 }
 /** 运行时口径（门禁要压小步长就改这两个环境变量，生产不设 = 40/10） */
-export const reportFirstRound = () => envInt('SUB_REPORT_FIRST_ROUND', WORKER_REPORT_FIRST_ROUND);
-export const reportRetryStep = () => envInt('SUB_REPORT_RETRY_STEP', WORKER_REPORT_RETRY_STEP);
+export const reportFirstRound = () => envInt(process.env.SUB_REPORT_FIRST_ROUND, WORKER_REPORT_FIRST_ROUND);
+export const reportRetryStep = () => envInt(process.env.SUB_REPORT_RETRY_STEP, WORKER_REPORT_RETRY_STEP);
 
 /**
  * 下一次该在第几轮催（参数/返回都是 0 基轮序号）。

@@ -24,6 +24,8 @@
  */
 import { startIsolated } from './_test-instance.mjs';
 import { reportFirstRound, reportRetryStep, WORKER_REPORT_FIRST_ROUND, WORKER_REPORT_RETRY_STEP } from '../src/subagent.mjs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 let pass = 0, fail = 0;
 const ok = (n, c, x) => { if (c) { pass++; console.log('  ✔ ' + n); } else { fail++; console.log('  ✘ ' + n + (x ? '  → ' + x : '')); } };
@@ -77,6 +79,56 @@ console.log('子Agent 定期催汇报（隔离实例 ' + base + '）');
   process.env.SUB_REPORT_RETRY_STEP = saved.b ?? '2';
   ok('⑤f 还原后又是压小值', isNum(reportFirstRound()) && reportFirstRound() === 3,
     '实际 ' + reportFirstRound());
+  /**
+   * ⑤g 三个压小的开关，在源码里**必须都能找到读取点**。
+   *
+   * 【为什么要静态扫一遍】
+   * ⑤a/⑤b 验的是「值读对了」，但它们依赖 `import` 进来那两个函数 ——
+   * 如果有人把读取逻辑改回常量、同时把这把门禁也一起改了，⑤a 就跟着绿。
+   * 这条绕开函数，直接在 src/ 里找 `process.env.<名字>` 的字面出现，
+   * 是「参数有没有被吃进去」的最底层证据。
+   *
+   * （本轮实测扫描结论：门禁里设的 25 个环境变量，只有 SUB_REPORT_* 这一对是
+   *   「设了但 src/ 里压根没读」的。其余要么是纯路径变量、要么在夹具里读、
+   *   要么只给门禁自己进程用 —— 都已逐个核过。）
+   *
+   * 【差点又栽在 MEMORY 第 17 条上】
+   * 第一版是直接在整份源码里找 `process.env.<名字>` —— 而 `subagent.mjs` 的注释里
+   * 恰好就写着「源码里从头到尾没有 `process.env.SUB_REPORT_FIRST_ROUND` 这几个字」。
+   * 于是反向验证时（把实现改回间接读取）⑤g **照样绿**，它匹配到的是注释。
+   * 跟 MEMORY 第 17 条「用 includes(标记) 判会杀掉读自己源码」是同一个病。
+   * 修法：先把注释和字符串常量抹掉，再找。
+   */
+  {
+    /* 抹掉注释：先删块注释，再逐行剥行注释。
+     * 不做「连字符串一起抹」那种引号配对的正则 —— 在带转义的源码上极容易写错，
+     * 而且错了会静默变成「全都匹配不到」或「全都匹配得到」，两种都测不出真问题。
+     * 这里目标很窄：去掉块注释、星号开头的注释行、行尾双斜线注释，
+     * 源码注释里提到开关名就不会再被当成读取点。 */
+    const codeOnly = (src) => String(src)
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .map((line) => {
+        const t = line.trim();
+        if (t.startsWith('*') || t.startsWith('//')) return '';
+        const i = line.indexOf('//');
+        return i >= 0 ? line.slice(0, i) : line;
+      })
+      .join('\n');
+
+    const SUB = codeOnly(readFileSync(join(import.meta.dirname, '..', 'src', 'subagent.mjs'), 'utf8'));
+    const FIX = codeOnly(readFileSync(join(import.meta.dirname, '_test-instance.mjs'), 'utf8'));
+    const probe = [
+      ['SUB_REPORT_FIRST_ROUND', SUB, 'src/subagent.mjs'],
+      ['SUB_REPORT_RETRY_STEP', SUB, 'src/subagent.mjs'],
+      ['XY_TEST_TOOL_ROUNDS', FIX, 'scripts/_test-instance.mjs'],
+    ];
+    const missing = probe
+      .filter(([n, src]) => !new RegExp('process\\.env\\.' + n + '\\b').test(src))
+      .map(([n, , where]) => n + '@' + where);
+    ok('⑤g 三个压小开关在**可执行代码**里都有读取点（注释不算）', missing.length === 0,
+      '找不到读取的：' + missing.join('、'));
+  }
 }
 
 try {

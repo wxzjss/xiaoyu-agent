@@ -21,6 +21,25 @@ import {
 } from './ui-guard.mjs';
 import { clickAt, typeText, sendKeys, scrollAt, bringToFront } from './ui-input.mjs';
 import { getSettings } from './settings.mjs';
+import { currentSessionId as wsSessionId } from './workspace.mjs';
+
+/**
+ * 这个工具调用属于哪个会话 —— 快照要按会话各存一份（2026-11-30）。
+ *
+ * 【为什么必须传】
+ * `desktopHands` 是**机器级开关**，两个会话都能用。快照原来是模块级单例，
+ * 于是 A 观察完、B 一观察就把编号表整张换掉，A 说「点 [3]」点到的是 B 那个窗口的
+ * 3 号 —— 而且护栏还会拿 B 的窗口白名单判，一路畅通。详见 ui-guard.mjs 里那段注释。
+ *
+ * 兜底顺序跟 tools.mjs 其它地方一致：先问当前会话，再退回调用上下文。
+ */
+function uiSessionId(ctx) {
+  try {
+    return wsSessionId() || (ctx && ctx.sessionId) || '';
+  } catch {
+    return (ctx && ctx.sessionId) || '';
+  }
+}
 
 /**
  * 「操作桌面」的白名单（设置里那一格）。
@@ -80,7 +99,7 @@ export const uiObserve = {
       },
     },
   },
-  async run(args) {
+  async run(args, ctx) {
     const hwnd = Number(args?.hwnd) || 0;
     if (!hwnd) {
       const r0 = await listWindows();
@@ -99,6 +118,8 @@ export const uiObserve = {
     const r = await readWindow({ hwnd, maxElements, tag: String(args?.why || '').slice(0, 40) });
     if (!r.ok) return { text: '这个窗口读不出来：' + (r.error || '未知原因') };
 
+    /* 快照写进**本会话**的桶（2026-11-30）。不传 sid 会落到默认桶，
+     * 两个会话都用桌面时等于没隔离 —— 所以这里必须传。 */
     setSnapshot({
       id: r.id,
       ttlMs: TTL_MS,
@@ -109,7 +130,7 @@ export const uiObserve = {
       win: r.meta.win,
       png: r.meta.png,
       elements: r.elements,
-    });
+    }, uiSessionId(ctx));
 
     const actable = r.elements.filter((e) => e.act !== false);
     const lines = r.elements.map((e) => {
@@ -148,14 +169,16 @@ function actionTool({ name, desc, params, needsElement = true, impl }) {
       function: { name, description: desc, parameters: { type: 'object', properties: params } },
     },
     async run(args, ctx) {
+      /* 快照按会话取（2026-11-30）。两个会话都用桌面时，编号表不能互相覆盖。 */
+      const sid = uiSessionId(ctx);
       const snap = (() => {
-        try { return needsElement ? resolveElement(args?.element, TTL_MS).snap : resolveWindow(TTL_MS); } catch (e) {
+        try { return needsElement ? resolveElement(args?.element, TTL_MS, sid).snap : resolveWindow(TTL_MS, sid); } catch (e) {
           return { error: e.message };
         }
       })();
       if (snap.error) return { text: '✗ ' + snap.error };
 
-      const el = needsElement ? resolveElement(args.element, TTL_MS).el : null;
+      const el = needsElement ? resolveElement(args.element, TTL_MS, sid).el : null;
       const g = checkGuard({ tool: name, el, text: args?.keys ?? args?.text, cfg: { allowedApps: uiAllowList() }, snap });
       if (!g.ok) {
         if (!g.needAsk) return { text: '✗ ' + g.reason };

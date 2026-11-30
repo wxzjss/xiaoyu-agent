@@ -24,7 +24,25 @@ chk('最高档持续提醒', /const isTop = ti === MID_TIERS\.length - 1;/);
 chk('复位常量', /const MID_WARN_RESET_DROP = 0\.\d+;/);
 chk('跨档不受水位闸卡', /const firstTimeThisTier = midWarned < ti \+ 1;/);
 chk('压缩成功处复位', /compressedThisTurn = true;[\s\S]{0,400}?warnedRec\.tier = 0;/);
-chk('压缩条 tool_end 收尾', /tool_end[\s\S]{0,120}?name: 'compress'/);
+/**
+ * 【2026-11-30 改判据·这条断言过时了，代码才是对的】
+ *
+ * 原来要求 `tool_end` 后面 120 字内出现 `name: 'compress'` —— 即「压缩要 pair 一条
+ * tool_end 收掉界面上那条『压缩中』」。
+ *
+ * 可 2026-11-07 主人明确要**真静默压缩**，`agent.mjs` 里那段早就改掉了，
+ * 注释写着：「现在上面根本不推 tool_start 了，这里也不推任何事件。
+ * compressed / before / after 这些数字照旧走 console 和指标，界面静默。」
+ *
+ * 也就是说：**门禁在要求一件主人已经明令取消的行为**。
+ * 它红着不是产品坏了，是断言忘了跟着改 —— 这种「过时断言」比漏断言更坏，
+ * 因为它会持续制造假红，让人习惯性忽略这个脚本的输出。
+ *
+ * 现在反过来守「静默」这件事本身：**不许**出现 compress 的 tool_end。
+ * 哪天有人把界面上的「压缩中」加回来，这条会立刻红。
+ */
+chk('压缩是真静默（不再推 compress 的 tool_end）',
+  /tool_end[\s\S]{0,120}?name: 'compress'/, false);
 chk('系统插入标记', /SYS_MID_NOTE/);
 
 // ── 复刻最终判定

@@ -56,10 +56,26 @@ try {
   ok(!!rec.last && typeof rec.last.logNodes === 'number' && typeof rec.last.logScrollH === 'number', '③ 记了 #log 节点数与高度');
   ok(!!rec.last && typeof rec.last.mutations === 'number', '③ 记了 #log 变更次数', rec.last ? String(rec.last.mutations) : '');
 
-  await cdp.eval('window.__xyFreeze.off = true; var t0 = performance.now(); while (performance.now() - t0 < 2600) {} return 1;');
+  /**
+   * 【2026-11-30 修·④ 的基线取晚了，全量回归必红】
+   *
+   * 原来：先在 52 行读 `rec.n` 当基线，再在 59 行置 `off = true` —— 两次 CDP 往返
+   * 之间隔着几毫秒到**几秒**（全量回归时 CDP 特别慢）。只要这个窗口里页面自然卡了
+   * 一次 >2s（GC、重绘、机器满载），看门狗**正确地**记了一条，`rec.n` 之后变成 +1，
+   * 于是判红说「off 之后还在记」—— 其实那条是 off **之前**记的。
+   * 实测：单跑 11/11、加 8 个 busy loop 也 11/11，只有全量回归红（两轮都是它）。
+   *
+   * 真判据是「**off=true 之后**不许再新增」。所以把基线做成原子的：
+   * 置 off 的同时清空 list，然后断言关掉之后仍然是 **0 条**。
+   * 这比原来更严（原来只要求「没变多」，现在要求「一条都不许有」），
+   * 而且不存在「基线取在哪一刻」这个模糊地带。
+   */
+  await cdp.eval('window.__xyFreeze.off = true; window.__xyFreeze.list.length = 0; window.__xyFreeze.count = 0; return 1;');
+  await cdp.eval('var t0 = performance.now(); while (performance.now() - t0 < 2600) {} return 1;');
   await sleep(900);
-  const afterOff = JSON.parse(await cdp.eval('return JSON.stringify({ n: window.__xyFreeze.list.length });'));
-  ok(afterOff.n === rec.n, '④ off=true 时不再记录', rec.n + ' -> ' + afterOff.n);
+  const afterOff = JSON.parse(await cdp.eval('return JSON.stringify({ n: window.__xyFreeze.list.length, last: window.__xyFreeze.list[window.__xyFreeze.list.length - 1] || null });'));
+  ok(afterOff.n === 0, '④ off=true 时不再记录（关掉后从 0 起算，一条都不许新增）',
+    '关掉后新增 ' + afterOff.n + ' 条' + (afterOff.last ? '，最后一条 ' + JSON.stringify(afterOff.last) : ''));
 
   const capped = JSON.parse(await cdp.eval('var W = window.__xyFreeze; W.off = false; for (var i = 0; i < 100; i += 1) { W.list.push({ at: Date.now(), gap: 3000 }); if (W.list.length > W.limit) W.list.shift(); } return JSON.stringify({ n: W.list.length, limit: W.limit });'));
   ok(capped.n <= capped.limit, '⑤ list 有上限（不会无限涨）', JSON.stringify(capped));

@@ -60,11 +60,15 @@ if (!isolated) {
 console.log('[隔离] ✓ 指向临时目录\n');
 
 const mem = await import(url(join(ROOT, 'src/my-memory.mjs')));
-const REAL_STATE = 'C:/Users/35453/AppData/Roaming/小鱼Agent/data/.state';
-const realFile = join(REAL_STATE, 'my-memory.md');
-const realBefore = existsSync(realFile) ? statSync(realFile).mtimeMs : 0;
-const realArchBefore = existsSync(join(REAL_STATE, 'memory-archive'))
-  ? readdirSync(join(REAL_STATE, 'memory-archive')).length : 0;
+/* 【2026-11-30 修·和 check-mem-inject-budget 同一处问题】
+ * 原来写死 `C:/Users/35453/AppData/Roaming/…/data/.state`。这是**防护**断言
+ * （验「跑完真实归档目录没多文件」），不能删；但写死会让换机后静默失效。
+ * 改成从 `XIAOYU_REAL_DATA` 现拿，没有就跳过（不装绿）。 */
+const REAL_STATE = process.env.XIAOYU_REAL_DATA ? join(process.env.XIAOYU_REAL_DATA, '.state') : '';
+const realFile = REAL_STATE ? join(REAL_STATE, 'my-memory.md') : '';
+const realBefore = realFile && existsSync(realFile) ? statSync(realFile).mtimeMs : 0;
+const realArchBefore = REAL_STATE && existsSync(join(REAL_STATE, 'memory-archive'))
+  ? readdirSync(join(REAL_STATE, 'memory-archive')).length : -1;
 
 // ---------------------------------------------------------------- 1 造 100 条
 console.log('【一】造 100 条，前 20 条必须滚进归档');
@@ -435,12 +439,16 @@ rmSync(TMP3, { recursive: true, force: true });
 
 // ---------------------------------------------------------------- 9 真实目录没被碰
 console.log('\n【九】真实数据目录必须毫发无伤');
-const realAfter = existsSync(realFile) ? statSync(realFile).mtimeMs : 0;
-const realArchAfter = existsSync(join(REAL_STATE, 'memory-archive'))
-  ? readdirSync(join(REAL_STATE, 'memory-archive')).length : 0;
-t.ok(realBefore === realAfter, '㉔ 真实 my-memory.md 没被改过');
-t.ok(realArchBefore === realArchAfter, '㉕ 真实 memory-archive 没多出文件',
-  realArchBefore + ' → ' + realArchAfter);
+if (!REAL_STATE || realArchBefore < 0) {
+  console.log('  （没有 XIAOYU_REAL_DATA 或真实 .state，跳过 —— 不装绿）');
+} else {
+  const realAfter = existsSync(realFile) ? statSync(realFile).mtimeMs : 0;
+  const realArchAfter = existsSync(join(REAL_STATE, 'memory-archive'))
+    ? readdirSync(join(REAL_STATE, 'memory-archive')).length : 0;
+  t.ok(realBefore === realAfter, '㉔ 真实 my-memory.md 没被改过');
+  t.ok(realArchBefore === realArchAfter, '㉕ 真实 memory-archive 没多出文件',
+    realArchBefore + ' → ' + realArchAfter);
+}
 
 rmSync(TMP, { recursive: true, force: true });
 

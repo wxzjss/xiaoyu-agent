@@ -52,9 +52,20 @@ console.log('[隔离] ✓');
 
 const mem = await import(url(join(ROOT, 'src/my-memory.mjs')));
 
-const REAL = 'C:/Users/35453/AppData/Roaming/小鱼Agent/data/.state';
-const realFile = join(REAL, 'my-memory.md');
-const realMtime = existsSync(realFile) ? readFileSync(realFile, 'utf8').length : -1;
+/* 【2026-11-30 修·这里原来写死 C:/Users/35453/…】
+ *
+ * 这条断言是**防护**，不是危害：它在验「跑完这一堆之后，主人真实的
+ * my-memory.md 一个字节都没变」。所以绝对不能删掉。
+ *
+ * 但写死路径有两个毛病：换台机器/换个用户 → existsSync 假 → 两个值都 -1，
+ * 断言恒真、防护变成摆设；而且 check-test-isolation 也会把它记成「读主人真实目录」。
+ *
+ * 改法：从 config 现拿。这里的 config 是**主工程**的 config（本脚本已先自检
+ * 过隔离生效，dataDir 指向临时目录 —— 但我们要的是**真实**那一份）。
+ * 真实入口只有 `XIAOYU_REAL_DATA` 这一个来源，没有就跳过这条断言（不装绿）。 */
+const REAL = process.env.XIAOYU_REAL_DATA || '';
+const realFile = REAL ? join(REAL, '.state', 'my-memory.md') : '';
+const realMtime = realFile && existsSync(realFile) ? readFileSync(realFile, 'utf8').length : -1;
 
 // ---------------------------------------------------------------- 1 造一份大本子
 console.log('\n【一】造一份 40KB+ 的自建身份本子');
@@ -245,8 +256,12 @@ t.ok(/文件：/.test(dflt), '㉑ 内置路径照旧');
 
 // ---------------------------------------------------------------- 7 真实目录没被碰
 console.log('\n【七】真实数据目录必须毫发无伤');
-const realNow = existsSync(realFile) ? readFileSync(realFile, 'utf8').length : -1;
-t.ok(realMtime === realNow, '㉒ 真实 my-memory.md 没被改过', realMtime + ' → ' + realNow);
+if (!realFile || realMtime < 0) {
+  console.log('  （没有 XIAOYU_REAL_DATA 或真实 my-memory.md，跳过 —— 不装绿）');
+} else {
+  const realNow = existsSync(realFile) ? readFileSync(realFile, 'utf8').length : -1;
+  t.ok(realMtime === realNow, '㉒ 真实 my-memory.md 没被改过', realMtime + ' → ' + realNow);
+}
 
 rmSync(TMP, { recursive: true, force: true });
 

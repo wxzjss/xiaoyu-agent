@@ -190,15 +190,88 @@ t.ok('detectBase 有「没 BASE 就抛错」的保险',
   && /拒绝回落到主人实例/.test(baseSrc));
 
 /* 检查脚本不许把主人数据目录写死在源码里：一写死，隔离回归就变成
- * 「在临时实例上跑，但读的是主人的数据」—— 既测不准，还可能写坏真数据。 */
-const hardCoded = fs.readdirSync(path.join(ROOT, 'scripts'))
-  .filter((f) => /^check-.*\.mjs$/.test(f))
-  .filter((f) => {
-    const body = fs.readFileSync(path.join(ROOT, 'scripts', f), 'utf8');
-    return /小鱼Agent\/data\/\.state\/sessions/.test(body)
-      || /小鱼Agent\/data\/public\/index\.html/.test(body);
-  });
-t.ok('检查脚本不再写死主人数据目录', hardCoded.length === 0, hardCoded.join(', '));
+ * 「在临时实例上跑，但读的是主人的数据」—— 既测不准，还可能写坏真数据。
+ *
+ * 【2026-11-30 收紧·原判据太窄，注入验证当场漏过去了】
+ *
+ * 原来只查这两个**完整**字面串：
+ *     `小鱼Agent/data/.state/sessions` 和 `小鱼Agent/data/public/index.html`
+ * 我按规矩做注入验证，把
+ *     `const isoBase = process.env.MINI_AGENT_DATA || '';`
+ * 改成
+ *     `const isoBase = 'C:/Users/35453/AppData/Roaming/小鱼Agent/data';`
+ * —— 门禁**照样全绿**。因为它只认到 `/data/.state/sessions` 为止，
+ * 而写在 `/data` 上、后面再 `join('.state','sessions')` 完全躲得过去。
+ *
+ * 【收紧之后一次照出 25 个存量，必须分三类，不能一刀切】
+ *
+ * 第 18 条：断言要盯「真正的危害」。三类危害完全不同：
+ *
+ *   A. **读主人的真实 data 目录**（`.state` / `public` / `sessions`）
+ *      → 真危害：回归跑在主人半写状态的数据上，还可能写坏。**必须红**。
+ *
+ *   B. **读部署副本的代码文件**（`data/code/src/*.mjs`）
+ *      → 内容与仓库 `src/` 逐字节一致（2026-11-30 实测 3595 行 SAME），
+ *        但「读哪一份」是隐患：哪天部署副本落后了，门禁验的就不是仓库里的代码。
+ *        **不算危害，算债**：单独计数、单独一条断言盯着它不增长。
+ *
+ *   C. 正则字面量 / 注释里的路径（检查规则本身在描述这个坑）
+ *      → 根本没在读盘。**不算**。
+ *
+ * 判据：只认**字符串字面量**（'…' / "…" / `…`）里的绝对路径 —— 正则字面量
+ * `/…/` 自然排除，注释先剥掉。
+ */
+function stripCommentsForScan(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/^[ \t]*\/\/.*$/gm, ' ')
+    .replace(/([^:'"\\])\/\/[^\n]*/g, '$1 ');
+}
+
+/** 从源码里抽出所有字符串字面量的内容（不管引号种类；不做转义解析，够用了） */
+function stringLiterals(src) {
+  const out = [];
+  const re = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+  let m;
+  while ((m = re.exec(src)) !== null) out.push(m[2]);
+  return out;
+}
+
+/** 这条字面量是不是「钉死的本机绝对路径」 */
+function absUserPath(lit) {
+  if (/[A-Za-z]:[\/\\]{1,2}Users[\/\\]/i.test(lit)) return true;
+  if (/小鱼Agent[\/\\](data|\.state)/.test(lit)) return true;
+  return false;
+}
+
+const SCAN = [];
+for (const f of fs.readdirSync(path.join(ROOT, 'scripts')).filter((x) => /^check-.*\.mjs$/.test(x))) {
+  const raw = fs.readFileSync(path.join(ROOT, 'scripts', f), 'utf8');
+  const body = stripCommentsForScan(raw);
+  const hits = stringLiterals(body).filter(absUserPath);
+  if (hits.length) SCAN.push({ f, hits: [...new Set(hits)] });
+}
+
+/* A：读主人真实 data（代码/部署副本之外的一切） */
+const readRealData = SCAN.filter(({ hits }) => hits.some((h) =>
+  /小鱼Agent[\/\\]data[\/\\](\.state|public|sessions|logs)/.test(h)
+  || /小鱼Agent[\/\\](plugins|memory)/.test(h)));
+/* B：只读部署副本的代码文件 */
+const readDeployCode = SCAN.filter(({ hits }) =>
+  hits.some((h) => /小鱼Agent[\/\\]data[\/\\]code[\/\\]/.test(h))
+  && !hits.some((h) => /小鱼Agent[\/\\]data[\/\\](\.state|public|sessions|logs)/.test(h)));
+
+t.ok('检查脚本不再直接读主人的真实数据目录',
+  readRealData.length === 0,
+  readRealData.map(({ f, hits }) => f + ' → ' + hits[0]).join(' | '));
+
+/* B 类：单独盯着，别让它长。数字不是 0 是历史债（2026-11-30 清点：24 个）。
+ * 定了这条上限，新增一个就红 —— 新增必须走「读仓库 src/」，不许再抄绝对路径。 */
+const DEPLOY_CODE_BUDGET = 24;
+t.ok('读部署副本代码文件的脚本数不再增长（历史债 ' + DEPLOY_CODE_BUDGET + ' 个）',
+  readDeployCode.length <= DEPLOY_CODE_BUDGET,
+  '当前 ' + readDeployCode.length + ' 个'
+    + (readDeployCode.length > DEPLOY_CODE_BUDGET ? '：' + readDeployCode.map((x) => x.f).join(', ') : ''));
 
 /* 【2026-11-18 加·隔离变量名写错 = 假隔离】
  *

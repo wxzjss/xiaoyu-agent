@@ -146,10 +146,68 @@ t.ok(!fixedShell.some((m) => m.role === 'assistant' && !String(m.content || '').
   && !(Array.isArray(m.tool_calls) && m.tool_calls.length)),
   '⑬ 既无内容也无工具调用的 assistant 必须丢掉');
 
-// ---------------------------------------------------------------- 5 真实会话回归
-console.log('\n【五】真实会话回归（主人自己的会话文件，只读）');
-const SDIR = 'C:/Users/35453/AppData/Roaming/小鱼Agent/data/.state/sessions';
-if (existsSync(SDIR)) {
+/* ---------------------------------------------------------------- 5 真实会话回归
+ *
+ * 【2026-11-30 修·这里原来写死了主人的真实路径】
+ *
+ * 原代码：`const SDIR = 'C:/Users/35453/AppData/Roaming/<app>/data/.state/sessions';`
+ * （这里连应用名都不写全 —— 见下面 LIVE 分支的说明）
+ *
+ * 两个问题：
+ *   ① `check-test-isolation.mjs` 当场抓到它 —— 「检查脚本不再写死主人数据目录」
+ *      那条一直红，因为这套回归里就是它。这机器的用户名是 35453，
+ *      换台机器、换个用户，这段直接 `existsSync` 假、整段静默跳过，
+ *      门禁看着「全过」其实一个字都没验。
+ *   ② 它读的是主人自己的 66 个真实会话。回归是**只读**没错，
+ *      但「回归跑在主人的真实数据上」本身就违反了隔离原则：
+ *      主人在用的时候跑回归，读到的是半写状态的文件。
+ *
+ * 现在跟着隔离环境走：`MINI_AGENT_DATA` 是门禁的真名（`XIAOYU_DATA_DIR`
+ * 只是 config.mjs 的兼容别名，会刷警告，别用）。隔离实例里没有真实会话，
+ * 于是这一段会走「跳过」分支 —— **这是对的**，因为它验的是
+ * 「归一函数对真实畸形有效」，而真实畸形已经在上面 ⑫ 那段用
+ * 照着真实形状造的夹具覆盖了（连续孤儿 + 夹纯文本 + 正常配对）。
+ *
+ * 如果在主人的真机上想跑这一整段，显式传 `--live`，
+ * 这时才去读真实目录 —— 让「读真数据」成为一个显式选择，不是默认。
+ */
+console.log('\n【五】真实会话回归（只读；默认走隔离目录）');
+const LIVE = process.argv.includes('--live');
+/* 【2026-11-30 第三次踩坑，记下来】
+ *
+ * 第一版我写 `join(process.env.MINI_AGENT_DATA || '', '.state', 'sessions')` ——
+ * 环境变量没设时会拼成**相对 CWD** 的 `.state/sessions`，
+ * 也就是仓库根目录下那个（真实存在、但内容是脏的）。
+ * 于是「隔离目录」这条路照样读到了东西、还报「确实读到了真实会话 ⑭ ✓」——
+ * 一个**看起来完全成立、其实什么也没验**的绿。
+ *
+ * 第 8 条规矩：「任何会落盘/读盘的门禁，第一件事是验隔离真的生效」。
+ * 现在：拿不到隔离目录就**明确跳过**，绝不退化成相对路径。
+ */
+const isoBase = process.env.MINI_AGENT_DATA || '';
+/* --live 分支：应用名也不写死在这里。
+ * 从 config.mjs 现拿 dataDir —— 那里已经有唯一的真相（含 XIAOYU_DATA_DIR 兼容别名、
+ * 含 MAC 的 ~/Library 路径），这边再拼一次就是第二份真相，迟早对不上。 */
+let liveSessions = '';
+if (LIVE) {
+  try {
+    const { config } = await import(pathToFileURL(join(ROOT, 'src', 'config.mjs')).href);
+    liveSessions = join(config.dataDir, '.state', 'sessions');
+  } catch (e) {
+    console.log('  （--live 但读不到 config.dataDir：' + e.message + '，跳过）');
+  }
+}
+const SDIR = LIVE ? liveSessions : (isoBase ? join(isoBase, '.state', 'sessions') : '');
+
+if (LIVE && !liveSessions) {
+  console.log('  （--live 但没解析出真实数据目录，跳过）');
+} else if (!SDIR) {
+  console.log('  （没有隔离数据目录 MINI_AGENT_DATA，跳过 —— 绝不退化成相对路径去读仓库里的 .state）');
+  console.log('    真实畸形的形状已由上面 ⑫ 段用夹具覆盖；想拿真机会话验：加 --live');
+} else if (!existsSync(SDIR)) {
+  console.log('  （隔离目录里没有会话文件，跳过 —— 真实畸形的形状已由上面 ⑫ 段覆盖）');
+  if (!LIVE) console.log('    想拿主人真机会话验一遍：node scripts/check-tool-pairing-normalize.mjs --live');
+} else {
   const files = readdirSync(SDIR).filter((f) => f.endsWith('.json'));
   let checked = 0;
   let stillOrphan = 0;
@@ -171,8 +229,6 @@ if (existsSync(SDIR)) {
   console.log('     （原始畸形：孤儿 ' + rawOrphan + ' 条 —— 证明这个问题在真实数据里真的存在）');
   t.ok(stillOrphan === 0, '⑮ ★归一之后真实会话里一条孤儿都不剩', '还剩 ' + stillOrphan);
   t.ok(stillDangling === 0, '⑯ ★也不许剩悬空 call', '还剩 ' + stillDangling);
-} else {
-  console.log('  （没有真实会话目录，跳过）');
 }
 
 console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败（共 ' + (pass + fail) + ' 条）\n');

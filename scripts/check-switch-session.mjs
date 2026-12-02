@@ -16,7 +16,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { startIsolated } from './_test-instance.mjs';
+import { startIsolated, waitPageHome } from './_test-instance.mjs';
 import { connect } from './_cdp-connect.mjs';
 import { makeChecker } from './_harness_util.mjs';
 
@@ -133,15 +133,19 @@ let iso = null;
 let cdp = null;
 const snap = () => cdp.eval('return window.__sqSnap();');
 const sw = (id) => cdp.eval('return window.switchSessionSafe(' + JSON.stringify(id) + ');');
-const waitReady = async (ms = 8000) => {
-  const t0 = Date.now();
-  while (Date.now() - t0 < ms) {
-    const v = await cdp.eval('return { r: !!document.getElementById("log"), s: window.sessionId || "" };').catch(() => null);
-    if (v && v.r && v.s) return true;
-    await sleep(200);
-  }
-  return false;
-};
+/**
+ * 【2026-12-01 修·「页面没起来」其实只是慢】
+ *
+ * 全量回归里这条报 `跑挂了：Error: 页面没起来`（boot 里 throw）。单跑 13/0 全过。
+ * 真因：老 `waitReady` 只判 `#log` + `sessionId`，且只给 8 秒。全量时机器前面
+ * 压了几百条门禁、CPU 满载，页面启动 + bootSessions 把几个 6 轮历史会话读出来
+ * 实测要 **61 秒**——8 秒根本不够，于是判「没起来」。
+ *
+ * 而且老判据盯的是「骨架搭好了」，不是「首屏真实内容画出来了」——
+ * 这一点跟 check-reasoning-toggle / check-toolpeek-gap 是同一个坑（第 25 节）。
+ * 现在收口到 waitPageHome：判据统一、超时 90 秒、超时把现场带出来。
+ */
+const waitReady = async () => waitPageHome(cdp, { label: 'check-switch-session' });
 
 /** 「主人自己往上翻」：真的动 scrollTop + 扔一发滚轮事件（页面就是靠这个认的） */
 async function userScrollTo(top) {

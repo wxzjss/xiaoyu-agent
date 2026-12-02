@@ -929,6 +929,66 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
 export const killOrphanGuard = RUNTIME_RE;
 
 /**
+ * 【2026-12-01 加·「页面就绪」统一收口】
+ *
+ * 为什么要有这个：全仓有 **19 个门禁**各自手写了一套「页面起没起来」的判据，
+ * 而它们几乎都长这同一副样子：
+ *
+ *     if (document.getElementById('log') && window.sessionId && window.__logRoot) return true;
+ *
+ * 这个判据**早了整整一个 bootSessions**。`#log` + `sessionId` + `__logRoot` 一到位，
+ * 只能说明 React 挂上了，而 `bootSessions → createSessionEx` 的收尾还要做：
+ *
+ *     logSetHistory(sid, [])  →  logSetLive(sid, null)
+ *     →  renderLog({force})  →  renderTurns(开场白)
+ *
+ * 谁在这个窗口里往 store 塞夹具，就会被紧跟着的 `logSetHistory([])` 清光 ——
+ * 屏幕上只剩开场白，所有断言拿空页面比。2026-12-01 加压复现：
+ * `check-reasoning-toggle` 6/7 挂、`check-toolpeek-gap` 0/8 全挂，
+ * 而单跑全绿（机器闲，窗口小到撞不上）。真就绪实测要 4200ms，满载时 **61 秒**。
+ *
+ * 所以判据要盯「首屏真实内容真画出来了」，不是「骨架搭好了」：
+ *   · 屏幕上 ≥1 条 `.msg`，或者 store 里 turns ≥1；
+ *   · 且**连续两拍**都满足（单拍命中可能是正撞在 createSessionEx 清空的瞬间）。
+ *
+ * 超时给 90 秒（满载留足），超时把现场带出去 —— 别让「慢」看起来像「没起来」。
+ */
+export async function waitPageHome(cdp, { timeoutMs = 90000, label = '' } = {}) {
+  const t0 = Date.now();
+  let streak = 0;
+  let last = null;
+  const probe = `return (function(){
+    var lg = document.getElementById('log');
+    return {
+      rs: document.readyState,
+      hasLog: !!lg,
+      sid: window.sessionId || '',
+      root: !!window.__logRoot,
+      msgs: lg ? lg.querySelectorAll('.msg').length : -1,
+      turns: (window.__logState && window.__logState.turns) ? window.__logState.turns.length : -1
+    };
+  })();`;
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      last = await cdp.eval(probe);
+      if (last && last.hasLog && last.sid && (last.msgs >= 1 || last.turns >= 1)) {
+        streak += 1;
+        if (streak >= 2) return true;
+      } else {
+        streak = 0;
+      }
+    } catch (e) {
+      streak = 0;
+      last = { err: String((e && e.message) || e).slice(0, 120) };
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  const tag = label ? '[' + label + '] ' : '';
+  console.error(tag + 'waitPageHome 超时 ' + timeoutMs + 'ms，最后现场：' + JSON.stringify(last));
+  return false;
+}
+
+/**
  * 给自己起一个独立的无头浏览器（检查要动 localStorage / 装 fetch 垫片 / 反复导航时用）。
  * 端口由浏览器自己领（--remote-debugging-port=0），从 profile 里的 DevToolsActivePort 读回来，
  * 因此多轮并行也不会撞端口。

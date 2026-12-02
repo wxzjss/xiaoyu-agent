@@ -21,7 +21,7 @@
  *
  * 跑法：node scripts/check-toolpeek-gap.mjs
  */
-import { startIsolated } from './_test-instance.mjs';
+import { startIsolated, waitPageHome } from './_test-instance.mjs';
 import { connect } from './_cdp-connect.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -98,6 +98,17 @@ const MEASURE = `
   out.toolGapOk = out.tool !== null;
   out.hasHub = !!document.querySelector('details.toolhub');
   out.toolCount = document.querySelectorAll('details.toolhub details.tool').length;
+  /* 【2026-12-01 加·把两个灰字的实际宽度也带出来】
+   * gapOf 在「元素宽度为 0」时返回 null。可 null 有两种意思：
+   *   a) 布局还没算完（resize 之后那一拍）—— 等一会儿就该有了；
+   *   b) 灰字真被 flex 压成 0 宽（产品 bug，窄窗口下看不见字）。
+   * 光看 null 分不出是 a 还是 b，判红时也就说不清。把宽度带出来就能一眼分辨。 */
+  (function () {
+    var hp = document.querySelector('.hubpeek');
+    var tp = document.querySelector('.toolpeek');
+    out.hubPeekW = hp ? Math.round(hp.getBoundingClientRect().width * 100) / 100 : null;
+    out.toolPeekW = tp ? Math.round(tp.getBoundingClientRect().width * 100) / 100 : null;
+  })();
   return out;
 })()
 `;
@@ -132,14 +143,14 @@ async function boot() {
   iso = await startIsolated();
   console.log('隔离实例 ' + iso.base + '（CDP ' + iso.cdpPort + '）');
   cdp = await connect({ port: iso.cdpPort });
-  for (let i = 0; i < 120; i++) {
-    try {
-      const v = await go('{ ready: !!document.getElementById("log"), sid: window.sessionId || "", react: !!window.__logRoot }');
-      if (v && v.ready && v.sid && v.react) return;
-    } catch (e) { /* 还没就绪 */ }
-    await sleep(300);
+  /**
+   * 【2026-12-01 修·同 check-reasoning-toggle：#log+sessionId+__logRoot 一出现就说「就绪」
+   *  太早了，seed 会被随后跑完的 bootSessions→createSessionEx 的 `logSetHistory([])` 清掉。
+   *   加压复现：单跑 0/8 全挂、全量 7/1；收口到 waitPageHome 之后 8/0。
+   *   超时 90s —— 满载实测页面要 61 秒才把首屏画出来。 */
+  if (!(await waitPageHome(cdp, { label: 'check-toolpeek-gap' }))) {
+    throw new Error('页面没就绪（等不到首屏真实内容：turns / .msg 一直是空的）');
   }
-  throw new Error('页面没就绪');
 }
 
 /** 等到柜子和两张工具卡真画出来（轮询，不赌固定时长） */
@@ -204,13 +215,28 @@ async function main() {
   await cdp.send('Emulation.setDeviceMetricsOverride', {
     width: 520, height: 800, deviceScaleFactor: 1, mobile: false,
   });
-  await sleep(500);
-  const narrow = await go(MEASURE);
+  /**
+   * 【2026-12-01 修·resize 之后别赌固定 500ms】
+   *
+   * 全量回归里这一节报 `柜门 nullpx / 工具行 nullpx`（第四节唯一一挂，前三节全过）。
+   * `gapOf` 在元素宽度为 0 时返回 null —— 而 resize 之后的**布局还没重算完**时量，
+   * 宽度就是 0。单跑时机器闲、500ms 够；全量时前面压了几百条门禁，500ms 不够。
+   *
+   * 改成轮询到「两处都真量出来了」为止（最多 8 秒）。仍然 null 才判红，
+   * 并且把两个灰字的实际宽度一起打出来 —— 那是「真被压成 0 宽」还是
+   * 「一直没布局完」，一眼就能分。
+   */
+  let narrow = await go(MEASURE);
+  for (let i = 0; i < 40 && !(narrow && narrow.hub !== null && narrow.tool !== null); i++) {
+    await sleep(200);
+    narrow = await go(MEASURE);
+  }
   const ndiff = (narrow.hub !== null && narrow.tool !== null)
     ? Math.abs(narrow.hub - narrow.tool) : null;
   ok(ndiff !== null && ndiff <= 1,
     '窄窗口（520px）下两处间隔仍然一样',
-    '柜门 ' + narrow.hub + 'px / 工具行 ' + narrow.tool + 'px');
+    '柜门 ' + narrow.hub + 'px / 工具行 ' + narrow.tool + 'px'
+      + '（灰字实宽：柜门 ' + narrow.hubPeekW + 'px / 工具行 ' + narrow.toolPeekW + 'px）');
   await cdp.send('Emulation.clearDeviceMetricsOverride');
   await sleep(300);
 

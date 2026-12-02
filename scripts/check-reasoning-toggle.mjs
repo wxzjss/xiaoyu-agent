@@ -14,7 +14,7 @@
  *
  * 用法：node scripts/check-reasoning-toggle.mjs
  */
-import { startIsolated } from './_test-instance.mjs';
+import { startIsolated, waitPageHome } from './_test-instance.mjs';
 import { connect } from './_cdp-connect.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -36,14 +36,27 @@ async function boot() {
   iso = await startIsolated();
   console.log('隔离实例 ' + iso.base + '（CDP ' + iso.cdpPort + '）');
   cdp = await connect({ port: iso.cdpPort });
-  for (let i = 0; i < 120; i++) {
-    try {
-      const v = await cdp.eval('return { ready: !!document.getElementById("log"), sid: window.sessionId || "", react: !!window.__logRoot };');
-      if (v && v.ready && v.sid && v.react) return;
-    } catch (e) { /* 还没就绪 */ }
-    await sleep(300);
+  /**
+   * 【2026-12-01 修·「就绪」判早了，seed 被 bootSessions 自己冲掉】
+   *
+   * 现场：加压 8 个 busy loop 后单跑，4 过 / 9 挂；全量里也红。挂的样子全是
+   *   `{"ok":true,"body":false,"think":false,"hasToggle":false}` —— 页面读到了、
+   *   但屏幕上一条 seed 进去的消息都没有。而 seed() 自己明明等到了 body=true 才返回。
+   *
+   * 根因（探针实锤，见 docs 第 25 节）：老判据只看 `#log` + `sessionId` + `__logRoot`，
+   * 那一刻 `bootSessions → createSessionEx` **还没跑完**。它收尾里有
+   *   `logSetHistory(sid, [])` → `logSetLive(sid, null)` → `renderLog({force})` →
+   *   `renderTurns(开场白)`。
+   * 我们趁「它就绪了但还没清」的窗口把假历史塞进去，紧接着它一句 `logSetHistory([])`
+   * 把屏清空、画上开场白 —— seed 白塞。机器越慢（全量/加压）这个窗口越大。
+   * 真就绪实测 4200ms，满载时 **61 秒**，而老判据 <1s 就误判。
+   *
+   * 判据收口到 `waitPageHome`（scripts/_test-instance.mjs）：等首屏真实内容画出来、
+   * 且连续两拍稳定。以后新门禁一律用它，别再自己写一套。
+   */
+  if (!(await waitPageHome(cdp, { label: 'check-reasoning-toggle' }))) {
+    throw new Error('页面没就绪（等不到首屏真实内容：turns / .msg 一直是空的）');
   }
-  throw new Error('页面没就绪');
 }
 
 /** 屏幕状态：正文可见？思考可见？ */

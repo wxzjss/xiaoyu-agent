@@ -8,13 +8,17 @@
  * 数据用服务端的真实形状（publicSession 给插话消息带 steer + steerAt，
  * see server.mjs 的 `_atChars`），所以这条验的就是「F5 之后从历史重画」那条路。
  */
-import { startIsolated } from './_test-instance.mjs';
+import { startIsolated, waitPageHome } from './_test-instance.mjs';
 
 const PORT = { appPort: 8871, cdpPort: 9281 };
 
 const iso = await startIsolated(PORT);
 const list = await fetch('http://127.0.0.1:' + iso.cdpPort + '/json/list').then((r) => r.json());
-const page = list.find((t) => t.type === 'page' && /index\.html|\/$/.test(t.url || '')) || list.find((t) => t.type === 'page');
+/* 【2026-12-02 修·别再「匹配不上就随便拿一个 page」】
+ * 原来第二段兜底是 `|| list.find(t => t.type === 'page')`。浏览器刚起来时可能
+ * 还有一个 about:blank 的 page，兜底会把它拿来 eval —— 于是所有断言对着空白页跑，
+ * 报出来的是一屏「什么都没有」的假红。现在只认属于本实例 base 的那个 page。 */
+const page = list.find((t) => t.type === 'page' && String(t.url || '').startsWith(iso.base));
 if (!page) { console.log('没有可调试的页面'); process.exit(1); }
 const ws = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
@@ -27,7 +31,26 @@ const ev = async (expr) => {
   return r && r.result && r.result.result ? r.result.result.value : undefined;
 };
 await send('Runtime.enable');
-for (let i = 0; i < 60; i++) { if (await ev('!!(window.__logStore && window.sessionId)')) break; await new Promise((r) => setTimeout(r, 300)); }
+/* 【2026-12-02 修·老判据 → waitPageHome】
+ * 原来这里等的是 `!!(window.__logStore && window.sessionId)`，60 次 × 300ms = 18 秒。
+ * 那三者到位只说明 React 挂上了，`bootSessions → createSessionEx` 的收尾还没跑完：
+ * 紧接着还有 logSetHistory(sid, []) → logSetLive(null) → renderLog(force) → renderTurns(开场白)。
+ * 而这个门禁**自己第一件事就是 s.setHistory(sid, [])**（见下面第 42 行）——
+ * 正好和那段收尾撞车：它的夹具先塞进去，被收尾的 logSetHistory([]) 冲掉，断言全红。
+ * 现在先等首屏真有东西（连续两拍），再塞夹具。
+ *
+ * 注意适配层：`waitPageHome` 的探针是 `return (function(){...})()` 形式（函数体），
+ * 而本文件的 `ev()` 传的是**表达式**（给 CDP Runtime.evaluate 的 expression）。
+ * 所以这里不能直接复用 ev，要包一层 IIFE 把它转成表达式。 */
+const cdpLike = {
+  eval: (expr) => ev('(function(){' + expr + '})()'),
+};
+if (!(await waitPageHome(cdpLike, { label: 'check-steer-history-dom' }))) {
+  console.log('页面首屏 90 秒没就绪');
+  try { ws.close(); } catch (e) {}
+  try { await iso.stop(); } catch (e) {}
+  process.exit(1);
+}
 
 let pass = 0, fail = 0;
 const ok = (n, c, x) => { if (c) { pass++; console.log('  OK   ' + n + (x ? '  ' + x : '')); } else { fail++; console.log('  FAIL ' + n + (x ? '  ' + x : '')); } };
@@ -107,8 +130,17 @@ const again = await ev('(async function(){'
   + ' await new Promise(function(r){ setTimeout(r, 500); });'
   + ROWS_EXPR
   + '})()');
-ok('重画（切走再切回）后顺序一致', !!(again && JSON.stringify(again.rows) === JSON.stringify(out.rows)),
-  JSON.stringify(again && again.rows) + ' vs ' + JSON.stringify(out.rows));
+/* 【2026-12-02 补·别让这条在「两边都是 undefined」时假绿】
+ * 注入验证时发现：把就绪等待整个去掉，页面还没挂上 store，`out` 和 `again`
+ * 都是 `{__err:...}`（`ev()` 出错时返回的那个），`JSON.stringify(out.rows)` 两边都是
+ * `undefined` —— 字符串相等，这条照样绿。一条「结果必须一模一样」的断言，
+ * 在两边都拿不到结果时居然算通过，那它防的根本不是危害（记忆第 17 条）。
+ * 现在先要求两边都真的读到了行（数组且非空），再比一致。 */
+ok('重画（切走再切回）后顺序一致',
+  !!(Array.isArray(out && out.rows) && out.rows.length > 0
+    && Array.isArray(again && again.rows) && again.rows.length > 0
+    && JSON.stringify(again.rows) === JSON.stringify(out.rows)),
+  JSON.stringify(again && again.rows) + ' vs ' + JSON.stringify(out && out.rows));
 
 
 console.log('\n' + pass + ' 过 / ' + fail + ' 挂');

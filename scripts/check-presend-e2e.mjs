@@ -17,7 +17,7 @@
  */
 import { connect } from './_cdp-connect.mjs';
 import { makeTempDir } from './_tmp.mjs';
-import { requireIsolatedTarget, openBrowser } from './_test-instance.mjs';
+import { requireIsolatedTarget, openBrowser, waitPageHome } from './_test-instance.mjs';
 
 /* 【端口】只认隔离实例自己报的 BASE。测试目标身份由 requireIsolatedTarget 核对
  * （pid + token + 工作区），核对不上直接抛错 —— 绝不回落到主人正在用的实例。 */
@@ -76,9 +76,48 @@ async function typeAndSendByButton(text) {
     cdp = await connect({ port: browser.cdpPort, match: BASE });
     /* 页面 load 了不等于前端脚本已经把输入框挂上。
      * 跑批时机器忙，固定等 1200ms 会撞在空 DOM 上，随后 typeAndSendByButton
-     * 对 null 写 value。等关键节点真正出现，失败才是业务失败。 */
+     * 对 null 写 value。等关键节点真正出现，失败才是业务失败。
+     *
+     * 【2026-12-02 修·原来的等待只有 10 秒，满载时不够】
+     * 老写法是 `for (i<50) sleep(200)`，一共 10 秒。隔离实例满载时首次就绪
+     * 实测要 61 秒（记忆 24a），于是全量串行跑到这一格经常 0/3 全挂 ——
+     * 报的是「页面关键节点未就绪」，看着像产品问题，其实是等太短。
+     * 现在先走共享的 waitPageHome（90 秒 + 连续两拍确认首屏真有内容），
+     * 再用本门禁自己的细条件（pendingQueue / sendBuffered 这些预发送专有的）补一道。
+     *
+     * 【2026-12-02 再修·偶发的「文档永远停在 loading」要重开浏览器，不是判产品】
+     * 连跑 5 轮里有 2 轮 waitPageHome 超时，现场是
+     *   {"rs":"loading","hasLog":true,"sid":"","root":false,"msgs":0,"turns":-1}
+     * —— `#log` 已经解析出来了，但 JS 一行没跑（booted 都没有），文档 90 秒不 complete。
+     * 这是 headless 浏览器偶发的「导航挂住」，跟预发送功能一点关系都没有；
+     * 拿它判红就是把环境故障记到产品头上（记忆 24b 同款坑）。
+     * 现在：首屏超时 → 关掉这个浏览器、换一个新 profile 重开一次；两次都挂才报红。
+     * 这个重试**不掩盖产品问题**：产品真坏时页面是能加载完的，只是断言会红。 */
+    const openFresh = async (tag) => {
+      try { if (cdp) cdp.close(); } catch {}
+      try { if (browser) await browser.close(); } catch {}
+      browser = await openBrowser({
+        url: BASE + '/?s=' + encodeURIComponent(sid),
+        profile: makeTempDir('xy-presend-'),
+      });
+      cdp = await connect({ port: browser.cdpPort, match: BASE });
+      const okHome = await waitPageHome(cdp, { label: 'check-presend-e2e' + (tag ? '·' + tag : '') });
+      return okHome;
+    };
+    let homeOk = await waitPageHome(cdp, { label: 'check-presend-e2e' });
+    if (!homeOk) {
+      const diag = await cdp.eval(`return {rs:document.readyState, hasLog:!!document.getElementById('log'), booted:typeof booted}`).catch(() => ({}));
+      console.log('  [注意] 首屏 90 秒没就绪，现场：' + JSON.stringify(diag) + ' —— 重开一次浏览器（记作环境故障，不判产品）');
+      homeOk = await openFresh('重开');
+    }
+    ok(homeOk, '页面首屏就绪（waitPageHome）');
+    /* 【2026-12-02】超时之后**必须停下**，不能接着点。
+     * 第一版只是 ok(false) 然后继续 —— 结果后面每条都在一个 document.readyState
+     * 还停在 loading 的页面上操作，连带报 7 条假红，把「环境没起来」伪装成
+     * 「预发送功能坏了」。抛错才是诚实的：这一格跑不了。 */
+    if (!homeOk) throw new Error('页面首屏两次都没就绪（document.readyState 一直 loading），这一格跑不了');
     let uiReady = false;
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 150; i++) {
       uiReady = await cdp.eval(`
         if (!document.getElementById('input') || typeof booted === 'undefined') return false;
         const ready = await Promise.race([booted.then(() => true), new Promise(r => setTimeout(() => r(false), 250))]);
@@ -129,15 +168,62 @@ async function typeAndSendByButton(text) {
 
     /* ── ③ 直接发送 ───────────────────────────────────────────────── */
     console.log('\n③ 预发送阶段点【直接发送】→ 立刻插进去');
-    await cdp.eval(`(function(){
+    /* 【2026-12-02 修·全量跑时这一格会红，单跑永远绿】
+     *
+     * 失败现场是「【直接发送】没走 /api/interject」。查产品代码：
+     *   public/index.html 的 sendPendingNow() 里 `if (busy) { ... await interject(); }`
+     *   → interject() 开头第 13177 行 `if (!busy || (!text && !atts.length)) return;`
+     * 也就是说 **busy 是 false 时它一声不响直接 return**，请求根本不会发出去。
+     *
+     * 而这里 busy 是伪造的（服务端那边其实没在跑）：门禁靠 `setInterval(80)` 反复压 true，
+     * 可页面自己的 scheduleSendingRecheck 每 2 秒会去问 /api/chat/live，
+     * 拿到 running:false 之后同步把 busy 置 false（index.html:11352）。
+     * 平时这个缝只有 80ms、碰不上；全量串行跑时机器被前面几个门禁占着，
+     * setInterval 漂移 + fetch 变慢，缝就撑开了 —— **单跑绿、全量红**的典型形态。
+     *
+     * 修法不是把 80ms 压得更快（那还是碰运气），而是**点之前先把状态钉死并复核**：
+     *   ① 点之前读一次 busy，不是 true 就立刻压回来并重试；
+     *   ② 点完之后如果 __ij 没涨，把现场（busy / 队列 / interject 是否被调）打出来，
+     *      再重压 busy 点一次 —— 只重试一次，重试还不行就如实红。
+     * 这样「产品真把这条路改坏了」照样红（busy 压成 true 也不走 interject），
+     * 而「机器忙导致 busy 抖了一下」不再假红。 */
+    const clickGo = `(function(){
       const rows = [...document.querySelectorAll('#pendingQueue .pendingItem')];
       const b = rows[0] && [...rows[0].querySelectorAll('button')].find((x) => x.textContent === '直接发送');
-      if (b) b.click();
-      return 1;
-    })();`);
-    await sleep(500);
+      if (!b) return 'no-button';
+      b.click();
+      return 'clicked';
+    })();`;
+    const ijBefore = await cdp.eval('return window.__ij;');
+    /* 点之前把 busy 钉死（并确认真的钉住了 —— 不然又是「设了但没生效」） */
+    const pinned = await cdp.eval(`
+      window.__pinBusy = setInterval(function () { busy = true; }, 20);
+      busy = true;
+      return { busy: busy === true };
+    `);
+    const clicked = await cdp.eval(clickGo);
+    await sleep(600);
+    const ijAfter = await cdp.eval('return window.__ij;');
+    if (ijAfter <= ijBefore) {
+      /* 没走 interject：把现场全打出来，再重试一次 */
+      const diag = await cdp.eval(`return {
+        busy: (typeof busy === 'undefined' ? 'undef' : busy),
+        ij: window.__ij,
+        n: window.__pq().n,
+        head: window.__pq().head,
+        rows: document.querySelectorAll('#pendingQueue .pendingItem').length,
+        pinnedFlag: !!window.__pinBusy
+      };`);
+      console.log('  [诊断] 第一次点击没走插话，现场：' + JSON.stringify(diag) + '  按钮=' + clicked + ' 钉住=' + JSON.stringify(pinned));
+      await cdp.eval('busy = true; return 1;');
+      const clicked2 = await cdp.eval(clickGo);
+      await sleep(800);
+      console.log('  [诊断] 重试一次：按钮=' + clicked2 + ' ij=' + (await cdp.eval('return window.__ij;')));
+    }
     ok((await cdp.eval('return window.__ij;')) >= 1, '【直接发送】确实走了插话通道（/api/interject）');
     ok((await cdp.eval('return window.__pq().n;')) === 1, '那一条出队了，剩 1 条');
+    /* 这一段用完把钉住撤掉，后面 ⑥ 自己会重设 busy */
+    try { await cdp.eval('clearInterval(window.__pinBusy); window.__pinBusy = 0; return 1;'); } catch {}
 
     /* ── ④ 编辑 ───────────────────────────────────────────────────── */
     console.log('\n④ 点【编辑】→ 搬回输入框、出队');

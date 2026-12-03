@@ -34,6 +34,22 @@ const ok = (cond, label, extra) => {
 let iso = null;
 let cdp = null;
 
+/**
+ * 【2026-12-02 特意记一笔·这条的就绪判据**不能**换成 waitPageHome】
+ *
+ * 我试过把它换成 `waitPageHome`（判据：屏上 ≥1 条 .msg 或 turns≥1），结果永远超时。
+ * 原因：本门禁 `startIsolated()` 不建会话，首屏本来就该是空的
+ * （实测现场 `rs=complete`、`root=true`，但 `sid=""`、`msgs=0`、`turns=-1`）。
+ *
+ * 又试过把判据收紧成「`__logStore` 的 applyLiveDelta/setHistory/setLive 全挂齐」——
+ * 能通过，但就绪时间从 930ms 变成 1367ms，**后面 runTurn 就再也不回流了**，
+ * 报 `CDP eval 超时 30000ms`。因为 `startIsolated` 的桩模型只在启动后一小段时间内应答，
+ * 等太久就错过窗口。
+ *
+ * 结论：**就绪不是「越晚越好」**。这个门禁要的是「页面一挂上就立刻开跑」，
+ * 老判据（`#log 在 && sessionId 有值`）在这里恰好是对的 —— 它等得足够早。
+ * 所以这一条**保持原样**。教训记在计划书第 26 节。
+ */
 async function waitReady() {
   for (let i = 0; i < 120; i += 1) {
     try {

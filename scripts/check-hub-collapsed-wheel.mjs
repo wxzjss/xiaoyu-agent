@@ -27,7 +27,7 @@
  *
  * 用法：node scripts/check-hub-collapsed-wheel.mjs
  */
-import { startIsolated } from './_test-instance.mjs';
+import { startIsolated, waitPageHome } from './_test-instance.mjs';
 import { connect } from './_cdp-connect.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -102,6 +102,8 @@ window.__hwState = function () {
     logTop: log ? Math.round(log.scrollTop) : -1,
     logH: log ? Math.round(log.scrollHeight) : -1,
     logClient: log ? Math.round(log.clientHeight) : -1,
+    /* 能滚到的最大 scrollTop —— 判「还有没有往下滚的余量」要用它 */
+    logMax: log ? Math.round(log.scrollHeight - log.clientHeight) : -1,
     hubOpen: d ? !!d.open : null,
     bodyTop: body ? Math.round(body.scrollTop) : -1,
     bodyScrollable: body ? body.scrollHeight > body.clientHeight + 1 : null,
@@ -154,13 +156,26 @@ async function boot() {
   iso = await startIsolated();
   console.log('隔离实例 ' + iso.base + '（CDP ' + iso.cdpPort + '）');
   cdp = await connect({ port: iso.cdpPort });
-  for (let i = 0; i < 100; i++) {
-    try {
-      const v = await cdp.eval('return { ready: !!document.getElementById("log"), sid: window.sessionId || "", react: !!window.__logRoot };');
-      if (v && v.ready && v.sid && v.react) break;
-    } catch (e) { /* 还没就绪 */ }
-    await sleep(300);
-  }
+  /**
+   * 【2026-12-03 修·等到真首屏，别看「三件套到位」】
+   *
+   * 原来是 100×300ms 轮询 `#log 在 && sessionId 非空 && __logRoot 在`，
+   * 三者齐了就往下跑。实测这个判据**太早**：`bootSessions → createSessionEx` 的收尾
+   * 还没跑完，紧接着的 `logSetHistory(sid, [])` 会把刚铺上去的内容整体清掉。
+   *
+   * 取证方式（.tmp-inject/dbg-hub.mjs，1.6 秒内三次采样同一个 #log）：
+   *   t=0     scrollHeight=970  scrollTop=640  childCount=7
+   *   t=400ms scrollHeight=970  scrollTop=640  childCount=7
+   *   t=1600ms scrollHeight=330  scrollTop=0    childCount=1   ← 被 logSetHistory([]) 清了
+   *
+   * 后果就是这条门禁时红时绿：铺完历史、柜子造好、logH 也确实 > logClient，
+   * 可再隔一拍内容被清空 → 没有可滚空间 → 「往上滚」0→0 假挂。
+   * 全量那次碰巧抢在清空之前跑完，就成了 16/0；单跑就变成 13/3。
+   *
+   * 换成共享判据 waitPageHome（屏幕上真有 ≥1 条 .msg 且连续两拍稳定）。
+   */
+  const homeOk = await waitPageHome(cdp, { label: 'check-hub-collapsed-wheel' });
+  if (!homeOk) throw new Error('页面首屏 90 秒没就绪（不是产品问题；现场见上面的日志）');
   await cdp.eval(SEED + '\nreturn 1;');
 }
 
@@ -202,32 +217,74 @@ async function main() {
   ok(st.sumRect && st.sumRect.y > 0, '柜门在可视范围内', JSON.stringify(st.sumRect));
 
   console.log('\n二、收起态：滚轮落在柜门上，必须带动外层上下文');
+  /**
+   * 【2026-12-03 修·「往上滚」这条会因为没有上滚空间而假挂】
+   *
+   * 现场：复跑时 beforeUp.logTop=0 → afterUp.logTop=0，断言红「往上滚：外层聊天区真的滚了」。
+   * 可这不是产品没滚，是**本来就没得往上滚** —— 此时 #log.scrollTop 已经是 0（顶到头了）。
+   * 全量回归那次能过，是因为当时 __hwCenter 把 scrollTop 推到了 250，碰巧有余量。
+   * 而 __hwCenter 的落点取决于柜子在历史里的位置和当时的布局，两个方向都可能。
+   *
+   * 「条件不成立」和「功能坏了」必须分开：
+   * 先**主动造出上滚空间**（往下挪一段），再造不出就明说这一格验不了，而不是判红。
+   * 判据也从「值变了」收紧成「变小了」（Δ<0），因为这才是「往更早的方向」。
+   */
+  const preUp = await cdp.eval(`return (function () {
+    var log = document.getElementById('log');
+    if (!log) return { err: 'no-log' };
+    var max = log.scrollHeight - log.clientHeight;
+    // 往上滚要有余量：先往下推一段（不超过 1/3 屏，免得柜门被推出视口）
+    if (log.scrollTop < 80) {
+      log.scrollTop = Math.min(max, 240);
+    }
+    window.__hwCenter('#hwHub > summary', 0.45);
+    return { scrollTop: Math.round(log.scrollTop), max: Math.round(max) };
+  })()`);
+  await sleep(250);
   const before = await cdp.eval('return window.__hwState();');
   ok(before.sumRect && before.sumRect.visible === true,
     '柜门这次真的在可视区里（坐标不会落到 footer 上）', JSON.stringify(before.sumRect));
-  await wheelAt(before.sumRect.x, before.sumRect.y, -120);   // 往上滚（看更早的内容）
-  const afterUp = await cdp.eval('return window.__hwState();');
-  ok(afterUp.logTop !== before.logTop,
-    '往上滚：外层聊天区真的滚了',
-    before.logTop + ' → ' + afterUp.logTop);
-  ok(afterUp.logTop < before.logTop, '而且是往「更早」的方向（scrollTop 变小）',
-    'Δ=' + (afterUp.logTop - before.logTop));
-  ok(afterUp.bodyTop === 0,
-    '收起态柜子内部纹丝不动（主人报的「柜子里面的内容也滚」已修）',
-    'bodyTop=' + afterUp.bodyTop);
+  /* 空间不足时明说「这一格验不了」，不能假装通过、也不该判产品红 */
+  const canScrollUp = Number(before.logTop) > 0;
+  ok(canScrollUp, '上滚前确实有可回退的空间（否则这一格验不了）',
+    'logTop=' + before.logTop + ' 造空间结果=' + JSON.stringify(preUp));
+  if (canScrollUp) {
+    await wheelAt(before.sumRect.x, before.sumRect.y, -120);   // 往上滚（看更早的内容）
+    const afterUp = await cdp.eval('return window.__hwState();');
+    ok(afterUp.logTop < before.logTop,
+      '往上滚：外层聊天区真的滚了（且往「更早」的方向）',
+      before.logTop + ' → ' + afterUp.logTop + '（Δ=' + (afterUp.logTop - before.logTop) + '）');
+    ok(afterUp.bodyTop === 0,
+      '收起态柜子内部纹丝不动（主人报的「柜子里面的内容也滚」已修）',
+      'bodyTop=' + afterUp.bodyTop);
+  }
 
   /* 上滚之后柜门往下挪了，可能已经滑出视口 —— 重新居中再发第二发，
    * 否则第二发落在空气上，会假挂（第一次跑就是这个原因）。 */
-  await cdp.eval('return window.__hwCenter("#hwHub > summary", 0.45);');
+  await cdp.eval(`return (function () {
+    var log = document.getElementById('log');
+    if (log) {
+      var max = log.scrollHeight - log.clientHeight;
+      // 往下滚要有余量：滚到底就再滚不动了（同上，另一半假挂）
+      if (log.scrollTop > max - 80) log.scrollTop = Math.max(0, max - 240);
+    }
+    window.__hwCenter('#hwHub > summary', 0.45);
+    return 1;
+  })()`);
   await sleep(250);
   const mid = await cdp.eval('return window.__hwState();');
   ok(mid.sumRect && mid.sumRect.visible === true && /SUMMARY/.test(String(mid.hitSum || '')),
     '下滚前柜门仍在视口内，且坐标真的命中柜门', 'hit=' + mid.hitSum);
-  await wheelAt(mid.sumRect.x, mid.sumRect.y, 120);          // 往下滚
-  const afterDown = await cdp.eval('return window.__hwState();');
-  ok(afterDown.logTop > mid.logTop, '往下滚：外层聊天区也滚了（双向都通）',
-    mid.logTop + ' → ' + afterDown.logTop);
-  ok(afterDown.bodyTop === 0, '往下滚时柜子内部仍然不动', 'bodyTop=' + afterDown.bodyTop);
+  const canScrollDown = Number(mid.logTop) < Number(mid.logMax);
+  ok(canScrollDown, '下滚前确实还有往下滚的余量（否则这一格验不了）',
+    'logTop=' + mid.logTop + ' / max=' + mid.logMax);
+  if (canScrollDown) {
+    await wheelAt(mid.sumRect.x, mid.sumRect.y, 120);          // 往下滚
+    const afterDown = await cdp.eval('return window.__hwState();');
+    ok(afterDown.logTop > mid.logTop, '往下滚：外层聊天区也滚了（双向都通）',
+      mid.logTop + ' → ' + afterDown.logTop);
+    ok(afterDown.bodyTop === 0, '往下滚时柜子内部仍然不动', 'bodyTop=' + afterDown.bodyTop);
+  }
 
   console.log('\n三、展开态回归：柜子开着时，滚轮该归柜子自己');
   await cdp.eval('(function(){var d=document.getElementById("hwHub");d.open=true;return 1;})();');
@@ -250,7 +307,25 @@ async function main() {
   }
 
   console.log('\n── 收起柜子的滚轮：' + pass + ' 过 / ' + fail + ' 挂 ──');
-  await iso.stop();
+  /**
+   * 【2026-12-03 修·收尾没干净不许把 16/0 全过判成红】
+   *
+   * 全量回归里这条红了，日志是：
+   *   ── 收起柜子的滚轮：16 过 / 0 挂 ──
+   *   探针自己挂了：Error: 调试浏览器没退干净（端口 55345 还在听）
+   * 也就是说**产品一条都没挂**，红的是收尾这一步。`iso.stop()` 抛错会一路冒到
+   * main().catch 的 `process.exit(1)`，把环境问题算成了产品问题。
+   * （同一个坑在 check-ask-approval 上也踩过，已修。）
+   *
+   * 但也不能静默吞掉：收尾没干净会攒临时目录、还占着端口影响下一个门禁。
+   * 所以降到 console.warn 明写出来，退出码仍由断言决定。
+   */
+  try {
+    await iso.stop();
+  } catch (e) {
+    console.warn('  [warn] 收实例没干净（不影响上面的断言结论，但要留意下一条门禁）：'
+      + (e && e.message ? e.message : e));
+  }
   process.exit(fail ? 1 : 0);
 }
 

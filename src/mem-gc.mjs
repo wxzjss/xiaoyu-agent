@@ -179,13 +179,44 @@ function stateDir() {
 /**
  * 现在还有哪些会话「算活着」。
  * 包括 sessions/ 里的，也包括 sessions/.trash 里的 —— 回收站里的还能还原。
+ *
+ * ══ 【2026-12-03 修·读不到会话目录 = 「一台机器上所有会话都死了」】══
+ *
+ * 原来两处 `catch { continue; }` —— 读目录失败就当这个目录里没有会话。
+ * 而它的返回值直接决定「谁是孤儿」：**集合为空 = 一切都是孤儿**。
+ * 于是杀软锁、权限抖动、磁盘故障造成的**一次 readdir 失败**，
+ * 就会让 slim / folded / chronicle / images 里**全部**归档被判孤儿、
+ * 打包并从原位置搬走。
+ *
+ * 实测（注入 sessions 目录 readdir 抛 EPERM，隔离目录）：
+ *   · 会话 `sessLive.json` 好端端躺在那儿；
+ *   · 它的 `slim/sessLive/` 与 `folded/sessLive.md` 却双双被收走。
+ *
+ * 而且这条最阴的地方是：**它看起来完全正常**。日志只会说「回收了 N 个孤儿」，
+ * 主人要等到翻某个老会话发现压缩存档不见了才会察觉。
+ *
+ * 修法：读失败**不许当成空**。返回 null 表示「不知道谁活着」，
+ * 调用方见到 null 就整轮放弃回收（宁可这次不回收，也不能瞎删）。
  */
 function liveSessions() {
   const set = new Set();
+  let anyFailed = false;
   for (const rel of ['sessions', join('sessions', '.trash')]) {
     const dir = join(stateDir(), rel);
     let list = [];
-    try { list = fs.readdirSync(dir); } catch { continue; }
+    try {
+      /* 主 sessions 目录必须存在；.trash 不存在是正常的（新建的库还没有） */
+      if (!fs.existsSync(dir)) {
+        if (rel === 'sessions') { anyFailed = true; break; }
+        continue;
+      }
+      list = fs.readdirSync(dir);
+    } catch {
+      /* 读不了 → 不知道谁活着。主目录失败是致命的，.trash 失败也算不可信：
+       * 回收站里的会话一样可能被恢复，漏掉它们就是误删。 */
+      anyFailed = true;
+      break;
+    }
     for (const f of list) {
       const m = /^(.+)\.json$/.exec(f);
       /* 【2026-11-26 修·trash 里的文件名带时间戳，剥掉后缀才是会话 id】
@@ -203,6 +234,21 @@ function liveSessions() {
       }
     }
   }
+  /* null = 不知道谁活着 → 调用方必须整轮放弃（见上面那段注释） */
+  if (anyFailed) return null;
+  /**
+   * 【2026-12-03 加·读成功但一个会话都没有，同样不可信】
+   *
+   * 上面挡的是「读不出来」。但还有第二种情况：**读成功、返回空数组**。
+   * 这在这台机器上不代表「服务器上真的没有会话」——
+   * 杀软扫描、同步盘、目录刚被别的进程重建、测试脚本删光会话，
+   * 都会留下这个瞬间状态。而空集合的语义是「所有会话都死了」，
+   * 拿它去判孤儿就是一次性把整台机器的压缩存档全搬走。
+   *
+   * 判据：一个正常在用的库不可能一条会话都没有。宁可这一轮不回收
+   * （下一轮就好了），也绝不基于「我刚才看到 0 个会话」去删东西。
+   */
+  if (!set.size) return null;
   return set;
 }
 
@@ -288,6 +334,28 @@ function packToGz(files, outPath) {
   if (!flat.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped: 0, lossy: 0 };
   let skipped = 0;
   let lossy = 0;
+  /**
+   * ══ 【2026-12-03 修·读不出来的文件被「打包成功」顺手删掉了】══
+   *
+   * 下面这个删除循环原来遍历的是 `flat`（展开后的**全部**文件），
+   * 而 `skipped` 只是在读取阶段 `+= 1` 记了一笔 —— 它**没有**把文件从删除列表里摘掉。
+   * 于是：读不出来 → 没进包 → 原件照样 unlink。
+   *
+   * 而 mem-gc.mjs:506 那行日志写的是「读不出来，**没进包也没删**」——
+   * 那句话是假的。实测（注入 readFileSync 抛 EACCES）：
+   *   原树 3 个文件（其中 1 个读不出来）→ packed=3、目录整棵被删、
+   *   包里只有 2 行，那个文件连同内容永久消失。
+   *
+   * 更狠的是目录形态：`expandToFiles` 里 readdir 失败会直接 return，
+   * 那棵子树**一个文件都没枚举到**，而后面 `rmDirSafe(f.path)` 是
+   * `rmSync(recursive, force)` —— 整棵子树连内容一起没了，连 skipped 都不加。
+   *
+   * 这些目录装的是 slim / tool-out / genimg / images / outbox，
+   * 全都是**唯一副本**（生图重跑也不一定同一张）。
+   *
+   * 修法：单独记一份「真正进了包」的清单，删除只遍历这一份。
+   */
+  const packedFiles = [];
   for (const f of flat) {
     try {
       /**
@@ -323,7 +391,8 @@ function packToGz(files, outPath) {
       if (reversible) rec.text = asText;
       else { rec.b64 = buf.toString('base64'); lossy += 1; }
       lines.push(JSON.stringify(rec));
-    } catch { skipped += 1; /* 读不出来的跳过，不影响别的 */ }
+      packedFiles.push(f);      // ← 只有进了包的才允许删
+    } catch { skipped += 1; /* 读不出来的跳过，也不许删（见上面那段注释） */ }
   }
   if (!lines.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped, lossy };
   const gz = zlib.gzipSync(Buffer.from(lines.join('\n'), 'utf8'), { level: 6 });
@@ -333,7 +402,7 @@ function packToGz(files, outPath) {
   fs.renameSync(tmp, outPath);      // 先落稳再删原件，绝不留半个包
   let packed = 0;
   let freedBytes = 0;
-  for (const f of flat) {
+  for (const f of packedFiles) {
     /* 【不许静默】原来的 `catch {}` 会把「文件明明还在、却算进了 freed」盖住。
      * 现在只有真删成功才计字节，删失败也计一笔账，让调用方知道。 */
     try {
@@ -346,6 +415,20 @@ function packToGz(files, outPath) {
   /* 目录形态的壳子：里面清空了，把空目录也收掉（收不掉不算失败，下次再试） */
   for (const f of files) {
     if (!f.isDir) continue;
+    /**
+     * ══ 【2026-12-03 修·只有「整棵子树都干净了」才能删目录】══
+     *
+     * 原来这里无条件 `rmDirSafe(f.path)`（= rmSync recursive force）。
+     * 只要这个目录里**有一个**文件读不出来，或者 expandToFiles 的 readdir 失败
+     * 让某棵子树根本没被枚举到，这一刀就会把剩下的一切连内容一起抹掉。
+     *
+     * 现在先看一眼：目录里还有东西就说明有文件没进包（或读不出来），
+     * 那就**整个留着**，下次再收。宁可多占一轮空间，绝不冒删掉唯一副本的险。
+     */
+    try {
+      const left = fs.readdirSync(f.path);
+      if (left.length) continue;     // 还有东西 → 有文件没被收走，目录不许删
+    } catch { continue; }            // 读不了这个目录 → 更不许删
     try { rmDirSafe(f.path); } catch {}
   }
   return { packed, bytes: gz.length, freedBytes, skipped, lossy };
@@ -359,6 +442,22 @@ function packToGz(files, outPath) {
 export function scanGc({ days = 14, maxFiles = 3000 } = {}) {
   const base = stateDir();
   const live = liveSessions();
+  /**
+   * ══ 【2026-12-03 修·不知道谁活着就整轮别动】══
+   *
+   * `liveSessions()` 读不出会话目录时返回 null（原因见那个函数注释）。
+   * 这时**必须**直接收工：空集合的语义是「所有会话都死了」，
+   * 拿它去判孤儿 = 把整台机器的压缩存档、工具原文、生成图全部搬走。
+   *
+   * 返回的 `unknownLive:true` 让上层能显式说「这次没回收，因为读不到会话列表」，
+   * 而不是打一行「没有要回收的孤儿 —— 干净的」把真相盖掉。
+   */
+  if (live === null) {
+    return {
+      items: [], total: 0, totalBytes: 0, testN: 0, testBytes: 0,
+      deferred: 0, byKind: {}, missing: [], cutoffDays: days, unknownLive: true,
+    };
+  }
   /* 【2026-11-30 加】只有存在 refCheck 类条目时才去拼那坨正文 ——
    * 拼一次要读全部活会话，没必要为用不到的表白付这笔钱。 */
   const REF = KINDS.some((k) => k.refCheck) ? liveReferencedNames(live) : null;
@@ -468,6 +567,23 @@ function rmDirSafe(dir) {
  */
 export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress = null } = {}) {
   const scan = scanGc({ days, maxFiles });
+  /**
+   * ══ 【2026-12-03 加·读不到会话列表 = 一个字都不许删】══
+   *
+   * 这条挡在 dryRun 分支**前面**：连「清单」都不该给 —— 给出来就会有人照着它去删。
+   * 真跑时更是一步都不许动，直接返回一个显式的 unknownLive。
+   */
+  if (scan.unknownLive) {
+    try {
+      console.warn('[mem-gc] 拿不到可信的会话列表（sessions/ 或 .trash 读不出来，'
+        + '或者读出来一个会话都没有），这一轮**一个都没回收** —— '
+        + '不知道谁还活着的时候，空集合等于「全是孤儿」');
+    } catch {}
+    return {
+      ...scan, dryRun, packed: 0, dropped: 0, freed: 0, files: [],
+      unknownLive: true,
+    };
+  }
   if (dryRun) {
     return { ...scan, dryRun: true, packed: 0, dropped: 0, freed: 0, files: [] };
   }

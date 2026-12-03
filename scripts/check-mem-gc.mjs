@@ -59,6 +59,32 @@ function age(fp, days) {
   fs.utimesSync(fp, t, t);
 }
 
+/**
+ * 【2026-12-03 加·门禁自己造过假红】
+ *
+ * `scanGc` 的年龄判据是 `st.mtimeMs >= cutoff → 跳过`（还新鲜，可能是别人正在写），
+ * cutoff = `Date.now() - days * 86400000`。
+ *
+ * 于是 `days: 0` 的用例里，**刚写出来的目录 mtime 会和 cutoff 落在同一毫秒**，
+ * `>=` 成立 → 这一轮不收 → 断言随机变红。实测连跑三次：过、挂、过。
+ * 那不是被测代码的问题，是门禁用「0 天」去赌毫秒。
+ *
+ * 修法：别赌。造完夹具就把整棵树（含子目录）倒回过去，让「早于 cutoff」是确定的。
+ */
+function ageTree(base, daysBack = 0.01 /* ≈15 分钟前 */) {
+  const t = (Date.now() - daysBack * 86400000) / 1000;
+  (function walk(p) {
+    let st;
+    try { st = fs.statSync(p); } catch { return; }
+    if (st.isDirectory()) {
+      let kids = [];
+      try { kids = fs.readdirSync(p); } catch { kids = []; }
+      for (const f of kids) walk(path.join(p, f));
+    }
+    try { fs.utimesSync(p, t, t); } catch {}
+  })(base);
+}
+
 console.log('一、准备一个隔离场景');
 {
   /* 活着的会话 liveA（很旧，但不能动）+ 回收站里的 trashB */
@@ -430,6 +456,182 @@ console.log('\n六、源码层面的硬约束（防止以后有人改坏）');
   ok('打包成功才删（先 rename 再 unlink）', /renameSync\(tmp, outPath\)[\s\S]{0,300}unlinkSync/.test(src));
   ok('有 days 保护期', /days = 14/.test(src));
   ok('有 maxFiles 限流', /maxFiles/.test(src));
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+ * 七、读不出来 / 不知道谁活着 —— 这两件事以前都会被「正常回收」掩盖
+ *
+ * 这一节守的是 2026-12-03 挖出来的三个缺陷。共同形状：
+ * **代码看起来在「跳过出问题的那个」，实际把「出问题」当成了「确定没有」。**
+ *
+ *   ⑦a 读不出来的文件 → 旧代码只记一笔 skipped，删除循环照样 unlink
+ *   ⑦b 目录里 readdir 失败 → 那棵子树没被枚举，而 rmDirSafe(recursive) 整棵删
+ *   ⑦c 会话列表读失败/为空 → 空集合 = 一切皆孤儿 → 全部归档搬走
+ *
+ * 三个都用**注入**验（patch 掉对应 API，让被测代码真走到那条错误分支），
+ * 不是复刻逻辑 —— 复刻只能证明「我理解的实现是对的」。
+ * ═══════════════════════════════════════════════════════════════════ */
+
+console.log('\n七、读不出来 / 不知道谁活着（三个「把异常当成空」的坑）');
+{
+  /* ── ⑦a 读不出来的文件，不许删 ── */
+  const dirA = S('slim', 'unreadable-sess');
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.writeFileSync(path.join(dirA, 'ok1.txt'), 'GOOD-ONE');
+  fs.writeFileSync(path.join(dirA, 'ok2.txt'), 'GOOD-TWO');
+  const SECRET = 'IRREPLACEABLE-MUST-SURVIVE-' + Date.now();
+  const badFile = path.join(dirA, 'unreadable.txt');
+  fs.writeFileSync(badFile, SECRET);
+  /* 必须老化：否则「还在」可能只是因为「本来就不够旧」，跟注入无关 → 假绿 */
+  ageTree(dirA);
+
+  const origReadSync = fs.readFileSync.bind(fs);
+  let patchHits = 0;
+  fs.readFileSync = function (p, ...rest) {
+    if (String(p).includes('unreadable.txt')) {
+      patchHits++;
+      const e = new Error('EACCES: permission denied, open ' + p);
+      e.code = 'EACCES';
+      throw e;
+    }
+    return origReadSync(p, ...rest);
+  };
+  let rA;
+  try { rA = gc.runGc({ days: 0, maxFiles: 50 }); }
+  finally { fs.readFileSync = origReadSync; }
+
+  ok('⑦a 注入真的生效了（被测代码走到了抛错分支）', patchHits > 0, 'hits=' + patchHits);
+  ok('⑦a 读不出来的那个文件还在（不许「没进包却删掉」）', fs.existsSync(badFile));
+  ok('⑦a 它的内容一个字没少', fs.existsSync(badFile) && origReadSync(badFile, 'utf8') === SECRET);
+
+  const zlib = await import('node:zlib');
+  const packsA = fs.existsSync(S('_gc', 'slim')) ? fs.readdirSync(S('_gc', 'slim')) : [];
+  const allText = packsA.map((p) => {
+    try { return zlib.gunzipSync(origReadSync(path.join(S('_gc', 'slim'), p))).toString('utf8'); } catch { return ''; }
+  }).join('\n');
+  ok('⑦a 可读的那两个确实进了包（证明这一轮真的跑了打包）',
+    allText.includes('GOOD-ONE') && allText.includes('GOOD-TWO'));
+  ok('⑦a 读不出来的那个没进包（所以上一条「还在」才有意义）', !allText.includes('IRREPLACEABLE-MUST-SURVIVE'));
+  ok('⑦a 目录里还有东西时不许删目录（整棵留着）', fs.existsSync(dirA));
+
+  /* ── ⑦b 目录里某棵子树 readdir 失败 → 不许 recursive 整棵删 ── */
+  const rootB = S('slim', 'deepfail-sess');
+  const deepB = path.join(rootB, 'subdeep');
+  fs.mkdirSync(deepB, { recursive: true });
+  fs.writeFileSync(path.join(rootB, 'normal.txt'), 'NORMAL-PAYLOAD');
+  const DEEP = 'DEEP-ONLY-COPY-MUST-SURVIVE';
+  fs.writeFileSync(path.join(deepB, 'deep-only.txt'), DEEP);
+  ageTree(rootB);      // 同上：够旧才谈得上「该不该删」
+
+  const origReaddir2 = fs.readdirSync.bind(fs);
+  let deepHits = 0;
+  fs.readdirSync = function (p, ...rest) {
+    const s = String(p).replace(/\\/g, '/');
+    /* 只让 expandToFiles 那一次失败：否则 rmSync 也会因为读不了而删失败，
+     * 那样「整棵被误删」这个危害就复现不出来，断言会变成假绿。 */
+    if (s.endsWith('/slim/deepfail-sess/subdeep') && (new Error().stack || '').includes('expandToFiles')) {
+      deepHits++;
+      const e = new Error('EPERM: scandir ' + p);
+      e.code = 'EPERM';
+      throw e;
+    }
+    return origReaddir2(p, ...rest);
+  };
+  try { gc.runGc({ days: 0, maxFiles: 50 }); }
+  finally { fs.readdirSync = origReaddir2; }
+
+  ok('⑦b 注入真的生效了（expandToFiles 那一层抛过错）', deepHits > 0, 'hits=' + deepHits);
+  ok('⑦b 没被枚举到的深层唯一副本还在（不许 recursive 一刀切）',
+    fs.existsSync(path.join(deepB, 'deep-only.txt')));
+  ok('⑦b 它的内容没丢',
+    fs.existsSync(path.join(deepB, 'deep-only.txt'))
+    && fs.readFileSync(path.join(deepB, 'deep-only.txt'), 'utf8') === DEEP);
+  ok('⑦b 整个会话目录还留着（里面有没进包的东西）', fs.existsSync(rootB));
+
+  /* ── ⑦c 会话列表读不出来 / 读成空 → 一个字都不许收 ── */
+  const dirC = S('slim', 'live-sess');
+  fs.mkdirSync(dirC, { recursive: true });
+  fs.writeFileSync(path.join(dirC, 'x.txt'), 'LIVE-ARCHIVE-DATA');
+  const liveSessJson = S('sessions', 'live-sess.json');
+  fs.mkdirSync(S('sessions'), { recursive: true });
+  fs.writeFileSync(liveSessJson, JSON.stringify({ id: 'live-sess' }));
+  /* 归档必须够旧 —— 否则「归档还在」只是因为不够旧，guard 拆了也照样绿 */
+  ageTree(dirC);
+
+  /* 先验「读失败」这一支 */
+  const origReaddir3 = fs.readdirSync.bind(fs);
+  let sessHits = 0;
+  fs.readdirSync = function (p, ...rest) {
+    const s = String(p).replace(/\\/g, '/');
+    if (s.endsWith('/.state/sessions')) {
+      sessHits++;
+      const e = new Error('EPERM: scandir ' + p);
+      e.code = 'EPERM';
+      throw e;
+    }
+    return origReaddir3(p, ...rest);
+  };
+  let rC;
+  try { rC = gc.runGc({ days: 0, maxFiles: 50 }); }
+  finally { fs.readdirSync = origReaddir3; }
+
+  ok('⑦c 注入真的生效了（sessions 目录抛过错）', sessHits > 0, 'hits=' + sessHits);
+  ok('⑦c 读不到会话列表 → 一个都不收（不是「全是孤儿」）', rC.total === 0, 'total=' + rC.total);
+  ok('⑦c 明确标了 unknownLive（不许伪装成「干净的」）', rC.unknownLive === true);
+  ok('⑦c 活会话的归档原封不动', fs.existsSync(dirC));
+
+  /* 再验「读成功但空」这一支 —— 这才是最容易漏的：
+   * 目录好好开着，只是那一刻没有 .json，空集合同样等于「全死」。
+   *
+   * 注意：不能简单改名成 `xxx.json.hidden` —— liveSessions 对
+   * 「不以 . 或 _ 开头」的条目有个宽松兜底（<id>-<时间戳>.json 那种），
+   * 会把它认回成会话 id。那不是 bug，是保守方向（宁可多认几个活会话）。
+   *
+   * 也不能只挪走这一个会话：准备段造的 liveA.json 还在里面，
+   * 那样 sessions/ 非空、live 集合非空，测的就不是「空」这一支了
+   * （第一版就栽在这——挪走一个还剩一个，total=2，断言红得莫名其妙）。
+   * **要真正造出「空目录」，得把 sessions/ 连同 .trash 一起清空。** */
+  const park = path.join(DIR, 'parked-sessions');
+  fs.mkdirSync(park, { recursive: true });
+  const parked = [];
+  for (const sub of ['sessions', path.join('sessions', '.trash')]) {
+    const d = S(sub);
+    if (!fs.existsSync(d)) continue;
+    for (const f of fs.readdirSync(d)) {
+      if (sub === 'sessions' && f === '.trash') continue;
+      const from = path.join(d, f);
+      const to = path.join(park, sub.replace(/[\\/]/g, '_') + '__' + f);
+      fs.renameSync(from, to);
+      parked.push([from, to]);
+    }
+  }
+  const leftInSessions = fs.existsSync(S('sessions'))
+    ? fs.readdirSync(S('sessions')).filter((f) => f !== '.trash').length : 0;
+  ok('⑦c 场景造对了：那一刻 sessions/ 里真的一个会话都没有',
+    leftInSessions === 0, '还剩 ' + leftInSessions + ' 个 —— 那就没测到「空」这一支');
+
+  let rC2;
+  try { rC2 = gc.runGc({ days: 0, maxFiles: 50 }); }
+  finally {
+    for (const [from, to] of parked) { try { fs.renameSync(to, from); } catch {} }
+  }
+
+  ok('⑦c 会话目录读成功但一个会话都没有 → 同样一个都不收',
+    rC2.total === 0, 'total=' + rC2.total);
+  ok('⑦c 这一支也标 unknownLive', rC2.unknownLive === true);
+  ok('⑦c 那一刻归档也完好', fs.existsSync(dirC));
+  ok('⑦c 搬回来的会话没丢（用例自己也得干净）',
+    fs.existsSync(liveSessJson) && fs.existsSync(S('sessions', 'liveA.json')));
+
+  /* 反例：会话确实存在时，孤儿照样要收 —— 别把保护做成「什么都不干」 */
+  const orphanD = S('slim', 'truly-orphan');
+  fs.mkdirSync(orphanD, { recursive: true });
+  fs.writeFileSync(path.join(orphanD, 'y.txt'), 'ORPHAN-DATA');
+  ageTree(orphanD);   // 反例尤其不能靠毫秒运气
+  const rC3 = gc.runGc({ days: 0, maxFiles: 50 });
+  ok('⑦c 反例：真有孤儿时照样收（保护不许变成「永远不干活」）',
+    !fs.existsSync(orphanD), 'orphan still exists=' + fs.existsSync(orphanD));
+  ok('⑦c 反例：这一轮没标 unknownLive', !rC3.unknownLive);
 }
 
 console.log('\n' + (fail ? '✗ ' + fail + ' 项没过' : '✓ 全部通过') + '（' + pass + ' 过 / ' + fail + ' 挂）');

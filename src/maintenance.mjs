@@ -115,27 +115,24 @@ function uniqueOut(p) {
 async function packBatch(files, outPath) {
   const lines = [];
   /**
-   * 【2026-11-30 修·这份（第三份）packToGz 也在按 utf8 读二进制】
+   * ══ 【2026-12-03 修·读不出来的文件被「打包成功」顺手删掉了】══
    *
-   * 同一个「把一批文件打成 .jsonl.gz、打稳了再删原件」的功能，仓里存在**三份实现**：
-   *   ① `src/mem-gc.mjs`  —— 11-30 已修（认字节能否往返，不能就存 b64）
-   *   ② `src/mem-rotate.mjs` —— 11-30 已修（同上）
-   *   ③ 就是这里。**而且这一份才是生产上真跑的那一份**：
-   *      `scripts/maint.mjs` 的维护子进程调的是 `maintenance.mjs`，
-   *      `mem-rotate` 那套只剩 `rotateArchive` 还在被调（归档 .md，纯文本无害），
-   *      `compactTrash` 已经被注释成「由维护子进程接管、别在主进程调」。
-   *      换句话说：**前两份改不改，真实数据走的都是这一条。**
+   * 原来读失败只是 `catch { }` 跳过，**但它仍然留在 `files` 里**，
+   * 而下面那个删除循环遍历的正是 `files` —— 于是：读不出来 → 没进包 → 原件照样 unlink。
+   * 更坏的是复核那段会用 `!existsSync` 把它算成 `packed++`、字节算进 `freed`，
+   * 所以日志上显示「3 个全部成功」，**一句话都不报**。
    *
-   * 它管的目录是 `TARGETS = ['memory/.trash','sessions/.trash','oversize/.trash']`，
-   * 而 `oversize/.trash` 里是**超窗消息原文**，`sessions/.trash` 里实测混着
-   * 非纯文本（.png/.pdf/.zip 之类，只要主人往会话里拖过一次就会进这里）。
-   * 无条件 utf8 读 = 非法字节换成 U+FFFD → 包里已非原件，
-   * 而 packed 照样加一、原件照样 unlink，一个字都不报。
+   * 实测（注入 readFile 抛 EACCES，隔离目录，三个文件其中一个是坏的）：
+   *   packed=3 / failed=0 / freed=660，而包里只有 2 行，那个文件连同内容永久消失。
    *
-   * 判据跟另外两份保持一致：**认字节能不能原样往返，不认扩展名**。
-   * 能 → 仍是 `text` 字段（包格式与以前完全一样，老包可读）；
-   * 不能 → `b64` 字段。同一包里两类行混着没关系，读的时候按字段名认。
+   * 这段逻辑管的恰恰是「主人手滑删了还能捞回来」的最后一道 ——
+   * `.trash` 里混着超窗消息原文、以及主人往会话里拖过的 png/pdf/zip。
+   * 读失败在真实机器上不是理论情况：文件被占用、杀软扫描、ACL 抖动、磁盘坏道都会。
+   *
+   * 修法：把「真正进了包」的文件单独记一份，删除循环只遍历这一份。
+   * 没进包的一律原地不动 —— 宁可这次不回收，也绝不让唯一副本消失。
    */
+  const packedFiles = [];
   for (const f of files) {
     try {
       const buf = await fsp.readFile(f.path);
@@ -144,9 +141,10 @@ async function packBatch(files, outPath) {
       if (buf.equals(Buffer.from(asText, 'utf8'))) rec.text = asText;
       else rec.b64 = buf.toString('base64');
       lines.push(JSON.stringify(rec));
-    } catch { /* 读不出来的跳过，不拖累这一批 */ }
+      packedFiles.push(f);
+    } catch { /* 读不出来 → 不进包，也**不许删**（见上） */ }
   }
-  if (!lines.length) return { packed: 0, failed: 0, bytes: 0, freed: 0 };
+  if (!lines.length) return { packed: 0, failed: 0, bytes: 0, freed: 0, unreadable: files.length };
 
   const gz = await promisify(zlib.gzip)(Buffer.from(lines.join('\n'), 'utf8'), { level: 6 });
   await fsp.mkdir(path.dirname(outPath), { recursive: true });
@@ -155,7 +153,7 @@ async function packBatch(files, outPath) {
   await fsp.rename(tmp, outPath);        // 先落稳再删，绝不留半个包
 
   const errored = new Set();
-  for (const f of files) {
+  for (const f of packedFiles) {
     try { await fsp.unlink(f.path); } catch { errored.add(f.path); }
   }
   /* 给「丢回收站」异步搬迁留一拍，再复核 */
@@ -164,12 +162,12 @@ async function packBatch(files, outPath) {
   let packed = 0;
   let failed = 0;
   let freed = 0;
-  for (const f of files) {
+  for (const f of packedFiles) {
     if (!errored.has(f.path) && !fs.existsSync(f.path)) { packed++; freed += f.size; }
     else if (fs.existsSync(f.path)) { failed++; }
     else { packed++; freed += f.size; }   // 抛了错但文件确实没了 → 算成功
   }
-  return { packed, failed, bytes: gz.length, freed };
+  return { packed, failed, bytes: gz.length, freed, unreadable: files.length - packedFiles.length };
 }
 
 /**
@@ -244,6 +242,7 @@ export async function runMaintenance({
     let dFailed = 0;
     let dBytes = 0;
     let dFreed = 0;
+    let dUnreadable = 0;
     for (let i = 0; i < old.length; i += BATCH) {
       const slice = old.slice(i, i + BATCH);
       const out = uniqueOut(join(dir, '_packed', `trash-${tag}-${i / BATCH + 1}.jsonl.gz`));
@@ -252,6 +251,7 @@ export async function runMaintenance({
       dFailed += r.failed;
       dBytes += r.bytes;
       dFreed += r.freed;
+      dUnreadable += (r.unreadable || 0);
       /* 批间让出一拍 —— 就是 mem-rotate 注释里写了但没实现的那一行 */
       await new Promise((ok) => setImmediate(ok));
     }
@@ -266,13 +266,17 @@ export async function runMaintenance({
       expired: expiredAll,
       packed: dPacked,
       failed: dFailed,
+      /** 【2026-12-03 加】读不出来所以没进包、也没删的个数。以前这个数根本不存在，
+       *  于是「丢了 3 个」和「全成功」在日志上一模一样。 */
+      unreadable: dUnreadable,
       before,
       freed: dFreed,
       bytes: dBytes,
       deferred: deferredByBudget,
     });
     log(`[维护] ${rel}: ${dPacked} 个 → ${(dBytes / 1024).toFixed(0)}KB`
-      + (dFailed ? `（${dFailed} 个没删掉）` : ''));
+      + (dFailed ? `（${dFailed} 个没删掉）` : '')
+      + (dUnreadable ? `（★ ${dUnreadable} 个读不出来，原样留着没删）` : ''));
   }
 
   return { items, packed, failed, freed, bytes, dryRun, days, cutoff };

@@ -85,6 +85,17 @@ function uniqueOutPath(p) {
 function packToGz(files, outPath) {
   if (!files.length) return { packed: 0, bytes: 0 };
   const lines = [];
+  /**
+   * ══ 【2026-12-03 修·读不出来的文件被「打包成功」顺手删掉了】══
+   *
+   * 同 mem-gc / maintenance 那两份的老毛病：读失败只是 `catch {}` 跳过，
+   * 但下面删除循环遍历的是 `files`（全部）—— 读不出来 → 没进包 → 原件照样 unlink。
+   *
+   * 这份管的目录是 `memory/.trash` / `sessions/.trash`，
+   * 也就是「主人手滑删了还能捞回来」的最后一道。
+   * 已经把「真正进了包」的单独记一份，删除只遍历这一份。
+   */
+  const packedFiles = [];
   for (const f of files) {
     try {
       const buf = fs.readFileSync(f.path);
@@ -93,7 +104,8 @@ function packToGz(files, outPath) {
       if (buf.equals(Buffer.from(asText, 'utf8'))) rec.text = asText;
       else rec.b64 = buf.toString('base64');
       lines.push(JSON.stringify(rec));
-    } catch {}
+      packedFiles.push(f);
+    } catch { /* 读不出来 → 不进包，也不许删（见上） */ }
   }
   if (!lines.length) return { packed: 0, bytes: 0 };
   const raw = lines.join('\n');
@@ -105,10 +117,10 @@ function packToGz(files, outPath) {
   fs.renameSync(tmp, outPath);
   // 打包成功才删原件
   let packed = 0;
-  for (const f of files) {
+  for (const f of packedFiles) {
     try { fs.unlinkSync(f.path); packed++; } catch {}
   }
-  return { packed, bytes: gz.length };
+  return { packed, bytes: gz.length, unreadable: files.length - packedFiles.length };
 }
 
 /** 归档轮转：memory-archive 里超过 days 天的合并压缩。 */

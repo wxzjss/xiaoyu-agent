@@ -78,16 +78,48 @@ function wipeSlim(sid) {
   t.ok('① 活指针要告诉「要原文用 read_file 读它」', a.includes('要原文用 read_file 读它'));
 }
 
-/* ══ ② 活指针不许被误杀：原文还在时再瘦一遍，路径得留着 ══ */
+/* ══ ② 活指针不许被误杀：原文还在时，路径和原始大小都得留着 ══ */
 {
+  /**
+   * ══ 【2026-12-03 改·「第二次必须一模一样」这条期望本身是错的】══
+   *
+   * 原来这条断言是 `after1 === after2`（严格幂等）。它在 2026-11-28 是对的：
+   * 那时参数分支的语义是「压过一次就永久定型」，第二次当然该一动不动。
+   *
+   * 但 2026-12-03 把那个语义改掉了 —— 参数分支跟正文对齐，
+   * **老档活指针要降到 2 档（只留指针）**。实测：
+   *   第 1 次 20029 → 433（1 档：抽样正文 + 标记）
+   *   第 2 次 433 → 99（2 档：只留一句指针）   ← 这是**新语义要的**，不是退化
+   *   第 3 次 99 → 99（稳定，不再动）
+   *
+   * 所以真正的幂等判据不是「第二次等于第一次」，而是
+   * **「降到底之后不再变」** —— 从第 2 次起必须稳定。
+   * 断言钉的应该是这条不变量，而不是一个会随档位设计变化的中间态。
+   *
+   * 同时**必须补一条**：降档后报的「参数原文 N 字」得是**原始 20029**，
+   * 不能是上一版残骸的 433。第一版真报了 433（差 46 倍），
+   * 就是把「残骸大小」当成「原始大小」—— MEMORY 第 22 轮那条规矩第三次复发。
+   */
   const { msgs } = buildCase('t2');
   CC.slimHistory(msgs, { sessionId: 't2', keepTail: 4 });
   const after1 = argsOf(msgs);
   CC.slimHistory(msgs, { sessionId: 't2', keepTail: 4 });
   const after2 = argsOf(msgs);
-  t.ok('② 原文还在时，第二次瘦身不重复压（幂等）', after1 === after2,
+  CC.slimHistory(msgs, { sessionId: 't2', keepTail: 4 });
+  const after3 = argsOf(msgs);
+
+  t.ok('② 降到底之后不再变（真正的幂等：第 2 次起稳定）', after2 === after3,
+    after1.length + ' → ' + after2.length + ' → ' + after3.length);
+  t.ok('② 老档活指针确实降到 2 档（只留一句指针，正文不再占地方）',
+    after2.length < after1.length && /仅留指针|已清空/.test(after2),
     after1.length + ' → ' + after2.length);
-  t.ok('② 活指针没被误清成「已清空」', !after2.includes('已清空'), after2.slice(-90));
+  t.ok('② 活指针没被误清成「已清空」（原文还在，不许说已回收）',
+    !after2.includes('已清空'), after2.slice(-90));
+  t.ok('② 指针指向的那份原文路径还在标记里（降档不许把指针丢了）',
+    /整份 \.state[\\/]slim/.test(after2), after2.slice(-120));
+  t.ok('② 降档后报的是**原始**参数大小 20029，不是上一版残骸的 433',
+    /参数原文 20029 字/.test(after2) && !/参数原文 433 字/.test(after2),
+    (after2.match(/参数原文\s*\d+\s*字/) || ['(没有这句)'])[0]);
 }
 
 /* ══ ③ 指针死了必须被清掉（这是本轮的核心）══ */

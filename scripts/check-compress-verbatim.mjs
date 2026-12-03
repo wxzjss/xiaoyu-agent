@@ -22,11 +22,17 @@
  * 全部用**真跑**验，不只 grep 源码 —— 「常量对、链路断」这种坑今天已经踩过一次。
  */
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { makeChecker } from './_harness_util.mjs';
 
+/* 【2026-11-26 修】原来写的是 readFileSync('src/compress.mjs') 相对路径，
+ * 而回归是在 scripts 目录里跑的 → 会去读 scripts/src/compress.mjs，不存在，
+ * 整条脚本 ENOENT 崩掉、判红。这是本机同一类老问题的又一处：按 import.meta.url 算根目录。 */
+const __ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const t = makeChecker('compress / 主人原话');
-const src = fs.readFileSync('src/compress.mjs', 'utf8');
-const core = fs.readFileSync('src/compact-core.mjs', 'utf8');
+const src = fs.readFileSync(path.join(__ROOT, 'src/compress.mjs'), 'utf8');
+const core = fs.readFileSync(path.join(__ROOT, 'src/compact-core.mjs'), 'utf8');
 
 /* ── ① 标签表 + 三份提示词 ──
  * 注意：模型摘要这条路 2026-10-30 已被主人停用（只认她亲手写的压缩记忆），
@@ -44,12 +50,17 @@ t.ok('点明要保留「不许/必须/只能」这类硬话', /不许.*必须.*�
 /* ── ①b 真正在跑的那条：她自己写压缩记忆的指令 ──
  * 这才是主路径。模型摘要停用之后，「主人原话」只能靠她按指令亲手写进笔记里。 */
 {
-  const selfc = fs.readFileSync('src/self-compress.mjs', 'utf8');
-  const factory = fs.readFileSync('persona/FACTORY-PROMPT.md', 'utf8');
+  const selfc = fs.readFileSync(path.join(__ROOT, 'src/self-compress.mjs'), 'utf8');
+  const factory = fs.readFileSync(path.join(__ROOT, 'persona/FACTORY-PROMPT.md'), 'utf8');
   t.ok('她写笔记的指令里有「## 主人原话」块', selfc.includes('## 主人原话'));
   t.ok('出厂提示词里也有这一块', factory.includes('## 主人原话'));
+  /* 【2026-11-26 修·别把顿号当判据】
+   * 原判据写死 `/别概括、别转述/`（带顿号），而两处文案写的是「别概括别转述」，
+   * 只差一个标点就判红 —— 而**语义完全没缺**。
+   * 这是同一个老毛病：断言在防「我不习惯的标点」，不是防危害。
+   * 改成允许中间有任何分隔（顿号/逗号/空格/什么都没有）。 */
   t.ok('明确「别概括、别转述，他怎么写就怎么留」',
-    /别概括、别转述/.test(selfc) && /别概括、别转述/.test(factory));
+    /别概括[\s、，,]{0,3}别转述/.test(selfc) && /别概括[\s、，,]{0,3}别转述/.test(factory));
   t.ok('两处块数都说「七块」（改块数忘了改这句 = 她照六块写，漏掉原话）',
     /七块/.test(selfc) && /七块/.test(factory));
 }

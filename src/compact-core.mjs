@@ -422,7 +422,43 @@ function slimLevelOf(text) {
   /* 位置不对 → 也不是：标记必须贴在末尾 */
   const base = s.length > 300 ? s.length - 300 : 0;
   const end = base + m.index + m[0].length;
-  if (end < s.trimEnd().length - 3) return 0;
+  /**
+   * 【2026-12-03 修·容差 3 被 JSON 包裹吃掉】
+   *
+   * 判据是「标记必须贴在末尾」，容差写死 3 个字符。这个数对**纯文本残骸**成立
+   * （末尾可能是 `]` 或换行），可对**参数残骸**不成立：
+   * 2 档参数是 `{"_note":"[已瘦身·仅留指针 ... 要原文用 read_file 读它]"}`
+   * —— 标记后面还跟着 `]"}`, 一共 3 个字符，**刚好卡在容差边缘**，
+   * 实测 `levelOf` 返回 0。
+   *
+   * 后果不是「多压一次」这么轻：`_argsLvl=0` 于是走「正常瘦身」分支，
+   * 又被 `argsLimit` 拦住 `continue` ——**降档后自己认不出来，下一轮也不会再动它**，
+   * 但也不是「稳定的 2 档」，而是「一个判据看不见的 2 档」。
+   *
+   * 修法：把容差按**结构**算，而不是按字符数猜：
+   *   · 纯文本：标记后允许 `]` / 换行 / 空白（原来 3 个字符的意图）
+   *   · JSON 包裹：标记外还包着 `"}` 或 `"}]}`，一并认
+   * 判据只要「标记之后没有实质正文」即可 —— 正文没了就是没了，包几个括号不影响。
+   */
+  const afterEnd = s.slice(end);
+  /**
+   * 【2026-12-03 再修·「尾部只剩结构字符」要比字符集更宽】
+   *
+   * 第一版写成 `/^[\s"\}\]]*$/`，只认 空白 / 引号 / 大括号 / 方括号。
+   * 可真实的 JSON 包裹形态不止一种：
+   *   · `{"_note":"..."}`            → 结尾 `"}`
+   *   · `{"_note":"...","n":1}`      → 结尾 `","n":1}`   ← 多字段，含 `,` `:` 数字
+   *   · `{"a":[{...}]}`              → 结尾 `]}]}`
+   * 第二形态实测被判 0 档 —— 而这正是「参数对象除了 _note 还带别的键」的情形，
+   * 也就是**最普通的那种参数**。
+   *
+   * 放宽到「JSON 结构字符 + 数字 + 常见键名字母」：只要求「标记之后没有任何
+   * 能构成正文句子的东西」。判据重点从来不是「后面有几个字符」，而是
+   * **「后面还有没有正文」** —— 正文里必然出现中文或长串自然语言。
+   * 所以这里直接反向判：只要后面**没有任何中文**，就认为正文已经没了。
+   */
+  const justTrailer = !/[\u4e00-\u9fa5]/.test(afterEnd);
+  if (!justTrailer) return 0;
   /**
    * 标记前面那一段（严格讲是「2 档=空」或「1 档=抽样内容 + 换行」）：
    *   · 2 档整条就是这一句 → before 为空
@@ -448,7 +484,21 @@ function slimLevelOf(text) {
    * 判据放宽成「真换行 或 字面 \n」——两边都是「上一段结束了」的同一个语义。
    */
   const beforeEndsLine = before.endsWith('\n') || before.endsWith('\\n');
-  if (before.trim() !== '' && !beforeEndsLine) return 0;
+  /**
+   * 【2026-12-03 修·JSON 外壳前缀不算「正文」】
+   *
+   * 2 档参数长这样：`{"_note":"[已瘦身·仅留指针 ... ]"}`
+   * 标记前面那一段是 `{"_note":"` —— 既不是空、也不以换行收尾，
+   * 于是被这一行判成「前面有正文、不算残骸」，`levelOf` 返回 0。
+   *
+   * 可 `{"_note":"` 是**我们自己加的壳**，不是正文。把它当成正文，
+   * 就等于「写出去 2 档、自己看不见」—— 实测 107 条降档产物全部如此。
+   *
+   * 判据：前缀里只有 JSON 结构字符和 `_note` 键名 → 视为空。
+   * 用白名单而不是黑名单，避免把真正文（含正常字符）误放行。
+   */
+  const jsonShellOnly = /^\s*\{\s*"_note"\s*:\s*"?\s*$/.test(before);
+  if (before.trim() !== '' && !beforeEndsLine && !jsonShellOnly) return 0;
   /* 「已清空」＝原文已回收、正文只剩一句话，这是最深一档，不能再降了。 */
   if (s.includes('已清空')) return 2;
   if (s.includes('仅留指针')) return 2;
@@ -964,8 +1014,25 @@ function deadArgsNote(prevArgs) {
   const s = String(prevArgs || '');
   const mOrig = /参数原文\s*(\d+)\s*字/.exec(s);
   const origLen = mOrig ? Number(mOrig[1]) : s.length;
+  /**
+   * ══ 【2026-12-03 修·写出去连自己都认不出来】══
+   *
+   * 原来这里是 `SLIM_MARK.slice(1)` —— **故意砍掉开头的 `[`**，产出：
+   *     {"_note":"已瘦身·已清空 参数原文 336 字，原文已回收]"}
+   * 而 `SLIM_RE` 要求 `\[已瘦身...`（带左括号）。
+   *
+   * 于是这条 2 档产物 `slimLevelOf` 永远返回 0，等于「不存在」：
+   *   · 它不是残骸 → `isDeadPointer` 第一行就 `return false`，永远清不掉；
+   *   · 下一轮又按「没瘦过」走正常瘦身分支，再把 108 字的它压成 37 字，
+   *     每轮重复一次 —— 实测压 2 轮就有 107 条这样反复变形。
+   *
+   * 为什么当初要 `slice(1)`：想避开「裸标记产出半截 `[...`」那个坑（见下面
+   * slimArgsKeepingJson 的长注释）。那个坑是真的，但解法应当是**整条包进 JSON**
+   * （`_note` 已经包了），而不是把标记本身砍成不完整形态 ——
+   * 砍掉 `[` 之后，标记既不是合法 JSON 片段、也不再是能识别的标记，两头落空。
+   */
   const next = JSON.stringify({
-    _note: SLIM_MARK.slice(1) + '·已清空 参数原文 ' + origLen + ' 字，原文已回收]',
+    _note: SLIM_MARK + '·已清空 参数原文 ' + origLen + ' 字，原文已回收]',
   });
   /* 铁闸：压完不更短就别压（MEMORY 第 11 条）。短残骸本来就没多少油水，
    * 硬换成一个更长的合法 JSON 反而亏。 */
@@ -1022,6 +1089,46 @@ function slimArgsKeepingJson(orig, { head, tail, note }) {
   const mark = '\n' + note;
   let obj = null;
   try { obj = JSON.parse(orig); } catch { obj = null; }
+  /**
+   * ══ 【2026-12-03 修·自己写出去的残骸自己也读不回来】══
+   *
+   * 1 档残骸的格式是：`{...合法 JSON...}\n[已瘦身·原文 参数原文 N 字，整份在 ...]`
+   * ——**整体不再是合法 JSON**。
+   *
+   * 而下面第一句是 `if (!obj || typeof obj !== 'object') return orig;`
+   * 于是对**自己上一轮写出去的残骸**，这个函数永远原样返回。
+   * 后果不是"少压一点"，是**参数这条路彻底锁死**：
+   *
+   *   实测 smw0jyzki7gbc 压 4 轮，参数逐轮：
+   *     第0轮 714 条 / 163,959 字  档位 [0:502 1:212 2:0]
+   *     第1~4轮 完全不动，2 档**永远是 0 条**
+   *   其中老档（该降到 2 档的）有 106 条 1 档残骸、合计 45,780 字，
+   *   每一条的 JSON.parse 都报 `Unexpected non-whitespace character after JSON`。
+   *
+   * 更糟的是这跟 2026-11-28 「参数原文」那批老残骸的格式一模一样 ——
+   * 也就是说这个格式**生产上已经存在很久了**，从来没能再往下降过一档。
+   *
+   * 修法：解析失败时，先按「JSON 主体 + 尾巴标记」切开，只对主体解一次。
+   *   · 能切开且主体是合法对象 → 用主体继续走降档逻辑，最后把**新标记**拼回去；
+   *   · 切不开（真不是 JSON）→ 保持原来的「别碰」行为。
+   * 判据用「最后一行以 `[已瘦身` 开头」而不是任何位置出现 —— 因为参数正文里
+   * 完全可能**恰好含有**这个字符串（改压缩系统自己的代码时必中，MEMORY 第 16 条）。
+   */
+  let tailMark = '';
+  if (!obj || typeof obj !== 'object') {
+    const lineStart = orig.lastIndexOf('\n');
+    const maybeMark = lineStart >= 0 ? orig.slice(lineStart + 1) : '';
+    if (maybeMark.startsWith('[已瘦身')) {
+      const body = orig.slice(0, lineStart);
+      try {
+        const inner = JSON.parse(body);
+        if (inner && typeof inner === 'object') {
+          obj = inner;
+          tailMark = maybeMark;   // 旧的标记行，最后会被新标记替掉
+        }
+      } catch { /* 主体也坏了 → 保持不碰 */ }
+    }
+  }
   /* 本来就不是 JSON —— 别碰。这种参数 llm.mjs 出门前会换成合法占位，
    * 在这里再砍一刀只会让「它到底是什么」更难还原。 */
   if (!obj || typeof obj !== 'object') return orig;
@@ -1430,13 +1537,85 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
          * 但含了的不一定瘦过，这个方向不能反。
          */
         const _argsLvl = f.arguments.includes(SLIM_MARK) ? slimLevelOf(f.arguments) : 0;
+        /**
+         * ══ 【2026-12-03 修·参数只降一次档，之后永不回收】══
+         *
+         * 原来这里是：
+         *     if (_argsLvl > 0) { if (!isDeadPointer) continue; ...压成一句...; continue; }
+         * 语义是「已经瘦过一次的参数就再也不动它」—— 正好是正文那条路 2026-11-26
+         * 修过的同一个病（「压过一次就永久定型」），只是**参数这条路当时没跟着改**。
+         *
+         * 实测（smw0jyzki7gbc，压 4 轮逐轮记）：
+         *   第0轮 参数 714 条 / 163,959 字，档位 [0档 502, 1档 212, 2档 0]
+         *   第1轮 参数 714 条 / 163,186 字，档位没变
+         *   第2~4轮 完全不动，2 档**永远是 0 条**
+         * 同一时刻 tool 正文正常反复降档（553,713 → 335,915 字），两条路不对称。
+         *
+         * 后果：212 条参数残骸停在 336~762 字（平均约 430），合计约 9 万字 ≈ 6 万 token
+         * 一直占着上下文，而且**越老越占** —— 跟正文那条路「越老越狠」的设计正好相反。
+         *
+         * 修法：跟正文对齐，按档位判还能不能往下压：
+         *   · 老档：没到 2 档就一律降到 2 档（只留指针）；
+         *   · 近档：1 档够短了（约 400 字）就不再重复压，避免每轮做无用功；
+         *   · 死指针：无论哪一档都直接压成一句「原文已回收」。
+         */
         if (_argsLvl > 0) {
-          if (!isDeadPointer(f.arguments)) continue;   // 活指针：不重复处理
-          /* 死指针：压成一句「原文已回收」。**必须是合法 JSON** —— 写成裸标记
-           * 会产出半截 `[...`，llm.mjs 出门前无差别兜底，那句话模型一个字都看不到。
-           * 详见 deadArgsNote 上面那段注释。 */
-          const dead = deadArgsNote(f.arguments);
-          if (dead) { f.arguments = dead; changed++; }
+          const _argsDead = isDeadPointer(f.arguments);
+          /* 老档且还没到 2 档 → 继续往下降；近档已经 1 档 → 够了；死指针 → 一律清掉。
+           * 注意 isOld 是按**消息索引**分的老/近档，与 index 同源，判据自洽。 */
+          const _canShrinkArgs = _argsDead || (isOld ? _argsLvl < 2 : false);
+          if (!_canShrinkArgs) continue;
+          if (_argsDead) {
+            /* 死指针：压成一句「原文已回收」。**必须是合法 JSON** —— 写成裸标记
+             * 会产出半截 `[...`，llm.mjs 出门前无差别兜底，那句话模型一个字都看不到。
+             * 详见 deadArgsNote 上面那段注释。 */
+            const dead = deadArgsNote(f.arguments);
+            if (dead) { f.arguments = dead; changed++; }
+            continue;
+          }
+          /* 老档的活指针，降到 2 档：**整个参数折成一句指针**，正文一个字不留。
+           * 同正文那条路的 2 档语义一致（`slimNote(..., 2)`）。
+           *
+           * 【2026-12-03 修·别走 slimArgsKeepingJson 那条通用路径】
+           * 通用路径是「按字段逐个 clipMiddle」，它有两道门槛会在这类残骸上集体失灵：
+           *   · `minLen = head + tail + 40`，传 head:60/tail:40 时门槛 140 字 ——
+           *     实测那些 336 字参数的单个字段（如 `command`）剪完反而变长，touched=0；
+           *   · 就算剪动了，剪的是「字段值」，参数里那条**旧标记行**原样留着，
+           *     于是新旧两个标记叠在一起（2026-11-28 那次「·原文 参数原文」的翻版）。
+           * 2 档的语义本来就是「只留指针」，直接构造比通用剪枝更准确也更省事。
+           *
+           * 仍用 `_note` 包一层保证是合法 JSON —— 裸标记会被 llm.mjs 整段兜底掉。
+           */
+          const mRel2 = /整份(?:在)?\s*([^，\]]+)/.exec(f.arguments);
+          if (!mRel2) continue;   // 拿不到原指针就不许降级，宁可不压
+          const p2 = mRel2[1].trim();
+          let file2 = '';
+          if (/^[A-Za-z]:[\\/]/.test(p2)) file2 = p2;
+          else if (p2.startsWith('.state/')) file2 = join(config.dataDir, p2);
+          else file2 = resolve(config.dataDir, p2);
+          /**
+           * ══ 【2026-12-03 修·别把「上一版残骸的大小」当成「原始参数的大小」══
+           *
+           * 第一版写的是 `f.arguments.length` —— 那是**当前残骸**的长度（433 字），
+           * 而这条参数**原本是 20029 字**。产出：
+           *     [已瘦身·仅留指针 参数原文 433 字 ...]
+           * 数字错了整整 46 倍，而且方向最坏：它让下一个「我」以为这份参数
+           * 本来就只有 433 字、没什么可惜的。
+           *
+           * 这正是 MEMORY 第 22 轮那条规矩的原话 ——
+           * 「字数报**原始参数**大小（从旧标记抠 `参数原文 N 字`），不是上次残骸的
+           *  —— 报残骸大小会让下一个「我」以为这条本来只有 435 字」。
+           * 那条规矩当时只落实在 `deadArgsNote`（死指针那条路），
+           * 这次新加的降档路又漏了一遍，同一个坑第三次。
+           *
+           * 现在跟 deadArgsNote 一个口径：先抠旧标记里的原始大小，抠不到才退回当前长度。
+           */
+          const mOrig2 = /参数原文\s*(\d+)\s*字/.exec(f.arguments);
+          const origLen2 = mOrig2 ? Number(mOrig2[1]) : f.arguments.length;
+          const note2 = SLIM_MARK + '·仅留指针 参数原文 ' + origLen2 + ' 字'
+            + slimNoteTail(file2) + ']';
+          const next2 = JSON.stringify({ _note: note2 });
+          if (next2.length < f.arguments.length) { f.arguments = next2; changed++; }
           continue;
         }
         if (f.arguments.length <= argsLimit) continue;
@@ -1614,6 +1793,24 @@ export function stripImages(messages, sessionId = '', opts = {}) {
    * opts.keepFromUser = true（默认）就按上面的规矩来；
    * 传 false 退回老行为（全扫全换）。
    */
+  /**
+   * 【2026-12-03 修·保护窗把 tool 消息里的大图一起保下来了】
+   *
+   * 这个 `cut` 的本意是「主人这一轮刚贴的图别动，不然我看不见」。
+   * 但它只按**位置**划界（最后一条 user 起往后整段都保护），于是这段里的
+   * `tool` / `assistant` 消息也一并受保护 —— 而**主人不可能是 tool 的发送者**。
+   *
+   * 实测三张卡死的图，三张全挂在 tool 上：
+   *   · smwk93jgsai69 msg[382] tool 1,043,638 字符（cut=189，在保护窗内）
+   *   · smwu887itkpna msg[17]/[18] tool 各 216,462 字符（同一张图存了两份）
+   *   · smwgjfw3gggro msg[26] tool 115,162 字符（cut=29，不在窗内 → 正常落盘）
+   * 前两个被保护窗放行，第三个正常落盘 —— 正好就是判据本身。
+   *
+   * 而且这批消息 slimHistory 也管不到：它们落在尾巴保留区（`keepFrom` 之后），
+   * 两条防线各自都漏同一批消息，于是 104 万字符的图能躺到会话结束。
+   *
+   * 修法：保护窗**只对 user 生效**。非 user 的消息不管在第几位，图一律落盘。
+   */
   const keepFromUser = opts.keepFromUser !== false;
   let cut = messages.length;
   if (keepFromUser) {
@@ -1644,18 +1841,61 @@ export function stripImages(messages, sessionId = '', opts = {}) {
     }
   }
   /**
+   * 【2026-12-03 修】保护窗里**只放过 user**，其余角色照常落盘。
+   * 详见上面 `keepFromUser` 那段：tool/assistant 上的图不可能是「主人刚贴的」，
+   * 没有任何理由让它们跟着一起躲过清理。
+   */
+  let winSaved = 0;
+  for (let i = cut; i < messages.length; i++) {
+    const m = messages[i];
+    if (!m || !Array.isArray(m.content)) continue;
+    if (m.role === 'user') continue;      // ← 只有主人的新图留着给模型看
+    const n = slimImages(m, sessionId);
+    if (n > 0) { changed++; saved += n; winSaved += n; }
+  }
+  /**
    * 【2026-11-06 本轮的新图也别无限留】
    * 小截图留着没问题（一张几万字符，值）；可主人要是贴一张几 MB 的照片，
    * 一轮里工具调十几次，同一张图就被重发十几次 —— 那才是真撑爆窗口的东西。
    * 所以本轮只留「不算大的」；超大图照样落盘，我照样能用 read_file 打开看。
+   *
+   * 【2026-12-03 注】这一段现在**只管 user 了**：tool/assistant 上的图在上一段
+   * 已经无门限全落盘（它们不可能是「主人刚贴的」）。剩下的判断仍然必要 ——
+   * 主人真贴一张巨图时，还是得拦下来，不能因为「是这一轮」就整条塞进上下文。
    */
+  /**
+   * ══ 【2026-12-03 修·这条防线从来没触发过一次】══
+   *
+   * 原来这里写的是 `{ maxChars: 4000000 }`，语义「小于 4M 字符的图原样留着给模型看」。
+   *
+   * 数字本身不算错，错的是**它在物理上不可能达到**：
+   *   · 窗口 CONTEXT_LIMIT = 131072 token
+   *   · base64 约 3.5 字符/token
+   *   · 4,000,000 字符 ≈ 1,142,857 token ≈ 窗口的 8.7 倍
+   * 一条消息只要能进上下文，它就永远小于 4M 字符 —— 于是**4/4 张图全部被放行**，
+   * 全库 1,591,724 字符 ≈ 455k token 的 base64 一直躺在上下文里。
+   *
+   * 实测最惨的一张（smwk93jgsai69）：单张 1,043,638 字符 ≈ 298,182 token，
+   * 是窗口的 227%。那个会话压 3 轮仍然占 604%，根子就是这一张图 ——
+   * 而且它一旦续跑，**第一句话就超窗口、必然被上游 400**。
+   *
+   * 修法：阈值改成「窗口的 15%」，并**由窗口反算**，不写死。
+   *   131072 token × 15% × 3.5 字符/token ≈ 68,812 字符
+   * 选 15% 的理由：一张图占掉窗口 15% 还算「值得让模型真看一眼」；
+   * 再多就不如落盘 + 用 read_file 打开看 —— 反正模型看 base64 也是看个热闹。
+   * 主人这一轮刚贴的普通截图（几十万字符以内）照旧原样留着，体验不变。
+   */
+  const BIG_IMAGE_CHARS = Math.round((Number(process.env.CONTEXT_LIMIT) || 131072) * 0.15 * 3.5);
   let bigSaved = 0;
   for (let i = cut; i < messages.length; i++) {
     const m = messages[i];
     if (!m || !Array.isArray(m.content)) continue;
-    bigSaved += slimImages(m, sessionId, { maxChars: 4000000 });
+    /* 只对 user 用这个阈值 —— 非 user 已经在上一段无门限清过了（现在再跑一次也是 0，
+     * 但显式跳过能让意图写明白，也省掉一次遍历内容数组）。 */
+    if (m.role !== 'user') continue;
+    bigSaved += slimImages(m, sessionId, { maxChars: BIG_IMAGE_CHARS });
   }
-  return { changed, saved, kept: messages.length - cut, bigSaved };
+  return { changed, saved, kept: messages.length - cut, bigSaved, winSaved };
 }
 
 /**

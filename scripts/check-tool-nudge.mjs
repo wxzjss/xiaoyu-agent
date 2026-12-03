@@ -29,11 +29,11 @@ const ok = (n, c, x) => {
 };
 
 ok('① 不再有 maybeNudgeProgress 函数',
-  !/function\s+maybeNudgeProgress\s*\(/.test(srv),
+  !/function\s+maybeNudgeProgress\s*\(/.test(code),
   '函数还在 —— 机制没删干净');
 
 ok('② 不再有 TOOL_NUDGE_* 刻度常量',
-  !/const\s+TOOL_NUDGE_[A-Z]+\s*=/.test(srv),
+  !/const\s+TOOL_NUDGE_[A-Z]+\s*=/.test(code),
   '常量还在，刻度迟早被接回去');
 
 ok('③ appendLiveCache 里没有催进度调用（代码里，不含注释）',

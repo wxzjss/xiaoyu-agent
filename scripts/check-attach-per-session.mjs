@@ -24,7 +24,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startIsolated } from './_test-instance.mjs';
+import { startIsolated, waitPageHome } from './_test-instance.mjs';
 import { connect } from './_cdp-connect.mjs';
 import { makeChecker, ensureLogStore } from './_harness_util.mjs';
 
@@ -218,8 +218,16 @@ try {
 
   /* 刷新页面回来，附件要还在（这条是「按会话存盘」的存在意义） */
   await cdp.eval('location.reload(); return 1;').catch(() => {});
-  await sleep(2500);
-  const ok2 = await ensureLogStore(cdp, { reload: false });
+  /* 【2026-12-02 修·「刷新后附件没了」是全量跑时的假红】
+   * 原来这里 sleep(2500) + ensureLogStore(reload:false)。
+   * ensureLogStore 只判 `__logStore 在 && sid 与 sessionId 一致` ——
+   * 那三者到位时 bootSessions → createSessionEx 的收尾（logSetHistory / renderTurns）
+   * 还没跑完，紧接着 switchSessionSafe(ID_A) 会和它撞车，附件恢复也就没发生。
+   * 满载时 2500ms 更不够（首次就绪实测能到 61 秒）。
+   * 现在先等真正的首屏（waitPageHome：屏上有 .msg 或 turns≥1，连续两拍），
+   * ensureLogStore 保留作为「store 面已挂」的二道确认。 */
+  const homeAfterReload = await waitPageHome(cdp, { timeoutMs: 90000, label: 'check-attach-per-session·reload' });
+  const ok2 = homeAfterReload ? await ensureLogStore(cdp, { reload: false }) : false;
   if (ok2) {
     const afterReload = await cdp.eval(`
       await window.switchSessionSafe(${JSON.stringify(ID_A)});

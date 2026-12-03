@@ -82,6 +82,25 @@ const PRIVATE_ONLY = ['.private', '.drafts', '.local'];
 
 const EXCLUDE_EXT = new Set(['.log', '.bak', '.tmp', '.pyc', '.ps1.txt']);
 
+/**
+ * 【白名单·scripts/ 下 `_` 开头、允许随发布一起出门的基建模块】
+ *
+ * 只写**基名**（不带 .mjs），键的顺序无所谓。这里的每一条都是「别的机器上跑门禁要用到」的：
+ *   _base / _cdp-connect / _cdp-port / _harness_util / _test-instance / _ui-src
+ *        —— 2026-11-15 注释点名「必须发」，否则别人复现不了 UI 检查；
+ *   _isolate-env / _tmp / _sweep-tmp
+ *        —— 落盘隔离、临时目录、磁盘闸，门禁入口就 import 它们；
+ *   _gen-prompt
+ *        —— check-factory-prompt 消费它的 stdout，属于出厂底线链路。
+ *
+ * 任何**不在**这张表里的 `_*.mjs`，一律视为一次性探针，不进发布物。
+ */
+const SCRIPT_BASENAME_ALLOW = {
+  '_base': 1, '_cdp-connect': 1, '_cdp-port': 1, '_gen-prompt': 1,
+  '_harness_util': 1, '_isolate-env': 1, '_sweep-tmp': 1,
+  '_test-instance': 1, '_tmp': 1, '_ui-src': 1,
+};
+
 /** 文件名这些前缀/片段的，一律不发（测试探针、临时文件） */
 const EXCLUDE_PATTERNS = [
   /^__/, /^_?probe-/, /\.probe\./, /-probe\./, /^\./, /~(\d+)?$/,
@@ -148,6 +167,24 @@ const EXCLUDE_PATTERNS = [
    * 打地鼠式黑名单在这里是错的方法 —— 漏一个就是一次泄漏。
    */
   /^_(?!.*\.mjs$)/,
+  /**
+   * 【2026-12-03 再修一次·「_ 开头的 .mjs 都可能是基建」这个假设已经破了】
+   *
+   * 上面那条 `/^_(?!.*\.mjs$)/` 只挡「_ 开头且不是 .mjs」，它默认
+   * 「scripts/ 下 _ 开头的 .mjs 全是基建」。12-03 实测被打破：
+   * 另一个会话排查 #83 压缩问题时落了一批一次性探针
+   * `scripts/_p83_all.mjs` / `_p83_dig2.mjs` … 共 21 个，
+   * 全都硬编码 `C:/Users/<本机用户名>/AppData/Roaming/小鱼Agent/data`
+   * 和 `D:/小鱼Agent/...`。它们全被 `.gitignore` 的 `_*.mjs` 挡住了（git 看不见），
+   * 但 `collectFiles` 走的是**文件系统**，于是照样会被打进发布包。
+   * 这一发是 `check-release-boundary` 抓出来的（`publish --dry` 敏感扫描中止），
+   * 也就是说**那条门禁这次拦下的是真的泄漏，不是误报**。
+   *
+   * 方法照旧：不再往黑名单加 `_p83`，而是**把基建名单写成显式白名单**。
+   * 新增 `_xxx.mjs` 要发布时，必须在这里签个到 —— 这是有意的摩擦：
+   * 一个基线文件一年加不了几次，而一次性探针每天都有。
+   */
+  new RegExp('^(?!(?:' + Object.keys(SCRIPT_BASENAME_ALLOW).join('|') + ')\\.mjs$)_'),
 
   /^run-all-checks\.mjs$/,
   /* 【2026-11-08 加·名字中间带 .bak 的备份会绕过扩展名规则】

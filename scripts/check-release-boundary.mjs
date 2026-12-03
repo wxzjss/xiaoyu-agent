@@ -47,7 +47,25 @@ try {
   console.log('  ✓ 打包成功' + (m ? '，' + m[1] + ' 个文件' : ''));
   if (/敏感信息/.test(out)) console.log('  ✓ 敏感信息扫描：' + (out.match(/✓ 敏感信息扫描通过/)?.[0] || '已执行'));
 } catch (e) {
-  dryWhy = String(e?.stdout || e?.stderr || e?.message || e).slice(0, 300);
+  /**
+   * 【2026-12-03 修·真实错误被 stdout 埋掉】
+   *
+   * 原来取 `e.stdout || e.stderr`，可 publish 的致命错误（敏感扫描中止）写在 **stderr**，
+   * stdout 里只有“扫描 333 个文件…”这类进度行。于是门禁打印的现场是
+   * “publish --dry 失败：扫描 333 个文件…” —— 看着像扫描本身崩了，
+   * 实际是扫出 21 个硬编码本机路径的探针被拦了。查这条的人得手动重跑才知道原因。
+   *
+   * 现在两边都留，且**优先挑一行像错误的**（stderr 末尾几行 / 含 ✗ 或 中止/失败/Error 的行）。
+   */
+  const so = String(e?.stdout || '');
+  const se = String(e?.stderr || '');
+  const pickLine = (txt) => {
+    const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const bad = lines.filter((l) => /中止|失败|无法|Error|✗|不能/.test(l));
+    return (bad.length ? bad : lines.slice(-6)).join(' ⏎ ');
+  };
+  dryWhy = (se.trim() ? pickLine(se) : '') || pickLine(so) || String(e?.message || e);
+  dryWhy = dryWhy.slice(0, 400);
   console.log('  ✗ publish --dry 失败：' + dryWhy);
 }
 

@@ -174,6 +174,25 @@ function _writeGoals(o) {
   renameSync(tmp, GOAL_FILE);
 }
 
+/**
+ * ══ 【2026-12-03 加·删会话时忘掉它的常驻目标】══
+ *
+ * `goals.json` 以 sessionId 为键、只增不减（实测 4 键里 2 个死会话）。
+ * 这格装的是「一口气干到一半上下文被压掉，目标不该跟着没」的那句话。
+ *
+ * 危害：id 一旦被复用，新会话**一起手就顶着别人没做完的目标**——
+ * 她会主动接着干一件主人早就不记得的事，而且看起来完全合理。
+ */
+export function forgetGoalSession(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  const o = _readGoals();
+  if (!o || !Object.prototype.hasOwnProperty.call(o, sid)) return true;
+  delete o[sid];
+  _writeGoals(o);
+  return true;
+}
+
 function goalSet(sessionId, text, done) {
   if (!sessionId) throw new Error('没有会话 id，存不了目标');
   const o = _readGoals();

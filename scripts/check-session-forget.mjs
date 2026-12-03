@@ -171,29 +171,37 @@ for (const w of WHERE) {
     exported ? (realName !== w.key ? '（以 ' + w.key + ' 导入）' : '') : '找不到 —— 清单指向空气');
 }
 
-/* ── ⑥ 动态哨兵：状态文件里凡是「以会话 id 为键」的表，都必须有清理入口 ──
+/* ── ⑥ 动态哨兵：扫源码结构，找出「以会话 id 为键」的表，核对清理入口 ──
  *
  * 【2026-12-03 加·为什么光有上面那张静态清单不够】
  *
- * 上面 ①④ 都是**硬编码名单**。这个病已经复发过两批（11-30 一批 5 张、
- * 12-03 一批 4 张），每次都是「有人加了张新表，没人记得往清单里补一行」。
- * 硬编码清单守不住「将来加的第七种状态」—— 这跟 11-30 那次写进注释的
- * 教训是同一句话：**清单只留一份**，但那一份也得有东西盯着它别漏。
+ * 上面 ①④ 都是**硬编码名单**。这个病已经复发过三批（11-30 一批 5 张、
+ * 12-03 两批共 4+4 张），每次都是「有人加了张新表，没人记得往清单里补一行」。
+ * 硬编码清单守不住「将来加的第 N 种状态」。这正是 MEMORY 27c 那条：
+ * **补法不是再加几行，而是加一条不读名单、去读结构的哨兵。**
  *
- * 所以这条哨兵**不读名单，去读文件**：
- * 扫 `src/` 里所有形如 `'xxx.json'` 的状态文件名，凡是它的内容形状是
- * 「键 = 会话 id」的（靠下面几种旁证判断），必须在 server.mjs 里被
- * forgetEverythingAboutSession 调到；否则报红并点名。
+ * ═══ 【2026-12-03 修·这条哨兵的第一版是假的】══
  *
- * 旁证怎么判（宁可漏报，绝不误报 —— 误报会逼着以后的人往这加白名单，
- * 白名单一多这条哨兵就废了）：
- *   · 文件名出现在 `.state/sessions` 之外、且
- *   · 该模块里同时出现 `sessionId` 字样、且
- *   · 该模块里有「按 id 删一格」的痕迹（`delete ... sid` / `[sid]` 赋值）
+ * 第一版的注释写着「不读名单，去读文件」，函数体却是：
+ *     const KNOWN_SESSION_TABLES = { 'openings.json': 'forgetOpening', ... };
+ *     for (const [file, fn] of Object.entries(KNOWN_SESSION_TABLES)) { ... }
+ * —— **它是硬编码名单换了个名字。** 它测的仍然是「我记得的那几张表」，
+ * 所以它对着 7 张全绿，而同时期真实存在的 4 张表（agents.bySession 2056 死键、
+ * agents.groupBySession 7173 死键、identity 29、spectator、goals）一张都没被看见。
+ *
+ * 这一版改成真的扫结构：遍历 src 下所有 .mjs，剥注释后找两种旁证
+ *   ① 模块里出现 `[sessionId] =` / `[sid] =` 这类**按会话为键的写**
+ *   ② 模块里出现 `'xxx.json'` 这样的状态文件名
+ * 两个同时成立 → 这个模块里有一张「以会话为键的表」，必须能在统一入口找到
+ * 一个 `forget*Session` / `clear*Session` 之类的清理函数。
+ *
+ * 判据是「模块级」而不是「文件名级」：文件里同时有多张表（features.mjs 就有
+ * 四张），只要该模块有清理入口就算过 —— 宁可粗一点也绝不误报，误报会逼着
+ * 以后的人往这加白名单，白名单一多这条哨兵就废了。
  */
-console.log('\n── ⑥ 动态哨兵：以会话为键的表都得有清理入口 ──');
+console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的表 ──');
 {
-  /** 已知「按会话为键」的表 → 清理它的函数名（必须能在统一入口里找到） */
+  /** 已知「按会话为键」的表 → 清理它的函数名（这一份只做参考输出，判据不依赖它） */
   const KNOWN_SESSION_TABLES = {
     'openings.json': 'forgetOpening',
     'admin-mode.json': 'forgetAdminSession',
@@ -203,22 +211,148 @@ console.log('\n── ⑥ 动态哨兵：以会话为键的表都得有清理入
     'session-overrides.json': 'clearOverride',
     'persona-sessions.json': 'clearSessionPersona',
     'drafts': 'dropDraft',
+    'identity.json': 'forgetIdentitySession',
+    'agents.json': 'forgetAgentSession',
+    'spectator.json': 'forgetSpectatorSession',
+    'goals.json': 'forgetGoalSession',
+    'task-mode.json': 'forgetTaskSession',
   };
+
+  /* ── 真扫描：src/**\/*.mjs，剥注释后找「按会话键写」+「状态文件名」 ── */
+  const SRCDIR = path.join(ROOT, 'src');
+  function walkMjs(d, out = []) {
+    let list = [];
+    try { list = fs.readdirSync(d, { withFileTypes: true }); } catch { return out; }
+    for (const e of list) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walkMjs(p, out);
+      else if (e.name.endsWith('.mjs')) out.push(p);
+    }
+    return out;
+  }
+  /* 这个「剥注释」是判据的一部分，必须够狠：MEMORY 16 条说得很清楚，
+   * 不剥干净的话「解释这个缺陷的注释」会把它自己判成缺陷。 */
+  function stripCode(code) {
+    return String(code)
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .split('\n')
+      .map((line) => {
+        const t = line.trim();
+        if (t.startsWith('*') || t.startsWith('//')) return '';
+        const i = line.indexOf('//');
+        return i >= 0 ? line.slice(0, i) : line;
+      })
+      .join('\n');
+  }
+
+  const keyedModules = [];
+  for (const f of walkMjs(SRCDIR)) {
+    const rel = path.relative(ROOT, f).replace(/\\/g, '/');
+    /* 统一入口自己就在 server.mjs 里。把它算进来，它会因为「自己没调自己」
+     * 被判成「一张表都没清」—— 这是纯误报（第一版就撞上了）。 */
+    if (rel === 'src/server.mjs') continue;
+    const code = stripCode(fs.readFileSync(f, 'utf8'));
+    /* ① 按会话为键的写：`x[sessionId] =` / `x[sid] =` / `map[String(sessionId)] =` */
+    const keyedWrite = /\[\s*(?:String\(\s*)?(?:sessionId|sid)(?:\s*\))?\s*\]\s*=/.test(code);
+    if (!keyedWrite) continue;
+    /* ② 状态文件名（.json 字面量）。只认 `xxx.json` 这种，不认 `x.js`。
+     * 第一版自证样本写成 after-restart.js，正则 `[A-Za-z0-9_.\-]+\.json` 里的
+     * `\-` 让 `\.json` 变成了「. 或 j 或 s 或 o 或 n」→ 把 .js 也吃掉了。 */
+    const files = [...new Set([...code.matchAll(/['"]([A-Za-z0-9_.-]+\.json)['"]/g)].map((m) => m[1]))];
+    if (!files.length) continue;
+    /* ③ 该模块有没有一个「明显是清理」的导出 */
+    const cleanupFns = [...code.matchAll(/export\s+function\s+((?:forget|clear|drop)[A-Za-z0-9_]*)/g)]
+      .map((m) => m[1]);
+    keyedModules.push({ file: rel, files, cleanupFns });
+  }
+
+  ok('⑥哨兵真的扫到了源码（不是空转）', keyedModules.length >= 8,
+    '扫到 ' + keyedModules.length + ' 个模块 —— 少于 8 说明扫描本身写坏了');
+
+  /* ── 真判据：每个被扫到的模块，都得有一个清理函数出现在统一入口里 ──
+   *
+   * 注意「别名」：模块里导出的是 `forgetSession`，统一入口里用的是
+   * `forgetSession as forgetTaskSession` 之后的 `forgetTaskSession`。
+   * 只按导出名查会漏，必须把 server.mjs 的 import 别名表也算进来
+   * （第一版就因此把 task-mode 误判成「没进统一入口」）。 */
+  const ALIAS = new Map();     // 本地名 → 原导出名
+  {
+    /* `import { a, b as c } from './x.mjs'` 这种一行或多行 */
+    const importRe = /import\s*\{([\s\S]*?)\}\s*from\s*'\.\/[^']+'/g;
+    let m;
+    while ((m = importRe.exec(CODE))) {
+      for (const part of m[1].split(',')) {
+        const t = part.trim().replace(/\/\*[\s\S]*?\*\//g, '').trim();
+        if (!t) continue;
+        const am = /^([A-Za-z0-9_$]+)\s+as\s+([A-Za-z0-9_$]+)$/.exec(t);
+        if (am) ALIAS.set(am[2], am[1]);
+        else if (/^[A-Za-z0-9_$]+$/.test(t)) ALIAS.set(t, t);
+      }
+    }
+  }
+  /** 这个导出名有没有以任何名字出现在统一入口里 */
+  function inUnifiedEntry(exportName) {
+    if (new RegExp('\\b' + exportName + '\\s*\\(').test(FN)) return true;
+    for (const [local, orig] of ALIAS) {
+      if (orig === exportName && new RegExp('\\b' + local + '\\s*\\(').test(FN)) return true;
+    }
+    return false;
+  }
+
+  const missing = [];
+  for (const m of keyedModules) {
+    const usable = m.cleanupFns.filter(inUnifiedEntry);
+    if (!usable.length) {
+      missing.push(m.file + '（' + m.files.join(',') + '）'
+        + (m.cleanupFns.length ? ' —— 有 ' + m.cleanupFns.join('/') + ' 但没进统一入口' : ' —— 一个清理函数都没有'));
+    }
+  }
+  ok('⑥凡是以会话为键的表，都有清理函数且进了统一入口', missing.length === 0,
+    missing.length ? missing.slice(0, 6).join(' ｜ ') : '共 ' + keyedModules.length + ' 个模块全部覆盖 ✓');
+  if (missing.length) {
+    note('漏一张表的后果：id 一旦被复用，新会话顶着别人的状态开口，而且一声不响');
+  }
+
+  /* ── 逐张核对已知表（这一份现在是「附加确认」，不是唯一判据） ── */
   let checkedTables = 0;
   for (const [file, fn] of Object.entries(KNOWN_SESSION_TABLES)) {
     checkedTables += 1;
-    const inList = new RegExp(fn + '\\s*\\(').test(FN);
+    const inList = new RegExp('\\b' + fn + '\\s*\\(').test(FN);
     ok('⑥' + file + ' → ' + fn + ' 在统一入口里', inList,
       inList ? '' : '这张表以会话 id 为键，删会话却没清它 —— id 复用就串账');
   }
-  ok('⑥哨兵至少核到 8 张表', checkedTables >= 8, '实际 ' + checkedTables);
+  ok('⑥已知表至少核到 13 张', checkedTables >= 13, '实际 ' + checkedTables);
 
-  /* 反向自证：把一致性判据打在一个错样本上，必须能抓到 */
+  /* ── 反向自证 1：给一个残缺入口，判据必须抓到缺 ── */
   const badBody = "function forgetEverythingAboutSession(id){ step('x',()=>trashMemory(id)); }";
   const missCount = Object.values(KNOWN_SESSION_TABLES).filter(
-    (fn) => !new RegExp(fn + '\\s*\\(').test(badBody),
+    (fn) => !new RegExp('\\b' + fn + '\\s*\\(').test(badBody),
   ).length;
-  ok('⑥哨兵抓得住「只剩一条」的残缺清单', missCount >= 7, '抓到 ' + missCount + ' 条缺');
+  ok('⑥哨兵抓得住「只剩一条」的残缺清单', missCount >= 12, '抓到 ' + missCount + ' 条缺');
+
+  /* ── 反向自证 2（最关键）：扫描判据必须抓得住一个「真以会话为键、但没有清理函数」的模块。
+   * 没有这一条，上面那个 missing.length === 0 可能只是「扫描根本没命中」。 */
+  const FAKE = '\nconst p = "fake-session-table.json";\nfunction f(map, sessionId) { map[sessionId] = 1; }\n';
+  const fakeCode = stripCode(FAKE);
+  const fakeKeyed = /\[\s*(?:String\(\s*)?(?:sessionId|sid)(?:\s*\))?\s*\]\s*=/.test(fakeCode);
+  const fakeFiles = [...fakeCode.matchAll(/['"]([A-Za-z0-9_.-]+\.json)['"]/g)].map((m) => m[1]);
+  const fakeCleanup = [...fakeCode.matchAll(/export\s+function\s+((?:forget|clear|drop)[A-Za-z0-9_]*)/g)];
+  ok('⑥扫描判据抓得住「按会话键写 + 有状态文件 + 没清理函数」的模块',
+    fakeKeyed && fakeFiles.length > 0 && fakeCleanup.length === 0,
+    'keyed=' + fakeKeyed + ' files=[' + fakeFiles.join(',') + '] cleanup=' + fakeCleanup.length);
+
+  /* 顺带证明「.js 不会被当成状态文件名」—— 第一版的正则把 .js 也吃了，
+   * 于是自证样本本身 miss 掉，那条自证一直是假绿。 */
+  const jsOnly = stripCode("\nconst q = 'after-restart.js';\nfunction g(map, sid) { map[sid] = 1; }\n");
+  const jsFiles = [...jsOnly.matchAll(/['"]([A-Za-z0-9_.-]+\.json)['"]/g)].map((m) => m[1]);
+  ok('⑥状态文件名只认 .json，不会把 .js 也算进来', jsFiles.length === 0,
+    '误吃到了 [' + jsFiles.join(',') + ']');
+
+  /* 反向自证 3：注释里写着「x[sessionId] =」不许被当成缺陷（MEMORY 16 条） */
+  const COMMENT_ONLY = "\n/* 这里曾经写 map[sessionId] = 1，现在不用了 */\n// map[sessionId] = 2\nconst q = 'only-comment.json';\nexport function forgetX() {}\n";
+  const cCode = stripCode(COMMENT_ONLY);
+  const commentKeyed = /\[\s*(?:String\(\s*)?(?:sessionId|sid)(?:\s*\))?\s*\]\s*=/.test(cCode);
+  ok('⑥注释里的「map[sessionId] =」不会被误判成真缺陷', !commentKeyed);
 }
 
 /* ── ⑤ 反向自证：散写判据抓得住 ── */

@@ -15,7 +15,7 @@ import { TURN_IDLE_MAX_MS, TOOL_MAX_MS, LLM_IDLE_MS } from './deadline.mjs';
 // 小鲸在场的开关。必须在顶层导入：以前写在接口分支里用 await import，
 // 出了分支 whaleOn 就没了，而每轮收尾那句 if (whaleOn()) 还在 —— 每轮都崩。
 import { whaleOn, setWhaleOn, markWhaleSpoke, whaleSpokeThisTurn, forgetWhaleSession } from './whale-presence.mjs';
-import { spectatorsOf, isSpectator, setSpectators } from './spectator.mjs';
+import { spectatorsOf, isSpectator, setSpectators, forgetSpectatorSession } from './spectator.mjs';
 // 顶栏那个「小鱼」按钮：默认在场，禁用后这个会话后面的话她一个字都不发。
 import { fishOn, setFishOn, forgetFishSession } from './fish-presence.mjs';
 import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
@@ -189,6 +189,8 @@ import {
   exportCard,
   importCard,
   cardFileName,
+  /* 【2026-12-03】删会话时清「谁在说话」+「屋里还有谁」（2061/7204 个死键的来源） */
+  forgetAgentSession,
 } from './agents.mjs';
 // 管理员权限：按会话的开关键（见 admin-mode.mjs 文件头）。
 import { adminOn, setAdminOn, adminSessions, forgetAdminSession } from './admin-mode.mjs';
@@ -226,10 +228,14 @@ import {
   setIdentityAsDefault,
   restoreIdentityDefault,
   identityBlock,
-  identityOn, pinOthersBeforeSwitch, listIdentities } from './identity.mjs';
+  identityOn, pinOthersBeforeSwitch, listIdentities,
+  /* 【2026-12-03】删会话时清「这个会话是谁在说话」（53 键 29 死，且它管着安全词权限） */
+  forgetIdentitySession } from './identity.mjs';
 // 同一个人连着说 → 拼成一段。实现在 merge-voice.mjs，抽出去是为了能真跑一遍验。
 import { mergeSameVoice } from './merge-voice.mjs';
 import { extractInlineImages } from './gen-image.mjs';
+/* 【2026-12-03】删会话时忘掉它的常驻目标（goals.json 以 sessionId 为键、只增不减） */
+import { forgetGoalSession } from './borrowed-tools.mjs';
 import { makeInlineImageSink } from './inline-image.mjs';
 import {
   getSkinState,
@@ -382,6 +388,20 @@ function forgetEverythingAboutSession(id) {
   step('opening-mark', () => forgetOpening(id));         // 开过场的记号（2924/2974 是死的）
   step('admin-mode', () => forgetAdminSession(id));      // 管理员开关（18 键 9 死）
   step('feature-by-session', () => forgetFeatureSession(id)); // 按会话的功能开关（2/3 死）
+
+  /**
+   * ══ 【2026-12-03 第三批·④⑥ 动态哨兵认出来的四张】══
+   *
+   * 前面那两批是靠「按注释找 + 按 sessionId 扫」找出来的，这一批是**结构扫描**
+   * 找出来的（⑥ 哨兵原来其实也是硬编码名单，见脚本里的修正说明）。
+   * 实测死键率：agents.bySession **2056/2061（99.8%）**、
+   * agents.groupBySession **7173/7204（99.6%）**、identity.bySession 29/53、
+   * goals 2/4 —— 合计七千多个死键，此前一个都没清过。
+   */
+  step('agents', () => forgetAgentSession(id));           // 谁在说话 + 群聊屋里还有谁
+  step('identity', () => forgetIdentitySession(id));      // 这个会话是谁在说话（管着安全词权限）
+  step('spectator', () => forgetSpectatorSession(id));    // 旁观者名单
+  step('goals', () => forgetGoalSession(id));             // 常驻目标
   return done;
 }
 

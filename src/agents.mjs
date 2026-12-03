@@ -927,6 +927,41 @@ export function sessionAgentId(sessionId) {
 }
 
 /**
+ * ══ 【2026-12-03 加·删会话时清掉这个会话的「谁在说话」和「屋里还有谁」】══
+ *
+ * 这两个表（`bySession` / `groupBySession`）都以 sessionId 为键、只增不减。
+ * 实测这台机器：`bySession` **2061 键里 2056 个是死会话（99.8%）**，
+ * `groupBySession` **7204 里 7173 个（99.6%）** —— 是全库最大的一坨死键。
+ *
+ * 为什么不能拿 `setSessionAgent(sid, AGENT_XIAOYU)` 和 `setSessionGroup(sid, [])`
+ * 顶替：
+ *   · 前者语义是「切回小鱼」，碰巧写了 delete，但它同时是**用户操作入口**，
+ *     以后谁改那个函数（比如改成写个 'xiaoyu' 占位）都会顺手把清理弄坏；
+ *   · 后者更危险 —— 它默认 `keepWhale:true`，会**把小鲸补回名单**；
+ *     `keepWhale:false` 时又故意**存空数组而不是 delete**（那是新会话的语义）。
+ * 清理需要的是「这一格彻底不存在」，跟上面两条语义都不一样，所以单开一个。
+ *
+ * 危害（id 一旦被复用）：新会话顶着别人绑的自定义智能体开口说第一句；
+ * 群聊里凭空多挤进来几个「在场的人」，主人根本没请。而且**一声不响**。
+ */
+export function forgetAgentSession(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  const data = readAllForWrite();
+  let touched = false;
+  if (data.bySession && Object.prototype.hasOwnProperty.call(data.bySession, sid)) {
+    delete data.bySession[sid];
+    touched = true;
+  }
+  if (data.groupBySession && Object.prototype.hasOwnProperty.call(data.groupBySession, sid)) {
+    delete data.groupBySession[sid];
+    touched = true;
+  }
+  if (!touched) return true;      // 本来就没这两格，也算清干净了
+  return writeAll(data) !== null;
+}
+
+/**
  * 一次读出「每个会话分别挂在哪张卡上」（给会话列表用）。
  *
  * 为什么不逐条调 `sessionAgentId`：那个每调一次读一遍文件，

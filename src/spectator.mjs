@@ -61,6 +61,37 @@ export function isSpectator(sessionId, name) {
   return spectatorsOf(sessionId).includes(n);
 }
 
+/**
+ * ══ 【2026-12-03 加·删会话时清掉旁观者名单】══
+ *
+ * `spectator.json` 的 `on` 表以 sessionId 为键、只增不减，此前从没被清过。
+ * 危害：id 一旦被复用，新会话会**凭空多出几个旁观者**（这几个名字会看到
+ * 这个会话的往来），主人根本没请过她们，界面上也看不出来是谁请的。
+ *
+ * 与 setSpectators(sid, []) 的区别：那条是**用户操作**（清空名单 = 关闭旁观），
+ * 语义上没问题但名字不表白；清理需要的是一个说得清「会话没了」的入口，
+ * 不然下次谁改 setSpectators 都会顺手把清理弄坏。
+ */
+export function forgetSpectatorSession(sessionId) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return { ok: false, error: '没有 sessionId' };
+  const { on } = readTable();
+  if (!on || !Object.prototype.hasOwnProperty.call(on, sid)) return { ok: true, removed: 0 };
+  const removed = Array.isArray(on[sid]) ? on[sid].length : 0;
+  delete on[sid];
+  try {
+    const f = file();
+    mkdirSync(join(config.dataDir, '.state'), { recursive: true });
+    const tmp = f + '.tmp';
+    writeFileSync(tmp, JSON.stringify({ on }, null, 2), 'utf8');
+    renameSync(tmp, f);
+    __cache = { mtimeMs: -1, size: -1, data: null };
+    return { ok: true, removed };
+  } catch (e) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+}
+
 /** 设置本会话的旁观者名单（空数组 = 关闭）。名字去重、去空、上限 8 个。 */
 export function setSpectators(sessionId, names) {
   const sid = String(sessionId || '').trim();

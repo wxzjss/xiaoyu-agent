@@ -76,6 +76,8 @@ const REAL_SUB = [
   path.join(REAL_STATE, 'peers'),
   path.join(REAL_STATE, 'worker-trace'),
   path.join(REAL_STATE, 'tool-out'),
+  path.join(REAL_STATE, 'inbox'),
+  path.join(REAL_STATE, 'plan'),
 ];
 function subCount(dir) {
   try { return fs.readdirSync(dir).length; } catch { return -1; }
@@ -344,6 +346,102 @@ console.log('\n── ⑧ 按会话命名的文件 / 目录 ──');
   ok('⑧本来就没有的信箱也报 true（没东西删不等于删失败）', PEER.forgetSessionPeer('never-existed') === true);
   ok('⑧本来就没有的轨迹目录也报 true', TEAM.forgetWorkerTrace('never-existed') === true);
   ok('⑧本来就没有的 tool-out 目录也报 true', T.forgetToolOut('never-existed') === true);
+
+  /* ⑧b 中途投递信箱（.state/inbox/<sid>.json）—— 这一处是**第五种**情况：
+   *     不是「没人清」（peers 那种），而是「有一个 clearInbox 但它不是干这个的」。
+   *
+   * 【为什么这个比前几处更阴】
+   *   `clearInbox` 全库只有 **1 个**调用点：/api/stop（主人点「停止」）。
+   *   `purgeStale` 只按「30 分钟」过期。
+   *   光看这两条，会觉得「反正会清」—— 实测当天也确实是 **0 个文件**。
+   *   但留下的那条缝是：主人一边看她干活一边插了句话 → 立刻点停止（clearInbox 走的是
+   *   「停手，清空压着的插话」这条语义）→ 再把会话删掉。这一串不会留下文件；
+   *   而「插了话 → 直接删会话 / 关应用 → 30 分钟内重建同 id」就会留下。
+   *   这和 MEMORY 第 26 条同一个形状：**有函数、没调用点**。 */
+  const INBOX = await import(pathToFileURL(path.join(ROOT, 'src', 'inbox.mjs')).href);
+  INBOX.steer('sessA', '我给 A 插的一句话');
+  INBOX.steer('sessB', '我给 B 插的一句话');
+  const ibA = path.join(TMP, '.state', 'inbox', 'sessA.json');
+  const ibB = path.join(TMP, '.state', 'inbox', 'sessB.json');
+  ok('⑧b 造出了 sessA 的信箱文件', fs.existsSync(ibA), ibA);
+  ok('⑧b 造出了 sessB 的信箱文件', fs.existsSync(ibB));
+  const ibRet = INBOX.forgetInbox('sessA');
+  ok('⑧b forgetInbox 报「清干净了」', ibRet === true, '返回 ' + ibRet);
+  ok('⑧b sessA 的信箱文件真的没了（不只是函数返回 true）', !fs.existsSync(ibA));
+  ok('⑧b ★ 没误伤 sessB 的信箱', fs.existsSync(ibB));
+  ok('⑧b ★ sessB 那句插话一条不少',
+    (INBOX.peekInbox('sessB').steps || []).some((x) => /B 插的一句话/.test(String(x.text))));
+  /* 内存那一格也要清 —— 只删文件不清内存，同一个进程里再读写还是会拿到旧的一句 */
+  ok('⑧b ★ 内存里那一格也清了（peekInbox 不再是旧内容）',
+    !(INBOX.peekInbox('sessA').steps || []).some((x) => /A 插的一句话/.test(String(x.text))));
+  let ibIdem = null;
+  try { ibIdem = INBOX.forgetInbox('sessA'); } catch (e) { ibIdem = 'throw:' + e.message; }
+  ok('⑧b 重复清同一个信箱不报错、仍报「干净」', ibIdem === true, '返回 ' + ibIdem);
+  ok('⑧b 本来就没有的信箱也报 true', INBOX.forgetInbox('never-existed') === true);
+  ok('⑧b 空 sessionId 被拒（空 id 会被洗成 `default`，那是所有会话共用的名字）',
+    INBOX.forgetInbox('') === false);
+  /* 反向：插了话却不该被 clearInbox 那条语义混淆 —— 删完再插一句，还得能落盘 */
+  INBOX.steer('sessA', '清完之后新插的一句');
+  ok('⑧b 清完之后还能接着用（新插的话正常落盘）', fs.existsSync(ibA));
+
+  /* ⑧c 任务清单（.state/plan/）—— 一个 key 最多 **三个**文件，都叫同一个 key：
+   *     `<key>.json`（本体）/ `<key>.txt`（给她看的正文）/ `<key>.board.md`（活档案）。
+   *     这一处是所有「按会话命名」的地方里**体积最大的**（实测 98 文件 / 38 key 全死 / 10.1MB），
+   *     而且它会**直接进提示词** —— 危害不是「盘上多几个文件」，是新会话一开口就顶着
+   *     上一个会话没做完的清单接着干。
+   *
+   *     必须单独测「三份都清」，不能只测 json：只删一份也算「清过了」，
+   *     可 txt / board 留着照样会被读出来。 */
+  const PLAN = await import(pathToFileURL(path.join(ROOT, 'src', 'plan.mjs')).href);
+  const planDir = path.join(TMP, '.state', 'plan');
+  /* savePlan 是模块内部的（不导出），所以走**真实入口** planAction 建清单 ——
+   * 这条门禁一直这么做（记忆：注入/验证都要走真 API，不许复刻逻辑）。
+   * planAction('create') 会顺带写出 .txt 和 .board.md，正好是「最多三个文件」那条路。 */
+  PLAN.planAction('sessA', { action: 'create', steps: ['A 的第一步'] });
+  PLAN.planAction('sessB', { action: 'create', steps: ['B 的第一步'] });
+  ok('⑧c 造出了 sessA 的三份清单文件',
+    fs.existsSync(path.join(planDir, 'sessA.json')) &&
+    fs.existsSync(path.join(planDir, 'sessA.txt')) &&
+    fs.existsSync(path.join(planDir, 'sessA.board.md')));
+  const planRet = PLAN.forgetPlan('sessA');
+  ok('⑧c forgetPlan 报「清干净了」', planRet === true, '返回 ' + planRet);
+  ok('⑧c sessA 的 .json 没了', !fs.existsSync(path.join(planDir, 'sessA.json')));
+  ok('⑧c sessA 的 .txt 也没了（只删 json 不算清）',
+    !fs.existsSync(path.join(planDir, 'sessA.txt')));
+  ok('⑧c sessA 的 .board.md 也没了',
+    !fs.existsSync(path.join(planDir, 'sessA.board.md')));
+  ok('⑧c ★ 没误伤 sessB 的 .json', fs.existsSync(path.join(planDir, 'sessB.json')));
+  ok('⑧c ★ 没误伤 sessB 的 .txt', fs.existsSync(path.join(planDir, 'sessB.txt')));
+  /* 比对**步骤**，不比 goal —— planAction('create') 不设 goal（实测 goal 恒为 ''），
+   * 拿一个恒空字段去比，等于这条判据永远成立（正是「假绿」的形状）。 */
+  const bSteps = (PLAN.loadPlan('sessB').steps || []).map((x) => String(x.text || ''));
+  ok('⑧c ★ sessB 的清单步骤一条不少',
+    bSteps.length === 1 && bSteps[0] === 'B 的第一步',
+    '读到 ' + JSON.stringify(bSteps));
+  ok('⑧c 本来就没有的 key 也报 true', PLAN.forgetPlan('never-existed') === true);
+  ok('⑧c 空 key 被拒（空 key 会被洗成 `default`，那是所有会话共用的名字）',
+    PLAN.forgetPlan('') === false);
+
+  /* ⑧c-2 ★「删不掉」必须报 false，不许跟「本来就没有」混成同一个 true。
+   *
+   * 【为什么这条必须单独造】上面那条「删后 existsSync 复核」是**不可达的防御**：
+   * 实测本机 `unlinkSync` 只有两种表现 —— 正常删掉，或者抛 `EPERM`。
+   * 所以那一行永远为假，注入它永远不会红（2026-12-03 实测：改成空操作，82 条全绿）。
+   * 真正被守住的只有下面这条：**把目标路径先占成目录**，`unlink` 必然抛 `EPERM`
+   * → 走 catch → 必须 return false。这才是「失败了看得出来」的那条路。 */
+  const stuckKey = 'stuck-sess';
+  PLAN.planAction(stuckKey, { action: 'create', steps: ['这条删不掉'] });
+  const stuckJson = path.join(planDir, stuckKey + '.json');
+  fs.unlinkSync(stuckJson);
+  fs.mkdirSync(stuckJson);            // 占成目录：unlink 必然 EPERM
+  let stuckRet = null;
+  try { stuckRet = PLAN.forgetPlan(stuckKey); } catch (e) { stuckRet = 'throw:' + e.message; }
+  ok('⑧c ★ 删不掉的时候必须报 false（不许把「删失败」记成「干净」）', stuckRet === false,
+    '返回 ' + stuckRet);
+  ok('⑧c ★ 删不掉的时候那个路径确实还在（不是报 false 但偷偷删了）',
+    fs.existsSync(stuckJson));
+  /* 收尾：把占位的目录撤掉，别污染后面的用例 */
+  fs.rmdirSync(stuckJson);
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -368,8 +466,10 @@ console.log('\n── ⑦ 隔离核对（主人真实数据目录） ──');
       subChanged.push(path.basename(dir) + ': ' + realSubBefore[i] + ' → ' + now);
     }
   });
-  ok('⑦主人真实的 peers / worker-trace / tool-out 子项个数一个没变',
+  ok('⑦主人真实的五个状态目录子项个数一个没变',
     subChanged.length === 0, subChanged.join('; '));
+  ok('⑦核到的真实目录不少于 5 个（peers/worker-trace/tool-out/inbox/plan）',
+    REAL_SUB.length >= 5, '实际 ' + REAL_SUB.length);
 }
 
 console.log('\n' + (fail ? '✗ ' + fail + ' 项没过' : '✓ 全部通过') + '（' + pass + ' 过 / ' + fail + ' 挂）');

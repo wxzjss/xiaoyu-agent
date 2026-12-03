@@ -31,7 +31,7 @@ import { browse, readImageDataUrl, readImageBytes, composeUserContent, composeUs
 import { mimeOf, fileKindOf, fmtSize, outboxPath, sendCheck } from './outbox.mjs';
 import { getOverride, setOverride, clearOverride } from './session-overrides.mjs';
 // 任务清单（界面面板用）：跟小鱼自己的 plan 工具是同一份数据，别另存一套
-import { planPublicView, planUiAction, readPlanTxt, loadPlan, planHasOpenSteps } from './plan.mjs';
+import { planPublicView, planUiAction, readPlanTxt, loadPlan, planHasOpenSteps, forgetPlan } from './plan.mjs';
 // localVersion：更新器眼里「本地该是哪一版」。跟正在跑的版本可能不是一个数 ——
 // 见下面 /api/health 里 running/target 的注释。
 import { localVersion } from './updater.mjs';
@@ -47,7 +47,7 @@ import { backupSummary, buildBackup, restoreBackup } from './backup.mjs';
 // 进行中那一轮的草稿：边跑边落，进程被杀也不会把已经说出来的话全丢。
 import { saveDraft, readDraft, draftAsMessage, dropDraft, makeDraftThrottle } from './turn-draft.mjs';
 // 中途投递信箱：主人一边看她干活一边插的话排在这里（照 dsh 的 steering，见 inbox.mjs）
-import { steer, clearInbox, inboxCount, peekInbox, purgeStale as purgeStaleInbox, dropAlreadyLanded } from './inbox.mjs';
+import { steer, clearInbox, inboxCount, peekInbox, purgeStale as purgeStaleInbox, dropAlreadyLanded, forgetInbox } from './inbox.mjs';
 /* 【2026-11-15 加】后台任务跑完叫醒（主人：「回归类全改成后台跑，跑完自动叫醒该会话ai」） */
 /* 【2026-11-17】删掉 6 条旧书架路由后，只剩 initKnowledge 还在用 ——
  * 启动时建一次索引（server.mjs 里 initKnowledge() 那行）。
@@ -415,6 +415,17 @@ function forgetEverythingAboutSession(id) {
    * TOOL_OUT_KEEP=200 只数单个会话内的文件，整个目录没有上限 ——
    * 实测 32 个目录全是死会话的、1172 个文件 36.2MB。 */
   step('tool-out', () => forgetToolOut(id));              // 超长工具输出的原文
+  /* 【2026-12-03 加】每个会话在 .state/plan/ 下有最多三个文件（.json/.txt/.board.md），
+   * key 就是 sessionId。pruneSaveArchives 只管 _history/ 子目录的 100 份上限，
+   * 主目录本身没有上限也没有按会话清。实测 98 个文件 / 38 个 key 全死 / 10.1MB —— 
+   * 是所有「按会话命名」的地方里体积最大的一处，而且会直接进提示词。 */
+  step('plan', () => forgetPlan(id));                     // 这个会话的任务清单
+  /* 【2026-12-03 加】信箱也是「一个会话一个文件」。这一轮之前删会话这条路上
+   * **没有任何人清它**：`clearInbox` 全库只有 /api/stop 一个调用点（那是「这一轮
+   * 停手」，不是「删会话」），`purgeStale` 只按 30 分钟过期、管不着「会话没了」。
+   * 只有「主人插了话 → 立刻点停止 → 把这个会话删掉」这一小串会留下文件，
+   * 所以实测当天是 0 个 —— 但那就是 MEMORY 第 26 条的形状：没调用点比有 bug 更危险。 */
+  step('inbox', () => forgetInbox(id));                   // 压着还没送进去的插话
   return done;
 }
 

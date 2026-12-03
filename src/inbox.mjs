@@ -204,6 +204,37 @@ export function clearInbox(sessionId) {
 }
 
 /**
+ * 【2026-12-03 加·删会话时才该用的那个】
+ *
+ * 上面 `clearInbox` 是「这一轮停手」用的：清完继续服务同一个会话。
+ * 但**删掉一个会话**是另一件事 —— 它连内存里那一格都不该留。
+ * 这一轮之前，删会话这条路上没有任何人清信箱：
+ *   · `clearInbox` 全库只有一个调用点，是 `/api/stop`（点停止）；
+ *   · `purgeStale` 是按「30 分钟」过期，管不着「会话已经没了」；
+ *   两条都到位的时候看起来没事（实测当天 0 个文件），但只要主人插了话就停手、
+ *   接着把这个会话删了，文件就会留在 `.state/inbox/<sid>.json`。id 一旦被复用，
+ *   那句陈年插话会直接进新会话的第一轮 —— 跟 peers 的信一个性质，只是更小。
+ *
+ * 判据跟另外三处一样：**删不掉要报 false，不许跟「本来就没有」混成同一个 true。**
+ */
+export function forgetInbox(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;              // 空 id 会被洗成 'default'，那是所有会话共用的名字
+  let f = '';
+  try { f = fileOf(sid); } catch { return false; }
+  boxes.delete(sidSafe(sid));
+  try {
+    if (!fs.existsSync(f)) return true;   // 本来就没有 = 已经干净
+    fs.unlinkSync(f);
+  } catch {
+    /* 不许静默：删失败和没东西删长得一样，是记忆第 5 条那个病 */
+    return false;
+  }
+  /* 复核：本机 unlink 可能被换成「丢回收站」的 shim，返回值不可信（记忆第 6 条） */
+  return !fs.existsSync(f);
+}
+
+/**
  * 【2026-11-11 加·「重启后我很早以前发过的那句话又冒到聊天最底下」的病根】
  *
  * 信箱是**落盘**的（.state/inbox/<sid>.json），重启还认得 —— 这一半是对的：

@@ -437,6 +437,62 @@ try {
   SESS_DIR = join(config.dataDir, ".state", "sessions");
 } catch {}
 
+/**
+ * ══ 【2026-12-03 加·删会话时把这个会话的清单整套扔掉】══
+ *
+ * 每个会话在 `.state/plan/` 下有**最多三个文件**（同一个 key、同一个目录）：
+ *   · `<key>.json`        —— 清单本体
+ *   · `<key>.txt`         —— 给她看的清单正文
+ *   · `<key>.board.md`    —— 活档案（只追加，用来「被谁砍了都能照它重建」）
+ * key 就是 sessionId。
+ *
+ * 【为什么之前一直没坏】`pruneSaveArchives` 管的是 `_history/` 子目录的 100 份上限，
+ * **主目录本身没有任何上限、也没有按会话清**。也就是说：只要不撞上 id 复用，
+ * 这些文件就一直在盘上躺着，谁也不会发现。
+ *
+ * 实测这台机器（活会话只剩 1 个）：
+ *   `.state/plan/` **98 个文件 / 38 个 key / 38 个 key 全是死的 / 10.1MB**
+ * 这在所有「按会话命名」的目录里是**体积最大的一处**。
+ *
+ * 【危害】key 就是 sessionId，id 一旦被复用，新会话一开口就顶着
+ * **上一个会话没做完的清单**接着干 —— 看起来完全合理，主人根本看不出这是别人的。
+ * 这跟 goals.json 那一处是同一个形状，但 plan 会直接进提示词（progressBlock）。
+ *
+ * 【为什么不复用 loadPlan/savePlan】`savePlan(key, emptyState())` 语义是
+ * 「把这个会话的清单清空、但文件留着」—— 新会话进来读到一份空清单，
+ * 跟「从来没有过清单」在 `planEmptyHint` 那里表现不一样。清理要的是**彻底不存在**。
+ *
+ * @returns {boolean} 三份都清干净了（或本来就没有）返回 true
+ */
+export function forgetPlan(key) {
+  const k = String(key || '');
+  if (!k) return false;               // 空 key 会被洗成 'default'，那是所有会话共用的名字
+  let n = 0;
+  /* 逐个删，不许「一个失败就整批放弃」—— 三份里删掉两份比一份都没删好。
+   * 但**只要有任何一个没删成，就必须报 false**，不能跟「本来就没有」混在一起（第 5 条）。 */
+  for (const f of [fileFor(k), txtFileFor(k), boardFileFor(k)]) {
+    try {
+      if (!existsSync(f)) continue;   // 本来就没有 = 这一份不用删
+      unlinkSync(f);
+      /* 复核：本机 rmSync/unlink 是「丢回收站」的 shim，返回值不可信（第 6 条）。
+       *
+       * 【已如实标注：这一行是**不可达的防御**，没有门禁守住它】
+       * 实测本机 `fs.unlinkSync` 只有两种表现：正常删掉（`existsSync` 立刻 false），
+       * 或者抛 `EPERM`（目标被占成目录那类情形）→ 被上面的 catch 接走。
+       * 也就是说**走到这一行的时候它必然已经是 false**，所以给这一行做注入
+       * 永远不会变红（2026-12-03 实测：把这里改成空操作，82 条照样全绿）。
+       * 留着它是因为 `rmSync` 那条确实是 shim；但**不许把「注入没红」当成
+       * 「这里测过了」**——这一行真正被守住的只有下面那条「删不掉要报 false」
+       * （注入 catch 里的 return false 才红）。 */
+      if (existsSync(f)) return false;
+      n += 1;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function loadPlan(key = 'default') {
   try {
     const data = JSON.parse(readFileSync(fileFor(key), 'utf8'));

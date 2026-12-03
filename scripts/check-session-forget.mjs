@@ -95,6 +95,14 @@ const MUST_CLEAR = [
   { key: 'forgetOpening', why: '开过场的记号' },
   { key: 'forgetAdminSession', why: '管理员开关' },
   { key: 'forgetFeatureSession', why: '按会话的功能开关' },
+  /* 【2026-12-03 加·第五种形状：「有函数，但没有干这件事的调用点」】
+   * inbox 不是 peers 那种「连清理函数都没有」，而是**有一个 `clearInbox`，
+   * 但它干的是另一件事**（/api/stop = 这一轮停手）。
+   * 全库 grep `clearInbox(` 只有 1 个调用点，生产上没有任何人把它当
+   * 「删会话」用；`purgeStale` 只管 30 分钟过期。实测当天 0 个文件，
+   * 所以光看数据看不出来 —— 这正是 MEMORY 第 26 条：
+   * 判据不是「有没有函数」，是「有没有调用点」。 */
+  { key: 'forgetInbox', why: '压着还没送进去的插话' },
 ];
 if (hasFn) {
   for (const m of MUST_CLEAR) {
@@ -159,6 +167,7 @@ const WHERE = [
   { key: 'forgetOpening', file: 'src/opening.mjs' },
   { key: 'forgetAdminSession', file: 'src/admin-mode.mjs' },
   { key: 'forgetFeatureSession', file: 'src/features.mjs' },
+  { key: 'forgetInbox', file: 'src/inbox.mjs' },
 ];
 for (const w of WHERE) {
   let src = '';
@@ -432,12 +441,17 @@ console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的
     const rel = path.relative(ROOT, f).replace(/\\/g, '/');
     if (rel === 'src/server.mjs') continue;
     const code = stripCode(fs.readFileSync(f, 'utf8'));
-    /* 「用会话 id 拼路径」的两种写法：
-     *   · join/resolve(..., sessionId ...)      —— 直接拼
-     *   · sidSafe(sessionId) / segDir(sid) 这类转发给 join 的包装 */
+    /* 「用会话 id 拼路径」的三种写法：
+     *   · join/resolve(..., sessionId ...)          —— 直接拼
+     *   · sidSafe(sessionId) / segDir(sid) 这类转发给 join 的包装
+     *   · `<key>.json` 这种「拿变量当文件名」再交给 DIR 常量 ——
+     *     `plan.mjs` 就是这么写的（`fileFor(key)` 里 `join(DIR, safe + '.json')`），
+     *     **函数体里一个 sessionId 都没有**，所以前两种写法一条都扫不到它。
+     *     实测代价：`.state/plan/` 98 个文件 / 38 个 key 全死 / 10.1MB，
+     *     而且它是这一轮所有「按会话命名」的地方里体积最大的一处。 */
     const buildsPath =
       /(?:join|resolve)\s*\([^)]*(?:sessionId|sid)[^)]*\)/i.test(code) ||
-      /(?:sidSafe|segDir|boxPath|dirFor|pathFor|stateFile|workerTraceDir)\s*\(\s*(?:sessionId|sid)/i.test(code);
+      /(?:sidSafe|segDir|boxPath|dirFor|pathFor|stateFile|workerTraceDir|fileFor|txtFileFor|boardFileFor)\s*\(\s*(?:sessionId|sid|key)/i.test(code);
     if (!buildsPath) continue;
     const cleanupFns = [...code.matchAll(/export\s+function\s+((?:forget|clear|drop)[A-Za-z0-9_]*)/g)]
       .map((m) => m[1]);
@@ -460,8 +474,10 @@ console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的
     ['src/compact-core.mjs', '图片目录由 slim 自己的 pruneSlimDir 管，有独立的条数硬闸'],
     ['src/compress.mjs', '只读会话正文算压缩比，不落状态'],
     ['src/folded.mjs', 'clearSession 已进统一入口（见上表清单）'],
-    ['src/inbox.mjs', 'clearInbox 只在 /api/stop（这一轮停手）时清，不是删会话的清理 —— 待补 forgetInbox'],
+    ['src/inbox.mjs', 'forgetInbox 已进统一入口（见上表清单）；clearInbox 那条是 /api/stop 用的，两件事'],
+    ['src/outbox.mjs', '文件名是 sha1(路径+mtime) 不是会话 id；孤儿反扫活会话正文判（MEMORY 35 条），实测 146/146 全保护住'],
     ['src/peer.mjs', 'forgetSessionPeer 已进统一入口（见上表清单）'],
+    ['src/persona-store.mjs', 'pDir()/indexFile() 的 _scope 是人设库名（whale/xiaoyu），按会话那层在 persona-sessions.json，已由 clearSessionPersona 清'],
     ['src/rewind.mjs', '回退只写工作区文件，不按会话存状态'],
     ['src/selfwake.mjs', '自唤醒状态每次 startSelfwake 都按活会话重算，残留不影响语义'],
     ['src/team.mjs', 'forgetWorkerTrace 已进统一入口（见上表清单）'],

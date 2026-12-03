@@ -109,6 +109,9 @@ try {
    * 所以这里走产品自己的记忆键：先记住要看哪个，再刷新。
    */
   let originReady = false;
+  /* 超时时用来解释「卡在哪一步」的现场 + 最后一轮探测报错 */
+  let lastSnap = null;
+  let lastErrDraw = '';
   const openSession = async (sid, visit) => {
     if (!originReady) {
       let why = '';
@@ -143,10 +146,40 @@ try {
       if (attempt === 2) throw new Error('页面导航没完成：' + sid + (why ? '（' + why + '）' : ''));
       console.log('  （' + sid + ' 第 ' + attempt + ' 次导航没走完：' + why + '）');
     }
-    await waitFor('画出 ' + sid, () => cdp.eval(`
-      return String(window.sessionId || '') === ${JSON.stringify(sid)}
-        && document.querySelectorAll('#log .msg').length > 0;
-    `));
+    /* 【2026-12-03 改·不用 waitFor，自己轮询，为的是「超时能带现场」】
+     *
+     * 原来用 waitFor(...)，它超时自己 throw，把「画出 %sid」这句异常抛出去 ——
+     * 我后面写的取证代码**根本执行不到**（这就是「失败了但看不出来」）。
+     * 现在自己轮，超时后先抓一次现场再抛，异常里就带着卡在哪一步。
+     *
+     * 探测保持轻量：每轮只取判据要用的两项（第一版塞 8 个字段，把轮询本身拖成
+     * CDP 超时 30000ms，注入验证时红成「探针自己挂了」，本末倒置）。 */
+    const okSid = JSON.stringify(sid);
+    let drawn = false;
+    for (let i = 0; i < 120 && !drawn; i++) {
+      try {
+        drawn = await cdp.eval(`
+          return String(window.sessionId || '') === ${okSid}
+            && document.querySelectorAll('#log .msg').length > 0;
+        `);
+      } catch (e) { lastErrDraw = String((e && e.message) || e).slice(0, 120); }
+      if (!drawn) await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!drawn) {
+      lastSnap = await cdp.eval(`
+        return {
+          sid: String(window.sessionId || ''),
+          msgs: document.querySelectorAll('#log .msg').length,
+          logKids: (document.getElementById('log') || {}).childElementCount,
+          rs: document.readyState,
+          hasStore: !!window.__logStore,
+          turns: (window.__logState && typeof window.__logState.turns === 'number') ? window.__logState.turns : -1,
+          url: location.href,
+        };
+      `).catch((e) => ({ err: String(e && e.message || e).slice(0, 120) }));
+      throw new Error('等不到：画出 ' + sid + '  现场=' + JSON.stringify(lastSnap)
+        + (lastErrDraw ? '  最后报错=' + lastErrDraw : ''));
+    }
     /* 等布局稳：连续两次 scrollHeight 一致 */
     let last = -1;
     await waitFor('布局稳定', async () => {

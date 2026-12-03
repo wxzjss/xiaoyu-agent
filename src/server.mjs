@@ -191,7 +191,7 @@ import {
   cardFileName,
 } from './agents.mjs';
 // 管理员权限：按会话的开关键（见 admin-mode.mjs 文件头）。
-import { adminOn, setAdminOn, adminSessions } from './admin-mode.mjs';
+import { adminOn, setAdminOn, adminSessions, forgetAdminSession } from './admin-mode.mjs';
 import {
   wipeWorkers as wipeTaskWorkers,
   taskOn,
@@ -211,7 +211,7 @@ import { forgetSession as forgetReadTrack } from './read-track.mjs';
 /* 【增强提示词】输入框那颗星星的一次性改写调用（src/enhance-prompt.mjs，2026-11-11） */
 import { enhancePrompt } from './enhance-prompt.mjs';
 import { frameDir as screenFrameDir, prune as pruneFrames, capture as captureScreen } from './screen-capture.mjs';
-import { getFeatures, featureNameOfTool, getEnabledMap, featureOnFor, setFeatureScoped, GLOBAL_ONLY_FEATURES, TOOL_FEATURE, TOOL_OWNERS, exportFeatures, exportFeaturesTo, importFeatures, removeCustomFeature, featureNumber, setFeatureNumber, metaToolNames } from './features.mjs';
+import { getFeatures, featureNameOfTool, getEnabledMap, featureOnFor, setFeatureScoped, GLOBAL_ONLY_FEATURES, TOOL_FEATURE, TOOL_OWNERS, exportFeatures, exportFeaturesTo, importFeatures, removeCustomFeature, featureNumber, setFeatureNumber, metaToolNames, forgetFeatureSession } from './features.mjs';
 import {
   identityState,
   currentIdentity,
@@ -291,6 +291,7 @@ import {
   setCardOpeningEnabled,
   unmarkOpened,
   wasOpened,
+  forgetOpening,
 } from './opening.mjs';
 import {
   listModels,
@@ -372,6 +373,15 @@ function forgetEverythingAboutSession(id) {
   step('override', () => clearOverride(id));             // 模型 / 思考强度覆盖（原来从没清过）
   step('fish-on', () => forgetFishSession(id));          // 小鱼在不在（原来从没清过）
   step('whale-on', () => forgetWhaleSession(id));        // 叫不叫小鲸（原来从没清过）
+  /**
+   * 【2026-12-03 加·第二批漏网的四张表】—— 都是「以 sessionId 为键、只增不减」，
+   * 实测死键率 99% / 50% / 37 / 100%：不修的话 id 一旦被复用就跨会话串账，
+   * 而且清不掉的时候外面看不出来（见 step 里那行 warn）。
+   */
+  step('drafts', () => { dropDraft(id); });              // 这一轮的半截草稿（37 个全是死的）
+  step('opening-mark', () => forgetOpening(id));         // 开过场的记号（2924/2974 是死的）
+  step('admin-mode', () => forgetAdminSession(id));      // 管理员开关（18 键 9 死）
+  step('feature-by-session', () => forgetFeatureSession(id)); // 按会话的功能开关（2/3 死）
   return done;
 }
 

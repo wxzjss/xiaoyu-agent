@@ -139,6 +139,35 @@ export function adminSessions() {
 }
 
 /**
+ * 【2026-12-03 加·删会话时清这一格 —— 补进 forgetEverythingAboutSession】
+ *
+ * 这张表两个桶 `on` / `off` 都以 sessionId 为键，而删会话的时候**从来没清过**：
+ * 实测 18 个键里有 9 个指向已经不存在的会话（50%）。
+ *
+ * 危害不是「多几十字节」，是 **id 复用就串账**：
+ *   · `on` 桶里的死条目 —— 复用的新会话一出生就带着管理员权限；
+ *   · `off` 桶里的死条目 —— 复用的新会话被**静默降权**，主人打开会一脸问号，
+ *     而界面上没有任何地方会报错。
+ * `off` 桶现在是 0 键，但形状跟 `on` 一样，不加清理只是还没撞上而已。
+ *
+ * @returns {boolean} 真删掉了一格才 true
+ */
+export function forgetAdminSession(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  const st = readState();
+  if (!st) return false;
+  let hit = false;
+  for (const bucket of ['on', 'off']) {
+    if (!st[bucket] || typeof st[bucket] !== 'object') continue;
+    if (Object.prototype.hasOwnProperty.call(st[bucket], sid)) { delete st[bucket][sid]; hit = true; }
+  }
+  if (!hit) return false;
+  writeState(st);
+  return true;
+}
+
+/**
  * 给系统提示用的一段话。
  *
  * 【为什么要写进提示词】

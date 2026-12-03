@@ -1041,6 +1041,36 @@ export function setFeatureFor(sessionId, id, on) {
 }
 
 /**
+ * 【2026-12-03 加·删会话时清这一桶 —— 补进 forgetEverythingAboutSession】
+ *
+ * `feature-by-session.json` 长这样：`{ "<会话id>": { "<功能id>": true } }`。
+ * `pruneBySession` 只剪「指向已不存在插件」的键，**从来不剪会话** ——
+ * 它的注释还特意写了这个取舍（「不做一次性删文件，那属于动主人数据」），
+ * 但那个取舍说的是**批量清垃圾**，不是「删会话时顺手清自己这一桶」。
+ *
+ * 实测：3 个键里 2 个指向已不存在的会话（`smvz2fosnib5k` / `probe-a`）。
+ * 危害同 admin-mode：id 一旦复用，新会话会**顶着别人设的开关**起来
+ * （比如「关掉屏幕感知」这条从没在新会话里点过，却已经生效），而且不报错。
+ *
+ * 只删这一个会话的那一桶，别的一律不碰。
+ *
+ * @returns {boolean} 真删掉了一桶才 true
+ */
+export function forgetFeatureSession(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  try {
+    const all = readBySession();
+    if (!Object.prototype.hasOwnProperty.call(all, sid)) return false;
+    delete all[sid];
+    writeFileSync(BY_SESSION_FILE, JSON.stringify(all, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 界面上点开关走这里：**该按会话的按会话，该全局的全局**（GLOBAL_ONLY_FEATURES）。
  *
  * 缺 sessionId 时 setFeatureFor 会抛 400 —— 不许偷偷写全局。

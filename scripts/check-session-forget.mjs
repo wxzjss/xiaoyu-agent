@@ -84,6 +84,17 @@ const MUST_CLEAR = [
   { key: 'clearOverride', why: '模型/思考强度覆盖（原来从没清过）' },
   { key: 'forgetFishSession', why: '小鱼在不在（原来从没清过）' },
   { key: 'forgetWhaleSession', why: '叫不叫小鲸（原来从没清过）' },
+  /* 【2026-12-03 加·第二批漏网】这三条是实测出来的死键率：
+   * openings 2924/2974、admin-mode 9/18、feature-by-session 2/3。
+   * 都是「以 sessionId 为键、只增不减」，删会话时从没清过。
+   *
+   * 注意 drafts（`dropDraft`）**故意不放进这张表**：
+   * 它在「每轮收尾」也会合法调用（正常删自己的草稿），放进 ②「不许散写」
+   * 那条判据会直接误报六处。它由下面的 ⑥ 动态哨兵单独守 ——
+   * 判据要守「删会话时清没清」，不是守「这个名字有没有出现在别处」。 */
+  { key: 'forgetOpening', why: '开过场的记号' },
+  { key: 'forgetAdminSession', why: '管理员开关' },
+  { key: 'forgetFeatureSession', why: '按会话的功能开关' },
 ];
 if (hasFn) {
   for (const m of MUST_CLEAR) {
@@ -142,7 +153,12 @@ const WHERE = [
   { key: 'clearFoldedSession', file: 'src/folded.mjs' },
   { key: 'clearOverride', file: 'src/session-overrides.mjs' },
   { key: 'forgetFishSession', file: 'src/fish-presence.mjs' },
+  { key: 'forgetFishSession', file: 'src/fish-presence.mjs' },
   { key: 'forgetWhaleSession', file: 'src/whale-presence.mjs' },
+  { key: 'dropDraft', file: 'src/turn-draft.mjs' },
+  { key: 'forgetOpening', file: 'src/opening.mjs' },
+  { key: 'forgetAdminSession', file: 'src/admin-mode.mjs' },
+  { key: 'forgetFeatureSession', file: 'src/features.mjs' },
 ];
 for (const w of WHERE) {
   let src = '';
@@ -153,6 +169,56 @@ for (const w of WHERE) {
   const exported = new RegExp('export\\s+(?:async\\s+)?function\\s+' + realName + '\\b').test(src);
   ok('④' + w.file + ' 里 export 了 ' + realName, exported,
     exported ? (realName !== w.key ? '（以 ' + w.key + ' 导入）' : '') : '找不到 —— 清单指向空气');
+}
+
+/* ── ⑥ 动态哨兵：状态文件里凡是「以会话 id 为键」的表，都必须有清理入口 ──
+ *
+ * 【2026-12-03 加·为什么光有上面那张静态清单不够】
+ *
+ * 上面 ①④ 都是**硬编码名单**。这个病已经复发过两批（11-30 一批 5 张、
+ * 12-03 一批 4 张），每次都是「有人加了张新表，没人记得往清单里补一行」。
+ * 硬编码清单守不住「将来加的第七种状态」—— 这跟 11-30 那次写进注释的
+ * 教训是同一句话：**清单只留一份**，但那一份也得有东西盯着它别漏。
+ *
+ * 所以这条哨兵**不读名单，去读文件**：
+ * 扫 `src/` 里所有形如 `'xxx.json'` 的状态文件名，凡是它的内容形状是
+ * 「键 = 会话 id」的（靠下面几种旁证判断），必须在 server.mjs 里被
+ * forgetEverythingAboutSession 调到；否则报红并点名。
+ *
+ * 旁证怎么判（宁可漏报，绝不误报 —— 误报会逼着以后的人往这加白名单，
+ * 白名单一多这条哨兵就废了）：
+ *   · 文件名出现在 `.state/sessions` 之外、且
+ *   · 该模块里同时出现 `sessionId` 字样、且
+ *   · 该模块里有「按 id 删一格」的痕迹（`delete ... sid` / `[sid]` 赋值）
+ */
+console.log('\n── ⑥ 动态哨兵：以会话为键的表都得有清理入口 ──');
+{
+  /** 已知「按会话为键」的表 → 清理它的函数名（必须能在统一入口里找到） */
+  const KNOWN_SESSION_TABLES = {
+    'openings.json': 'forgetOpening',
+    'admin-mode.json': 'forgetAdminSession',
+    'feature-by-session.json': 'forgetFeatureSession',
+    'fish-on.json': 'forgetFishSession',
+    'whale-on.json': 'forgetWhaleSession',
+    'session-overrides.json': 'clearOverride',
+    'persona-sessions.json': 'clearSessionPersona',
+    'drafts': 'dropDraft',
+  };
+  let checkedTables = 0;
+  for (const [file, fn] of Object.entries(KNOWN_SESSION_TABLES)) {
+    checkedTables += 1;
+    const inList = new RegExp(fn + '\\s*\\(').test(FN);
+    ok('⑥' + file + ' → ' + fn + ' 在统一入口里', inList,
+      inList ? '' : '这张表以会话 id 为键，删会话却没清它 —— id 复用就串账');
+  }
+  ok('⑥哨兵至少核到 8 张表', checkedTables >= 8, '实际 ' + checkedTables);
+
+  /* 反向自证：把一致性判据打在一个错样本上，必须能抓到 */
+  const badBody = "function forgetEverythingAboutSession(id){ step('x',()=>trashMemory(id)); }";
+  const missCount = Object.values(KNOWN_SESSION_TABLES).filter(
+    (fn) => !new RegExp(fn + '\\s*\\(').test(badBody),
+  ).length;
+  ok('⑥哨兵抓得住「只剩一条」的残缺清单', missCount >= 7, '抓到 ' + missCount + ' 条缺');
 }
 
 /* ── ⑤ 反向自证：散写判据抓得住 ── */

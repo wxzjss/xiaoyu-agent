@@ -68,6 +68,20 @@ const REAL_FILES = ['agents.json', 'identity.json', 'spectator.json', 'goals.jso
 const realBefore = {};
 for (const f of REAL_FILES) realBefore[f] = sha(path.join(REAL_STATE, f));
 
+/* 「一个会话一个文件 / 目录」那几处也要核指纹：
+ * peers 是**信**、tool-out 是**工具原文**、worker-trace 是**子 Agent 日志**。
+ * 只记「目标子项存在与否」而不是整棵树 —— tool-out 有 1000+ 文件，
+ * 逐个 sha 会把这条门禁拖慢十几秒，而我要防的危害只是「它被删了 / 被清了」。 */
+const REAL_SUB = [
+  path.join(REAL_STATE, 'peers'),
+  path.join(REAL_STATE, 'worker-trace'),
+  path.join(REAL_STATE, 'tool-out'),
+];
+function subCount(dir) {
+  try { return fs.readdirSync(dir).length; } catch { return -1; }
+}
+const realSubBefore = REAL_SUB.map(subCount);
+
 const A = await import(pathToFileURL(path.join(ROOT, 'src', 'agents.mjs')).href);
 const I = await import(pathToFileURL(path.join(ROOT, 'src', 'identity.mjs')).href);
 const SP = await import(pathToFileURL(path.join(ROOT, 'src', 'spectator.mjs')).href);
@@ -250,6 +264,89 @@ console.log('\n── ⑥ 原子写 / 不留半截 JSON ──');
 }
 
 /* ══════════════════════════════════════════════════════════
+ * ⑧ 「一个会话一个文件 / 目录」这三处
+ *
+ * 【为什么单独一段，而不并进上面那几段】
+ * 上面清的全是**表**（`x[sessionId] =`），这一段清的是**文件名**。
+ * 静态哨兵原来只扫下标赋值，这三处一张都没被看见 —— 实测：
+ *   .state/peers         38 个文件 → 38 个死（连清理函数都没有）
+ *   .state/worker-trace  17 个目录 → 17 个死
+ *   .state/tool-out      32 个目录 → 32 个死 / 1172 个文件 / 36.2MB
+ * 所以这段门禁本身就是「哨兵漏掉的那一层」的存在证明。
+ * ══════════════════════════════════════════════════════════ */
+console.log('\n── ⑧ 按会话命名的文件 / 目录 ──');
+{
+  const PEER = await import(pathToFileURL(path.join(ROOT, 'src', 'peer.mjs')).href);
+  const TEAM = await import(pathToFileURL(path.join(ROOT, 'src', 'team.mjs')).href);
+  const T = await import(pathToFileURL(path.join(ROOT, 'src', 'tools.mjs')).href);
+
+  /* ① peer 信箱：给 sessA / sessB 各塞一封，清掉 sessA 之后
+   *    sessA 的文件必须没了、sessB 的必须还在、**内容一条不少**。 */
+  PEER.postMail({ from: 'sessB', to: 'sessA', text: '给 A 的一封' });
+  PEER.postMail({ from: 'sessA', to: 'sessB', text: '给 B 的一封' });
+  const peerA = path.join(TMP, '.state', 'peers', 'sessA.jsonl');
+  const peerB = path.join(TMP, '.state', 'peers', 'sessB.jsonl');
+  ok('⑧造出了 sessA 的信箱文件', fs.existsSync(peerA));
+  ok('⑧造出了 sessB 的信箱文件', fs.existsSync(peerB));
+
+  const peerRet = PEER.forgetSessionPeer('sessA');
+  ok('⑧forgetSessionPeer 报「清干净了」', peerRet === true, '返回 ' + peerRet);
+  ok('⑧sessA 的信箱文件真的没了（不只是函数返回 true）', !fs.existsSync(peerA),
+    '仍在=' + fs.existsSync(peerA));
+  ok('⑧★ 没误伤 sessB 的信箱', fs.existsSync(peerB));
+  ok('⑧★ sessB 的信**一条不少**', PEER.readBox('sessB').length === 1,
+    '实际 ' + PEER.readBox('sessB').length + ' 条');
+
+  /* ② 幂等：再清一次不许抛、也不许返回 false */
+  let idem = null;
+  try { idem = PEER.forgetSessionPeer('sessA'); } catch (e) { idem = 'throw:' + e.message; }
+  ok('⑧重复清同一个信箱不报错、仍报「干净」', idem === true, '返回 ' + idem);
+
+  /* ③ 空 id 必须拒绝 —— 空 id 会被 boxPath 洗成 `.jsonl`，
+   *    那是**所有会话共用的一个名字**，拿它去删等于乱删。 */
+  ok('⑧空 sessionId 被拒（不许删到 `.jsonl` 这种共用名字）', PEER.forgetSessionPeer('') === false);
+  /* ④ 非法 id（带路径分隔符）也必须拒，不许「洗一洗就去删」 */
+  ok('⑧非法 sessionId 被拒（`../x` 这种不许洗成别的名字去删）',
+    PEER.forgetSessionPeer('../x') === false);
+
+  /* ⑤ worker-trace 目录 */
+  const wtA = path.join(TMP, '.state', 'worker-trace', 'sessA');
+  const wtB = path.join(TMP, '.state', 'worker-trace', 'sessB');
+  fs.mkdirSync(wtA, { recursive: true });
+  fs.mkdirSync(wtB, { recursive: true });
+  fs.writeFileSync(path.join(wtA, 'w1.txt'), 'A 的轨迹', 'utf8');
+  fs.writeFileSync(path.join(wtB, 'w1.txt'), 'B 的轨迹', 'utf8');
+  const wtRet = TEAM.forgetWorkerTrace('sessA');
+  ok('⑧forgetWorkerTrace 报「清干净了」', wtRet === true, '返回 ' + wtRet);
+  ok('⑧sessA 的 worker 轨迹目录整个没了', !fs.existsSync(wtA));
+  ok('⑧★ 没误伤 sessB 的轨迹目录', fs.existsSync(wtB));
+  ok('⑧★ sessB 的轨迹内容没被动过',
+    fs.readFileSync(path.join(wtB, 'w1.txt'), 'utf8') === 'B 的轨迹');
+
+  /* ⑥ tool-out 目录 —— 这一段是体积最大的（实测 36.2MB） */
+  const toA = path.join(TMP, '.state', 'tool-out', 'sessA');
+  const toB = path.join(TMP, '.state', 'tool-out', 'sessB');
+  fs.mkdirSync(toA, { recursive: true });
+  fs.mkdirSync(toB, { recursive: true });
+  /* 故意放多份：说明「清的是整个目录」，不是只删最近一份 */
+  for (let i = 0; i < 5; i++) {
+    fs.writeFileSync(path.join(toA, '2026-12-0' + i + '-x.txt'), 'A 的原文 ' + i, 'utf8');
+  }
+  fs.writeFileSync(path.join(toB, 'keep.txt'), 'B 的原文', 'utf8');
+  const toRet = T.forgetToolOut('sessA');
+  ok('⑧forgetToolOut 报「清干净了」', toRet === true, '返回 ' + toRet);
+  ok('⑧sessA 的 tool-out 目录整个没了（5 份原文一起走）', !fs.existsSync(toA));
+  ok('⑧★ 没误伤 sessB 的 tool-out 目录', fs.existsSync(toB));
+  ok('⑧★ sessB 的原文还在', fs.readFileSync(path.join(toB, 'keep.txt'), 'utf8') === 'B 的原文');
+
+  /* ⑦ 三条都必须是「本来就没有 → 也报 true」，
+   *    否则「没东西删」会一直被记成失败，日志上永远有噪声。 */
+  ok('⑧本来就没有的信箱也报 true（没东西删不等于删失败）', PEER.forgetSessionPeer('never-existed') === true);
+  ok('⑧本来就没有的轨迹目录也报 true', TEAM.forgetWorkerTrace('never-existed') === true);
+  ok('⑧本来就没有的 tool-out 目录也报 true', T.forgetToolOut('never-existed') === true);
+}
+
+/* ══════════════════════════════════════════════════════════
  * ⑦ 真实目录一个字节都没被碰
  * ══════════════════════════════════════════════════════════ */
 console.log('\n── ⑦ 隔离核对（主人真实数据目录） ──');
@@ -260,6 +357,19 @@ console.log('\n── ⑦ 隔离核对（主人真实数据目录） ──');
     if (now !== realBefore[f]) changed.push(f + ': ' + realBefore[f].slice(0, 8) + ' → ' + now.slice(0, 8));
   }
   ok('⑦主人真实的四个状态文件一字未改', changed.length === 0, changed.join('; '));
+
+  /* ⑧ 段清的是 peers / worker-trace / tool-out —— 这三处**也在主人真实目录里**，
+   *    光核四个 .json 不够（那四个文件本来就跟这三处无关，核了也证明不了隔离）。
+   *    判据用「子项个数」，任一变化都点名。 */
+  const subChanged = [];
+  REAL_SUB.forEach((dir, i) => {
+    const now = subCount(dir);
+    if (now !== realSubBefore[i]) {
+      subChanged.push(path.basename(dir) + ': ' + realSubBefore[i] + ' → ' + now);
+    }
+  });
+  ok('⑦主人真实的 peers / worker-trace / tool-out 子项个数一个没变',
+    subChanged.length === 0, subChanged.join('; '));
 }
 
 console.log('\n' + (fail ? '✗ ' + fail + ' 项没过' : '✓ 全部通过') + '（' + pass + ' 过 / ' + fail + ' 挂）');

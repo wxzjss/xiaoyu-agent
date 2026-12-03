@@ -2,7 +2,7 @@
 import { readFile, writeFile, readdir, mkdir, stat } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, createReadStream } from 'node:fs';
-import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, lstatSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, lstatSync, rmSync } from 'node:fs';
 import { exec, execFile, spawnSync } from 'node:child_process';
 import { resolve, dirname, isAbsolute, relative, join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -3764,6 +3764,42 @@ const TOOL_OUT_KEEP = 200;
 function toolOutDir(sessionId) {
   const sid = String(sessionId || 'default').replace(/[^\w.-]/g, '_');
   return join(config.dataDir, '.state', 'tool-out', sid);
+}
+
+/**
+ * ══ 【2026-12-03 加·删会话时把这个会话的「工具原文」目录整个扔掉】══
+ *
+ * `saveToolOut` 把超长工具输出（整份 read_file / 跑命令的回显）落成
+ * `.state/tool-out/<sessionId>/<时间戳>-<工具名>.txt`。
+ *
+ * 【已有的 TOOL_OUT_KEEP 管不到这里】
+ * 它数的是**单个会话目录内部**的文件数（每会话留最近 200 份），
+ * 整个 `tool-out/` 下有多少个会话目录、一共多大 —— **没有任何上限**。
+ *
+ * 实测这台机器（活会话只剩 1 个）：
+ *     32 个会话目录 / **32 个全是死的** / 1172 个文件 / **36.2MB**
+ * 也就是说这些字节对任何还活着的会话都没有意义，但永远不会被回收。
+ *
+ * 【危害不只是占地方】
+ * 目录名就是会话 id，id 一旦被复用，新会话的工具卡点「看原文」会翻出
+ * 上一个会话跑命令的回显 —— 可能是别人的路径、别人的输出。
+ *
+ * @returns {boolean} 删干净了（或本来就没有）返回 true
+ */
+export function forgetToolOut(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  let dir = '';
+  try { dir = toolOutDir(sid); } catch { return false; }
+  try {
+    if (!existsSync(dir)) return true;      // 本来就没有 = 已经干净
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* 删不掉要如实说「没删成」，不能跟「没东西删」混成同一个 true（记忆第 5 条） */
+    return false;
+  }
+  /* 复核：rmSync 在本机是「丢回收站」的 shim，返回值不可信（记忆第 6 条） */
+  return !existsSync(dir);
 }
 
 /** 把整份输出落盘，返回路径（存不了返回空串 —— 截断照样要做）。 */

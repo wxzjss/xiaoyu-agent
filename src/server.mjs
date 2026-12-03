@@ -25,7 +25,7 @@ import { liveTools } from './tool-journal.mjs';
 import { startSelfwake, stopSelfwake, noteReplied, noteSpoke, shouldFire, getState as selfwakeState } from './selfwake.mjs';
 import { startCron, listTasks, addTask, removeTask, setEnabled as cronSetEnabled, markRan as cronMarkRan, dueTasks } from './cron.mjs';
 // 启动自检用：查每个工具是不是都有中文 description / 参数说明。
-import { checkToolDocs, setPeerWake, setPeerDeliver, setRunningProbe, setSessionRenamer, runWithToolContext, tools as allTools, killOrphanChildren } from './tools.mjs';
+import { checkToolDocs, setPeerWake, setPeerDeliver, setRunningProbe, setSessionRenamer, runWithToolContext, tools as allTools, killOrphanChildren, forgetToolOut } from './tools.mjs';
 import { checkSkills } from './skills.mjs';
 import { browse, readImageDataUrl, readImageBytes, composeUserContent, composeUserMessage, isImagePath } from './attach.mjs';
 import { mimeOf, fileKindOf, fmtSize, outboxPath, sendCheck } from './outbox.mjs';
@@ -205,7 +205,7 @@ import {
   forgetSession as forgetTaskSession,
 } from './task-mode.mjs';
 /* 【2026-11-11 团队模式】后台派发/停/回传的通道注入与启动清理（src/team.mjs） */
-import { setTeamChannels, markInterruptedWorkers, resumeInterruptedWorkers, stopWorker, isWorkerAlive, BOOT_AT, startWorkerReaper } from './team.mjs';
+import { setTeamChannels, markInterruptedWorkers, resumeInterruptedWorkers, stopWorker, isWorkerAlive, BOOT_AT, startWorkerReaper, forgetWorkerTrace } from './team.mjs';
 // 【陪看屏幕】最近看过的几帧 + 帧目录（界面点开看大图用，见 /api/screen/frames）
 import { recentFrames, turnOffScreen, turnOnScreen } from './tools-screen.mjs';
 // 【2026-11-22 加】读文件记账本：会话删了要跟着撕，否则内存里攒一堆没人认领的 id
@@ -262,7 +262,7 @@ import {
 } from './plugins.mjs';
 import { getTTSState, writeTTS, speak } from './tts.mjs';
 import { runtimeInfo, installRuntime, removeRuntime, readyPythons, readyFfmpeg, ensureVoiceRuntimeInBackground } from './voice-runtime.mjs';
-import { postMail, peekMail, takeMail, claimMail, ackSessionMail, formatMail, peerInfo, mailCount } from './peer.mjs';
+import { postMail, peekMail, takeMail, claimMail, ackSessionMail, formatMail, peerInfo, mailCount, forgetSessionPeer } from './peer.mjs';
 import { getThinking, setThinking, LEVELS, levelFor, detectSessionLevels } from './thinking.mjs';
 import { getChatStyle, setChatStyle } from './chatstyle.mjs';
 import {
@@ -402,6 +402,19 @@ function forgetEverythingAboutSession(id) {
   step('identity', () => forgetIdentitySession(id));      // 这个会话是谁在说话（管着安全词权限）
   step('spectator', () => forgetSpectatorSession(id));    // 旁观者名单
   step('goals', () => forgetGoalSession(id));             // 常驻目标
+  /* 【2026-12-03 加】信箱是「一个会话一个文件」，不是一张表 —— 上面那套
+   * 静态哨兵扫的是 `x[sessionId] =`，永远扫不到它。实测 .state/peers/ 38 个
+   * 文件全部是死会话的，而 peer.mjs 唯一的清理手段 sweep() 只按「30 天」
+   * 判、生产上 0 个调用方。id 一旦复用，上一个会话收到的私信（带着发信人
+   * 身份和指令）会原样出现在新会话里。 */
+  step('peer-mailbox', () => forgetSessionPeer(id));      // 会话之间递的私信
+  /* 【2026-12-03 加】worker 轨迹也是「一个会话一个目录」，同样扫不到。
+   * 实测 17 个目录全是死会话的，reapDeadWorkersOnce 只收 worker 不删目录。 */
+  step('worker-trace', () => forgetWorkerTrace(id));      // 子 Agent 的逐步日志
+  /* 【2026-12-03 加】超长工具输出的原文目录也是「一个会话一个目录」。
+   * TOOL_OUT_KEEP=200 只数单个会话内的文件，整个目录没有上限 ——
+   * 实测 32 个目录全是死会话的、1172 个文件 36.2MB。 */
+  step('tool-out', () => forgetToolOut(id));              // 超长工具输出的原文
   return done;
 }
 

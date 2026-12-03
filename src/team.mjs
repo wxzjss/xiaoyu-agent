@@ -19,7 +19,7 @@
  * 注入进来（setTeamChannels）。没注入时降级：回传只排 followup，不起轮。
  */
 
-import { readdirSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readdirSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { config } from './config.mjs';
 
@@ -317,6 +317,40 @@ export function reportWorkerResult(sessionId, wid, name, ok, text) {
 }
 
 /* ── 重启后的中断标记 ───────────────────────────────────────────── */
+
+/**
+ * ══ 【2026-12-03 加·删会话时把这个会话的 worker 轨迹目录整个扔掉】══
+ *
+ * 轨迹目录 `.state/worker-trace/<sessionId>/` 里是每个 worker 的逐步日志
+ * （`<key>.txt`）。它**按会话 id 命名一个目录**，所以上面那套「静态哨兵扫
+ * `x[sessionId] =`」永远扫不到它 —— 跟 `peer.mjs` 的信箱是同一个形状。
+ *
+ * 实测这台机器：17 个目录，**17 个的会话 id 全都已经不存在**。而 `reapDeadWorkersOnce`
+ * 只收「名册里还挂着、但人已经死了」的 worker，**从来不删目录本身** ——
+ * 会话被删掉以后，那个目录没人管，一直留着。
+ *
+ * 危害跟 peers 一样是**串账**：id 一旦被复用，新会话点开「看 worker 轨迹」
+ * 会看到上一个会话的干活记录，而且带着别人的 worker 名字和失败原因。
+ * 这不会报错，只会让人以为「这活儿我之前干过」。
+ *
+ * @returns {boolean} 删干净了（或本来就没有）返回 true
+ */
+export function forgetWorkerTrace(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  let dir = '';
+  try { dir = workerTraceDir(sid); } catch { return false; }
+  try {
+    if (!existsSync(dir)) return true;      // 本来就没有 = 已经干净
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* 删不掉要如实说「没删成」。空 catch 会让「删失败」和「没东西删」
+     * 长得一模一样（记忆第 5 条）。 */
+    return false;
+  }
+  /* 复核：rmSync 在本机是「丢回收站」的 shim，返回值不可信（记忆第 6 条） */
+  return !existsSync(dir);
+}
 
 /**
  * 程序启动时扫一遍花名册：还挂着 'running' 的 worker，进程已经没了 ——

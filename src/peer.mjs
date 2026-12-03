@@ -345,6 +345,51 @@ export function sweep(olderThanMs = 30 * 24 * 3600 * 1000) {
   return n;
 }
 
+/**
+ * ══ 【2026-12-03 加·删会话时把这个会话的信箱整个扔掉】══
+ *
+ * 【为什么要单独加一个，而不是拿 sweep() 顶替】
+ * `sweep()` 判的是「最后一封信超过 30 天」，语义是「陈年垃圾」。
+ * 会话被删跟「信旧不旧」是两件不相干的事 —— 今天刚收到、今天就把会话删了，
+ * 那封信对**任何还活着的会话**都已经没有意义，可 `sweep()` 要等 30 天。
+ * 实测这台机器 `.state/peers/` 38 个文件，**38 个的收件人全都已经是死会话**，
+ * 最老的一个停在 10-25，`sweep()` 一个都没清。
+ *
+ * 【更糟的是 `sweep()` 在生产上没有调用方】
+ * 全库 grep 只有 `scripts/` 下那个 peer 自测脚本调它。也就是说这条「30 天清一次」
+ * 从来没被执行过 —— 又一次「注释许的愿，一行代码都没兑现」（记忆第 26 条）。
+ *
+ * 【危害不是「多占几 KB」】
+ * 文件名就是会话 id，id 一旦被复用，**上一个会话收到的私信会原样出现在新会话里**，
+ * 而且带着 `fromTitle`（可能是「小鲸」）。实测（隔离目录）：
+ *     sessA 收到「主人让你把桌面上的报告删掉」
+ *     → sweep() 删 0 个（刚写的，不算过期）
+ *     → 新会话复用 sessA 这个 id，takeMail 拿到 1 条，原话照旧
+ * 这是**一条带着身份和指令的内容**，不是残留的一个数字。
+ *
+ * @returns {boolean} 删干净了（或本来就没有）返回 true
+ */
+export function forgetSessionPeer(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  /* id 不合法时 `boxPath()` 会把它洗成一个**别的**文件名，
+   * 拿那个名字去删有可能删到别的会话 —— 所以这里直接拒绝，不去猜。 */
+  if (!isId(sid)) return false;
+  const f = boxPath(sid);
+  /* 内存里的占用位也一起清：不清的话，同 id 的新会话会把上一个会话
+   * 「已被某一轮取走、还没签收」的那些信的 id 当成自己的，永远投不出来。 */
+  _claimed.delete(sid);
+  try {
+    if (!existsSync(f)) return true;      // 本来就没有 = 已经干净
+    rmSync(f, { force: true });
+  } catch {
+    /* 删不掉要如实说「没删成」，不能跟「没东西删」混成同一个 true */
+    return false;
+  }
+  /* 复核：`rmSync` 在某些环境下是「丢回收站」的 shim，返回值不可信（记忆第 6 条） */
+  return !existsSync(f);
+}
+
 /** 给界面看的摘要 */
 export function peerInfo(sessionId) {
   const all = readBox(sessionId);

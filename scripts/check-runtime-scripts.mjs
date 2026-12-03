@@ -82,6 +82,56 @@ const srcFiles = [];
 })(path.join(ROOT, 'src'));
 const srcBlob = srcFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
 
+/* 【2026-12-03 加】剥注释的版本 —— 第 4 节「裸文件名出现即算依赖」必须用它。
+ *
+ * 为什么必须剥：注释是**解释**，不是调用。实测我在 `src/peer.mjs` 写了一句
+ * 「全库 grep 只有 `scripts/test-peer.mjs` 调它」，这条门禁立刻报红 ——
+ * 而 peer.mjs 一个字都没 exec 它。
+ *
+ * 这正是 MEMORY 第 16 条：**断言里出现某个标记，要假设内容可能是
+ * 「解释这个标记的代码」**。`compact-core.mjs` 就因为读自己通篇 `[已瘦身`
+ * 注释，把自己砍成 22 字 —— 同一个形状。
+ *
+ * 剥法：先删块注释，再逐行剥行注释。**不碰字符串**（字符串里的 `//` 是合法内容，
+ * 比如 URL 'http://x'）。 */
+function stripCommentsForScripts(code) {
+  const noBlock = String(code).replace(/\/\*[\s\S]*?\*\//g, ' ');
+  return noBlock
+    .split('\n')
+    .map((line) => {
+      const t = line.trim();
+      if (t.startsWith('*') || t.startsWith('//')) return '';
+      const i = line.indexOf('//');
+      /* 只在 `//` 前面没有引号时才切 —— 避免把 'http://x' 切成 'http:' */
+      if (i >= 0 && !/['"`]/.test(line.slice(0, i))) return line.slice(0, i);
+      return line;
+    })
+    .join('\n');
+}
+/* 自证：剥注释函数必须真的把注释里的文件名剥掉，而代码里的留着。
+ * 没有这条，万一剥法写坏（比如把整行都吃了），第 4 节会永远全绿。 */
+{
+  const probe = [
+    '/* 块注释里提到 scripts/should-be-gone.mjs */',
+    '// 行注释里提到 scripts/also-gone.mjs',
+    "const p = 'scripts/keep-me.mjs';",
+    "const u = 'http://example.com/x';",
+  ].join('\n');
+  const stripped = stripCommentsForScripts(probe);
+  const okStrip =
+    !stripped.includes('should-be-gone') &&
+    !stripped.includes('also-gone') &&
+    stripped.includes('keep-me') &&
+    stripped.includes('http://example.com/x');
+  /* 【2026-12-03 修·我第一版写成了 process.exitCode，门禁照样打「全部通过」】
+   * 这条自证是用来防「剥注释写坏了 → 第 4 节永远全绿」的，可它自己
+   * **红了却不进 fails 数组** → 结尾照样打印 ✅ 全部通过，只是退出码变了。
+   * 正是 MEMORY 第 5 条那个形状：**失败了但看不出来，比没测更坏**。
+   * 一律走 ok()，让它进 fails、进结尾那行「N 条没过」。 */
+  ok(okStrip, '剥注释函数自证：注释里的文件名被剥掉、代码里的留着、URL 不被破坏',
+    okStrip ? '' : '剥完的样子：' + JSON.stringify(stripped));
+}
+
 for (const rel of whitelist) {
   const base = path.basename(rel);
   const stem = base.replace(/\.[a-z0-9]+$/i, '');
@@ -104,7 +154,6 @@ for (const rel of whitelist) {
  *   B. script: 'xxx'  +  join(scriptsDir(), script + '.mjs')  —— 拼接
  */
 console.log('\n[4] 反向 —— src 真正 exec 的脚本都得进白名单');
-
 /* A 类：join(scriptsDir(), 'name') */
 const execLiterals = new Set();
 for (const m of srcBlob.matchAll(/join\(\s*scriptsDir\(\)\s*,\s*['"]([^'"]+)['"]\s*\)/g)) {
@@ -134,14 +183,32 @@ for (const m of srcBlob.matchAll(/['"]scripts\/([^'"]+\.(?:ps1|mjs|cjs|py))['"]/
  * 那只是**门禁清单**，把它们当运行时依赖会让 code/ 越来越脏（第一版就栽在这）。 */
 const scriptDir = path.join(ROOT, 'scripts');
 const realScripts = fs.readdirSync(scriptDir).filter((n) => /\.(mjs|cjs|ps1|py)$/i.test(n));
+const GATE_ONLY = /^(check-|_probe|_test|_tmp|_iso|_diag|_harness_util|_base|_sweep|run-all-checks|publish\.|clean-digest|schema-size|repack-)/i;
 
 const runtimeNames = new Set([...execLiterals, ...finderCalls, ...stemCalls, ...pathLiterals]);
-const GATE_ONLY = /^(check-|_probe|_test|_tmp|_iso|_diag|_harness_util|_base|_sweep|run-all-checks|publish\.|clean-digest|schema-size|repack-)/i;
+/* 【2026-12-03 修·注释里的文件名被当成「真 exec」】
+ *
+ * 上面 146 行原来用的是 `srcBlob`（原始源码，含注释）。于是**只要注释里提到
+ * 一个 scripts/ 下的文件名，就被判成运行时依赖**，然后白名单里没有它 → 报红。
+ *
+ * 实测：我在 `src/peer.mjs` 写了一句「全库 grep 只有 `scripts/test-peer.mjs` 调它」，
+ * 这条门禁立刻红 —— 而 peer.mjs 一个字都没 exec 它。注释是**解释**，不是调用。
+ *
+ * 这正是 MEMORY 第 16 条那个形状：**断言里出现某个标记，要假设内容可能是
+ * 「解释这个标记的代码」**。修法就是先把注释抹掉再匹配。
+ *
+ * 注意 A/A2/B/C 那四类（`join(scriptsDir(), 'x')` 等）**故意继续用 srcBlob** ——
+ * 它们要求「一个函数调用的形状」，注释里出现 `join(scriptsDir(),'x')` 的概率
+ * 极低，而且那种情况下多半真是在解释某段代码；用 codeBlob 反而会因为剥注释
+ * 不完美而漏掉真调用。**只有「裸文件名出现即算数」这一类必须剥注释。** */
+const codeBlob = srcFiles
+  .map((f) => stripCommentsForScripts(fs.readFileSync(f, 'utf8')))
+  .join('\n');
 for (const name of realScripts) {
   if (GATE_ONLY.test(name)) continue;                    // 门禁/一次性工具，不算运行时依赖
   /* 出现完整文件名，或出现不带扩展名的基名都算 */
   const stem = name.replace(/\.[a-z0-9]+$/i, '');
-  if (srcBlob.includes(name) || new RegExp("['\"]" + stem + "['\"]").test(srcBlob)) {
+  if (codeBlob.includes(name) || new RegExp("['\"]" + stem + "['\"]").test(codeBlob)) {
     runtimeNames.add(name);
   }
 }

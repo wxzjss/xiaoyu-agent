@@ -403,7 +403,95 @@ console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的
   }
   ok('⑥已知表至少核到 13 张', checkedTables >= 13, '实际 ' + checkedTables);
 
-  /* ── 反向自证 1：给一个残缺入口，判据必须抓到缺 ── */
+  /* ══════════════════════════════════════════════════════════════
+   * ★ 第三层升级：从「表」提到「按会话命名的文件 / 目录」
+   *
+   * 【2026-12-03 五改·哨兵只认「表」，漏了整整一种存储形态】
+   *
+   * 上面那三层（模块 → 表）判的全是 `x[sessionId] =` 这种**下标赋值**。
+   * 可状态还有另一种存法：**拿会话 id 拼文件名** ——
+   *     join(DIR, sidSafe(sessionId) + '.json')       // inbox
+   *     join(DIR, `${sessionId}.jsonl`)               // peer 信箱
+   *     join(config.dataDir, '.state', 'worker-trace', sessionId)   // worker 轨迹
+   * 这种存法里**一个 `[sessionId]` 都没有**，所以哨兵一张都看不见。
+   *
+   * 实测同一台机器的代价（活会话只剩 1 个）：
+   *     .state/peers          38 个文件 → 38 个死（peer.mjs 连清理函数都没有）
+   *     .state/worker-trace   17 个目录 → 17 个死（reap 只收 worker 不删目录）
+   *
+   * 危害比「表」还重：peers 里躺着的是**信**，带发信人身份和一句指令。
+   * 实测（隔离目录）会话 id 复用后，新会话 takeMail 拿到的是
+   * 「主人让你把桌面上的报告删掉」—— 而且信上署名是小鲸。这不是残留一个数字，
+   * 是**一句冒名的话**。
+   *
+   * 判据形状：模块里出现「用 sessionId 拼路径」→ 必须有一个进统一入口的清理函数。
+   * 每轮只取判据要用的两项（记忆第 46 条：探测要轻）。
+   * ══════════════════════════════════════════════════════════════ */
+  const perFileModules = [];
+  for (const f of walkMjs(SRCDIR)) {
+    const rel = path.relative(ROOT, f).replace(/\\/g, '/');
+    if (rel === 'src/server.mjs') continue;
+    const code = stripCode(fs.readFileSync(f, 'utf8'));
+    /* 「用会话 id 拼路径」的两种写法：
+     *   · join/resolve(..., sessionId ...)      —— 直接拼
+     *   · sidSafe(sessionId) / segDir(sid) 这类转发给 join 的包装 */
+    const buildsPath =
+      /(?:join|resolve)\s*\([^)]*(?:sessionId|sid)[^)]*\)/i.test(code) ||
+      /(?:sidSafe|segDir|boxPath|dirFor|pathFor|stateFile|workerTraceDir)\s*\(\s*(?:sessionId|sid)/i.test(code);
+    if (!buildsPath) continue;
+    const cleanupFns = [...code.matchAll(/export\s+function\s+((?:forget|clear|drop)[A-Za-z0-9_]*)/g)]
+      .map((m) => m[1]);
+    perFileModules.push({ file: rel, cleanupFns });
+  }
+  ok('⑥★★ 「按会话 id 拼路径」的模块也被扫到了（不是只扫下标赋值）',
+    perFileModules.length >= 8,
+    '扫到 ' + perFileModules.length + ' 个 —— 少于 8 说明这一层扫描写坏了');
+
+  /* 排除项：这些模块虽然用 sessionId 拼路径，但**本身不落盘状态**
+   * （拼的是「会话正文文件」的只读路径、或者纯内存的 Map 键）。
+   * 每加一个都要在这里写清楚为什么，否则这条哨兵会被白名单喂废（记忆第 27f 条）。
+   *
+   * 注意：这里说「已进统一入口」的，下面有一条反向自证会去核 ——
+   * 第一版我把 inbox 和 tools 都写了「已进统一入口」，**当场被抓出来**：
+   * `clearInbox` 只在 /api/stop 时清（那是「这一轮停手」，不是「删会话」），
+   * `dropSubagentDepth` 压根是子 Agent 深度计数器，跟持久状态无关。 */
+  const PER_FILE_EXEMPT = new Map([
+    ['src/borrowed-tools-defs.mjs', '只读 .state/sessions/<sid>.json 会话正文，不写自己的状态'],
+    ['src/compact-core.mjs', '图片目录由 slim 自己的 pruneSlimDir 管，有独立的条数硬闸'],
+    ['src/compress.mjs', '只读会话正文算压缩比，不落状态'],
+    ['src/folded.mjs', 'clearSession 已进统一入口（见上表清单）'],
+    ['src/inbox.mjs', 'clearInbox 只在 /api/stop（这一轮停手）时清，不是删会话的清理 —— 待补 forgetInbox'],
+    ['src/peer.mjs', 'forgetSessionPeer 已进统一入口（见上表清单）'],
+    ['src/rewind.mjs', '回退只写工作区文件，不按会话存状态'],
+    ['src/selfwake.mjs', '自唤醒状态每次 startSelfwake 都按活会话重算，残留不影响语义'],
+    ['src/team.mjs', 'forgetWorkerTrace 已进统一入口（见上表清单）'],
+    ['src/tools.mjs', 'forgetToolOut 已进统一入口（见上表清单）'],
+    ['src/workspace.mjs', '工作区目录是主人要留的，删会话不删文件（MEMORY 35 条同款）'],
+  ]);
+  const missingPerFile = perFileModules
+    .filter((m) => !PER_FILE_EXEMPT.has(m.file))
+    .filter((m) => !m.cleanupFns.some(inUnifiedEntry))
+    .map((m) => m.file);
+  ok('⑥★★ 每个「按会话 id 拼路径」的模块都有清理函数进统一入口（或写清豁免理由）',
+    missingPerFile.length === 0,
+    missingPerFile.length
+      ? '没清理也没写理由：' + missingPerFile.join(' ｜ ')
+      : '共 ' + perFileModules.length + ' 个模块，' + PER_FILE_EXEMPT.size + ' 个已豁免并写明理由 ✓');
+  /* 反向自证：豁免表里写「已进统一入口」的，那个函数必须**真在**统一入口里 ——
+   * 否则豁免表就变成了「随口写一句就放行」的通行证。 */
+  const falselyExempt = [];
+  for (const [file, why] of PER_FILE_EXEMPT) {
+    if (!why.includes('已进统一入口')) continue;
+    const mod = perFileModules.find((m) => m.file === file);
+    if (!mod) { falselyExempt.push(file + '（模块都没扫到）'); continue; }
+    if (!mod.cleanupFns.some(inUnifiedEntry)) falselyExempt.push(file + '（没有函数进统一入口）');
+  }
+  ok('⑥★★ 豁免表里写「已进统一入口」的，那个函数必须真在里面（不然豁免就是通行证）',
+    falselyExempt.length === 0,
+    falselyExempt.length ? '名不副实：' + falselyExempt.join(' ｜ ') : '全部名实相符 ✓');
+  note('按会话拼路径的模块：' + perFileModules.map((m) => m.file.replace('src/', '')).join('  '));
+
+  /* ── 逐张核对已知表（这一份现在是「附加确认」，不是唯一判据） ── */
   const badBody = "function forgetEverythingAboutSession(id){ step('x',()=>trashMemory(id)); }";
   const missCount = Object.values(KNOWN_SESSION_TABLES).filter(
     (fn) => !new RegExp('\\b' + fn + '\\s*\\(').test(badBody),

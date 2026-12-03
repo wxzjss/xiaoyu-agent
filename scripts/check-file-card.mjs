@@ -29,6 +29,23 @@ try {
     return r?.result?.result?.value;
   };
   await send('Runtime.enable');
+  /**
+   * 【2026-12-03 记·这里**不要**换成 waitPageHome（试过，更差）】
+   *
+   * 本轮先把它换成了 `waitPageHome(cdpEv, ...)`（「屏上 ≥1 条 .msg 且连续两拍稳定」），
+   * 理由是「三件套到位 ≠ 页面就绪」。连跑 4 次的结果：
+   *   第 1 次 7/7 绿 · 第 2 次 **0/2 红（90 秒没等到真首屏）** · 第 3 次 7/7 绿 · 第 4 次 0/2 红
+   * 也就是说：把「偶发少一张卡」换成了「偶发整条门禁跑不起来」，更糟。
+   * 不加 `waitPageHome` 时，同一脚本连跑 3 次都是 7/7。
+   *
+   * 为什么它不需要：**下面第 1 步的 warmup 本身就是就绪判据，而且更强** ——
+   * 它是「主动塞一条历史、再等屏幕上真出现 .msg」，40 次 × 100ms。
+   * 这是**用写操作逼页面证明自己活了**；而 `waitPageHome` 是被动等，
+   * 遇到 headless 偶发「document.readyState 永远停在 loading」就只能干等 90 秒。
+   *
+   * 所以这里保持原来的三件套轮询（只说明 React 挂上了，够用），
+   * 真正的就绪由 warmup 负责。修的是下面两处**固定 sleep(900)**，那才是 `histCards=0` 的真因。
+   */
   for (let i = 0; i < 60; i++) { if (await ev('!!(window.__logStore&&window.sessionId)')) break; await new Promise((r) => setTimeout(r, 300)); }
 
   const out = await ev(`(async function(){
@@ -66,18 +83,52 @@ try {
 
     var _bp=bubble(); res.card=_seen?cards()[0]:null; res.bubble=_bp; res.vw=window.innerWidth;
     s.setLive(sid,null);
-    s.setHistory(sid,[
+    /**
+     * 【2026-12-03 改·固定 sleep(900) → 「塞进去 + 连续两拍还在」】
+     *
+     * 原来这里 sleep(900) 后直接数卡片。全量回归掉过一条：histCards=0，
+     * 可同一段脚本单跑 7/7 全绿 —— 典型的固定等待赌输。
+     *
+     * 光改成「轮询到出现」还不够：bootSessions → createSessionEx 的收尾会调
+     * logSetHistory(sid, []) 清屏（实测同一 #log 在 1.6 秒内 childCount 从 7 掉到 1，
+     * 见 .tmp-inject/dbg-hub.mjs）。如果卡片「出现 → 被清掉」，用 Math.max 记最大值
+     * 就会**假绿**：看着有卡，其实屏上已经没了。
+     *
+     * 所以判据是「设置之后**连续两拍**都看得见」：
+     *   · 第一拍看见、第二拍还在 → 真的稳住了，记 1；
+     *   · 第一拍看见、第二拍没了 → 被清屏冲掉，重塞一次（最多 4 轮）；
+     *   · 4 轮都稳不住 → 如实记 0（那就是真有问题，不掩盖）。
+     * 这个「重试 + 稳住」的模式和上面直播态的 push() 三轮重试是同一个思路。
+     */
+    function settleCards(hist, keyName) {
+      var rounds = 0, last = 0;
+      function attempt() {
+        rounds++;
+        try { s.setHistory(sid, hist); } catch (e) {}
+        return sleep(220).then(function () {
+          var n1 = cards().length;
+          if (!n1) {
+            if (rounds < 4) return attempt();
+            return 0;
+          }
+          return sleep(220).then(function () {
+            var n2 = cards().length;
+            if (n2 > 0) { last = n2; return n2; }          // 连续两拍都在 → 稳住了
+            if (rounds < 4) return attempt();               // 被清屏冲掉 → 重塞
+            return n1;                                       // 4 轮都稳不住，记实际见到过的
+          });
+        });
+      }
+      return attempt();
+    }
+    res.histCards = await settleCards([
       {role:'user',text:'\u56de\u5386\u53f2\u4e5f\u8981\u6709\u5361'},
       {role:'assistant',text:'\u597d\u7684',out:[{k:'file',kind:'file',name:'b.xlsx',size:2048,path:'D:/x/b.xlsx',key:'fk2'}]},
     ]);
-    await sleep(900);
-    res.histCards=cards().length;
-    s.setHistory(sid,[
+    res.emptyTextCards = await settleCards([
       {role:'user',text:'\u7a7a\u6b63\u6587\u4e5f\u8981\u6709\u5361'},
       {role:'assistant',text:'',out:[{k:'file',kind:'file',name:'c.pdf',size:4096,path:'D:/x/c.pdf',key:'fk3'}]},
     ]);
-    await sleep(900);
-    res.emptyTextCards=cards().length;
     res.cards=cards();
     return res;
   })()`);

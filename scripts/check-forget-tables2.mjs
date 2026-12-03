@@ -99,6 +99,12 @@ console.log('\n── ② agents：谁在说话 / 屋里还有谁 ──');
   A.setSessionAgent('sessB', id2);
   A.setSessionGroup('sessA', ['xiaojing']);
   A.setSessionGroup('sessB', ['xiaojing']);
+  /* 【2026-12-03 加】还要覆盖这两张容易被漏掉的表：
+   * groupEnabledBySession（群聊里谁能说话，实测 45 键 36 死）
+   * allowedBySession（选人说话的名单） */
+  A.setGroupMemberEnabled('xiaojing', 'sessA', false);
+  A.setGroupMemberEnabled('xiaojing', 'sessB', false);
+  A.setAllowedSpeakers('sessA', ['xiaojing']);
 
   /* 清 sessA */
   A.forgetAgentSession('sessA');
@@ -110,9 +116,21 @@ console.log('\n── ② agents：谁在说话 / 屋里还有谁 ──');
   ok('②sessA 的「屋里还有谁」被抹掉了',
     !map.groupBySession || !Object.prototype.hasOwnProperty.call(map.groupBySession, 'sessA'),
     JSON.stringify(map.groupBySession || {}));
+  /* ★ 这两条是「第一版只清了两张表」的护栏：
+   * 漏掉 groupEnabledBySession 的后果是**新会话里某几张卡一上来就不能说话** ——
+   * 主人点开会奇怪「她怎么不理我」，界面上看不出是谁关的。 */
+  ok('②★ sessA 的「群聊里谁能说话」也被抹掉了（第一版就漏了这张）',
+    !map.groupEnabledBySession || !Object.prototype.hasOwnProperty.call(map.groupEnabledBySession, 'sessA'),
+    JSON.stringify(map.groupEnabledBySession || {}));
+  ok('②★ sessA 的「选人说话的名单」也被抹掉了',
+    !map.allowedBySession || !Object.prototype.hasOwnProperty.call(map.allowedBySession, 'sessA'),
+    JSON.stringify(map.allowedBySession || {}));
   ok('②★ 没误伤 sessB（最容易写错的地方）',
     (map.bySession || {}).sessB === id2 && Array.isArray((map.groupBySession || {}).sessB),
     'bySession.sessB=' + (map.bySession || {}).sessB);
+  ok('②★ sessB 的「谁能说话」也没被误伤',
+    Boolean((map.groupEnabledBySession || {}).sessB),
+    JSON.stringify(map.groupEnabledBySession || {}));
   ok('②★ 没动 customs（删会话不该删掉智能体本身）',
     Array.isArray(map.customs) && map.customs.length === 2,
     'customs 长度=' + (map.customs || []).length);

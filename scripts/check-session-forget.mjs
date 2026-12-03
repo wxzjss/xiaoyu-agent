@@ -252,9 +252,38 @@ console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的
      * 被判成「一张表都没清」—— 这是纯误报（第一版就撞上了）。 */
     if (rel === 'src/server.mjs') continue;
     const code = stripCode(fs.readFileSync(f, 'utf8'));
-    /* ① 按会话为键的写：`x[sessionId] =` / `x[sid] =` / `map[String(sessionId)] =` */
-    const keyedWrite = /\[\s*(?:String\(\s*)?(?:sessionId|sid)(?:\s*\))?\s*\]\s*=/.test(code);
-    if (!keyedWrite) continue;
+    /* ① 抠出**每一张**「按会话为键写」的表名（组 1 是表名，可能带 a.b 前缀） */
+    const tables = new Set();
+    {
+      /* 【2026-12-03 四改·别把被赋值的局部变量当成表名】
+       * 第一版写成 `data.groupBySession[sid] = out` 时，正则抓到的是 `out`
+       * ——`out` 是右边那个值，不是左边那张表。后来改成要求左边必须是
+       * **带 `.` 的成员访问**（`data.xxx[sid] =`），或者左边就是裸名字但在
+       * 该文件里被 `const/let x = {` 声明过（`map[sid] = next` 那种）。
+       *
+       * 更稳的做法：只取「右边不是同一个标识符」的情况，并且排除
+       * `const out = ...` 这类明显是局部变量名的常见词。宁可用白名单排除，
+       * 因为漏一张表（几千个死键）比多报一个假名贵得多 —— 但假名会让人
+       * 以后往这加白名单，白名单一多这条哨兵就废了，所以还是要排干净。 */
+      const LOCAL_NAMES = new Set(['out', 'cur', 'next', 'kept', 'ids', 'list', 'v', 'val', 'obj', 'map2', 'tmp', 'clean', 'arr', 'row']);
+      const re = /([A-Za-z0-9_$.]+)\s*\[\s*(?:String\(\s*)?(?:sessionId|sid)(?:\s*\))?\s*\]\s*=(?!=)\s*([A-Za-z0-9_$]+)?/g;
+      let m;
+      while ((m = re.exec(code))) {
+        const lhs = m[1];
+        const rhs = m[2] || '';
+        const last = lhs.split('.').pop();
+        if (!last || last === 'String') continue;
+        /* 左边是带点的成员访问（`data.bySession`）→ 一定是表 */
+        const isMember = lhs.includes('.');
+        if (!isMember) {
+          /* 裸名字：如果右边就是同一个词、或者它是常见局部变量名，跳过 */
+          if (rhs && rhs === last) continue;
+          if (LOCAL_NAMES.has(last)) continue;
+        }
+        tables.add(last);
+      }
+    }
+    if (!tables.size) continue;
     /* ② 状态文件名（.json 字面量）。只认 `xxx.json` 这种，不认 `x.js`。
      * 第一版自证样本写成 after-restart.js，正则 `[A-Za-z0-9_.\-]+\.json` 里的
      * `\-` 让 `\.json` 变成了「. 或 j 或 s 或 o 或 n」→ 把 .js 也吃掉了。 */
@@ -263,7 +292,7 @@ console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的
     /* ③ 该模块有没有一个「明显是清理」的导出 */
     const cleanupFns = [...code.matchAll(/export\s+function\s+((?:forget|clear|drop)[A-Za-z0-9_]*)/g)]
       .map((m) => m[1]);
-    keyedModules.push({ file: rel, files, cleanupFns });
+    keyedModules.push({ file: rel, tables: [...tables], files, cleanupFns, code });
   }
 
   ok('⑥哨兵真的扫到了源码（不是空转）', keyedModules.length >= 8,
@@ -312,6 +341,57 @@ console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的
   if (missing.length) {
     note('漏一张表的后果：id 一旦被复用，新会话顶着别人的状态开口，而且一声不响');
   }
+
+  /* ══════════════════════════════════════════════════════════════
+   * ★ 关键升级：从「模块级」提到「表级」
+   *
+   * 【2026-12-03 三改·上一版判「模块」放过了一整个文件】
+   *
+   * 第二版判的是「**模块**里有没有清理函数进统一入口」。它跑出 12/12 全绿，
+   * 可我随手量了一下 agents.json：
+   *     bySession            2061 键 / 2056 死（99.8%）
+   *     groupBySession       7204 键 / 7173 死（99.6%）
+   *     groupEnabledBySession  45 键 /   36 死（80.0%）   ← 一张都没被清过
+   *     allowedBySession        1 键 /    0 死           ← 同上
+   * 哨兵因为「agents.mjs 里有 forgetAgentSession」就整份放过了，
+   * 而那个函数当时只清了两张表。
+   *
+   * 这就是「按模块判」的漏洞：**一个文件里有多张表时，清了一张就算过** ——
+   * 而这张文件恰恰是死键最多的地方。这个漏洞是我自己在同一轮里造出来的
+   * （第一版忘了清 groupEnabledBySession），所以判据必须升到表级。
+   * ══════════════════════════════════════════════════════════════ */
+  const missingTables = [];
+  for (const m of keyedModules) {
+    const usable = m.cleanupFns.filter(inUnifiedEntry);
+    if (!usable.length) continue;      // 模块级已经报过
+    /* 把该模块所有「清理函数」的函数体拼起来，看每张表的删除动作在不在 */
+    const bodies = usable.map((fn) => {
+      const at = m.code.search(new RegExp('export\\s+function\\s+' + fn + '\\s*\\('));
+      if (at < 0) return '';
+      /* 切到下一个 export 或文件尾，别把别的函数也算进来 */
+      const rest = m.code.slice(at + 10);
+      const nxt = rest.search(/\nexport\s/);
+      return nxt > 0 ? rest.slice(0, nxt) : rest;
+    }).join('\n');
+    for (const t of m.tables) {
+      /* 认两种写法：
+       *  · `delete data.bySession[sid]`（直接删）
+       *  · 在循环名单里出现 `'bySession'`（像 forgetAgentSession 那样列表清） */
+      const direct = new RegExp('delete\\s+[A-Za-z0-9_$.]*\\b' + t + '\\s*\\[').test(bodies);
+      const listed = new RegExp("['\"]" + t + "['\"]").test(bodies);
+      if (!direct && !listed) missingTables.push(m.file + ' → ' + t);
+    }
+  }
+  ok('⑥★ 模块里**每一张**按会话存的表都被清到（不是「这个文件里有清理函数」就算过）',
+    missingTables.length === 0,
+    missingTables.length ? '没清到：' + missingTables.slice(0, 8).join(' ｜ ') : '逐表核对通过 ✓');
+  let totalTables = 0;
+  for (const m of keyedModules) totalTables += m.tables.length;
+  /* 门槛取 15 = 当前实测值。定这个数的意思不是「必须正好 15」，
+   * 而是「扫描别在没人注意的时候退化成扫不到」—— 少了就说明正则或遍历坏了。 */
+  ok('⑥★ 至少逐表核到 15 张（少于这个数说明扫描退化了）', totalTables >= 15,
+    '实际核到 ' + totalTables + ' 张');
+  note('逐表清单：' + keyedModules.map((m) => m.file.replace('src/', '') + '[' + m.tables.join(',') + ']').join('  '));
 
   /* ── 逐张核对已知表（这一份现在是「附加确认」，不是唯一判据） ── */
   let checkedTables = 0;

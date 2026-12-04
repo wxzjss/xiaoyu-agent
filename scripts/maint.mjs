@@ -90,6 +90,94 @@ if (statusOnly) {
 
 say(`${dryRun ? '只看不动' : '真跑'}  days=${days}  max=${maxFiles}`);
 
+/**
+ * ══ 【2026-12-04 加·并发锁：同一批文件被打包两次】══
+ *
+ * 实测 `.state/_gc` 里有三对**md5 完全相同**的包：
+ *   folded/gc-2026-11-29.jsonl.gz      vs  -2    (4a62111dec95…)
+ *   slim/gc-2026-11-29.jsonl.gz        vs  -2    (6cb57e8fe9fc…)
+ *   tool-out/gc-2026-11-29.jsonl.gz    vs  -2    (61db9d5b4b29…)
+ * mtime 相差 6~7 分钟（03:03 → 03:10），包里记录的原件**现在一条都不存在**。
+ *
+ * 机制（可复现）：mem-gc 的流程是「扫描 → gzip → 写包 → 删原件」，中间没有任何
+ * 「我已经在跑了」的互斥。两个进程同时进来：
+ *   A 扫到 194 个 → 打包 → 开始删
+ *   B 在 A 删完之前扫描 → **扫到同一批 194 个** → 也打包 → 也删
+ * A 删掉的 B 删不到（catch 掉），但**两个包都已经落盘了**，内容一模一样。
+ * 于是同一天多一份 2.2MB / 7.3MB 的重复包，没有任何人合并、也没有任何东西会清它。
+ *
+ * 为什么不是「B 应该扫到空」：B 扫描时 A 还没删完，文件确实还在盘上。
+ * 判据只能靠互斥，不能靠「先扫后删」的时序运气。
+ *
+ * 锁的做法：`_gc/.maint.lock` 里写 pid + 启动时间。
+ *   · 拿不到锁 → **直接退出 0**（不是失败：另一轮正在干，这轮的活它替我干）
+ *   · 锁里的 pid 已经不活着（进程崩了/被杀）→ 视为残锁，抢占继续
+ *   · 锁超过 2 小时 → 视为残锁（就算 pid 被系统复用也不算误判，因为没人会跑 2 小时）
+ *   · 退出时只删**自己写的**那把锁（比对 pid，防误删别人刚抢到的）
+ *
+ * 为什么不用 `wx` 模式创建：Windows 上残留的锁文件会让后续每一轮都直接退出 0，
+ * 而「一直跳过」和「真没活干」长得一模一样 —— 那就是 MEMORY 第 5 条的老毛病。
+ * 所以必须能判残锁。
+ */
+function acquireLock() {
+  const dir = path.join(path.join(process.env.MINI_AGENT_DATA || process.env.XIAOYU_DATA_DIR
+    || path.join(process.env.APPDATA || process.env.HOME || '.', '小鱼Agent', 'data'), '.state'), '_gc');
+  const file = path.join(dir, '.maint.lock');
+  const mine = { pid: process.pid, at: Date.now() };
+
+  const readLock = () => {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  };
+  const alive = (pid) => {
+    if (!pid || pid === process.pid) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return e && e.code === 'EPERM'; }
+  };
+
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return { ok: true, release() {} }; }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      /* `wx`：只有不存在时才能建 —— 这是原子的，两个进程不会同时拿到 */
+      const fd = fs.openSync(file, 'wx');
+      fs.writeSync(fd, JSON.stringify(mine));
+      fs.closeSync(fd);
+      return {
+        ok: true,
+        release() {
+          /* 只删自己那把：万一残锁被别人抢了，不许把别人的锁删掉 */
+          const cur = readLock();
+          if (cur && cur.pid === process.pid && cur.at === mine.at) {
+            try { fs.unlinkSync(file); } catch {}
+          }
+        },
+      };
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') return { ok: true, release() {} };  // 别的错误不挡活
+      const cur = readLock();
+      const stale = !cur || !alive(cur.pid) || (Date.now() - Number(cur.at || 0) > 2 * 3600 * 1000);
+      if (stale) {
+        say('[锁] 发现残锁（pid=' + (cur && cur.pid) + ' 不在了或超 2 小时），抢占继续');
+        try { fs.unlinkSync(file); } catch {}
+        continue;    // 再试一次 wx
+      }
+      say('[锁] 另一轮维护正在跑（pid=' + cur.pid + '，' + Math.round((Date.now() - cur.at) / 1000) + ' 秒前启动），这一轮跳过');
+      return { ok: false, release() {} };
+    }
+  }
+  return { ok: false, release() {} };
+}
+
+const LOCK = dryRun ? { ok: true, release() {} } : acquireLock();
+if (!LOCK.ok) {
+  /* 退出码 0：不是失败，是「别人已经在干」。调度层不该因为这条重试。 */
+  process.exit(0);
+}
+/* 无论下面怎么退出（含进程被 kill 之外的异常路径），都把锁还回去 */
+const releaseLock = () => { try { LOCK.release(); } catch {} };
+process.on('exit', releaseLock);
+process.on('SIGINT', () => { releaseLock(); process.exit(130); });
+process.on('SIGTERM', () => { releaseLock(); process.exit(143); });
+
 let r;
 try {
   r = await mod.runMaintenance({ days, dryRun, maxFiles, onLog: (m) => say(m) });

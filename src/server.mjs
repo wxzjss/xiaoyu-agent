@@ -32,6 +32,8 @@ import { mimeOf, fileKindOf, fmtSize, outboxPath, sendCheck } from './outbox.mjs
 import { getOverride, setOverride, clearOverride } from './session-overrides.mjs';
 // 任务清单（界面面板用）：跟小鱼自己的 plan 工具是同一份数据，别另存一套
 import { planPublicView, planUiAction, readPlanTxt, loadPlan, planHasOpenSteps, forgetPlan } from './plan.mjs';
+// 超窗截断后留下的原文（.state/oversize/），第七种存储形态：删会话要一起搬走
+import { forgetOversize } from './compress.mjs';
 // localVersion：更新器眼里「本地该是哪一版」。跟正在跑的版本可能不是一个数 ——
 // 见下面 /api/health 里 running/target 的注释。
 import { localVersion } from './updater.mjs';
@@ -426,6 +428,13 @@ function forgetEverythingAboutSession(id) {
    * 只有「主人插了话 → 立刻点停止 → 把这个会话删掉」这一小串会留下文件，
    * 所以实测当天是 0 个 —— 但那就是 MEMORY 第 26 条的形状：没调用点比有 bug 更危险。 */
   step('inbox', () => forgetInbox(id));                   // 压着还没送进去的插话
+  /* 【2026-12-04 加·第七种形态】`.state/oversize/` 里放的是「超窗被截断的原文」，
+   * 文件名是 `<会话id>-<序号>-<时间戳>.txt` —— **id 当前缀、后面两段可变后缀**，
+   * 比 sessions/ 那种「id + 一个点 + 长串」还多一层。
+   * 全库 grep 结果：**一行清理代码都没有**，这个目录也没有任何上限。
+   * 实测 4 个文件 / 10.5MB，其中 7.6MB 属于已经被压缩过好几轮的老会话。
+   * 走 .trash 不 unlink：那是主人亲口打的字被截断前的样子，他可能想找回。 */
+  step('oversize', () => forgetOversize(id));             // 超窗截断前的原文
   return done;
 }
 

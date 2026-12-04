@@ -103,6 +103,12 @@ const MUST_CLEAR = [
    * 所以光看数据看不出来 —— 这正是 MEMORY 第 26 条：
    * 判据不是「有没有函数」，是「有没有调用点」。 */
   { key: 'forgetInbox', why: '压着还没送进去的插话' },
+  /* 【2026-12-04 加·第七种形态】`.state/oversize/` 放的是「超窗被截断的原文」，
+   * 文件名 `<id>-<序号>-<时间戳>.txt` —— **id 当前缀、后面两段可变后缀**。
+   * 全库 grep `oversize` 只有写入（saveOversize）和一句 warn，**没有任何清理代码**，
+   * 这个目录也没有任何上限。实测 4 个文件 / 10.5MB。
+   * 又一次「有写入、没清理」—— 跟 peers 同形，但比 peers 重（那 10.5MB 是主人亲口打的字）。 */
+  { key: 'forgetOversize', why: '超窗截断前的原文' },
 ];
 if (hasFn) {
   for (const m of MUST_CLEAR) {
@@ -168,6 +174,7 @@ const WHERE = [
   { key: 'forgetAdminSession', file: 'src/admin-mode.mjs' },
   { key: 'forgetFeatureSession', file: 'src/features.mjs' },
   { key: 'forgetInbox', file: 'src/inbox.mjs' },
+  { key: 'forgetOversize', file: 'src/compress.mjs' },
 ];
 for (const w of WHERE) {
   let src = '';

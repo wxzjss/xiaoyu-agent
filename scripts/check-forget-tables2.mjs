@@ -442,6 +442,40 @@ console.log('\n── ⑧ 按会话命名的文件 / 目录 ──');
     fs.existsSync(stuckJson));
   /* 收尾：把占位的目录撤掉，别污染后面的用例 */
   fs.rmdirSync(stuckJson);
+
+  /* ⑧d 超窗截断的原文（.state/oversize/，第七种形态）
+   *
+   * 文件名是 `<id>-<序号>-<时间戳>.txt` —— **id 当前缀、后面两段可变后缀**。
+   * 这一处全库没有一行清理代码（实测 4 个文件 / 10.5MB），所以必须单独守。
+   * 判据必须带一侧反例：id 是 `sessA`，要造一个 `sessAB-1-...txt` 看看会不会被误伤
+   * —— 前缀判据写成 includes 的话就会。 */
+  const C = await import(pathToFileURL(path.join(ROOT, 'src', 'compress.mjs')).href);
+  const osDir = path.join(TMP, '.state', 'oversize');
+  fs.mkdirSync(osDir, { recursive: true });
+  const osA1 = path.join(osDir, 'sessA-12-1795000000001.txt');
+  const osA2 = path.join(osDir, 'sessA-13-1795000000002.txt');
+  const osB1 = path.join(osDir, 'sessB-9-1795000000003.txt');
+  /* ★ 陷阱：`sessAB` 以 `sessA` 打头，但**不是** `sessA-`。写成 includes('sessA') 会误删它 */
+  const osAB = path.join(osDir, 'sessAB-1-1795000000004.txt');
+  for (const [p, t] of [[osA1, 'A 的原文一'], [osA2, 'A 的原文二'], [osB1, 'B 的原文'], [osAB, 'AB 的原文']]) {
+    fs.writeFileSync(p, t, 'utf8');
+  }
+  ok('⑧d 造出了 sessA 的两份超窗原文', fs.existsSync(osA1) && fs.existsSync(osA2));
+  const osRet = C.forgetOversize('sessA');
+  ok('⑧d forgetOversize 报「清干净了」', osRet === true, '返回 ' + osRet);
+  ok('⑧d sessA 的两份原文都离开原地了', !fs.existsSync(osA1) && !fs.existsSync(osA2));
+  /* 软删语义：这是主人亲口打的字被截断前的样子，删了就没有第二条路找回来 */
+  const osTrash = path.join(osDir, '.trash');
+  const osTrashNames = fs.existsSync(osTrash) ? fs.readdirSync(osTrash) : [];
+  ok('⑧d ★ 走的是搬进 .trash（不是 unlink —— 主人可能想找回那句话）',
+    osTrashNames.some((n) => n.startsWith('sessA-12-')) && osTrashNames.some((n) => n.startsWith('sessA-13-')),
+    '在 .trash 里找到 ' + osTrashNames.join(', ').slice(0, 80));
+  ok('⑧d ★ 没误伤 sessB 的原文', fs.existsSync(osB1));
+  ok('⑧d ★★ `sessAB-*` 不许被误伤（前缀必须是 id + 连字符，不是 id 本身，更不是 includes）',
+    fs.existsSync(osAB));
+  ok('⑧d 本来就没有的 id 也报 true', C.forgetOversize('never-existed') === true);
+  ok('⑧d 空 sessionId 被拒（会被洗成 `unknown`，那是所有会话共用的名字）',
+    C.forgetOversize('') === false);
 }
 
 /* ══════════════════════════════════════════════════════════

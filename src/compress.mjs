@@ -1,7 +1,7 @@
 // Context compression: when the history gets too long, fold the old turns into one summary
 // message and keep the recent tail verbatim. Nothing is deleted from disk — only the prompt
 // gets shorter. The summary is itself merged into later summaries, so it rolls forward.
-import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, readdirSync, existsSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { chat } from './llm.mjs';
 import { config } from './config.mjs';
@@ -293,6 +293,67 @@ function saveOversize(sessionId, index, text) {
   const file = join(dir, sid + "-" + index + "-" + Date.now() + ".txt");
   writeFileSync(file, text, "utf8");
   return file;
+}
+
+/**
+ * ══ 【2026-12-04 加·第七种存储形态：`<id>-<序号>-<时间戳>.txt`】══
+ *
+ * `saveOversize` 把被截断的原文写到 `.state/oversize/` 下，文件名是
+ *     `<会话id>-<消息序号>-<毫秒时间戳>.txt`
+ * 这是「id 当**前缀**、后面跟**两段**可变后缀」—— 比 sessions/ 那种
+ * 「id + 一个点 + 长串」还多一层，而且**全库从来没有一行清理代码**。
+ *
+ * 实测这台机器：`.state/oversize/` **4 个文件 / 10.5MB**，
+ * 其中 7.6MB 属于已经被压缩过好几轮的老会话。这个目录**没有任何上限**
+ * （不像 slim 有条数硬闸、plan 的 _history 有 100 份上限）。
+ *
+ * 【为什么不直接删，而是搬进 .trash】
+ * 这里的原文是「主人亲手打的那句话被截断之前的样子，丢了就真找不回来了」
+ * （`saveOversize` 上面那句注释就是为这个写的）。删会话时连它一起抹掉，
+ * 等于把「主人想找回自己那句话」的最后一条路也断了 —— 所以照 sessions/ 的规矩，
+ * **搬进 .trash，不 unlink**。
+ *
+ * @returns {boolean} 都搬走了（或本来就没有）返回 true
+ */
+export function forgetOversize(sessionId) {
+  const sid0 = String(sessionId || "");
+  if (!sid0) return false;                  // 空 id 会被洗成 'unknown'，那是所有会话共用的名字
+  const dir = join(config.dataDir, ".state", "oversize");
+  const trash = join(dir, ".trash");
+  /* 用**跟 saveOversize 完全同一套**清洗规则，否则会拼出对不上的前缀 */
+  const sid = sid0.replace(/[^\w-]/g, "_");
+  const prefix = sid + "-";
+  let names = [];
+  try {
+    if (!existsSync(dir)) return true;       // 目录都没有 = 本来就没东西
+    names = readdirSync(dir);
+  } catch {
+    return false;
+  }
+  let moved = 0;
+  let bad = 0;
+  for (const name of names) {
+    if (name === ".trash" || !name.endsWith(".txt")) continue;
+    /* 【边界】不许用 includes(sid)：短 id 会误伤 id 里含该片段的别的会话。
+     * 前缀必须是「清洗后的 id + 连字符」，而 saveOversize 拼的正是这个。 */
+    if (!name.startsWith(prefix)) continue;
+    try {
+      mkdirSync(trash, { recursive: true });
+      renameSync(join(dir, name), join(trash, name));
+      if (existsSync(join(dir, name))) bad += 1;   // 复核：本机 rename 可能是 shim
+      else moved += 1;
+    } catch {
+      bad += 1;
+    }
+  }
+  /* 不许静默：搬失败要看得出来（第 5 条）。没东西可搬 ≠ 搬失败。 */
+  if (bad) {
+    try {
+      console.warn('[session-forget] oversize 有 ' + bad + ' 个没搬走（会话 ' + sid0 + '）');
+    } catch {}
+    return false;
+  }
+  return true;
 }
 
 function findCut(messages, start, keepTokens, sessionId) {

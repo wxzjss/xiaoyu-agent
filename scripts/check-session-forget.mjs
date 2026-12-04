@@ -539,6 +539,95 @@ console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的
   ok('⑥注释里的「map[sessionId] =」不会被误判成真缺陷', !commentKeyed);
 }
 
+/* ══════════════════════════════════════════════════════════════
+ * ★ 第四层：**一个会话一堆文件**（id 当文件名前缀）
+ *
+ * 【2026-12-04 六改·前三层一条都扫不到它】
+ *
+ * 前三层判的是：① 表（`x[sessionId] =`）② 每张表都被清到
+ * ③ 用 id 拼**精确文件名**（`join(DIR, sidSafe(sessionId) + '.json')`）。
+ *
+ * 可会话在 `.state/sessions/` 里从来不只有一个文件。同一个 id 后面还挂着：
+ *     <id>.json.bak-emptysummary-<时间戳>     压缩摘要前留的底
+ *     <id>.json.bak-<reason>-<数字>            各种清理/修复前留的底
+ *     <id>.1415-anti-pollution.bak.json        旧版防污染的备份
+ *     .tmp-<id>.json-<数字>                    写盘用的临时名
+ * 这类文件里，**源码上根本看不出 sessionId 参与了拼装** —— 它是「id 打头 +
+ * 一个连字符/句点 + 长串后缀」，路径在运行时才成形。
+ *
+ * 实测主人这台机器（51 个活会话）：
+ *   sessions/ 共 115 个条目，正经会话文件 51 个，**另外 64 个是残留、合计 51.9MB**
+ *   （比全部正文 22.3MB 还多一倍多），其中归到已删会话名下的 18 个 / 25.2MB。
+ *
+ * 判据形状：**`deleteSession` 必须按前缀扫一遍**，而不是只 rename 那一个精确文件。
+ * 这一条不做「扫全库找谁拼了 id 前缀」的宽判据 —— 那种写法会把
+ * `${id}.json` / `${id}.md` 这些**正当的单文件**全扫进来，豁免表会立刻废掉
+ * （记忆第 27f 条：宽判据 + 白名单 = 等于没判）。
+ * 只钉一件事：**删会话那个函数里，有没有「按前缀枚举 + 搬走」这一步。**
+ *
+ * 反向自证在下面 ⑤ 段，用一份残缺样本撞一次。
+ * ══════════════════════════════════════════════════════════════ */
+console.log('\n── ⑦ 一个会话一堆文件（id 当文件名前缀）──');
+{
+  let core = '';
+  try { core = fs.readFileSync(path.join(ROOT, 'src', 'sessions-core.mjs'), 'utf8'); } catch { core = ''; }
+  const coreCode = strip(core);
+  const delBody = (() => {
+    const at = coreCode.indexOf('export function deleteSession');
+    if (at < 0) return '';
+    let depth = 0; let started = false;
+    for (let i = at; i < coreCode.length; i += 1) {
+      const c = coreCode[i];
+      if (c === '{') { depth += 1; started = true; }
+      else if (c === '}') { depth -= 1; if (started && depth === 0) return coreCode.slice(at, i + 1); }
+    }
+    return '';
+  })();
+  ok('⑦deleteSession 找得到（不然这一层没东西可判）', delBody.length > 100,
+    '抓到的函数体 ' + delBody.length + ' 字');
+
+  /* 关键判据：函数体里必须出现「拿 id 拼一个**前缀**，再枚举目录」这两件事。
+   * 只认 renameSync 那一个精确文件 = 派生物全留原地（这就是改之前的样子）。 */
+  const hasPrefixScan = /\.(?:startsWith|indexOf)\s*\(\s*prefix\s*\)|startsWith\s*\(\s*`\$\{\s*(?:id|sid)\s*\}\./.test(delBody);
+  const hasReadDir = /readdirSync\s*\(/.test(delBody);
+  ok('⑦删会话时**按前缀枚举**目录（不是只搬走那一个精确文件）', hasPrefixScan && hasReadDir,
+    hasPrefixScan ? (hasReadDir ? '' : '有前缀判据但没枚举目录') : '没有前缀判据 —— 派生物会全留原地');
+
+  /* 边界：判据不许写成 `name.includes(id)`。id 是短串（`smwf26` 这种），
+   * includes 会误伤 id 里恰好含这个片段的**别的**会话 —— 那就成了删一个丢俩。 */
+  const inclBad = /\b(?:name|f|n|file|it)\s*\.includes\s*\(\s*(?:id|sid)\s*\)/.test(delBody);
+  ok('⑦★ 判据不许写成 includes(id)（短 id 会误伤别的会话）', !inclBad,
+    /* 注意：这里只该在**失败时**给说明。写成固定字符串的话，
+     * 通过的时候也会把「出现了 includes(id)」打印出来，读日志的人会以为红了。 */
+    inclBad ? '出现了 includes(id) —— 必须改成「id 打头 + 紧跟分隔符」' : '');
+
+  /* 软删语义：这些派生物要**搬进 .trash**，不是 rm 掉。
+   * 主人还能不能恢复，全靠这一步。 */
+  ok('⑦★ 派生物走软删（搬进 .trash），不是直接 rm',
+    /renameSync\s*\([^)]*TRASH/i.test(delBody) && !/unlinkSync\s*\([^)]*name\s*\)/.test(delBody),
+    '检查 renameSync → TRASH');
+
+  /* 反向自证：拿「只搬精确文件」的残缺样本去撞，必须抓得住。
+   * 这一条防的是「判据写宽了、什么都能过」。 */
+  const badCore = strip(`
+    export function deleteSession(id) {
+      const f = fileFor(id);
+      if (!existsSync(f)) return false;
+      mkdirSync(TRASH, { recursive: true });
+      renameSync(f, join(TRASH, id + '.json'));
+      const last = getLastSessionId();
+      return true;
+    }
+  `);
+  const badHas = /\.(?:startsWith|indexOf)\s*\(\s*prefix\s*\)|startsWith\s*\(\s*`\$\{\s*(?:id|sid)\s*\}\./.test(badCore);
+  ok('⑦残缺样本（只搬精确文件）会被抓出来', !badHas,
+    badHas ? '宽松样本都判成合格 → 判据写坏了' : '');
+  /* 再撞一次：样本里写了 includes(id)，边界判据必须抓到 */
+  const badIncl = strip(`export function deleteSession(id){ for (const name of readdirSync(DIR)) { if (name.includes(id)) {} } }`);
+  const inclHit = /\b(?:name|f|n|file|it)\s*\.includes\s*\(\s*(?:id|sid)\s*\)/.test(badIncl);
+  ok('⑦残缺样本（写成 includes(id)）也会被抓出来', inclHit);
+}
+
 /* ── ⑤ 反向自证：散写判据抓得住 ── */
 console.log('\n── ⑤ 判据自证 ──');
 {

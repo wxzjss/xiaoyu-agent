@@ -62,23 +62,84 @@ ok(all.length > 100, '① 扫到足够多的门禁脚本（≥100）', String(al
 const violations = [];
 const writeRisk = new Set();
 let writers = 0;
+
+/**
+ * 【2026-12-04 修·「字符串里的样本」被当成了真写盘】
+ *
+ * 第 ③ 条原来只看「源码里有没有 `renameSync(` 这种字面」。可门禁自己经常
+ * **把一段残缺样本写成字符串**去撞判据 —— 那些样本里当然有 `renameSync(`。
+ *
+ * 现场：`check-session-forget` 里有一条反向自证，样本是
+ *     const badCore = strip(`
+ *       export function deleteSession(id) { ... renameSync(f, join(TRASH, ...)); }
+ *     `);
+ * 这段是**测试样本**，一行都不执行。可它让第 ③ 条判成红。
+ *
+ * 这正是 MEMORY 第 16 条：**断言里出现某个标记，要假设内容可能是
+ * 「解释这个标记的代码」**。同一个坑在 `check-runtime-scripts` 已经栽过一次。
+ *
+ * 修法：判「真写盘」之前，先把**字面量字符串**抹成空串占位（`""`）。
+ * 注意不能连真调用一起抹掉 —— `renameSync(f, "x")` 里的 `renameSync(` 是代码，
+ * 参数才是字符串，所以只抹引号包住的那一段，语法位置保留。
+ */
+function stripStrings(code) {
+  let out = '';
+  let i = 0;
+  while (i < code.length) {
+    const c = code[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const q = c;
+      i += 1;
+      while (i < code.length) {
+        if (code[i] === '\\') { i += 2; continue; }
+        if (code[i] === q) { i += 1; break; }
+        i += 1;
+      }
+      out += '""';       // 用空串占位，保住语句结构
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
 for (const f of all) {
   const src = readFileSync(join(SCRIPTS, f), 'utf8');
-  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  /* 先剥注释，再剥字面量字符串 —— 两步都要，顺序不能反：
+   * 反过来的话 `// "x"` 里的引号会把后面的代码串进「字符串」里。 */
+  const code = stripStrings(src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, ''));
   const writesDirect = WRITE_RE.test(code);
   const callsWriter = WRITE_API_RE.test(code);
   if (!writesDirect && !callsWriter) continue;
   writers += 1;
   writeRisk.add(f);
   if (TEMP_ONLY.has(f)) continue;
-  const isolates = /MINI_AGENT_DATA/.test(code);
-  const tempDir = /mkdtemp|mkdtempSync|tmpdir\(|makeTempDir/.test(code);
+  /* 【2026-12-04 修·这四条隔离判据必须看**原文**，不能看剥过字符串的 `code`】
+   *
+   * 踩到的现场：`check-test-instance-cleanup.mjs` 只写 `tmpRoot()`（系统临时目录），
+   * 但它引用隔离实例的方式是**字符串路径**
+   *     const SRC = join(ROOT, 'scripts', '_test-instance.mjs');
+   * 抹掉字符串之后 `_test-instance` 就没了 → `isoInstance` 判成 false → 假红。
+   *
+   * 判据的目的是「这个脚本有没有能力隔离」，**提到了隔离手段就算**；
+   * 至于那个手段是写成代码还是写成一个路径字符串，跟隔不隔离没关系。
+   * 所以这四条一律用 `src`（剥过注释的原文就够，注释里提到不算数）。
+   *
+   * 反过来，上面 `WRITE_RE` / `WRITE_API_RE`（判「真的写盘了」）必须用 `code` ——
+   * 那两条是在判「有没有执行」，字符串里的样本不执行。两组判据方向相反，别混。 */
+  const safeSrc = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  const isolates = /MINI_AGENT_DATA/.test(safeSrc);
+  const tempDir = /mkdtemp|mkdtempSync|tmpdir\(|makeTempDir|tmpRoot\(/.test(safeSrc);
   /* 用隔离实例（_test-instance 的 startIsolated）也算隔离 —— 它自己起临时数据目录 + 无头浏览器，
    * 测试结束时全杀；这类脚本不需要再手写 MINI_AGENT_DATA。 */
-  const isoInstance = /startIsolated|_test-instance/.test(code);
+  const isoInstance = /startIsolated|_test-instance/.test(safeSrc);
   if (isolates || tempDir || isoInstance) continue;
   const repair = REPAIR_TOOLS.find((x) => x.name === f);
-  if (repair && code.indexOf(repair.why) >= 0) continue;
+  /* 白名单理由要在**原文**里找，不能用剥过字符串的 `code` ——
+   * 理由本身就是一段字符串字面（`'--fix'`），抹掉就永远找不到，
+   * 于是「理由还在」这条自证会假红（2026-12-04 实测踩到）。 */
+  if (repair && src.indexOf(repair.why) >= 0) continue;
   violations.push(f + (repair ? '（白名单理由已不成立：缺 ' + repair.why + '）' : ''));
 }
 ok(writers > 0, '② 确实找到了写盘的门禁（判据有牙，不是空跑）', String(writers) + ' 个写盘脚本');

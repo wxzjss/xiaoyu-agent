@@ -88,6 +88,38 @@ function seedSession(id, title) {
 seedSession(DOOMED, '【测试会话】待删');
 seedSession(KEEP, '【测试会话】保留');
 
+/**
+ * 【2026-12-04 加·「一个会话一堆文件」的夹具】
+ *
+ * 会话在 sessions/ 里不只有 `<id>.json` 一个文件。压缩摘要前留的底、各种清理
+ * 前留的底、写盘用的临时名，全拿会话 id 打头跟不同后缀：
+ *     <id>.json.bak-emptysummary-<时间戳>
+ *     <id>.json.bak-<reason>-<数字>
+ *     <id>.1415-anti-pollution.bak.json
+ *     .tmp-<id>.json-<数字>
+ * 删会话时这些**原来一个都不跟着走**。实测主人这台机器上残留 51.9MB
+ * （比全部正文 22.3MB 还多）。
+ *
+ * 造三种给 DOOMED、两种给 KEEP —— 两侧都要有，否则「全删光」也能全绿。
+ */
+const DERIV_DOOMED = [
+  DOOMED + '.json.bak-emptysummary-2026-11-15T0517',
+  DOOMED + '.json.bak-cleanhint',
+  '.tmp-' + DOOMED + '.json-1794000000000',
+];
+const DERIV_KEEP = [
+  KEEP + '.json.bak-emptysummary-2026-11-15T0517',
+  KEEP + '.json.bak-delnote',
+];
+for (const n of DERIV_DOOMED.concat(DERIV_KEEP)) {
+  fs.writeFileSync(path.join(SDIR, n), '{"probe":"走这条路的派生物"}', 'utf8');
+}
+/* 反例：**名字里含 id 但前缀不是 id** 的不许被搬走 ——
+ * 判据必须是「id 打头 + 紧跟一个分隔符」，不能是 includes(id)，
+ * 否则 id 是短串时会误伤别人的文件。 */
+const DECOY = 'xx' + DOOMED + 'yy.json';
+fs.writeFileSync(path.join(SDIR, DECOY), '{"probe":"看着像但不该动"}', 'utf8');
+
 const statePath = (n) => path.join(TMP, '.state', n);
 const writeState = (n, o) => fs.writeFileSync(statePath(n), JSON.stringify(o), 'utf8');
 const readState = (n) => JSON.parse(fs.readFileSync(statePath(n), 'utf8'));
@@ -165,6 +197,37 @@ if (!up) {
   ok('②被删的会话文件没了', !fs.existsSync(path.join(SDIR, DOOMED + '.json')));
   ok('②旁边那个会话文件还在', fs.existsSync(path.join(SDIR, KEEP + '.json')),
     '误删旁边那个 = 主人丢数据');
+
+  /* ── ②b 派生物（一个会话一堆文件）──
+   *
+   * 这一组判的是「会话删了，它那些 .bak-* / .tmp-* 也跟着走」。
+   * 三条都要有：被删的全走了、旁边的一个没动、名字里含 id 但前缀不是 id 的也不动。
+   * 注意判据是「**文件还在不在原地**」而不是「函数返回什么」——
+   * 返回值说谎的教训已经吃过好几轮（第 6 条）。 */
+  console.log('\n── ②b 派生物：一个会话一堆文件，删会话要一起走 ──');
+  {
+    const trashDir = path.join(SDIR, '.trash');
+    const trashNames = fs.existsSync(trashDir) ? fs.readdirSync(trashDir) : [];
+    const stillThere = DERIV_DOOMED.filter((n) => fs.existsSync(path.join(SDIR, n)));
+    ok('②b 被删会话的派生物全离开原地了', stillThere.length === 0,
+      stillThere.length ? '还留着：' + stillThere.join(' ｜ ') : DERIV_DOOMED.length + ' 个都走了');
+    /* 软删的语义是「搬进 .trash」而不是「凭空消失」—— 这两件事的差别是
+     * 主人还能不能恢复。只断言「原地没了」会把「直接 rm」也判成通过。 */
+    const moved = DERIV_DOOMED.filter((n) => trashNames.some((t) => t.startsWith(n)));
+    ok('②b 派生物是**搬进 .trash**（软删，还能恢复），不是直接删掉',
+      moved.length === DERIV_DOOMED.length,
+      moved.length + '/' + DERIV_DOOMED.length + ' 在 .trash 里找到');
+
+    const keepStill = DERIV_KEEP.filter((n) => fs.existsSync(path.join(SDIR, n)));
+    ok('②b ★ 旁边那个会话的派生物一个没动',
+      keepStill.length === DERIV_KEEP.length,
+      keepStill.length === DERIV_KEEP.length ? '' : '只剩 ' + keepStill.length + '/' + DERIV_KEEP.length);
+    /* 反例：`xx<id>yy.json` 里含 id，但**不是**「id 打头 + 分隔符」。
+     * 这条守住「判据不许写成 includes(id)」—— 写成 includes 的话，
+     * 短 id 会误伤 id 里恰好含这个片段的**别的**会话。 */
+    ok('②b ★ 名字里含 id 但不是 id 打头的不许动（判据不许写成 includes）',
+      fs.existsSync(path.join(SDIR, DECOY)));
+  }
 
   /* ── ③ 三张 per-session 表 ── */
   console.log('\n── ③ 三张 per-session 表（该清的清、该留的留） ──');

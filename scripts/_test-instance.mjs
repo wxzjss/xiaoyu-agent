@@ -27,7 +27,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import net from 'node:net';
-import { mkdtempSync, mkdirSync, readdirSync, copyFileSync, existsSync, rmSync, readFileSync, writeFileSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, copyFileSync, existsSync, rmSync, readFileSync, writeFileSync, statSync, openSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { tmpRoot } from '../src/tmpdir.mjs';
 import { fileURLToPath } from 'node:url';
@@ -597,6 +597,9 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
   let server = null;
   let edge = null;
   let mock = null;
+  /* 启动日志的落盘句柄（见下面那段的注释）。声明在函数作用域里，
+   * 因为 onExit 要关它 —— Windows 上还开着的句柄会让临时目录删不掉（EBUSY）。 */
+  let bootFd = null;
   /* 【2026-11-21 加】调试端口要留到 stop 里用：Edge 启动器退出后，
    * 只能靠「谁还听着这个端口」找到真正的浏览器进程并杀掉。 */
   let browserPort = null;
@@ -716,6 +719,9 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
   const onExit = () => {
     killTree(edge);
     killTree(server);
+    /* 先把落盘用的 fd 关掉再删目录 —— Windows 上还开着的句柄会让 rmSync 报 EBUSY，
+     * 于是临时目录留下一份几百 MB 的垃圾（MEMORY 第 7 条同一个病）。 */
+    try { if (bootFd != null) { closeSync(bootFd); bootFd = null; } } catch {}
     /* 这里只能用同步版：'exit' 钩子里不能 await。尽力删一次，
      * 删不掉就算了（正常路径走 stop() 里的 async 版，那儿有重试）。 */
     try { pruneDir(dataDir); } catch {}
@@ -728,6 +734,10 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
     killTree(edge);
     killByPort(browserPort);
     killTree(server);
+    /* 关掉启动日志句柄再删目录 —— Windows 上开着句柄会让 rmSync 报
+     * 「Some operations were aborted」，临时目录就留下一份删不掉的垃圾。
+     * 放在 killTree 之后：子进程没了才不会再有写入。 */
+    try { if (bootFd != null) { closeSync(bootFd); bootFd = null; } } catch {}
     try { mock?.closeAllConnections?.(); mock?.close(); } catch {}
     /**
      * 【2026-11-24 修·Edge 是多进程，一次 taskkill /T 收不干净】
@@ -845,17 +855,55 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
       Object.assign(env, { BASE_URL: modelBase, MODEL: 'qa-model', API_KEY: 'qa-local', WANZI_API_KEY: 'qa-local' });
     }
 
+    /* ══ 【2026-12-04 修·启动失败时 boot 是空的，等于没线索】══
+     *
+     * 现场：全量回归里 check-restart-dedup-live / check-resume-hardkill 双双 8.1s 挂掉，
+     * 报「隔离实例没起来：进程已退出（1）」，**下面的 boot 一行都没有**。
+     * 单跑这两条却全过（4/4、12/0）。
+     *
+     * 原因不是「实例没输出任何东西」，而是**管道的缓冲被 process.exit 丢了** ——
+     * 服务端最后那句是 `console.error('failed to start: ...')` + `process.exit(1)`，
+     * stdout/stderr 走 pipe 时 Node 的写入是**异步**的，exit 一响，还没冲出去的
+     * 缓冲直接蒸发。同一台机器同一个病，`run-all-checks.mjs` 2026-11-09 已经修过一次
+     * （那时是子脚本的 FAIL 原因打不出来），这里是同一份病换了个位置。
+     *
+     * 修法照它的老方子：**stdout/stderr 直接落文件**（不经管道、没有缓冲可丢），
+     * 失败时从文件里读。文件放在 dataDir 下 —— 那是隔离实例自己的临时目录，
+     * 随实例一起删，不会污染任何地方。
+     */
+    const bootLog = join(dataDir, '.instance-boot.log');
+    try {
+      bootFd = openSync(bootLog, 'a');
+    } catch { bootFd = null; }
     server = launch(process.execPath, ['src/server.mjs'], {
-      cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: ROOT, env,
+      stdio: bootFd == null ? ['ignore', 'pipe', 'pipe'] : ['ignore', bootFd, bootFd],
     });
     let boot = '';
     const collect = (d) => {
       boot = (boot + String(d)).slice(-12000);
       if (process.env.XY_INSTANCE_LOG) process.stdout.write('[srv] ' + d);
     };
-    server.stdout.on('data', collect);
-    server.stderr.on('data', collect);
+    /* 落文件时没有 pipe 可挂，`collect` 就空转；真正的线索在 bootLog 里读。 */
+    if (server.stdout) server.stdout.on('data', collect);
+    if (server.stderr) server.stderr.on('data', collect);
     env.XY_TEST_INSTANCE_PID = String(server.pid);
+
+    /**
+     * 失败取证：先读落盘那份，再退回内存里那份。
+     * 顺序不能反 —— 内存那份在 `process.exit` 丢了缓冲时**必然为空**，
+     * 那是我们最需要线索的时刻（2026-12-04 实测：报错下面一行 boot 都没有）。
+     */
+    const bootTail = (n = 12) => {
+      let text = '';
+      try {
+        if (bootFd != null) text = readFileSync(bootLog, 'utf8');
+      } catch { text = ''; }
+      if (!text) text = boot;
+      const lines = text.split('\n').filter((x) => x.trim());
+      if (!lines.length) return '（子进程一个字都没输出 —— 连启动横幅都没有，说明它没进到 main）';
+      return lines.slice(-n).join('\n');
+    };
 
     await waitFor(server, 20000, async () => {
       const pid = Number(env.XY_TEST_INSTANCE_PID);
@@ -864,7 +912,7 @@ export async function startIsolated({ appPort = 8795, cdpPort: _legacyCdpPort, b
       }).then((r) => (r.ok ? r.json() : null));
       return health?.testInstancePid === pid && resolve(String(health.workspaceShared || '')) === resolve(workspace);
     }, '隔离实例没起来').catch((e) => {
-      throw new Error(e.message + '\n' + boot.split('\n').slice(-8).join('\n'), { cause: e });
+      throw new Error(e.message + '\n' + bootTail(), { cause: e });
     });
 
     let cdpPort = null;

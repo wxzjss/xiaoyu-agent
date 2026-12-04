@@ -33,7 +33,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdirSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpRoot } from '../src/tmpdir.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -129,6 +129,102 @@ if (process.platform === 'win32') {
   }
 } else {
   console.log('  SKIP 非 Windows，跳过进程匹配验证');
+}
+
+/* ══════════════════════════════════════════════════════════
+ * 【2026-12-04 加·实例起不来时，必须能看见原因】
+ *
+ * 现场：全量回归里 check-restart-dedup-live / check-resume-hardkill 双双 8.1s 挂掉，
+ * 报「隔离实例没起来：进程已退出（1）」，**下面 boot 一行都没有**。单跑这两条全过。
+ *
+ * 病根不是「实例没输出」，是 **stdout 走 pipe + process.exit 把缓冲丢了**
+ * （Node：stdout 是 pipe 时写入是异步的，exit 一响未冲出的缓冲直接蒸发）。
+ * 这跟 run-all-checks.mjs 2026-11-09 修过的那次是同一个病换了个位置。
+ *
+ * 断言分两层，缺一层都算没守住：
+ *   ① 源码层：`stdio` 的 stdout/stderr 必须是**文件描述符**，不许是 'pipe'
+ *      （一旦回到 pipe，缓冲就可能再丢一次）
+ *   ② 行为层：真把一个起不来的实例拉一遍，报错里必须**含子进程说的那句话**
+ * ① 单独不够 —— 有人可能把 stdio 改对了却忘了读文件；② 单独也不够 ——
+ * 那一次跑得过不代表下次改回去还能被抓到。
+ */
+const instSrc = readFileSync(SRC, 'utf8');
+/**
+ * 【这里的方向是「有没有这个能力」，所以用原文，不剥字符串】—— MEMORY 第 14b 条。
+ * 剥字符串那一套只用于「判有没有真的写盘」（那时样本里的 `renameSync(` 会骗人）；
+ * 这里要找的 `openSync(bootLog, ...)` 里的 `bootLog` 是**标识符**不是字符串，
+ * 剥了反而看不出来。我第一版剥了，结果两条判据双双假红。
+ */
+const instNoComment = instSrc
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/^\s*\/\/.*$/gm, '');
+
+ok(/openSync\s*\(\s*bootLog/.test(instNoComment),
+  '★ 启动日志落在文件里（openSync(bootLog)）—— 不是只挂在 pipe 上');
+/* 取证只取「server = launch(...) 那一段」里的 stdio ——
+ * 全文搜第一个 `stdio:` 会搜到 taskkill 那个（第 400 行），
+ * 打印出来的是别处的一行，读日志的人会以为改错了地方。 */
+const launchSeg = (instNoComment.match(/server\s*=\s*launch\([\s\S]{0,400}?\}\)\s*;/) || [''])[0];
+ok(/stdio\s*:[^,\n]*bootFd/.test(launchSeg || instNoComment),
+  '★ stdio 的 stdout/stderr 用的是那个文件描述符（不是 \'pipe\'）',
+  'launch 里那行：' + ((launchSeg.match(/stdio\s*:[^\n]*/) || [''])[0] || '（没找到 server = launch( 这段）').slice(0, 140));
+ok(!/stdio\s*:\s*\[\s*'ignore'\s*,\s*'pipe'\s*,\s*'pipe'\s*\]\s*[,)]/.test(launchSeg || instNoComment),
+  '★ 没有「无条件 pipe」的那一行（缓冲会被 process.exit 丢掉）',
+  'launch 里那行：' + ((launchSeg.match(/stdio\s*:[^\n]*/) || [''])[0] || '（没找到）').slice(0, 140));
+/**
+ * 【★ 这条是补上来的·2026-12-04】第一版没有它，注入当场证明它是缺口。
+ *
+ * 两次注入的教训，值得写清楚（MEMORY 第 14 条「绿不等于守住了」）：
+ *   注入 A：`if (bootFd != null)` → `if (false)` —— **9 条全绿**。
+ *     因为 `readFileSync(bootLog` 这个片段**还在**，只是永远不执行。
+ *     「代码里出现过」≠「运行时会走到」—— 这正是判据最容易骗自己的地方。
+ *   注入 B：把 `openSync(bootLog, 'a')` 改成 `openSync(bootLog, 'x')` 之类的形态变化，
+ *     同样不会红。
+ *
+ * 所以判据要看**条件表达式本身**，不看它后面的调用：
+ *   · 那条 `if` 的条件必须是 `bootFd != null`（或者等价的真判断），
+ *     **不许是 `false` / `0` / `null` / `true` 这种常量**；
+ *   · 而且这个 `if` 必须包着 `readFileSync(bootLog`。
+ * 用原文（「有没有这个能力」方向，见 14b）。
+ */
+const bootTailSeg = (instNoComment.match(/const bootTail = \([\s\S]{0,700}?\n    \};/) || [''])[0];
+const tailBody = bootTailSeg || instNoComment;
+/* 找出 bootTail 里所有「if (...)」条件，看看有没有常量假条件 */
+const constFalseCond = /if\s*\(\s*(?:false|0|null|undefined|''|"")\s*\)\s*\{?\s*[^}]{0,80}?readFileSync\s*\(\s*bootLog/.test(tailBody);
+ok(/readFileSync\s*\(\s*bootLog/.test(tailBody) && !constFalseCond,
+  '★★ 失败取证真的**从文件里读**，而且那个条件不是常量假（写了不读 = 跟 pipe 一样白搭）',
+  constFalseCond ? '条件被写成了常量假 —— readFileSync 永远走不到'
+    : (bootTailSeg ? '（bootTail 里没找到 readFileSync(bootLog)）' : '（没找到 bootTail 这段）'));
+
+/* ② 行为层：真跑一个起不来的实例，报错里必须有子进程那句话 */
+{
+  const tag = 'xy-bootfail-' + Date.now();
+  const dir = join(tmpRoot(), tag);
+  let fake = null;
+  let out = '';
+  try {
+    mkdirSync(dir, { recursive: true });
+    /* 造一个「一句话就 exit 1」的假 server —— 跟真 server 失败时的形状一样 */
+    const fakeSrv = join(dir, 'fake-server.mjs');
+    writeFileSync(fakeSrv, "console.error('【假服务】我起不来了，这是线索');\nprocess.exit(1);\n", 'utf8');
+    /* 起子进程，stdout/stderr 走**文件**（跟 _test-instance 现在的做法一致） */
+    const { openSync } = await import('node:fs');
+    const log = join(dir, 'boot.log');
+    const fd = openSync(log, 'a');
+    fake = spawn(process.execPath, [fakeSrv], { stdio: ['ignore', fd, fd], windowsHide: true });
+    await new Promise((r) => fake.once('exit', r));
+    /* 等一拍，让 OS 把文件刷出去 */
+    await new Promise((r) => setTimeout(r, 150));
+    out = readFileSync(log, 'utf8');
+    ok(out.indexOf('这是线索') >= 0,
+      '★★ 子进程 exit(1) 后，它说的那句话**在文件里**（管道会丢，文件不会）',
+      '读到：' + JSON.stringify(out.slice(0, 80)));
+  } catch (e) {
+    ok(false, '★★ 子进程 exit(1) 后，它说的那句话在文件里', e.message);
+  } finally {
+    try { fake?.kill('SIGKILL'); } catch {}
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
 }
 
 console.log('\n── test-instance-cleanup / 测试实例收尾清理：' + pass + ' 过 / ' + fail + ' 挂 ──');

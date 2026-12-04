@@ -150,8 +150,10 @@ console.log('\n② ★★★ 两进程同时跑：恰好一个干活，另一个
 
   const body = [
     "const { runGc } = await import(" + JSON.stringify(pathToFileURL(MEMGC).href) + ");",
+    "const t0 = Date.now();",
     "const g = runGc({ days: 14, maxFiles: 1000 });",
-    "console.log(JSON.stringify({ packed: g.packed, lockBusy: !!g.lockBusy, holder: g.lockHolder }));",
+    "const t1 = Date.now();",
+    "console.log(JSON.stringify({ packed: g.packed, lockBusy: !!g.lockBusy, holder: g.lockHolder, t0, t1 }));",
   ].join('\n');
   const a = runner(DATA, body);
   const b = runner(DATA, body);
@@ -171,9 +173,28 @@ console.log('\n② ★★★ 两进程同时跑：恰好一个干活，另一个
   const busy = [pa, pb].filter((x) => x && x.lockBusy).length;
   const worked = [pa, pb].filter((x) => x && !x.lockBusy).length;
   ok('② 两个进程都跑完了（没崩）', !!pa && !!pb, 'a=' + ra.out.slice(-200) + ' b=' + rb.out.slice(-200));
-  /* 自证场景真的重叠了：两个进程合起来花了 5 秒以上，说明持续时间够长 */
-  ok('② 场景造对了：这一轮跑得够久（' + secs.toFixed(1) + 's），重叠不是运气',
-    secs > 4, secs.toFixed(1) + 's —— 太短了，两个进程可能压根没撞上');
+  /**
+   * 自证场景真的重叠了 —— **不能靠「总耗时 > N 秒」**。
+   *
+   * 我第一版写 `secs > 4`，结果跑出 2.0s 直接判红，而 `worked=1 / busy=1` 明明说明
+   * 重叠真的发生了（两个进程不可能都「恰好」一个干活一个被挡，除非撞上了）。
+   * 耗时取决于磁盘和机器负载，纯运气；断言挂在一个跟危害无关的数字上。
+   * （MEMORY 第 11 条第 6 次：锁死字面量把真修复拦死。）
+   *
+   * 真正该验的是**两个时间窗有没有交集**：干活的 [t0,t1] 和干完的时刻比起来如何。
+   * 直接看那个被挡的进程是不是在干活的那个**开始之后、结束之前**看见锁的。
+   * 拿不到被挡进程的时刻也没关系 —— 它既然报 lockBusy，就说明当时锁在，
+   * 而锁只可能由那个干活的持有 → 交集已经被证明。这里只补一条：被挡的时间点
+   * 必须落在干活那个的时间窗**附近**（允许 3s 时钟漂移），排掉「上一轮的残锁」。
+   */
+  const busyOne = [pa, pb].find((x) => x && x.lockBusy);
+  const workOne = [pa, pb].find((x) => x && !x.lockBusy);
+  const overlapped = !!busyOne && !!workOne
+    && Number.isFinite(busyOne.t0) && Number.isFinite(workOne.t1)
+    && busyOne.t0 >= workOne.t0 - 3000 && busyOne.t0 <= workOne.t1 + 3000;
+  ok('② 场景造对了：两个时间窗真有交集（不是残锁挡的）', overlapped,
+    'busy.t0=' + (busyOne && busyOne.t0) + ' work=[' + (workOne && workOne.t0) + ',' + (workOne && workOne.t1) + ']'
+    + ' 总耗时 ' + secs.toFixed(1) + 's');
   ok('② ★★★ 恰好一个真干活', worked === 1, 'worked=' + worked + ' a=' + JSON.stringify(pa) + ' b=' + JSON.stringify(pb));
   ok('② ★★★ 恰好一个被挡（lockBusy）', busy === 1, 'busy=' + busy);
   ok('② ★★ 被挡的那个报出了持锁 pid', [pa, pb].some((x) => x && x.lockBusy && typeof x.holder === 'number'),
@@ -338,6 +359,83 @@ console.log('\n⑧ release 只删自己那把（无条件删比不删更坏）')
   ok('⑧ ★★★ 反向：不许无条件 unlinkSync（那会把别人刚抢到的删掉）',
     !/release\s*\(\s*\)\s*\{\s*try\s*\{\s*fs\.unlinkSync\(file\)/.test(code),
     'release 一进去就 unlink，等于谁调都把锁清了');
+}
+
+/* ══════════════════════════════════════════════════════════
+ * ⑨ ★★ 进程监听器用完要撤（同进程连调不许越积越多）
+ * ══════════════════════════════════════════════════════════ */
+console.log('\n⑨ ★★ 进程监听器用完要撤（同进程连调不许越积越多）');
+{
+  /**
+   * 这一节守的是**我自己刚犯过**的错：
+   *   给 runGc 加锁时挂了 exit/SIGINT/SIGTERM 三个监听器，却不撤。
+   *   同进程连调 15 次 → exit 监听器 0 → 15，外加 3 条 MaxListenersExceededWarning。
+   *
+   * 判据不盯变量名（那会把真修复拦死，MEMORY 第 11 条），盯三件事实：
+   *   ① 源码里 `process.on('exit'` 用的是**具名函数**（能 removeListener 才叫撤）
+   *   ② 源码里真有 removeListener，且 'exit'/'SIGINT'/'SIGTERM' 三个都撤
+   *   ③ 行为层：连调 15 次后 listenerCount 回到起点，且 stderr 一条警告都没有
+   */
+  const src = fs.readFileSync(MEMGC, 'utf8');
+  const fnSeg = (/export function runGc[\s\S]*?\n\}/.exec(src) || [''])[0];
+  const code = fnSeg.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+
+  ok('⑨ 源码层：runGc 里挂了 exit 监听器（有锁就得有兜底）',
+    /process\.on\(\s*['"]exit['"]/.test(code));
+
+  /* 反向 ①：不许直接把箭头函数塞进 process.on —— 那样根本没有句柄能撤 */
+  const inlineArrow = /process\.on\(\s*['"]exit['"]\s*,\s*(\(\s*\)\s*=>|\bfunction\s*\()/.test(code);
+  ok('⑨ ★★ 反向：不许把匿名函数直接塞进 process.on（撤不掉）', !inlineArrow,
+    '匿名函数没有句柄，removeListener 只能靠 removeAllListeners 一刀切');
+
+  ok('⑨ ★★ 源码层：runGc 里真有 removeListener', /process\.removeListener\(/.test(code));
+  const removed = ['exit', 'SIGINT', 'SIGTERM'].filter((sig) =>
+    new RegExp("process\\.removeListener\\(\\s*['\"]" + sig + "['\"]").test(code));
+  ok('⑨ ★★★ exit/SIGINT/SIGTERM 三个监听器都要撤', removed.length === 3,
+    '撤了 ' + removed.length + ' 个: ' + JSON.stringify(removed));
+
+  /* 行为层：在隔离子进程里连调 15 次，看监听器有没有长回来 */
+  {
+    const DATA = mkData();
+    seed(DATA);
+    const body = [
+      "const fs2 = await import('node:fs');",
+      "const p2 = await import('node:path');",
+      "const { runGc } = await import(" + JSON.stringify(pathToFileURL(MEMGC).href) + ");",
+      "const before = process.listenerCount('exit');",
+      "for (let i = 0; i < 15; i++) {",
+      "  const g = p2.join(process.env.MINI_AGENT_DATA, '.state', 'genimg');",
+      "  fs2.mkdirSync(g, { recursive: true });",
+      "  const fp = p2.join(g, '2026010100' + String(i).padStart(2, '0') + '0-again.png');",
+      "  fs2.writeFileSync(fp, Buffer.from([0xff, 0xfe, i]));",
+      "  const t = new Date(Date.now() - 30 * 86400000) / 1000;",
+      "  try { fs2.utimesSync(fp, t, t); } catch {}",
+      "  runGc({ days: 14, maxFiles: 100 });",
+      "}",
+      "console.log(JSON.stringify({ before, after: process.listenerCount('exit'),",
+      "  sigint: process.listenerCount('SIGINT'), sigterm: process.listenerCount('SIGTERM') }));",
+    ].join('\n');
+    const r = runner(DATA, body);
+    const x = spawnSync(process.execPath, [r.fp], {
+      encoding: 'utf8', timeout: 120000, env: { ...process.env, MINI_AGENT_DATA: DATA },
+    });
+    const p = (() => { try { return JSON.parse((x.stdout || '').trim().split('\n').pop()); } catch { return null; } })();
+    const err = x.stderr || '';
+
+    ok('⑨ ★★★ 连调 15 次后 exit 监听器没长回来（0 → 0）',
+      !!p && p.after === p.before,
+      JSON.stringify(p) + ' stderr=' + err.slice(-300));
+    ok('⑨ ★★ 15 次调用没触发 MaxListenersExceededWarning',
+      !/MaxListenersExceededWarning/.test(err),
+      err.slice(-300));
+    ok('⑨ SIGINT / SIGTERM 也没残留',
+      !!p && p.sigint === 0 && p.sigterm === 0, JSON.stringify(p));
+    /* 反向：不许用 removeAllListeners 一刀切 —— 那会把别人（进程本身、别的模块）挂的也撤掉 */
+    ok('⑨ ★★ 反向：不许用 removeAllListeners 偷懒',
+      !/removeAllListeners\(\s*['"](exit|SIGINT|SIGTERM)['"]/.test(code),
+      '一刀切会连带撤掉不是自己挂的监听器');
+    try { fs.rmSync(DATA, { recursive: true, force: true }); } catch {}
+  }
 }
 
 console.log('\n' + (fail ? '✗ ' + fail + ' 项没过' : '✓ 全部通过') + '（' + pass + ' 过 / ' + fail + ' 挂）');

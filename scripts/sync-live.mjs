@@ -209,6 +209,12 @@ for (const sub of ['src', 'public', 'electron', 'persona', 'assets', 'scripts', 
       const RUNTIME_SCRIPTS = new Set([
         'scripts/maint.mjs',        // 维护子进程入口（src/maint-schedule.mjs 拉起）
         'scripts/mem-gc.mjs',       // 孤儿回收（手动 / 调度）
+        /* 【2026-12-04 加】从 `_packed` / `_gc` 里捞回文件的工具。
+         * 它是**主人手上的救命工具**，不是门禁 —— 门禁同步到生效目录只会变脏，
+         * 可这个必须到那儿，否则出事那天主人在生效目录里找不到它。
+         * 判据：`check-restore-pack` 只验仓库那份，这一行靠 `check-runtime-scripts` 的
+         * 「白名单里的脚本都在 code/ 里」那条守着。 */
+        'scripts/restore-pack.mjs',
         'scripts/screen-off.ps1',   // 关屏（tools-screen.mjs:58 的 join(scriptsDir(),...))
         'scripts/qq-protocol.mjs',
         'scripts/fetch-txt.mjs',

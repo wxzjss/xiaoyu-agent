@@ -947,9 +947,32 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
     };
   }
   const releaseLock = () => { try { LOCK.release(); } catch {} };
-  process.on('exit', releaseLock);
-  process.on('SIGINT', () => { releaseLock(); process.exit(130); });
-  process.on('SIGTERM', () => { releaseLock(); process.exit(143); });
+  /**
+   * ══ 【2026-12-05 补·监听器用完必须撤，不然每调一次就漏三个】══
+   *
+   * 第一版只 `process.on(...)` 不 `off`。实测（同进程连调 15 次 runGc）：
+   *   exit 监听器 0 → 15，并打出 3 条 MaxListenersExceededWarning。
+   *
+   * 生产上 runGc 一天一次，一天一个新进程，所以不会真炸。
+   * 但两个地方会吃到：
+   *   ① 门禁里同进程连调多次 —— 警告会污染输出，读起来像测试自己坏了；
+   *   ② 更关键：那些监听器闭包里攥着**当次的** LOCK。函数返回后再触发 exit，
+   *      它还会去 release 一把早就过期的锁 —— 甚至可能在别人持锁期间把 `file` 删掉
+   *      （虽然 release 里比对了 at，删不掉，但那是靠第二道防线兜的，不是设计如此）。
+   *
+   * 现在 finally 里先 off 再 release：锁只还一次，监听器只活一次调用。
+   */
+  const onExit = () => releaseLock();
+  const onInt = () => { releaseLock(); process.exit(130); };
+  const onTerm = () => { releaseLock(); process.exit(143); };
+  process.on('exit', onExit);
+  process.on('SIGINT', onInt);
+  process.on('SIGTERM', onTerm);
+  const offAll = () => {
+    try { process.removeListener('exit', onExit); } catch {}
+    try { process.removeListener('SIGINT', onInt); } catch {}
+    try { process.removeListener('SIGTERM', onTerm); } catch {}
+  };
   /* 下面整段都在 try 里跑，结束无论如何要把锁还回去 —— 不然下一轮被自己的残锁挡住 */
   try {
 
@@ -1060,7 +1083,9 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
     };
   } finally {
     /* 锁一定要还 —— 中途抛了也要还，否则下一轮被自己的残锁挡住，
-     * 而「被残锁挡住」和「没有活干」长得一模一样（MEMORY 第 5 条）。 */
+     * 而「被残锁挡住」和「没有活干」长得一模一样（MEMORY 第 5 条）。
+     * 先撤监听器再 release：撤完就不会有第二个监听器把同一把锁再 release 一次。 */
+    offAll();
     releaseLock();
   }
 }

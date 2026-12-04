@@ -254,6 +254,8 @@ export function dedupeGcPacks({ dryRun = false } = {}) {
   let freed = 0;
   const files = [];
   let dupGroups = 0;
+  /** 读过但没能比出来的包数 —— 用来把「没有重复」和「比不出来」区分开 */
+  let skipped = 0;
 
   for (const list of groups.values()) {
     if (list.length < 2) continue;
@@ -266,26 +268,42 @@ export function dedupeGcPacks({ dryRun = false } = {}) {
     });
     const keep = sorted[0];
     let keepBuf = null;
-    let keepText = null;
+    /** 解压后的字节（只在压缩字节不同时才需要，见下面的两道比对） */
+    let keepRaw = null;
     try {
       keepBuf = fs.readFileSync(keep);
-      keepText = zlib.gunzipSync(keepBuf).toString('utf8');
-    } catch { continue; }   // 基准包读不出来 → 这一组一个都不碰
+    } catch { skipped += list.length; continue; }   // 基准包读不出来 → 这一组一个都不碰，但要计数
 
     const drop = [];
     for (const p of sorted.slice(1)) {
       let buf = null;
-      let text = null;
       try {
         buf = fs.readFileSync(p);
-        text = zlib.gunzipSync(buf).toString('utf8');
-      } catch { continue; }   // 读不出 → 不碰（宁可留着，也不猜）
-      /* 两道都比：压缩后字节 + 解压后文本。
-       * 只比 md5 会被「不同 gzip 头但内容一样」漏掉；只比文本会被
-       * 「文本一样但二进制 b64 段不同」骗过 —— 所以两道都过才算重复。 */
-      if (!buf.equals(keepBuf)) continue;
-      if (text !== keepText) continue;
-      drop.push(p);
+      } catch { skipped += 1; continue; }   // 读不出 → 不碰（宁可留着，也不猜）
+      /**
+       * ══ 两道比对，**都比字节，一个字符串都不造** ══
+       *
+       * 原来第二道是 `zlib.gunzipSync(buf).toString('utf8')` 再比文本 ——
+       * 这就是 MEMORY 第 49 条那个坑，我把它原样搬进了新代码：
+       * 实测 `_gc/genimg/` 那对包解压后 **951MB**，`toString('utf8')` 当场抛
+       * `Cannot create a string longer than 0x1fffffe8 characters`，
+       * 异常被上面的 `catch { continue; }` 吞掉 → **这对 668.8MB 的重复包永远收不到**，
+       * `dedupeGcPacks()` 报 `groups=0`，`_gc` 里实际躺着两对 md5 全同的包。
+       *
+       * 现在两道都是字节级：
+       *   ① 压缩后字节相同 → 直接判定重复（最省，绝大多数情况走这条）；
+       *   ② 压缩字节不同时才解压比**字节**（不是文本），覆盖「不同 gzip 头/级别、
+       *      解压后内容一致」；解压结果仍是 Buffer，`toString` 一次都不调。
+       * 为什么还要第二道：同一个内容用不同 level 压出来字节不同，但那是真重复。
+       * 为什么不再比文本：字节相等 ⇒ 内容相等，比文本没有任何额外信息量，
+       * 只会引入 512MB 上限这个新脆弱点。
+       */
+      if (buf.equals(keepBuf)) { drop.push(p); continue; }
+      try {
+        /* 基准的解压结果算一次就够，别在每个副本上重算 */
+        if (!keepRaw) keepRaw = zlib.gunzipSync(keepBuf);
+        if (zlib.gunzipSync(buf).equals(keepRaw)) drop.push(p);
+      } catch { skipped += 1; continue; }   // 解压失败 → 不碰，但要计数
     }
     if (!drop.length) continue;
     dupGroups += 1;
@@ -313,7 +331,24 @@ export function dedupeGcPacks({ dryRun = false } = {}) {
   if (!dryRun && dropped === 0 && dupGroups > 0) {
     try { console.warn('[mem-gc] _gc 发现 ' + dupGroups + ' 组重复包，但一份都没搬走'); } catch {}
   }
-  return { groups: dupGroups, dropped, freed, files };
+  /**
+   * 【2026-12-05 加·「一组都没找到」和「找到了但一份没解开」必须长得不一样】
+   *
+   * 上面那句只在 `dupGroups > 0 && dropped === 0` 时报。可这次的真实故障是
+   * **更早一步就静默了**：两组真重复包，因为解压后 951MB 转字符串抛错被
+   * `catch { continue; }` 吞掉 → `dupGroups=0`、`dropped=0`，
+   * 两个数都是 0，看起来跟「_gc 干干净净」一模一样。
+   *
+   * 所以再加一笔：这一轮**读过但没比出来的包数**。`groups=0 但有 skipped`
+   * 就说明「不是没重复，是我没比出来」，得有人去看。
+   */
+  if (skipped) {
+    try {
+      console.warn('[mem-gc] _gc 有 ' + skipped + ' 个包读不出/解不开，这次没参与比对'
+        + '（不等于「没有重复包」，请检查磁盘或文件完整性）');
+    } catch {}
+  }
+  return { groups: dupGroups, dropped, freed, files, skipped };
 }
 
 /**
@@ -474,6 +509,77 @@ function expandToFiles(item) {
 }
 
 /**
+ * ══ 【2026-12-05 修·一个大 kind 打包必崩：Invalid string length】══
+ *
+ * 实测 `data/logs/maint-2026-12-04.log` 第 13 行：
+ *
+ *     [2026-12-04T11:16:40.612Z] [孤儿] images: 打包 62 个
+ *     [2026-12-04T11:17:42.774Z] [孤儿] 清理失败: Invalid string length
+ *
+ * 十二分钟后（我量过）genimg 有 **270 项 / 680.3MB** 待回收，而 PNG 走 b64 分支，
+ * base64 后约 **907MB**。`lines.join('\n')` 要造一个 907MB 的**单字符串**，
+ * V8 的 `MAX_STRING_LENGTH = 536870888`（约 512MB）—— **必然抛 RangeError**。
+ *
+ * 危害不止「这一组没打成」：
+ *   ① 异常从 packToGz 抛到 runGc 的 kind 循环外，外层 maint.mjs 整个 catch 住；
+ *   ② 本该在 genimg 之后处理的 **outbox（220.7MB）永远轮不到**；
+ *   ③ 日志只说「清理失败」，主人看不出是哪个 kind、也看不出 907MB 这件事；
+ *   ④ 万一哪天 join 侥幸没崩（机器内存大、V8 放宽），那个 907MB 字符串
+ *      再 `Buffer.from` 一份，峰值直接 1.8GB —— 早晚在别人机器上炸。
+ *
+ * 修法：**分批压成多个 gzip 成员，拼进同一个文件**。
+ *   · gzip 格式原生支持多成员串联（RFC 1952 第 2.2 节），`gunzipSync` 和
+ *     `createGunzip` 流式解压都会自动续解后续成员 —— **包格式一个字都没变**，
+ *     `restore-pack.mjs` 那边不用动（它本来就是流式 `createGunzip`）。
+ *   · 实测：`gzipSync('第1行\n第2行\n') + gzipSync('第3行\n第4行')` 拼起来 gunzip，
+ *     得到的就是 `第1行\n第2行\n第3行\n第4行`，逐字节等于一次 join。
+ *   · 关键细节：**第 2 批起要在开头补一个 `\n`**。第一个成员结尾没有换行符，
+ *     不补就把两行粘成一行了（`line2line3`）—— 这种错在 62 行的包里根本看不出来，
+ *     要等某天从包里捞一个 json 出来才发现坏了。
+ *   · 每批上限 32MB：单批字符串峰值 32MB，内存不随 kind 体积线性涨。
+ *   · 边压边 append 到临时文件，不做 `Buffer.concat` —— 否则 700MB 压缩结果
+ *     再 concat 一份，峰值又翻倍（沿用本文件「先落稳再删原件」的老规矩）。
+ */
+const GZIP_CHUNK_BYTES = 32 * 1048576;
+
+/**
+ * 把 lines 写成**一个** `.jsonl.gz` 文件（内部按 32MB 分批压成多成员）。
+ *
+ * @returns {number|null} 落盘字节数；一行都没有时返回 null（不建文件）
+ */
+function writeGzLines(lines, outPath) {
+  const tmp = outPath + '.tmp-' + process.pid;
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  let bytes = 0;
+  let batch = [];
+  let size = 0;
+  let first = true;
+  const flush = () => {
+    if (!batch.length) return;
+    /* 第 2 批起补前导换行：上一个成员结尾没有 `\n`，不补两行会粘连 */
+    const text = (first ? '' : '\n') + batch.join('\n');
+    const gz = zlib.gzipSync(Buffer.from(text, 'utf8'), { level: 6 });
+    if (first) fs.writeFileSync(tmp, gz);
+    else fs.appendFileSync(tmp, gz);
+    first = false;
+    bytes += gz.length;
+    batch = [];
+    size = 0;
+  };
+  for (const line of lines) {
+    const add = line.length + 1;
+    /* `size &&` 保证单行自己就超 32MB 时不会无限 flush（它自己成一批，压就是了） */
+    if (size && size + add > GZIP_CHUNK_BYTES) flush();
+    batch.push(line);
+    size += add;
+  }
+  flush();
+  if (first) return null;
+  fs.renameSync(tmp, outPath);      // 先落稳再删原件，绝不留半个包
+  return bytes;
+}
+
+/**
  * 打包一批文件成 .jsonl.gz（每行 {name, path, text}），成功才删。
  *
  * 【2026-11-26 改】返回真实释放的字节数，别让调用方拿「目录总大小」糊弄。
@@ -559,11 +665,9 @@ function packToGz(files, outPath) {
     } catch { skipped += 1; /* 读不出来的跳过，也不许删（见上面那段注释） */ }
   }
   if (!lines.length) return { packed: 0, bytes: 0, freedBytes: 0, skipped, lossy };
-  const gz = zlib.gzipSync(Buffer.from(lines.join('\n'), 'utf8'), { level: 6 });
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  const tmp = outPath + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, gz);
-  fs.renameSync(tmp, outPath);      // 先落稳再删原件，绝不留半个包
+  /* 【2026-12-05 改】分批压（多 gzip 成员），不再 join 成一个 512MB+ 的单字符串 */
+  const gzLen = writeGzLines(lines, outPath);
+  if (!gzLen) return { packed: 0, bytes: 0, freedBytes: 0, skipped, lossy };
   let packed = 0;
   let freedBytes = 0;
   for (const f of packedFiles) {
@@ -595,7 +699,7 @@ function packToGz(files, outPath) {
     } catch { continue; }            // 读不了这个目录 → 更不许删
     try { rmDirSafe(f.path); } catch {}
   }
-  return { packed, bytes: gz.length, freedBytes, skipped, lossy };
+  return { packed, bytes: gzLen, freedBytes, skipped, lossy };
 }
 
 /**
@@ -725,6 +829,63 @@ function rmDirSafe(dir) {
 }
 
 /**
+ * ══ 【2026-12-05 加·互斥要加在**真干活的那个函数**里，不是加在某个入口上】══
+ *
+ * 上一轮我在 `scripts/maint.mjs` 加了 `_gc/.maint.lock`，以为「同一批文件被打包两次」
+ * 就此解决。**没解决** —— 实测今天 `_gc/genimg/` 里又躺了一对：
+ *   gc-2026-12-04.jsonl.gz      mtime 02:38:26
+ *   gc-2026-12-04-2.jsonl.gz    mtime 02:49:03   ← 相隔 11 分钟
+ * 两个包 md5 完全相同（00f7981a1847…），解压后各 951MB / 267 行。
+ *
+ * 判据是「有没有调用点」而不是「有没有那把锁」（MEMORY 第 16 条）：
+ * `grep runGc` 出来有**两个**入口 —— `scripts/maint.mjs`（有锁）和
+ * `scripts/mem-gc.mjs --apply`（**没锁**）。锁加在入口上，就等于只堵了一扇门。
+ *
+ * 现在把锁搬到 runGc 里：谁调它都得先拿锁。`maint.mjs` 那把保留（它还护着
+ * 打包 + 归档轮转 + 孤儿清理这一整串），两把锁不冲突 —— 内层拿不到就直接返回
+ * 「这一轮跳过」，不抛错（跳过 ≠ 失败）。
+ *
+ * 只在 `dryRun === false` 时拿：看清单不该被另一个进程挡住。
+ */
+function acquireGcLock(stateDirPath) {
+  const dir = join(stateDirPath, '_gc');
+  const file = join(dir, '.gc.lock');
+  const mine = { pid: process.pid, at: Date.now() };
+  const readLock = () => {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  };
+  const alive = (pid) => {
+    if (!pid || pid === process.pid) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return e && e.code === 'EPERM'; }
+  };
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return { ok: true, release() {} }; }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(file, 'wx');    // 原子：不存在才能建
+      fs.writeSync(fd, JSON.stringify(mine));
+      fs.closeSync(fd);
+      return {
+        ok: true,
+        release() {
+          /** 只删自己那把 —— 无条件删比不删更坏（会把别人刚抢到的删掉） */
+          const cur = readLock();
+          if (cur && cur.pid === process.pid && cur.at === mine.at) {
+            try { fs.unlinkSync(file); } catch {}
+          }
+        },
+      };
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') return { ok: true, release() {} };   // 别的错不挡活
+      const cur = readLock();
+      const stale = !cur || !alive(cur.pid) || (Date.now() - Number(cur.at || 0) > 2 * 3600 * 1000);
+      if (stale) { try { fs.unlinkSync(file); } catch {} continue; }
+      return { ok: false, holder: cur };
+    }
+  }
+  return { ok: false, holder: null };
+}
+
+/**
  * 真跑回收。
  *
  * @param {{days?: number, maxFiles?: number, dryRun?: boolean, onProgress?: Function}} opts
@@ -747,6 +908,7 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
       ...scan, dryRun, packed: 0, dropped: 0, freed: 0, files: [],
       unknownLive: true,
       dedupe: { groups: 0, dropped: 0, freed: 0, files: [] },
+      packFail: [],
     };
   }
   if (dryRun) {
@@ -755,94 +917,152 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
      * 传 dryRun:true，一个字节都不搬。 */
     let dup = { groups: 0, dropped: 0, freed: 0, files: [] };
     try { dup = dedupeGcPacks({ dryRun: true }); } catch {}
-    return { ...scan, dryRun: true, packed: 0, dropped: 0, freed: 0, files: [], dedupe: dup };
+    return { ...scan, dryRun: true, packed: 0, dropped: 0, freed: 0, files: [], dedupe: dup, packFail: [] };
   }
 
   const tag = new Date().toISOString().slice(0, 10);
   const outDirs = [];
+  /** 哪个 kind 打包失败、失败原因 —— 必须报给调用方，不许只打日志 */
+  const packFail = [];
   let packed = 0;
   let dropped = 0;
   let freed = 0;
 
-  /* 打包类：按 kind 分组，每组打一个包（顺序处理，别把事件循环堵死） */
-  /* 【2026-11-26 改】原来这里写死了三个 rel 且带 `&& !f.isDir`，
-   * 于是 slim / tool-out 的目录项**从来没被打包过**。现在改成「凡是 mode==='pack'
-   * 的 KINDS 都走这条路」，目录项也一起展开打包。 */
-  for (const k of KINDS) {
-    if (k.mode !== 'pack') continue;
-    const files = scan.items.filter((f) => f.kind === k.rel);
-    if (!files.length) continue;
-    const out = join(stateDir(), '_gc', k.rel.replace(/\//g, path.sep), 'gc-' + tag + '.jsonl.gz');
-    /* 同一天跑两次 → 加序号，绝不覆盖（跟 mem-rotate 的教训一致） */
-    let target = out;
-    for (let i = 2; fs.existsSync(target) && i < 1000; i++) {
-      target = out.replace(/\.jsonl\.gz$/, '-' + i + '.jsonl.gz');
-    }
-    const r = packToGz(files, target);
-    if (!r.packed) {
-      /* 【不许静默】一个都没打进去 = 一个都没删。必须留痕，别让人以为清干净了。 */
-      try { console.warn('[mem-gc] ' + k.rel + ' 什么都没打进包（' + files.length + ' 项），一个都没删'); } catch {}
-      continue;
-    }
-    packed += r.packed;
-    /* 【2026-11-26 改】按「真删掉的文件字节」累加，不再用目录总大小估。
-     * 目录形态下有文件读不出来被跳过时，后者会虚报释放量。 */
-    freed += r.freedBytes;
-    if (r.skipped > 0) {
-      try { console.warn('[mem-gc] ' + k.rel + ' 有 ' + r.skipped + ' 个文件读不出来，没进包也没删'); } catch {}
-    }
-    /* 【2026-11-30 加】有二进制进了包就报一声 —— 不是错误，但要让人知道
-     * 这个包里存的是 base64 而不是 text（还原时按 b64 取）。 */
-    if (r.lossy > 0) {
-      try { console.log('[mem-gc] ' + k.rel + ' 有 ' + r.lossy + ' 个二进制文件（按 base64 存进包，原字节逐字节一致）'); } catch {}
-    }
-    outDirs.push(target);
-    if (onProgress) { try { onProgress({ step: 'pack', kind: k.rel, packed: r.packed, file: target }); } catch {} }
-  }
-
-  /* 直删类：只剩 mode==='drop' 的（当前 KINDS 里已经没有条目用它了）。
-   * 留着这条分支是为了以后真出现「副本的副本」时不用重写；但**不许有新条目随便进来**，
-   * 进之前先证明「会话正文里有逐字全文」—— 2026-11-26 就是这么发现 slim/tool-out 被冤枉的。 */
-  for (const f of scan.items) {
-    if (f.mode !== 'drop') continue;
-    if (rmDirSafe(f.path)) { dropped++; freed += f.size; }
-  }
-
   /**
-   * 【2026-12-04 加】顺手收一遍 `_gc` 里的重复包。
-   *
-   * 放在**打包之后**：这一轮新打的包也可能跟已有的撞上（同一轮里两次 pack 同一个 kind
-   * 不会发生，但同日重跑会）。收完再报数字，主人看到的就是「这一轮真正净减了多少」。
-   *
-   * 失败不许影响主流程：孤儿回收才是正事，去重是附加动作。
-   * 但**也不许静默** —— 出错要打出来，别让人以为「没报错 = 没重复包」。
+   * 拿锁。拿不到就**整轮跳过**（不是失败：另一个进程正在干同一件事）。
+   * 跳过要显式报出去 —— 否则「跳过」和「没活干」长得一样。
    */
-  let dup = { groups: 0, dropped: 0, freed: 0 };
-  try {
-    dup = dedupeGcPacks({ dryRun: false });
-    if (dup.dropped) {
-      try { console.log('[mem-gc] _gc 收纳盒里 ' + dup.dropped + ' 个重复包搬进 .trash（内容完全相同，' + (dup.freed / 1048576).toFixed(1) + 'MB）'); } catch {}
-    }
-  } catch (e) {
-    try { console.warn('[mem-gc] _gc 去重失败: ' + (e && e.message ? e.message : e)); } catch {}
+  const LOCK = acquireGcLock(stateDir());
+  if (!LOCK.ok) {
+    try {
+      console.warn('[mem-gc] 另一个进程正在回收（pid=' + (LOCK.holder && LOCK.holder.pid)
+        + '），这一轮跳过');
+    } catch {}
+    return {
+      ...scan, dryRun: false, packed: 0, dropped: 0, freed: 0, files: [],
+      dedupe: { groups: 0, dropped: 0, freed: 0, files: [] },
+      packFail: [],
+      lockBusy: true,
+      lockHolder: LOCK.holder && LOCK.holder.pid,
+    };
   }
+  const releaseLock = () => { try { LOCK.release(); } catch {} };
+  process.on('exit', releaseLock);
+  process.on('SIGINT', () => { releaseLock(); process.exit(130); });
+  process.on('SIGTERM', () => { releaseLock(); process.exit(143); });
+  /* 下面整段都在 try 里跑，结束无论如何要把锁还回去 —— 不然下一轮被自己的残锁挡住 */
+  try {
 
-  return {
-    total: scan.total,
-    /* 【2026-11-26 加】把「扫出来一共多少字节」也带出去 —— 门禁要用它
-     * 验「报的释放量不许超过实际扫到的」，否则虚报没人能发现。 */
-    totalBytes: scan.totalBytes,
-    packed,
-    dropped,
-    freed,
-    files: outDirs,
-    byKind: scan.byKind,
-    deferred: scan.deferred,
-    cutoffDays: days,
-    /* 【2026-12-04 加】_gc 去重的账单独报，不混进 freed ——
-     * 那笔账是「收纳盒内部腾空间」，不是「从原目录回收」，混在一起会虚报清理量。 */
-    dedupe: dup,
-  };
+    /* 打包类：按 kind 分组，每组打一个包（顺序处理，别把事件循环堵死） */
+    /* 【2026-11-26 改】原来这里写死了三个 rel 且带 `&& !f.isDir`，
+     * 于是 slim / tool-out 的目录项**从来没被打包过**。现在改成「凡是 mode==='pack'
+     * 的 KINDS 都走这条路」，目录项也一起展开打包。 */
+    for (const k of KINDS) {
+      if (k.mode !== 'pack') continue;
+      const files = scan.items.filter((f) => f.kind === k.rel);
+      if (!files.length) continue;
+      const out = join(stateDir(), '_gc', k.rel.replace(/\//g, path.sep), 'gc-' + tag + '.jsonl.gz');
+      /* 同一天跑两次 → 加序号，绝不覆盖（跟 mem-rotate 的教训一致） */
+      let target = out;
+      for (let i = 2; fs.existsSync(target) && i < 1000; i++) {
+        target = out.replace(/\.jsonl\.gz$/, '-' + i + '.jsonl.gz');
+      }
+      /**
+       * ══ 【2026-12-05 加·一个 kind 崩了不许带走其余 kind】══
+       *
+       * 原来这里没有 try —— packToGz 一抛（比如 907MB 字符串超 V8 上限），
+       * 异常直接穿出整个 kind 循环，外层 maint.mjs 一句 `[孤儿] 清理失败` 收工。
+       * 于是 `genimg` 后面的 `outbox`（实测 1588 项 220.7MB）**永远轮不到**，
+       * 而且日志里连「outbox 没跑」都不会出现 —— 跟本文件反复修的
+       * 「失败不许静默」是同一个病：崩溃本身看得见，**被顺带跳过的部分看不见**。
+       *
+       * 改成每组自兜：这一组失败就记一笔、把 `packFail` 报出去，接着处理下一组。
+       * 失败的那组**一个文件都没删**（packToGz 是先落稳才删），原件安全。
+       */
+      let r;
+      try {
+        r = packToGz(files, target);
+      } catch (e) {
+        packFail.push({ kind: k.rel, items: files.length, error: e && e.message ? e.message : String(e) });
+        try {
+          console.warn('[mem-gc] ' + k.rel + ' 这一组打包失败（' + files.length + ' 项，'
+            + '一个都没删）: ' + (e && e.message ? e.message : e));
+        } catch {}
+        continue;
+      }
+      if (!r.packed) {
+        /* 【不许静默】一个都没打进去 = 一个都没删。必须留痕，别让人以为清干净了。 */
+        try { console.warn('[mem-gc] ' + k.rel + ' 什么都没打进包（' + files.length + ' 项），一个都没删'); } catch {}
+        continue;
+      }
+      packed += r.packed;
+      /* 【2026-11-26 改】按「真删掉的文件字节」累加，不再用目录总大小估。
+       * 目录形态下有文件读不出来被跳过时，后者会虚报释放量。 */
+      freed += r.freedBytes;
+      if (r.skipped > 0) {
+        try { console.warn('[mem-gc] ' + k.rel + ' 有 ' + r.skipped + ' 个文件读不出来，没进包也没删'); } catch {}
+      }
+      /* 【2026-11-30 加】有二进制进了包就报一声 —— 不是错误，但要让人知道
+       * 这个包里存的是 base64 而不是 text（还原时按 b64 取）。 */
+      if (r.lossy > 0) {
+        try { console.log('[mem-gc] ' + k.rel + ' 有 ' + r.lossy + ' 个二进制文件（按 base64 存进包，原字节逐字节一致）'); } catch {}
+      }
+      outDirs.push(target);
+      if (onProgress) { try { onProgress({ step: 'pack', kind: k.rel, packed: r.packed, file: target }); } catch {} }
+    }
+
+    /* 直删类：只剩 mode==='drop' 的（当前 KINDS 里已经没有条目用它了）。
+     * 留着这条分支是为了以后真出现「副本的副本」时不用重写；但**不许有新条目随便进来**，
+     * 进之前先证明「会话正文里有逐字全文」—— 2026-11-26 就是这么发现 slim/tool-out 被冤枉的。 */
+    for (const f of scan.items) {
+      if (f.mode !== 'drop') continue;
+      if (rmDirSafe(f.path)) { dropped++; freed += f.size; }
+    }
+
+    /**
+     * 【2026-12-04 加】顺手收一遍 `_gc` 里的重复包。
+     *
+     * 放在**打包之后**：这一轮新打的包也可能跟已有的撞上（同一轮里两次 pack 同一个 kind
+     * 不会发生，但同日重跑会）。收完再报数字，主人看到的就是「这一轮真正净减了多少」。
+     *
+     * 失败不许影响主流程：孤儿回收才是正事，去重是附加动作。
+     * 但**也不许静默** —— 出错要打出来，别让人以为「没报错 = 没重复包」。
+     */
+    let dup = { groups: 0, dropped: 0, freed: 0 };
+    try {
+      dup = dedupeGcPacks({ dryRun: false });
+      if (dup.dropped) {
+        try { console.log('[mem-gc] _gc 收纳盒里 ' + dup.dropped + ' 个重复包搬进 .trash（内容完全相同，' + (dup.freed / 1048576).toFixed(1) + 'MB）'); } catch {}
+      }
+    } catch (e) {
+      try { console.warn('[mem-gc] _gc 去重失败: ' + (e && e.message ? e.message : e)); } catch {}
+    }
+
+    return {
+      total: scan.total,
+      /* 【2026-11-26 加】把「扫出来一共多少字节」也带出去 —— 门禁要用它
+       * 验「报的释放量不许超过实际扫到的」，否则虚报没人能发现。 */
+      totalBytes: scan.totalBytes,
+      packed,
+      dropped,
+      freed,
+      files: outDirs,
+      byKind: scan.byKind,
+      deferred: scan.deferred,
+      cutoffDays: days,
+      /* 【2026-12-04 加】_gc 去重的账单独报，不混进 freed ——
+       * 那笔账是「收纳盒内部腾空间」，不是「从原目录回收」，混在一起会虚报清理量。 */
+      dedupe: dup,
+      /* 【2026-12-05 加】哪几个 kind 一组都没打成（空数组 = 全成）。
+       * 调用方必须把这条报出来，否则「清理失败」那句话看不出是哪一组、
+       * 也看不出后面还有几组被它带崩。 */
+      packFail,
+    };
+  } finally {
+    /* 锁一定要还 —— 中途抛了也要还，否则下一轮被自己的残锁挡住，
+     * 而「被残锁挡住」和「没有活干」长得一模一样（MEMORY 第 5 条）。 */
+    releaseLock();
+  }
 }
 
 export default { scanGc, runGc, dedupeGcPacks, NEVER_TOUCH };

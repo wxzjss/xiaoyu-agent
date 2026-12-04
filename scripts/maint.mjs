@@ -265,11 +265,25 @@ if (!dryRun) {
         if (p && p.step === 'pack') say(`[孤儿] ${p.kind}: 打包 ${p.packed} 个`);
       },
     });
+    /* 【2026-12-05 加·「被别人的锁挡住」和「没活干」必须长得不一样】
+     * runGc 现在自己也会拿锁（不只是这个入口拿）。两道锁都在时，
+     * 这里几乎不会撞，但 mem-gc.mjs --apply 那条路会和这里撞 ——
+     * 那时它返回 packed=0，不点名就变成「这一轮没活干」，而真相是「它在干」。 */
+    if (g && g.lockBusy) {
+      say(`[孤儿] 另一个进程正在回收（pid=${g.lockHolder}），这一轮跳过 —— 这**不是**「没有孤儿」`);
+    }
     if (g && g.packed) {
       say(`[孤儿] 打包 ${g.packed} 个（共扫到 ${g.total} 个候选）→ 释放 ${human(g.freed)}`);
     } else if (g && g.total) {
       /* 扫到了却没打包 —— 必须留痕，别让人以为清干净了 */
       say(`[孤儿] 扫到 ${g.total} 个候选但一个都没打包（读不出来？看上面的警告）`);
+    }
+    /* 【2026-12-05 加】哪几组打包失败。上面那句「扫到 N 个但一个都没打包」
+     * 分不清「全都失败了」和「只有一组失败、别的都成了」—— 这里点名。 */
+    if (g && Array.isArray(g.packFail) && g.packFail.length) {
+      for (const f of g.packFail) {
+        say(`[孤儿] ⚠️ ${f.kind} 这一组打包失败（${f.items} 项，一个都没删，原件安全）: ${f.error}`);
+      }
     }
   } catch (e) {
     /* 孤儿清理挂了不能影响回收站和归档的结果，但要留痕，不许静默（MEMORY 第 4 条） */

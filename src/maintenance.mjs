@@ -146,7 +146,44 @@ async function packBatch(files, outPath) {
   }
   if (!lines.length) return { packed: 0, failed: 0, bytes: 0, freed: 0, unreadable: files.length };
 
-  const gz = await promisify(zlib.gzip)(Buffer.from(lines.join('\n'), 'utf8'), { level: 6 });
+  /**
+   * ══ 【2026-12-05 修·和 mem-gc 同一个坑：join 出一个 512MB+ 的单字符串】══
+   *
+   * 原来这里是 `zlib.gzip(Buffer.from(lines.join('\n'), 'utf8'))`。
+   * `.trash` 里混着主人拖进会话的 png / pdf / zip，模板里 `oversize/.trash`
+   * 一次就收了 4 个 2571KB 的；批量大起来（或哪天 maxFiles 放开），
+   * `join` 造出的单字符串会撞 V8 的 `MAX_STRING_LENGTH`（536870888 ≈ 512MB），
+   * 抛 `RangeError: Invalid string length` —— 整个维护批处理一行都写不成。
+   *
+   * 实测路径：`data/logs/maint-2026-12-04.log:13` 的 `[孤儿] 清理失败: Invalid string length`
+   * 就是这条规则在 mem-gc 那边的同款（那边的诱因更明确：genimg 270 项 680MB，
+   * base64 后约 907MB）。两个入口一套写法，一起改掉。
+   *
+   * 修法同 mem-gc：**分批压成多个 gzip 成员拼进同一个文件**，
+   * gzip 原生支持多成员（RFC 1952 §2.2），`gunzip` 会自动续解，包格式不变。
+   * 第 2 批起补前导 `\n` —— 上一个成员结尾没有换行，不补会把两行粘成一行。
+   */
+  const CHUNK = 32 * 1048576;
+  const parts = [];
+  let batch = [];
+  let size = 0;
+  let first = true;
+  const flush = async () => {
+    if (!batch.length) return;
+    const text = (first ? '' : '\n') + batch.join('\n');
+    parts.push(await promisify(zlib.gzip)(Buffer.from(text, 'utf8'), { level: 6 }));
+    first = false;
+    batch = [];
+    size = 0;
+  };
+  for (const line of lines) {
+    if (size && size + line.length + 1 > CHUNK) await flush();
+    batch.push(line);
+    size += line.length + 1;
+  }
+  await flush();
+  const gz = Buffer.concat(parts);
+
   await fsp.mkdir(path.dirname(outPath), { recursive: true });
   const tmp = outPath + '.tmp-' + process.pid;
   await fsp.writeFile(tmp, gz);

@@ -199,11 +199,34 @@ try {
     ok(!/cutoff|86400000|days\s*\*/.test(fnCode),
       '⑩ ★★ dedupeGcPacks 里不许出现按天数判超期的逻辑（那些包是唯一副本，超期≠没人要）',
       '函数体里找到了 cutoff/days 字样');
-    ok(/keepBuf/.test(fnCode) && /keepText/.test(fnCode),
-      '⑩ ★★ 真有「压缩字节 + 解压文本」两道比对（不是只看文件名后缀）');
+    /**
+     * 【2026-12-05 改·这条原来锁的是字面量，把真修复拦死了】
+     *
+     * 原来写的是 `/keepBuf/ && /keepText/` —— 要求必须有个叫 `keepText` 的变量。
+     * 而这次的真实缺陷恰恰出在「解压成文本」这件事上：`_gc/genimg/` 那对包
+     * 解压后 **951MB**，`toString('utf8')` 抛 `Cannot create a string longer than
+     * 0x1fffffe8 characters`，被 catch 吞掉 → `groups=0`，两对 668.8MB 的重复包永远收不到。
+     * 我把第二道比对改成纯字节（`gunzipSync(x).equals(...)`）之后，
+     * `keepText` 这个变量名消失了，这条断言就会红 —— 而它红的方向是错的：
+     * 我修好了，它却说我不对。（MEMORY 第 11 条：守语义不守字面。）
+     *
+     * 现在的判据是**它要保证的事**：
+     *   · 有两道比对（第二道只在压缩字节不同时才跑）；
+     *   · 第二道比的是**字节**，函数体里**不许出现 toString**（那才是真危害）。
+     */
+    ok(/keepBuf/.test(fnCode) && /keepRaw/.test(fnCode),
+      '⑩ ★★ 真有「压缩字节 + 解压字节」两道比对（不是只看文件名后缀）',
+      'keepBuf=' + /keepBuf/.test(fnCode) + ' keepRaw=' + /keepRaw/.test(fnCode));
+    ok(!/toString\s*\(\s*['"]utf8/.test(fnCode),
+      '⑩ ★★★ 比对过程一个字符串都不造（解压后 951MB 的包 toString 必抛，然后被 catch 吞掉）',
+      '函数体里出现了 toString(utf8)：' + ((fnCode.match(/[^\n]*toString\s*\(\s*['"]utf8[^\n]*/) || [''])[0]));
+    ok(/gunzipSync\([^)]*\)\.equals\(|\.equals\(\s*keepRaw/.test(fnCode),
+      '⑩ ★★ 第二道是字节级 equals（不是文本相等）');
     ok(/renameSync/.test(fnCode) && !/unlinkSync/.test(fnCode),
       '⑩ ★★ 只 renameSync 进 .trash，函数里**没有** unlinkSync（不直删）',
       /unlinkSync/.test(fnCode) ? '函数体里出现了 unlinkSync' : '');
+    ok(/skipped/.test(fnCode),
+      '⑩ ★★ 读不出/解不开的包要计数上报（不然「没有重复」和「比不出来」长得一样）');
   }
 
   /* ══════════ ⑪ 隔离：没往真实 _gc 塞测试包 ══════════ */
@@ -218,6 +241,70 @@ try {
       }
     }
     ok(leak === 0, '⑪ 没往主人真实 `_gc` 里塞测试包', String(leak));
+  }
+
+  /**
+   * ══════════ ⑫ ★★★ 大包（解压后超 512MB）也必须能比出来 ══════════
+   *
+   * 【为什么补这条】⑩ 那组全是**几十字节**的小包，怎么比都绿。而真实故障在
+   * `_gc/genimg/`：两个 md5 完全相同的包，压缩后各 668.8MB、**解压后 951MB**。
+   * 旧代码第二道比 `gunzipSync(buf).toString('utf8')` → 抛
+   * `Cannot create a string longer than 0x1fffffe8 characters` → 被 catch 吞 →
+   * `groups=0`，主人看到的是「收纳盒没有重复包」。
+   *
+   * 这条就是拿同一份 951MB 的规模去压它：两个 gzip 字节完全相同的**大包**，
+   * 必须报出 1 组、搬走 1 份。
+   *
+   * 负载：600MB 的不可 utf8 往返数据（b64 后约 800MB，解压后肯定越 512MB）。
+   * 跑一次约 30~50 秒。这时间值 —— 上一版这条要是存在，线上那两对就不会白躺。
+   */
+  {
+    const DATA = mkData(); dirs.push(DATA);
+    const GC = path.join(DATA, '.state', '_gc');
+    const bigDir = path.join(GC, 'genimg');
+    fs.mkdirSync(bigDir, { recursive: true });
+
+    /* 造一份 600MB 的负载（分 60 条，每条 10MB），写进一个包 */
+    const lines = [];
+    for (let i = 0; i < 60; i++) {
+      const buf = Buffer.allocUnsafe(10 * 1048576);
+      for (let o = 0; o < buf.length; o += 4096) buf.fill((i * 17 + o) & 0xff, o, Math.min(o + 4096, buf.length));
+      buf[0] = 0xff; buf[1] = 0xfe;
+      lines.push(JSON.stringify({ name: 'big-' + i + '.png', path: '\\genimg\\big-' + i + '.png', b64: buf.toString('base64') }));
+    }
+    /* 分批压，别在门禁自己这里造出 800MB 单字符串 */
+    const gzParts = [];
+    for (let i = 0; i < lines.length; i += 10) {
+      gzParts.push(zlib.gzipSync(Buffer.from(lines.slice(i, i + 10).join('\n'), 'utf8'), { level: 6 }));
+    }
+    const gzBuf = Buffer.concat(gzParts);
+    const a1 = path.join(bigDir, 'gc-2026-01-01.jsonl.gz');
+    const a2 = path.join(bigDir, 'gc-2026-01-01-2.jsonl.gz');
+    fs.writeFileSync(a1, gzBuf);
+    fs.writeFileSync(a2, gzBuf);
+    age(a1, 3); age(a2, 2);
+    const rawMB = Math.round(zlib.gunzipSync(gzBuf).length / 1048576);
+    console.log('    · 造了两个完全相同的包：压缩后 ' + (gzBuf.length / 1048576).toFixed(1) + 'MB，解压后 ' + rawMB + 'MB');
+
+    const r = runDedupe(DATA, false);
+    const res = (r.parsed && r.parsed.res) || {};
+    /* 【注意】本文件的 ok 签名是 (cond, label, extra)，与其它门禁的 (name, cond, detail) 相反。
+     * 我第一版按别处的习惯传了 (label, cond)，结果标签打印成「true」、
+     * pass 计数成了字符串 —— 断言看似全过，其实标签全是「true」，等于没看。
+     * 以后往这个文件加断言，条件在前、标签在后。 */
+    ok(res.groups === 1, '⑫ ★★★ 解压后 ' + rawMB + 'MB（越 512MB）的重复包，仍然报出 1 组',
+      'groups=' + res.groups + ' 输出：' + r.out.slice(-400));
+    ok(res.dropped === 1, '⑫ ★★★ 而且是真搬走了 1 份（不是「找到了但一份没搬」）',
+      'dropped=' + res.dropped);
+    ok(fs.existsSync(a1) && !fs.existsSync(a2)
+      && fs.existsSync(path.join(bigDir, '.trash', 'gc-2026-01-01-2.jsonl.gz')),
+      '⑫ ★★ 最老的那份留着、较新的进了 .trash',
+      'a1=' + fs.existsSync(a1) + ' a2=' + fs.existsSync(a2));
+    ok(res.skipped === 0, '⑫ ★★★ 没有包因为「解不开」被静默跳过（skipped 必须是 0）',
+      'skipped=' + res.skipped);
+    /* 反向：这一条不许靠「把所有包都跳过」蒙过去 */
+    ok(res.groups > 0 && res.dropped > 0, '⑫ 反向：两组数都非零，证明不是「全跳过」蒙对的');
+    try { fs.rmSync(DATA, { recursive: true, force: true }); } catch {}
   }
 } finally {
   for (const d of dirs) { try { fs.rmSync(d, { recursive: true, force: true }); } catch {} }

@@ -453,7 +453,27 @@ console.log('\n六、源码层面的硬约束（防止以后有人改坏）');
   const src = fs.readFileSync(path.join(ROOT, 'src', 'mem-gc.mjs'), 'utf8');
   ok('KINDS 表里没有 memory 目录', !/rel:\s*'memory'/.test(src));
   ok('NEVER_TOUCH 导出且包含 memory', /export const NEVER_TOUCH[\s\S]{0,80}'memory'/.test(src));
-  ok('打包成功才删（先 rename 再 unlink）', /renameSync\(tmp, outPath\)[\s\S]{0,300}unlinkSync/.test(src));
+  /**
+   * 【2026-12-05 改·这条原来锁了「300 字符内」这个距离，被真重构拦死了】
+   *
+   * 原来写的是 `/renameSync\(tmp, outPath\)[\s\S]{0,300}unlinkSync/` ——
+   * 要求这两句离得很近，<= 300 字符。我把写包逻辑抽成 `writeGzLines()`（分批压多 gzip 成员，
+   * 修 512MB 上限那个崩溃）之后，rename 和 unlink 之间隔了一个函数边界和大段注释，
+   * 这条就红了 —— 而它红的方向是错的：**我要保证的是「先落稳包、再删原件」这个顺序**，
+   * 不是「两句必须挨着」。（MEMORY 第 11 条：守语义不守字面。）
+   *
+   * 现在分两条判语义：
+   *   ① 写包那段里 rename 出现在外层的 unlink 之前（包先落稳）；
+   *   ② rename 之前不许出现「先删后写」的反序。
+   * 用**位置先后**判，不用固定距离。
+   */
+  const renameAt = src.indexOf('renameSync(tmp, outPath)');
+  const unlinkAt = src.indexOf('fs.unlinkSync(f.path)');
+  ok('打包成功才删（源码里 rename 落稳的位置在删原件之前）',
+    renameAt > 0 && unlinkAt > 0 && renameAt < unlinkAt,
+    'renameAt=' + renameAt + ' unlinkAt=' + unlinkAt);
+  ok('反向：没有「先删原件后落包」的反序写法',
+    !/for\s*\(const f of packedFiles\)[\s\S]{0,200}?unlinkSync[\s\S]{0,400}?writeGzLines/.test(src));
   ok('有 days 保护期', /days = 14/.test(src));
   ok('有 maxFiles 限流', /maxFiles/.test(src));
 }

@@ -283,11 +283,137 @@ function headLength(messages) {
  * 安全 = 不把 assistant(tool_calls) 和它的 tool 结果拆开。
  */
 /**
+ * ══ 【2026-12-04 加·这个目录原来只进不出】══
+ *
+ * `saveOversize` 每次截断都用 `Date.now()` 拼一个**新**文件名：
+ * 不去重、不覆盖、也不管目录里已经有多少个。而清理只有一条路 ——
+ * `forgetOversize`，也就是「主人主动删这个会话」时才会跑。
+ *
+ * 后果实测：`.state/oversize/` **4 个文件 / 10.5MB**，全部属于**还活着的**两个会话
+ * （`smwcwq8lbz3ly` 3.5MB+2.2MB、`smwhl7cen31rh` 3.9MB+0.9MB）。
+ * 会话正文里 **0 处**指向它们 —— 摘要（`messages[1]`，3534 字）把被截断的原消息
+ * 折进去了，指针随之消失。**全库 grep 不到任何读取入口**，只有写入和一句 warn。
+ *
+ * 「只有写没有读」就是必然会生孤儿的形状，而且长得没上限。
+ *
+ * 【判据方向：宁可留，绝不误删】
+ * 照 MEMORY 第 35 条（genimg / outbox 那两条）的规矩 ——
+ * **反扫活会话正文收成路径集合，不在集合里才算孤儿**。
+ * 不能只看「文件名里的 id 还在不在」：那份原文可能刚被写完、
+ * 指针还没写进正文（中间隔着一次写盘），这时候删就是真毁数据。
+ *
+ * 两道闸（照 SLIM_KEEP_MAX_FILES 那套，MEMORY 第 31 条「窄的那道等于唯一决策者」）：
+ *   · 条数闸 OVERSIZE_KEEP_MAX —— 一个会话最多留这么多份
+ *   · 只管「已经是指针都指不到的孤儿」，还活着的指针一份都不动
+ */
+const OVERSIZE_KEEP_MAX = (() => {
+  const v = Number(process.env.OVERSIZE_KEEP_MAX);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : 40;
+})();
+
+/** `.state/oversize/` 目录（跟 saveOversize 用同一个）。 */
+function oversizeDir() {
+  return join(config.dataDir, ".state", "oversize");
+}
+
+/**
+ * 收掉 `oversize/` 里的孤儿原文，返回搬走了几份。
+ *
+ * 【为什么搬进 .trash 而不是 unlink】
+ * 那是主人亲口打的那句话被截断之前的样子（`saveOversize` 上面那句注释就是为此写的）。
+ * 删会话时 `forgetOversize` 也是搬不是删 —— 口径必须一致，否则「删了还能捞回来」
+ * 这句话对一半的文件成立、对另一半不成立。
+ *
+ * @param {object[]} messages 这个会话当前的历史（用来收「还活着」的指针）
+ * @param {string} sessionId
+ * @returns {number} 真搬走的份数
+ */
+export function pruneOversizeOrphans(messages, sessionId) {
+  /**
+   * 【判据：`undefined` 不动手，空数组照常处理】
+   *
+   * 第一版写的是 `!messages.length → return 0`，结果把「这个会话没有历史」当成
+   * 「情况不明、别动」—— 可**空历史恰好就是「一个指针都没有，全是孤儿」**，
+   * 于是这个会话的原文永远收不掉。门禁 ② 当场抓出来（8 份一份没搬）。
+   *
+   * 区别对待：`messages` 是 `undefined`/`null` 说明调用点传错了参数，**这时绝不动手**
+   * （宁可留）；是空数组说明「确定没有指针」，照常回收。
+   */
+  if (messages === undefined || messages === null) return 0;
+  if (!Array.isArray(messages)) return 0;
+  const sid0 = String(sessionId || "");
+  if (!sid0) return 0;                       // 空 id 会被洗成 'unknown'，那是所有会话共用的名字
+  let dir = "";
+  try { dir = oversizeDir(); if (!existsSync(dir)) return 0; } catch { return 0; }
+
+  /* ① 反扫：这个会话正文里还挂着哪些 oversize 路径 */
+  const alive = new Set();
+  const sid = sid0.replace(/[^\w-]/g, "_");
+  for (const m of messages) {
+    const texts = [];
+    if (m && typeof m.content === "string") texts.push(m.content);
+    /* tool_calls 参数里也可能挂着路径（瘦身那条分支写过） */
+    if (m && Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        if (tc && tc.function && typeof tc.function.arguments === "string") texts.push(tc.function.arguments);
+      }
+    }
+    for (const t of texts) {
+      let at = t.indexOf("oversize");
+      while (at >= 0) {
+        const name = t.slice(at + 9).split(/[\s】"'`,;]/)[0].replace(/^[\\/]+/, "");
+        if (name.endsWith(".txt")) alive.add(name);
+        at = t.indexOf("oversize", at + 9);
+      }
+    }
+  }
+
+  /* ② 这个会话名下的文件，按时间戳从新到旧 */
+  let names = [];
+  try {
+    names = readdirSync(dir).filter((n) => n.endsWith(".txt") && n.startsWith(sid + "-"));
+  } catch { return 0; }
+  if (!names.length) return 0;
+
+  const stampOf = (n) => {
+    const m = /-(\d{10,})\.txt$/.exec(n);
+    return m ? Number(m[1]) : 0;
+  };
+  /* 认不出时间戳的不参与回收（同 pruneSlimDir 那段：「一颗老鼠屎坏一锅粥」的反面） */
+  const known = names.filter((n) => stampOf(n) > 0).sort((a, b) => stampOf(b) - stampOf(a));
+  const orphans = known.filter((n) => !alive.has(n));
+
+  /* ③ 只在「孤儿超过上限」时动手，而且只动手最老的那些。
+   * 保留量 = max(上限, 还活着的份数) —— 不能因为孤儿清完了把活着的顶掉。 */
+  const keepOrphans = Math.max(0, OVERSIZE_KEEP_MAX - alive.size);
+  if (orphans.length <= keepOrphans) return 0;
+  const drop = orphans.slice(keepOrphans);      // 新的在前 → 尾巴是最老的
+
+  let moved = 0;
+  let bad = 0;
+  for (const name of drop) {
+    try {
+      const trash = join(dir, ".trash");
+      mkdirSync(trash, { recursive: true });
+      renameSync(join(dir, name), join(trash, name));
+      /* 复核：本机 rename 可能是 shim（第 6 条） */
+      if (existsSync(join(dir, name))) bad += 1;
+      else moved += 1;
+    } catch { bad += 1; }
+  }
+  /* 不许静默（第 5 条）：搬失败要看得出来 */
+  if (bad) {
+    try { console.warn("[compress] oversize 有 " + bad + " 份孤儿没搬走（会话 " + sid0 + "）"); } catch {}
+  }
+  return moved;
+}
+
+/**
  * 把被截断的原文写到 .state/oversize/ 下，返回路径（存不了就返回空串）。
  * 为什么不直接删：主人亲手打的那句话可能几万字，丢了就真找不回来了。
  */
 function saveOversize(sessionId, index, text) {
-  const dir = join(config.dataDir, ".state", "oversize");
+  const dir = oversizeDir();
   mkdirSync(dir, { recursive: true });
   const sid = String(sessionId || "unknown").replace(/[^\w-]/g, "_");
   const file = join(dir, sid + "-" + index + "-" + Date.now() + ".txt");
@@ -1097,6 +1223,16 @@ export async function compressHistory({
       console.warn("[compress] 第 " + i + " 条消息自身体积就超窗口（" + self + " token > " + hardCap
         + "），已截断到 " + keepChars + " 字符" + (savedPath ? "，原文存 " + savedPath : ""));
     }
+    /**
+     * 【2026-12-04 加】写完顺手收一次孤儿。
+     *
+     * 为什么放在循环外、而不是每次 saveOversize 后面：这里是「这一轮所有截断都做完了」的位置，
+     * 此刻 messages 里的指针是**最全的**（本轮新写的都在），反扫结果才准。
+     * 放在循环里的话，第一刀之后 messages 还没写完，会把本轮后面的原文误判成孤儿。
+     *
+     * 不 await、不 try-throw：回收失败不该影响压缩本身（跟 slim 那条一样的取舍）。
+     */
+    try { pruneOversizeOrphans(messages, sessionId); } catch {}
   }
 
   // 截断之后再算切点：上一步可能已经把某条巨型消息压到窗口以内

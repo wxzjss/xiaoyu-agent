@@ -160,6 +160,163 @@ const KINDS = [
 export const NEVER_TOUCH = ['memory', 'memory-archive', 'sessions'];
 
 /**
+ * ══ 【2026-12-04 加·`_gc` 收纳盒自己的重复包】══
+ *
+ * `mem-gc.mjs:481` 那句 `if (e.name.startsWith('_')) continue;` 让 `_gc` **永远不会被
+ * 自己扫到** —— 收纳盒本来就是这个意思（打包终点站，不该被无限往下套娃）。
+ * 但「永远不扫」和「永远不清」是两件事：实测 `_gc` 已经 22 包 125MB，最老的 11-18 的，
+ * 而且**没有任何上限**。这个模块只管往里搬，从来不管搬进去多少。
+ *
+ * 那 22 个包里，有三对是**md5 完全相同**的重复包：
+ *   folded/gc-2026-11-29.jsonl.gz   vs -2   4a62111dec95…   mtime 差 6分52秒
+ *   slim/gc-2026-11-29.jsonl.gz     vs -2   6cb57e8fe9fc…   mtime 差 7分03秒
+ *   tool-out/gc-2026-11-29.jsonl.gz vs -2   61db9d5b4b29…   mtime 差 7分22秒
+ * 成因是**维护任务无并发锁**（见 `scripts/maint.mjs` 的 acquireLock）：两轮同时进来，
+ * 都在对方删完之前扫到了同一批文件，各自打了一份包。已给 maint 加锁，但**历史重复包
+ * 还在**，得有人收。
+ *
+ * 判据（保守到近乎胆小）：
+ *   · **只删「内容完全相同」的**：逐个 md5 比，且**解压后逐字节比**。
+ *     不同字节的一律不碰 —— 同名不同内容是最危险的情况（mem-rotate 那次教训）。
+ *   · **每组至少留一份**：按 mtime 留最老的（最老的通常是最接近原始数据的那次），
+ *     其余同内容的才删。
+ *   · **只走 `.trash`，不 unlink**：主人规矩「不删，只压缩」。
+ *     删成功的再校验 `existsSync`（本机 rmSync 被 shim 成丢回收站，部分失败不抛错）。
+ *   · **目录不存在 / 读不出一个包，一个字都不动**。
+ *
+ * 明确**不做**的事：按天数/体积淘汰超期包。
+ * 那些包是**唯一副本**（原件早删了），超期不等于没人要 —— 主人的老会话随时可能翻。
+ * 这一条宁可让 `_gc` 慢慢长，也不许自动清掉还没人验证过的东西。
+ */
+export function dedupeGcPacks({ dryRun = false } = {}) {
+  const root = join(stateDir(), '_gc');
+  if (!fs.existsSync(root)) return { groups: 0, dropped: 0, freed: 0, files: [] };
+
+  /* 收全部包：`_gc/<kind>/gc-<日期>[-N].jsonl.gz`，kind 可能带子目录 */
+  const packs = [];
+  const walk = (d) => {
+    let list = [];
+    try { list = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of list) {
+      const fp = join(d, e.name);
+      if (e.isDirectory()) { walk(fp); continue; }
+      if (e.isFile() && e.name.endsWith('.jsonl.gz')) packs.push(fp);
+    }
+  };
+  walk(root);
+  if (packs.length < 2) return { groups: 0, dropped: 0, freed: 0, files: [] };
+
+  /* 按「同一目录下、去掉 -N 后缀」分组 —— 只跟同目录同日期序列的比，
+   * 不同 kind 之间就算碰巧一样也不许互删（那是两套独立的回收线）。
+   *
+   * 【分组正则踩过的坑·两次，别改回去】
+   *
+   * 第一版：`name.replace(/-\d+(\.jsonl\.gz)$/, '$1')`
+   *   把**日期里的连字符也吃了**：
+   *     gc-2026-01-01.jsonl.gz   → gc-2026-01[.jsonl.gz]     ← `-01` 被当序号剥了
+   *     gc-2026-01-01-2.jsonl.gz → gc-2026-01-01[.jsonl.gz]  ← 只剥了 `-2`
+   *   基准和副本落进两个不同的组 → groups 永远 0。
+   *
+   * 第二版（加锚点 + 兜底）：锚点对了，但我多留了一句
+   *     `inDir.has(probe) || /^(.*)-\d{1,3}$/.test(m[1])`
+   *   那个兜底本意是「双序号 `gc-x-2-3` 也能往上归一层」，可它对日期同样成立：
+   *   `gc-2026-01` 末尾正好也是 `-01` → 兜底通过 → 基准被归成 `gc-2026-01`。
+   *   **实测症状跟第一版一模一样**（groups=0），我一度以为是隔离没生效。
+   *
+   * 现在只剩一条判据：**`<stem>.jsonl.gz` 必须真在盘上**，它才是我的基准。
+   * 不靠正则猜「哪个后缀像序号」，靠文件系统说话。
+   * 代价：`gc-x-2-3` 这种双序号只往上归一层（`gc-x-2`），极端情况会少合并一组。
+   * 那又怎样 —— 少合并只是多占几 MB，误合并是把两份不同的包当成重复，性质完全不同。 */
+  const groups = new Map();
+  const byDir = new Map();
+  for (const p of packs) {
+    const dir = path.dirname(p);
+    if (!byDir.has(dir)) byDir.set(dir, []);
+    byDir.get(dir).push(p);
+  }
+  for (const [dir, list] of byDir) {
+    const inDir = new Set(list.map((p) => path.basename(p)));
+    for (const p of list) {
+      const name = path.basename(p);
+      if (!name.endsWith('.jsonl.gz')) continue;
+      const stem = name.slice(0, -'.jsonl.gz'.length);     // 例：gc-2026-01-01-2
+      /* 只剥末尾 1~3 位数字当作序号，且要求剥完的 `<stem>.jsonl.gz` **真在盘上**。 */
+      let group = stem;
+      const m = /^(.*)-(\d{1,3})$/.exec(stem);
+      if (m && inDir.has(m[1] + '.jsonl.gz')) group = m[1];
+      const key = dir + '\u0000' + group;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(p);
+    }
+  }
+
+  let dropped = 0;
+  let freed = 0;
+  const files = [];
+  let dupGroups = 0;
+
+  for (const list of groups.values()) {
+    if (list.length < 2) continue;
+    /* 最老的当基准（mtime 升序，第一个留下） */
+    const sorted = list.slice().sort((a, b) => {
+      let ma = 0, mb = 0;
+      try { ma = fs.statSync(a).mtimeMs; } catch {}
+      try { mb = fs.statSync(b).mtimeMs; } catch {}
+      return ma - mb;
+    });
+    const keep = sorted[0];
+    let keepBuf = null;
+    let keepText = null;
+    try {
+      keepBuf = fs.readFileSync(keep);
+      keepText = zlib.gunzipSync(keepBuf).toString('utf8');
+    } catch { continue; }   // 基准包读不出来 → 这一组一个都不碰
+
+    const drop = [];
+    for (const p of sorted.slice(1)) {
+      let buf = null;
+      let text = null;
+      try {
+        buf = fs.readFileSync(p);
+        text = zlib.gunzipSync(buf).toString('utf8');
+      } catch { continue; }   // 读不出 → 不碰（宁可留着，也不猜）
+      /* 两道都比：压缩后字节 + 解压后文本。
+       * 只比 md5 会被「不同 gzip 头但内容一样」漏掉；只比文本会被
+       * 「文本一样但二进制 b64 段不同」骗过 —— 所以两道都过才算重复。 */
+      if (!buf.equals(keepBuf)) continue;
+      if (text !== keepText) continue;
+      drop.push(p);
+    }
+    if (!drop.length) continue;
+    dupGroups += 1;
+    if (dryRun) { files.push(...drop); continue; }
+
+    const trash = join(path.dirname(keep), '.trash');
+    for (const p of drop) {
+      let sz = 0;
+      try { sz = fs.statSync(p).size; } catch {}
+      try {
+        fs.mkdirSync(trash, { recursive: true });
+        fs.renameSync(p, join(trash, path.basename(p)));
+      } catch {
+        /* 搬不动就下一个，不许因为一个失败把整轮搞崩 */
+        continue;
+      }
+      /* 删/搬完必须复核：本机 rename 正常，但 trash 可能被占；existsSync 说话最实 */
+      if (fs.existsSync(p)) continue;
+      dropped += 1;
+      freed += sz;
+      files.push(p);
+    }
+  }
+
+  if (!dryRun && dropped === 0 && dupGroups > 0) {
+    try { console.warn('[mem-gc] _gc 发现 ' + dupGroups + ' 组重复包，但一份都没搬走'); } catch {}
+  }
+  return { groups: dupGroups, dropped, freed, files };
+}
+
+/**
  * 【2026-11-18 加】测试残留：不用等 days 天，看到就能收。
  *
  * 为什么单独拎出来：`__probe_compact_note_12452.txt` 这种是**检查脚本自己造的**，
@@ -376,7 +533,12 @@ function packToGz(files, outPath) {
       * 【2026-12-04 更新】**解包入口已经有了**：`scripts/restore-pack.mjs`
       * （`--list` 看有什么、`--get <相对路径>` 捞一份、`--all --out <目录>` 全导；
       *  默认只读，绝不覆盖已存在的文件）。它认这里的 `b64`，也认 maintenance 那边的
-      * `{path,text}`，两种包格式都能吃。门禁 `check-restore-pack.mjs` 15 条盯着。
+      * `{path,text}`，两种包格式都能吃。门禁 `check-restore-pack.mjs` 22 条盯着。
+      * 【2026-12-04 再修·我上一版这句只对了一半】这里写的「两种包格式都能吃」是真的，
+      * 但**这里打出来的包它压根扫不到** —— restore-pack 第一版只扫三处 `_packed/`，
+      * `.state/_gc/` 下这 22 个包（当时 125MB）一个都不认识，`--list` 报「扫到 99 个包」。
+      * 「格式能吃」和「路径被看见」是两件事，我拿前者当了后者的证明（MEMORY 第 44 条）。
+      * 现在它扫 `_gc` 了，并且 `_gc` 出来的文件带 `_gc/<kind>/` 前缀、导出还原原布局。
       * 这里只保证「包里存的东西逐字节等于原文件」，并把字段名写清楚。
        *
        * 为什么不在 KINDS 里直接禁止二进制目录：genimg / images / outbox
@@ -584,10 +746,16 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
     return {
       ...scan, dryRun, packed: 0, dropped: 0, freed: 0, files: [],
       unknownLive: true,
+      dedupe: { groups: 0, dropped: 0, freed: 0, files: [] },
     };
   }
   if (dryRun) {
-    return { ...scan, dryRun: true, packed: 0, dropped: 0, freed: 0, files: [] };
+    /* 【2026-12-04 加】dry-run 也要能看出「_gc 里有几组重复包」——
+     * 否则「只看清单」看不出收纳盒在涨，等于没有可观测性。
+     * 传 dryRun:true，一个字节都不搬。 */
+    let dup = { groups: 0, dropped: 0, freed: 0, files: [] };
+    try { dup = dedupeGcPacks({ dryRun: true }); } catch {}
+    return { ...scan, dryRun: true, packed: 0, dropped: 0, freed: 0, files: [], dedupe: dup };
   }
 
   const tag = new Date().toISOString().slice(0, 10);
@@ -640,6 +808,25 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
     if (rmDirSafe(f.path)) { dropped++; freed += f.size; }
   }
 
+  /**
+   * 【2026-12-04 加】顺手收一遍 `_gc` 里的重复包。
+   *
+   * 放在**打包之后**：这一轮新打的包也可能跟已有的撞上（同一轮里两次 pack 同一个 kind
+   * 不会发生，但同日重跑会）。收完再报数字，主人看到的就是「这一轮真正净减了多少」。
+   *
+   * 失败不许影响主流程：孤儿回收才是正事，去重是附加动作。
+   * 但**也不许静默** —— 出错要打出来，别让人以为「没报错 = 没重复包」。
+   */
+  let dup = { groups: 0, dropped: 0, freed: 0 };
+  try {
+    dup = dedupeGcPacks({ dryRun: false });
+    if (dup.dropped) {
+      try { console.log('[mem-gc] _gc 收纳盒里 ' + dup.dropped + ' 个重复包搬进 .trash（内容完全相同，' + (dup.freed / 1048576).toFixed(1) + 'MB）'); } catch {}
+    }
+  } catch (e) {
+    try { console.warn('[mem-gc] _gc 去重失败: ' + (e && e.message ? e.message : e)); } catch {}
+  }
+
   return {
     total: scan.total,
     /* 【2026-11-26 加】把「扫出来一共多少字节」也带出去 —— 门禁要用它
@@ -652,7 +839,10 @@ export function runGc({ days = 14, maxFiles = 3000, dryRun = false, onProgress =
     byKind: scan.byKind,
     deferred: scan.deferred,
     cutoffDays: days,
+    /* 【2026-12-04 加】_gc 去重的账单独报，不混进 freed ——
+     * 那笔账是「收纳盒内部腾空间」，不是「从原目录回收」，混在一起会虚报清理量。 */
+    dedupe: dup,
   };
 }
 
-export default { scanGc, runGc, NEVER_TOUCH };
+export default { scanGc, runGc, dedupeGcPacks, NEVER_TOUCH };

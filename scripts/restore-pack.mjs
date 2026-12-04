@@ -93,11 +93,28 @@ const DATA = dataDir();
 const STATE = join(DATA, '.state');
 
 /* ── 收包 ───────────────────────────────────────────────── */
+/* 【2026-12-04 修·漏扫 `_gc`，22 个包看不见】
+ * 上一版只扫三个 `_packed/`，那是 `maintenance.mjs` 的地盘。
+ * 可是 mem-gc（`.state/_gc/<kind>/gc-<日期>.jsonl.gz`）才是**回收量最大的那一路**
+ * ——实测 22 包 125MB，占整个 `.state` 的四成。上一版 `--list` 报「扫到 99 个包」，
+ * 而 `_gc` 里还有 22 个它根本不认识。
+ *
+ * 更糟的是 `mem-gc.mjs:376` 那句注释（我上一轮亲手改的）写着
+ * 「解包入口已经有了，两种包格式都能吃」—— **对 `_gc` 的包是句假话**：
+ * 格式能吃，路径压根没被扫到。这就是 MEMORY 第 44 条说的那种毛病：
+ * 说「留了恢复路径」，没当场跑一次给它看。
+ *
+ * 所以现在返回的不再是裸路径，而是 `{ file, prefix }`：
+ *   · `_packed` 包  → prefix ''（包里 path 已经是干净的相对路径）
+ *   · `_gc` 包      → prefix `_gc/<kind>/`（包里 path 形如 `\slim\<sid>\x.txt`，
+ *                     不带 `.trash`，得靠前缀说清它是从哪个收纳盒出来的）
+ * 加前缀还有一个好处：`--get` 时不会跟 `.trash` 里同名文件撞车。 */
 function collectPacks() {
   const only = val('--pack');
   if (only) {
     const p = resolve(only);
-    return existsSync(p) ? [p] : [];
+    if (!existsSync(p)) return [];
+    return [{ file: p, prefix: prefixOf(p) }];
   }
   const out = [];
   /* 三个 _packed 目录（TARGETS 里那三个 .trash 各自的 _packed） */
@@ -107,14 +124,54 @@ function collectPacks() {
     let names = [];
     try { names = readdirSync(dir); } catch { continue; }
     for (const n of names) {
-      if (n.endsWith('.jsonl.gz')) out.push(join(dir, n));
+      if (n.endsWith('.jsonl.gz')) out.push({ file: join(dir, n), prefix: '' });
     }
   }
-  return out.sort();
+  /* mem-gc 的收纳盒：`_gc/<kind>/gc-<日期>[-N].jsonl.gz`，kind 可能带子目录
+   * （`chronicle/docs`、`chronicle/index`）—— 所以是两层 + 不限层地收。 */
+  const gcRoot = join(STATE, '_gc');
+  if (existsSync(gcRoot)) {
+    for (const dir of walkDirs(gcRoot)) {
+      let names = [];
+      try { names = readdirSync(dir); } catch { continue; }
+      for (const n of names) {
+        if (!n.endsWith('.jsonl.gz')) continue;
+        const file = join(dir, n);
+        out.push({ file, prefix: prefixOf(file) });
+      }
+    }
+  }
+  return out.sort((a, b) => a.file.localeCompare(b.file));
+}
+
+/** 递归列目录（`_gc` 底下是 `<kind>/` 再套 `<kind>`，层数不写死） */
+function walkDirs(root, acc) {
+  const out = acc || [];
+  let ents = [];
+  try { ents = readdirSync(root, { withFileTypes: true }); } catch { return out; }
+  for (const e of ents) {
+    if (!e.isDirectory()) continue;
+    const fp = join(root, e.name);
+    out.push(fp);
+    walkDirs(fp, out);
+  }
+  return out;
+}
+
+/** 从包路径反推它该用的前缀（`--pack` 单指一个包时也要对） */
+/* 为什么 `_gc` 只加 `_gc/` 而不是 `_gc/<kind>/`：
+ * mem-gc 包的 `path` 是 `String(f.path).replace(base, '')`，base 是**数据根目录**，
+ * 于是它本来就带着 kind —— 实测 `\slim\<sid>\x.txt`、`\genimg\a.png`、`\chronicle\docs\y.jsonl`。
+ * 再加一层 kind 会变成 `_gc/slim/slim/<sid>/...`。加 `_gc/` 只是为了「跟 `.trash` 里的同名文件分开」，
+ * 让人一眼看出这份是从收纳盒里捞的、不是刚被删的。 */
+function prefixOf(file) {
+  const norm = file.replace(/\\/g, '/');
+  return /\/\.state\/_gc\//.test(norm) ? '_gc/' : '';
 }
 
 /** 逐行读一个包（流式，内存友好 —— 包可能有几百 MB）。 */
-async function eachRecord(gzPath, fn) {
+async function eachRecord(gzPath, fn, prefix) {
+  const pre = prefix || '';
   const stream = createReadStream(gzPath).pipe(createGunzip());
   const rl = createInterface({ input: stream, crlfDelay: Infinity });
   let lineno = 0;
@@ -124,18 +181,22 @@ async function eachRecord(gzPath, fn) {
     let rec;
     try { rec = JSON.parse(line); } catch { continue; /* 坏行跳过，不炸整包 */ }
     /* 两种包字段不同：maintenance 只写 path；mem-gc 写 name + path。
-     * 统一成一个 rel（相对 `.trash` 的路径），后面的逻辑只认 rel。
+     * 统一成一个 rel，后面的逻辑只认 rel。
      *
      * 【路径前缀要把两种都剥掉】实测：
      *   · maintenance：`path` = `path.relative(base, fp)` → 已经是干净的 `xxx.txt`
+     *     （注：`memory/.trash` / `sessions/.trash` 那批写的是 `\memory\.trash\xxx`，
+     *      `oversize/.trash` 那批写的是干净的 `xxx.txt` —— 两种都在，剥离逻辑得两边都容）
      *   · mem-gc：    `path` = `String(f.path).replace(base, '')`，而它的 base 是
-     *                 **数据根目录**（不是 `.trash`），于是存成 `oversize\.trash\xxx.txt`
-     * 同一个工具要同时吃这两种，就得把「…\.trash\」这一截去掉，只留 `.trash` 里面的相对路径。
-     * 第一版没剥，`--get new-b.txt` 一条都匹配不上 —— 门禁当场抓出来。 */
+     *                 **数据根目录**（不是 `.trash`），于是存成 `\slim\<sid>\x.txt`
+     * 第一版没剥 `.trash`，`--get new-b.txt` 一条都匹配不上 —— 门禁当场抓出来。 */
     let rel = String(rec.path || rec.name || '').replace(/^[\\/]+/, '');
     rel = rel.replace(/^.*?\.trash[\\/]+/i, '');     // 去掉 `.trash` 之前的一切（含它本身）
     rel = rel.replace(/^[\\/]+/, '');
     if (!rel) continue;
+    /* 收纳盒出来的那份加个 `_gc/` 前缀：一来 `--get` 不会跟 `.trash` 同名文件撞车，
+     * 二来导出时自动还原成 `_gc/<kind>/...` 的原始布局。 */
+    if (pre) rel = pre + rel.replace(/\\/g, '/');
     const isBin = typeof rec.b64 === 'string';
     await fn({
       rel,
@@ -144,11 +205,6 @@ async function eachRecord(gzPath, fn) {
       lineno,
     });
   }
-}
-
-/** 包名 → 它管的那个 `.trash` 目录（`<state>/<rel>/_packed/x.gz` → `<state>/<rel>`） */
-function trashDirOf(gzPath) {
-  return dirname(dirname(gzPath));
 }
 
 /* ── 动作 ───────────────────────────────────────────────── */
@@ -168,10 +224,11 @@ if (has('--list') || find) {
   console.log('数据目录：' + DATA);
   console.log('扫到 ' + packs.length + ' 个包\n');
   let total = 0;
-  for (const p of packs) {
+  for (const pk of packs) {
+    const p = pk.file;
     const st = statSync(p);
     const rows = [];
-    await eachRecord(p, (r) => { rows.push(r); });
+    await eachRecord(p, (r) => { rows.push(r); }, pk.prefix);
     const hit = rows.filter((r) => (!grep || r.rel.includes(grep)) && (!find || r.rel.includes(find)));
     total += hit.length;
     const tag = rows.length === hit.length ? '' : ('  （共 ' + rows.length + ' 条，命中 ' + hit.length + '）');
@@ -190,13 +247,13 @@ if (has('--list') || find) {
 if (getPath) {
   const want = getPath.replace(/\\/g, '/').replace(/^[\\/]+/, '');
   let found = false;
-  for (const p of packs) {
-    await eachRecord(p, async (r) => {
+  for (const pk of packs) {
+    await eachRecord(pk.file, async (r) => {
       if (found) return;
       if (r.rel.replace(/\\/g, '/') !== want) return;
       found = true;
       console.log('找到：' + want);
-      console.log('来自：' + relative(DATA, p) + '  第 ' + r.lineno + ' 行');
+      console.log('来自：' + relative(DATA, pk.file) + '  第 ' + r.lineno + ' 行');
       console.log('大小：' + r.bytes.length + ' 字节' + (r.isBin ? '（二进制，原始内容在 b64 字段）' : ''));
       console.log('─'.repeat(60));
       if (r.isBin) {
@@ -217,7 +274,7 @@ if (getPath) {
           console.log('已写出：' + dst);
         }
       }
-    });
+    }, pk.prefix);
     if (found) break;
   }
   if (!found) {
@@ -233,18 +290,33 @@ if (wantAll) {
     process.exit(2);
   }
   let n = 0;
-  for (const p of packs) {
-    const trash = trashDirOf(p);
-    await eachRecord(p, async (r) => {
+  let skipped = 0;
+  let collided = 0;
+  for (const pk of packs) {
+    await eachRecord(pk.file, async (r) => {
       if (grep && !r.rel.includes(grep)) return;
       if (find && !r.rel.includes(find)) return;
-      const dst = safeOut(join(outDir, basename(trash)), r.rel);
-      if (existsSync(dst) && statSync(dst).size === r.bytes.length) return;  // 已经有了，别重复写
+      /* 【不再塞 `basename(trash)` 那一层】`_packed` 的包的 rel 已经是 `.trash` 内部的相对路径，
+       * 再套一层只是把三个 trash 混在一起也分不清。现在 rel 自带来源：
+       *   `_packed` 包 → `xxx.md` / `sessions/sid.json`
+       *   `_gc` 包     → `_gc/slim/<sid>/x.txt`、`_gc/genimg/a.png`
+       * 导出来就是原目录布局，直接能对回去。 */
+      const dst = safeOut(outDir, r.rel);
+      /* 同一个文件在多个包里出现（同日重复打包）—— 内容一样就别重复写。
+       * 但**不能只看大小**：大小一样内容不同的事故见过。比字节。 */
+      if (existsSync(dst) && statSync(dst).size === r.bytes.length) {
+        let same = false;
+        try { same = readFileSync(dst).equals(r.bytes); } catch { same = false; }
+        if (same) { skipped += 1; return; }
+        collided += 1;
+      }
       writeFileSync(dst, r.bytes);
       n += 1;
-    });
+    }, pk.prefix);
   }
   console.log('导出 ' + n + ' 个文件到 ' + resolve(outDir));
+  if (skipped) console.log('（' + skipped + ' 份内容完全相同，已有同份，跳过）');
+  if (collided) console.log('（' + collided + ' 份同路径但内容不同，按 .1 .2 分开存了）');
   process.exit(0);
 }
 

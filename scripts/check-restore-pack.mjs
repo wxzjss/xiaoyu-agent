@@ -25,6 +25,22 @@
  *   ⑤ **绝不覆盖**已存在的文件 —— 冲突时加 .1 后缀（mem-rotate 那次教训）
  *   ⑥ 默认只读：不给 `--out` 时一个字节都不写盘
  *   ⑦ 坏行（半个 JSON）不许炸整包 —— 其余行照常可读
+ *   ⑧ 找不到就报错退出，不许假装成功
+ *   ⑨ `--all` 不给 `--out` 直接拒绝
+ *   ⑩ 落盘统一走 safeOut
+ *   ⑪ 隔离：不碰真实 _packed
+ *
+ * 【2026-12-04 加·⑫⑬⑭：漏扫 `_gc` 那次】
+ * 上面 ①~⑪ 全绿的时候，工具**只扫三处 `_packed`，看不见 mem-gc 写的 `.state/_gc/`**
+ * —— 22 个包、125MB、回收量最大的那一路，`--list` 报「扫到 99 个包」，一个都没算进去。
+ * 更糟的是 `mem-gc.mjs:376` 那句注释是我亲手写的，写着「两种包格式都能吃」，
+ * 对 `_gc` 来说是句假话：格式能吃，**路径压根没被扫到**。
+ *
+ * 这就是 MEMORY 第 44 条：说「留了恢复路径」要**当场跑一次给它看**。
+ * 所以补三条：
+ *   ⑫ `_gc/<kind>/gc-<日期>.jsonl.gz` 必须被扫到（含 `<kind>` 带子目录的 `chronicle/docs`）
+ *   ⑬ `_gc` 包里的 `path` 不带 `.trash`，捞出来要带 `_gc/` 前缀，不能跟 `.trash` 同名文件撞车
+ *   ⑭ `_gc` 包的导出布局要还原成 `_gc/<kind>/<原相对路径>`
  *
  * 全程在临时目录里造包，不碰主人的真实 `_packed`。
  *
@@ -147,6 +163,68 @@ try {
   const leaked = existsSync(realPacked)
     ? readdirSync(realPacked).filter((n) => /^trash-2026-0[12]-0[12]-1/.test(n)).length : 0;
   ok(leaked === 0, '⑪ 没往主人真实 _packed 里塞测试包', String(leaked));
+
+  /* ══════════════════════════════════════════════════════════
+   * ⑫⑬⑭ mem-gc 的收纳盒 `.state/_gc/<kind>/`
+   *
+   * 上面十一条全绿，工具却完全看不见这 22 个包 —— 这一节就是为了让
+   * 「看不见收纳盒」这件事再也不可能悄悄通过。
+   * ══════════════════════════════════════════════════════════ */
+  const GC_SLIM = join(STATE, '_gc', 'slim');
+  const GC_DOCS = join(STATE, '_gc', 'chronicle', 'docs');   // kind 带子目录的那种
+  mkdirSync(GC_SLIM, { recursive: true });
+  mkdirSync(GC_DOCS, { recursive: true });
+
+  /* mem-gc 的 path 是相对**数据根目录**的，形如 `\slim\<sid>\x.txt`（不带 .trash） */
+  const gcSlimLines = [
+    JSON.stringify({ name: 'gcSid1/0001-tool.txt', path: '\\slim\\gcSid1\\0001-tool.txt', text: '收纳盒里的瘦身原文' }),
+    JSON.stringify({ name: 'gcSid1/0002-tool.txt', path: '\\slim\\gcSid1\\0002-tool.txt', text: '第二份' }),
+  ];
+  writeFileSync(join(GC_SLIM, 'gc-2026-03-03.jsonl.gz'),
+    zlib.gzipSync(Buffer.from(gcSlimLines.join('\n'), 'utf8'), { level: 6 }));
+  const gcDocsLines = [
+    JSON.stringify({ name: 'gcSid2.jsonl', path: '\\chronicle\\docs\\gcSid2.jsonl', text: '史书原文' }),
+  ];
+  writeFileSync(join(GC_DOCS, 'gc-2026-03-03.jsonl.gz'),
+    zlib.gzipSync(Buffer.from(gcDocsLines.join('\n'), 'utf8'), { level: 6 }));
+
+  /* ⑫ 扫得到 —— 这是本条最核心的判据：包数要涨，且包里文件名念得出来 */
+  r = run(['--list']);
+  ok(r.out.includes('gcSid1/0001-tool.txt'),
+    '⑫ ★★ `_gc/slim/` 里的包必须被扫到（原来只扫三处 `_packed`，22 包 125MB 全看不见）',
+    '没念出 gcSid1 的文件名。输出片段：' + r.out.slice(0, 240));
+  ok(r.out.includes('gcSid2.jsonl'),
+    '⑫ ★★ `_gc/chronicle/docs/`（kind 带子目录）也要扫到 —— 目录层数不许写死',
+    /* 【判据要盯完整路径，不能只盯文件名】注入验证抓出来的缺口：
+     * 第一版这里只判 `includes('gcSid2.jsonl')`，而「`_gc` 前缀丢了」时
+     * 那个裸文件名**照样念得出来** → 这条永远绿，等于没守。
+     * 现在要求连 `_gc/chronicle/docs/` 这一段一起出现。 */
+    '要看到 `_gc/chronicle/docs/gcSid2.jsonl`。输出片段：' + r.out.slice(0, 240));
+  ok(r.out.includes('_gc/chronicle/docs/gcSid2.jsonl'),
+    '⑫ ★★ 命中路径带完整 `_gc/chronicle/docs/` 前缀（只念出裸文件名不算）');
+
+  /* ⑬ `_gc` 的 path 不带 .trash，捞出来要带 `_gc/` 前缀 */
+  r = run(['--get', '_gc/slim/gcSid1/0001-tool.txt']);
+  ok(r.out.includes('收纳盒里的瘦身原文'),
+    '⑬ ★ `_gc` 包能按 `_gc/<kind>/<相对路径>` 捞到（path 里没有 .trash，剥离逻辑不能把它剥空）',
+    r.out.slice(0, 200));
+
+  /* ⑬-反 不带 `_gc/` 前缀的裸路径**不该**匹配上 —— 否则跟 .trash 里的同名文件会撞车 */
+  r = run(['--get', 'slim/gcSid1/0001-tool.txt']);
+  ok(r.code !== 0 && r.out.includes('没找到'),
+    '⑬ ★★ `_gc` 的包不许用裸路径捞（不然跟 `.trash` 同名文件撞车，捞错一份都不知道）',
+    '退出码 ' + r.code + '  ' + r.out.slice(0, 120));
+
+  /* ⑭ 导出布局还原成 `_gc/<kind>/<原相对路径>` */
+  const gcOut = join(DATA, '_gc_out');
+  r = run(['--all', '--grep', '_gc/', '--out', gcOut]);
+  const gcFile = join(gcOut, '_gc', 'slim', 'gcSid1', '0001-tool.txt');
+  ok(existsSync(gcFile) && readFileSync(gcFile, 'utf8') === '收纳盒里的瘦身原文',
+    '⑭ ★★ `_gc` 包的导出布局还原成 `_gc/<kind>/<原相对路径>`（不再全塞进 basename 那一层）',
+    existsSync(gcFile) ? '内容：' + JSON.stringify(readFileSync(gcFile, 'utf8').slice(0, 30)) : '没写出 ' + gcFile);
+  const gcDocFile = join(gcOut, '_gc', 'chronicle', 'docs', 'gcSid2.jsonl');
+  ok(existsSync(gcDocFile), '⑭ ★ 带子目录的 kind 导出时层数也要还原（`_gc/chronicle/docs/`）',
+    existsSync(gcDocFile) ? '' : '没写出 ' + gcDocFile);
 } finally {
   try { rmSync(DATA, { recursive: true, force: true }); } catch {}
 }

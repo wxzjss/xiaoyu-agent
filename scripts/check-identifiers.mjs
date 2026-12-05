@@ -398,7 +398,21 @@ for (const file of files) {
     // 类/对象里的方法定义形如 `name(args) {`、`async name(args) {`、`*gen() {`，
     // 那是「定义」不是「调用」，不该当未定义标识符报（run / beat / constructor 全是这种）。
     const methodDef = line.match(/^\s*(?:async\s+)?(?:\*\s*)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/);
-    const methodName = methodDef ? methodDef[1] : null;
+    /**
+     * 【2026-12-05 加·行内的对象方法简写也要认】
+     *
+     * 原来只认行首（`^\s*name(args) {`）。可对象字面量写在一行里时，
+     * `return { ok: true, release() {} };` 的 `release() {` 前面有 `{ ok: true, `，
+     * 匹配不上 → 被走进「调用」分支 → 报「release 没用过也没声明过」。
+     * 实测就报了 mem-gc.mjs 两处，全是这个形态（两处都是空实现，不是真缺陷）。
+     *
+     * 判据：只要 `name(…){` 前面紧邻的是 `{` `,` `;` 或行首，就当方法简写（定义）。
+     * 调用位置前面不可能正好是逗号/左花括号。
+     */
+    const inlineMethodDef = line.match(/(?:^|[{,;])\s*(?:async\s+)?(?:\*\s*)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/)
+      && /(?:^|[{,;])\s*(?:async\s+)?(?:\*\s*)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/.exec(line);
+    const methodName = methodDef ? methodDef[1]
+      : (inlineMethodDef ? inlineMethodDef[1] : null);
     /**
      * 【2026-11-10 补·实参里的裸标识符也要查】
      *

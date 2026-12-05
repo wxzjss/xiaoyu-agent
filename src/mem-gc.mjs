@@ -858,7 +858,17 @@ function acquireGcLock(stateDirPath) {
     if (!pid || pid === process.pid) return false;
     try { process.kill(pid, 0); return true; } catch (e) { return e && e.code === 'EPERM'; }
   };
-  try { fs.mkdirSync(dir, { recursive: true }); } catch { return { ok: true, release() {} }; }
+  /**
+   * 【2026-12-05 改·空实现从方法简写改成箭头属性】
+   *
+   * 原来是 `return { ok: true, release() {} }`。语义一样，但写在一行中间时
+   * `check-identifiers` 会把它当**调用** `release()`（它的 methodDef 正则要求
+   * `^\s*name(args) {`，行内对象字面量匹配不上）→ 报「release 没用过也没声明过」。
+   *
+   * 改 `release: () => {}` 一是消掉这个误报，二是「什么都不做的 release」
+   * 本来就更像一个属性而不是方法，读起来也不容易误会成「这里真会干活」。
+   */
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return { ok: true, release: () => {} }; }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const fd = fs.openSync(file, 'wx');    // 原子：不存在才能建
@@ -875,7 +885,7 @@ function acquireGcLock(stateDirPath) {
         },
       };
     } catch (e) {
-      if (!e || e.code !== 'EEXIST') return { ok: true, release() {} };   // 别的错不挡活
+      if (!e || e.code !== 'EEXIST') return { ok: true, release: () => {} };   // 别的错不挡活
       const cur = readLock();
       const stale = !cur || !alive(cur.pid) || (Date.now() - Number(cur.at || 0) > 2 * 3600 * 1000);
       if (stale) { try { fs.unlinkSync(file); } catch {} continue; }

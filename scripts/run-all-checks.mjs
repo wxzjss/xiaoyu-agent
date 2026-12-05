@@ -455,6 +455,29 @@ if (fail) console.log('失败：' + failed.join(', '));
 if (flaked.length) console.log('浏览器卡壳·重跑一次才过：' + flaked.join(', '));
 process.exitCode = fail ? 1 : 0;
 } finally {
-  await iso.stop();
-  console.log('隔离实例已关闭，临时数据已删除');
+  /**
+   * 【2026-12-05 修·收尾失败不许把整轮结论一起吞掉】
+   *
+   * 现场（加压复现，只是 10 个空转循环 + 一条门禁）：跑完全部断言、`回归：1/1 通过`
+   * 都打出来了，紧接着 stop() 因为「临时目录里 Edge 还攥着 profile」抛错 ——
+   * 一个未捕获异常把进程掀翻，退出码变成 1，**上面那句「通过」等于白打**。
+   * 真跑全量时更糟：354/355 的结论会整个消失，只剩一段栈。
+   *
+   * 收尾确实要报（清理失败不许静默，第 5 条），但报法必须是**一行明确的话**，
+   * 而不是让异常替它说话。断言结论由 `process.exitCode` 决定，这里不动它；
+   * 目录没清掉另外记一笔，让清扫器下一轮去收（它认得 xy-check- 前缀）。
+   */
+  try {
+    await iso.stop();
+    console.log('隔离实例已关闭，临时数据已删除');
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    console.log('');
+    console.log('[收尾] 隔离实例清理没做干净：' + msg.split('\n')[0].slice(0, 300));
+    console.log('[收尾] 上面那些断言结论照样算数（见「回归：N/M 通过」）；');
+    console.log('[收尾] 残留目录下一轮开跑时会被 _sweep-tmp 按前缀收掉。');
+    /* 收尾失败本身也是一条要人看见的信息 —— 但只要断言全过，退出码不该被它改。
+     * 这里用一个小技巧：断言本来就红的时候 exitCode 已经是 1，无需再动。 */
+    if (process.exitCode === 0) console.log('[收尾]（断言全过，退出码仍为 0）');
+  }
 }

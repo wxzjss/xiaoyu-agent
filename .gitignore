@@ -26,6 +26,14 @@ _*.err
 _*.out
 _*.json
 
+# 【2026-12-05 解除】`_*.mjs` 这条太粗，把**给门禁用的共享模块**也吞了。
+# 后果：clone 下来跑不动门禁 —— check-chat-e2e / check-compress-silent /
+# check-enter-send 都 `import { readUISource } from './_ui-src.mjs'`，
+# run-all-checks 又 `import('./_sweep-tmp.mjs')`，这两个文件在别的机器上根本不存在。
+# 只放行这两个（都是有专属门禁、被多处 import 的公共件），其余 `_*.mjs` 照旧忽略。
+!scripts/_sweep-tmp.mjs
+!scripts/_ui-src.mjs
+
 # 语音合成本地产物（venv 有几千个文件，绝不能进仓库）
 voice/venv/
 voice/*.mp3

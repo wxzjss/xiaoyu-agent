@@ -49,22 +49,82 @@ console.log('一、不许「建了不删」（要么走 makeTempDir，要么自�
    *   · 两个都没有            → 红（这就是那 7 个 + 536 个残留目录的来源）
    */
   const offenders = [];
-  const files = fs.readdirSync(SCRIPTS).filter((f) => f.endsWith('.mjs') && f !== '_tmp.mjs');
+  const bySweepOnly = [];
+  /* 清扫器认哪些前缀 —— 这是「漏了会不会有人收」的判据来源 */
+  let SWEEP_PREFIXES = [];
+  try {
+    const m = await import('file://' + path.join(SCRIPTS, '_sweep-tmp.mjs').replace(/\\/g, '/'));
+    SWEEP_PREFIXES = m.tmpPrefixes();
+  } catch {}
+  /* 本文件的 ok 是 (cond, name, extra)，跟别的门禁相反 —— 别传反 */
+  ok(SWEEP_PREFIXES.length >= 40,
+    '清扫器能报出它认的前缀列表（不然「系统兜底」这条判不了）',
+    '只拿到 ' + SWEEP_PREFIXES.length + ' 个');
+  const files = fs.readdirSync(SCRIPTS).filter((f) => f.endsWith('.mjs') && f !== '_tmp.mjs'
+    /* 【2026-12-05 加】_sweep-tmp.mjs 是**清扫器本身**，它的「mkdtemp」只出现在
+     * 用来识别 mkdtemp 的正则字面量里（`/mkdtemp(?:Sync)?\s*\(.../`），
+     * 它一个临时目录都不建。判成「建了不删」是门禁在误判自己。
+     * 这条豁免写死在这里，不是靠 `keep-tmp:` 注释 —— 因为它确实不建目录，
+     * 不属于「设计上就该留」。 */
+    && f !== '_sweep-tmp.mjs');
   for (const f of files) {
     const src = fs.readFileSync(path.join(SCRIPTS, f), 'utf8');
     if (!/mkdtempSync\s*\(/.test(src)) continue;
     const usesHelper = /makeTempDir\s*\(/.test(src);
-    const cleansItself = /rmSync\s*\(|rmdirSync\s*\(/.test(src);
-    /* 【2026-11-20】产物目录豁免：publish.mjs 用 mkdtempSync 造的是
-     * dist/release-* 发布包，本来就该留着，不是「临时目录漏删」。
-     * 要豁免必须自己写一行 `keep-tmp:` 注释说明理由，不许偷偷加白名单。 */
+    /**
+     * 【2026-12-05 重写·判据要盯「漏了有没有人收」，不是「文件里有没有那个词」】
+     *
+     * 旧判据只看文本有没有 `rmSync` 这个词 → 82 个门禁里 79 个被判「好」。
+     * 可那 79 个都是**行尾 rmSync**：中途抛 / 断言挂 / 超时被 taskkill / Ctrl-C
+     * 就跑不到那一行。门禁恰恰最常半路挂 —— 于是 C 盘 1.7GB + D 盘 501MB。
+     *
+     * 现在判「有没有兜底」，三条任一条成立即可：
+     *   ① 走 makeTempDir（_tmp.mjs 统一挂 exit/SIGINT/SIGTERM）
+     *   ② 自己挂了 exit 钩子
+     *   ③ **它的前缀被 `_sweep-tmp.mjs` 认出来** —— 系统级兜底：
+     *      这一轮挂了没人收，下一轮 `run-all-checks` 开跑时扫掉
+     * ①② 是这个脚本自己的责任，③ 是系统责任。不想让 81 个文件各挂一遍钩子
+     * （那正是 _tmp.mjs 注释里反对的「81 处重复代码」），所以 ③ 也算数。
+     *
+     * 但 ③ 有个前提必须验：**清扫器真的认得出这个前缀**。下面会 import 清扫器逐条核。
+     */
+    const hasExitHook = /process\.on\(\s*['"]exit['"]/.test(src)
+      || /process\.once\(\s*['"]exit['"]/.test(src);
     const keepByDesign = /keep-tmp:/.test(src);
-    if (!usesHelper && !cleansItself && !keepByDesign) offenders.push(f);
+    /* 这个文件用到的 mkdtemp 前缀（剥注释后扫）
+     *
+     * 【2026-12-05 改·三次】
+     * 第一版只认 `join(tmpdir(), 'x')`，`join(TMPROOT,'live-')` 这类提取不到 → 假红。
+     * 第二版写成 `/mkdtemp(...\(([^;\n]*?)\))/`，可参数里本来就有 `()` ——
+     * `join(tmpdir(), 'xy-bom-')` 会在 `tmpdir()` 的 `)` 处被截断 → 又假红。
+     *
+     * 索性不猜了：**直接问清扫器「这个前缀你认不认」**。
+     * 候选串从 `mkdtemp(` 到本行行尾之间抠，任何「够长的字符串字面量」都算候选，
+     * 只要**有一个**被清扫器认出来，就算这个文件有系统兜底。
+     * 判据盯的是「漏了会不会有人收」，不是「能不能精确解析语法」。
+     */
+    const clean = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const pre = [];
+    for (const line of clean.split('\n')) {
+      if (!/mkdtemp(?:Sync)?\s*\(/.test(line)) continue;
+      const lit = /(['"`])([^'"`$]{4,})\1/g;
+      let x;
+      while ((x = lit.exec(line))) pre.push(x[2]);
+    }
+    if (usesHelper || hasExitHook || keepByDesign) continue;
+    const coveredBySweep = pre.length > 0 && pre.some((x) => SWEEP_PREFIXES.includes(x));
+    if (!coveredBySweep) {
+      const onlyInline = /rmSync\s*\(|rmdirSync\s*\(/.test(src);
+      offenders.push(f + (onlyInline ? '（只有行尾 rmSync，且清扫器不认它的前缀）' : '（完全没删）'));
+    } else {
+      bySweepOnly.push(f);
+    }
   }
   ok(offenders.length === 0,
-    '没有「建了临时目录却不删」的脚本',
+    '没有「建了临时目录却没人收」的脚本',
     offenders.length ? offenders.join(', ') : '');
   console.log('    · 扫了 ' + files.length + ' 个脚本');
+  console.log('    · 其中 ' + bySweepOnly.length + ' 个只靠系统兜底（行尾 rmSync + 清扫器认它的前缀）');
 }
 
 console.log('\n二、_tmp.mjs 本身是好的');

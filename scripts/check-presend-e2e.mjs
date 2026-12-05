@@ -58,7 +58,31 @@ async function typeAndSendByButton(text) {
   })();`);
   await sleep(120);
   await cdp.eval(`document.getElementById('send').click(); return 1;`);
-  await sleep(350);   // sendBuffered 是 async（要 await 一次 cfg），给它一拍
+  /**
+   * 【2026-12-05 修·不再靠「睡 350ms」赌入队完成】
+   *
+   * 原来点完就 `sleep(350)`，然后立刻读队列。可这 350ms 里页面要干：
+   *   sendBuffered（async，要 await 一次 cfg）→ pendingQueue.push
+   *   → savePendingQueue（写 localStorage）→ renderPendingQueue（重渲染）
+   * 平时够用。**全量串行跑时前面几十个门禁占着机器，这一串能拖过 350ms**，
+   * 于是读到的是「还没入队」的中间态：`n=1`（应该是 2）。
+   * 后面 ③④ 接着按「有 2 条」的前提操作，一条断言拖垮三条。
+   *
+   * 2026-12-02 在 ③「直接发送」那格已经踩过同款（busy 抖动），当时的结论是
+   * 「修法不是把间隔压得更短（那还是碰运气），而是点之前把状态钉死并复核」。
+   * 这里照同一套办：**轮询等队列条数真的涨上去，而不是等一个猜出来的毫秒数**。
+   */
+  const before = await cdp.eval('return window.__pq().n;');
+  const want = (Number.isFinite(before) ? before : 0) + 1;
+  const deadline = Date.now() + 5000;
+  let n = before;
+  while (Date.now() < deadline) {
+    n = await cdp.eval('return window.__pq().n;');
+    if (n >= want) break;
+    await sleep(60);
+  }
+  /* 兜底再给一拍渲染时间（条数对了但 DOM 还没刷） */
+  if (n >= want) await sleep(120);
 }
 
 (async () => {
@@ -277,11 +301,35 @@ async function typeAndSendByButton(text) {
       window.__origRunTurn = runTurn;
       runTurn = async ({ text }) => { window.__sent.push(text); };
     `);
+    /**
+     * 【2026-12-05 修·这一格会偶发红，而且是「入队被 2 秒轮询抢先发走」】
+     *
+     * 失败现场有两种样子，都指向同一件事：
+     *   · `{n:0, input:""}`         —— 入队成功但立刻被 flushPendingQueue 摘走了
+     *   · `{n:0, input:"预发送…"}`  —— 干脆没入队（点发送那一刻 busy 抖成 false）
+     *
+     * 机制：页面自己的 2 秒轮询里有 `if (!busy && !_flushingPending && pendingQueue.length) flushPendingQueue()`。
+     * 这里靠 `setInterval(80)` 伪造 busy，而 **setInterval 会漂移** —— 机器一忙就漏拍，
+     * busy 有个几十毫秒的空档，正好被 2 秒轮询撞上，刚入队那条就被当成「她已经不忙了」发走了。
+     *
+     * 这是**测试夹具的漏洞**，不是产品缺陷：生产里 busy 是真状态，不会每 80ms 抖一次。
+     * 修法照 ③ 那格的成例 —— 点之前把 busy 钉死（20ms 一压，漂移追不上），
+     * 入队确认之后才放开，交给下面 idle 那一步去「真的让她闲下来」。 */
+    await cdp.eval(`
+      window.__pinBusy2 = setInterval(function () { busy = true; }, 20);
+      busy = true;
+      clearInterval(window.__holdBusy);   // 两种压法留一个就够，免得互相打架
+      return { busy: busy === true };
+    `);
     await typeAndSendByButton('预发送-等她说完');
     st = await cdp.eval('return window.__pq();');
     ok(st.n === 1 && st.texts[0] === '预发送-等她说完', '入队一条等她说完', JSON.stringify(st));
+    /* 入队确认过了才放开钉住 —— 让下面 idle 能真的把 busy 置 false */
+    await cdp.eval('clearInterval(window.__pinBusy2); window.__pinBusy2 = 0; return 1;');
     const idle = await cdp.eval(`
       clearInterval(window.__holdBusy);
+      clearInterval(window.__pinBusy);
+      clearInterval(window.__pinBusy2);
       busy = false;
       renderPendingQueue();
       return window.__pq();

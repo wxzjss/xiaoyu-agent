@@ -286,6 +286,15 @@ function failureBlock(label, got) {
 /** 成功就把日志删掉，别在临时目录里堆垃圾 */
 function dropLog(got) {
   if (!got || !got.file) return;
+  /* 【2026-12-05 加·想看清「绿了但慢」的现场时，别删】
+   *
+   * 一直只有失败日志会被留下，于是「通过但一步吃了 23 秒」那种
+   * 正在逼近红线的状态永远看不见 —— 而它恰恰是下一次变红的预告。
+   * 排查时设 XY_KEEP_CHECK_LOG=1 就把成功日志也留着。 */
+  if (process.env.XY_KEEP_CHECK_LOG === '1') {
+    console.log('  （日志已保留：' + got.file + '）');
+    return;
+  }
   try { fs.unlinkSync(got.file); } catch {}
 }
 /* 【2026-11-18 加·「浏览器卡了」重跑一次】

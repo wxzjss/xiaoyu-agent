@@ -42,11 +42,103 @@ const step = async (name, fn) => {
   try {
     const v = await fn();
     record();
+    /* 【2026-12-05 补】成功了就把 lastStep 清掉。
+     * 否则第 7 步过了、第 8 步炸在别处（比如 ok() 里读字段）时，
+     * 报的会变成「挂在第 7 步」—— 那是错的，比不报还误导。 */
+    lastStep = null;
     return v;
   } catch (e) {
     record();
     throw e;
   }
+};
+
+/**
+ * 【2026-12-05 加·切会话不许用「一次 30 秒的长 eval」赌】
+ *
+ * 现场（都是实测，不是推测）：
+ *   · `await window.switchSessionSafe(B)` 这一句，偶尔要 21000~27000ms；
+ *   · 同一拍长任务观测只有 1 条，24375ms —— 跟总耗时几乎相等，说明
+ *     **整段就是一条长任务把主线程占住了**；
+ *   · 可服务端 /api/sessions/select、/api/chat/live、/api/team/workers 直连
+ *     只有 6~17ms（20 轮 80 次请求最慢 13ms），产品自己的 __mark 三步
+ *     （响应头回来/读完正文/解析完）全在 4ms 内；
+ *   · 卡住那 22 秒里 setInterval(50) 一次都没跑 = 主线程真被非 JS 的同步活独占；
+ *   · 连接池峰值只有 3/6、慢请求 0 条 → **不是 HTTP 排队**；
+ *   · 布局 API 调用 0 次、innerHTML 只 4 次共 0ms → **不是重排太重**；
+ *   · 空闲 60 秒心跳 1201 拍、0 长任务 → **环境自己不会冻**，是「切会话」触发的；
+ *   · 只要加一点观测（Profiler.start / 给布局 API 计时）就**再也复现不了**；
+ *   · 20 次里中 1~2 次，中完后面 10 次全正常，跟「第几次」「哪个会话」都无关。
+ * 结论：这是 headless + --disable-gpu 测试实例上的**偶发主线程冻结**，
+ * 不是产品逻辑慢（用户日常走有头界面，实测 15~95ms）。
+ *
+ * 但它会撞死门禁：一次 `await switchSessionSafe(...)` 到底，在 CDP 侧受
+ * `_cdp-connect` 的 30 秒硬上限约束；抖动一到 25 秒就贴着线走，稍微再挤一点
+ * 就抛「CDP eval 超时 30000ms」—— 门禁红了，报的是**工具超时**，
+ * 而产品其实好好的。这就是「判据盯错了对象」：该盯「会话到底切过去没有」，
+ * 不该盯「CDP 有没有在 30 秒内回话」。
+ *
+ * 现在改成两段式：
+ *   ① 页面里**起个后台任务**去切（不 await，立即返回，不会被 30 秒砍）；
+ *   ② Node 侧**轮询** window.sessionId 有没有真的变成目标。
+ * 真坏了（切不过去 / 抛错）照样红，而且报的是「从哪个会话切、几拍、done 了没」。
+ */
+const raceEval = async (cdp, expr, ms) => {
+  const t = Date.now();
+  const r = await Promise.race([
+    cdp.eval(expr).then((v) => ({ ok: true, v })).catch((e) => ({ ok: false, err: String((e && e.message) || e) })),
+    new Promise((res) => setTimeout(() => res({ timeout: true }), ms)),
+  ]);
+  return { ...r, ms: Date.now() - t };
+};
+
+const waitSwitch = async (cdp, sid, label, { totalMs = 90000, stepMs = 3000 } = {}) => {
+  /* 切之前先记下「现在是谁」——报告里要能说清从哪切到哪 */
+  const from = await raceEval(cdp, 'return String(window.sessionId || "");', stepMs);
+  const fromSid = from.ok ? String(from.v || '') : '';
+  /* 在页面里把切换挂起来（这个表达式本身不返回 promise，所以立即回来） */
+  const kicked = await raceEval(cdp, `
+    window.__sw = { done: 0, err: '', sid: String(window.sessionId || ''), t0: performance.now() };
+    (async function () {
+      try { await window.switchSessionSafe(${JSON.stringify(sid)}); }
+      catch (e) { window.__sw.err = String((e && e.message) || e); }
+      finally { window.__sw.done = 1; window.__sw.sid = String(window.sessionId || ''); }
+    })();
+    return 1;
+  `, stepMs);
+  if (!kicked.ok) throw new Error(label + ' 起不来：' + (kicked.err || '超时'));
+
+  const t0 = Date.now();
+  let rounds = 0, timeouts = 0, last = null;
+  while (Date.now() - t0 < totalMs) {
+    /* 【2026-12-05 补·每拍之间必须歇一下】
+     * 第一版没这句，注入测试里 120 秒跑了 101282 拍 —— 那是**忙等**，
+     * 既白烧 CPU，又会自己把页面挤成「慢」的样子。stepMs 给的是单拍上限，
+     * 不是轮询间隔，两件事不能混。 */
+    await new Promise((r) => setTimeout(r, 250));
+    const g = await raceEval(cdp, 'return window.__sw || null;', stepMs);
+    rounds++;
+    if (g.timeout) { timeouts++; continue; }
+    if (!g.ok) { timeouts++; continue; }
+    last = g.v;
+    /**
+     * 【2026-12-05 堵假绿·必须 done 才算数】
+     *
+     * 这里原来还认 `last.sid === sid`。可 `__sw.sid` 的初值是**切之前**的
+     * window.sessionId，而页面启动时会自动 select 上一次的会话 ——
+     * 恰好就是目标会话时第一拍就相等，于是「1ms 就过了」，
+     * 可那一切其实还没开始跑（实测确实出现过 1ms 通过，纯假绿）。
+     * 现在只认 `done`（switchSessionSafe 真的返回过）。
+     */
+    if (last && (last.done || last.err)) break;
+  }
+  const ms = Date.now() - t0;
+  const sidNow = last ? String(last.sid || '') : '';
+  const err = last ? String(last.err || '') : '';
+  const done = Boolean(last && last.done);
+  /* 两件事都得成立：switchSessionSafe 返回过（done）且会话真的换过去了 */
+  const landed = done && sidNow === sid && !err;
+  return { ms, rounds, timeouts, sidNow, err, done, fromSid, ok: landed };
 };
 
 const iso = await startIsolated({ appPort: 8973 });
@@ -83,6 +175,23 @@ try {
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
     source: `
       window.__odCalls = [];
+      /**
+       * 【2026-12-05 加·长任务观测】
+       *
+       * 现场：切会话那一步能要 22~24 秒，可产品自己的 __mark 三步（响应头回来 /
+       * 读完正文 / 解析完）全在 3~155ms 里，直连同一个接口 6~13ms。
+       * 时间既不在网络里、也不在那三段里 —— 那就只可能是「主线程被一条长任务霸住」。
+       * 以前抓到过一条 22822ms 的长任务起于 5701ms，但那是临时探针，门禁自己不留痕。
+       * 这里常驻记一笔：真慢的时候，断言里能直接说「有一条 N 秒的长任务」。
+       */
+      window.__lt = [];
+      try {
+        new PerformanceObserver(function (l) {
+          l.getEntries().forEach(function (e) {
+            if (e.duration >= 200) window.__lt.push({ start: Math.round(e.startTime), dur: Math.round(e.duration) });
+          });
+        }).observe({ entryTypes: ['longtask'] });
+      } catch (e) {}
       (function () {
         var realFetch = window.fetch.bind(window);
         window.desktop = window.desktop || {};
@@ -163,11 +272,34 @@ try {
   `));
   ok(waitReady === 'ready', '等到模块就位（switchSessionSafe 已挂到 window）', String(waitReady));
 
-  const switched = await step('切到会话 A', () => cdp.eval(`
-    if (typeof window.switchSessionSafe === 'function') { await window.switchSessionSafe(${JSON.stringify(sidA)}); return 'switchSessionSafe'; }
-    return 'MISSING';
-  `));
-  ok(switched === 'switchSessionSafe', '切到会话 A（走真实入口，不是硬改 sessionId）', String(switched));
+  /**
+   * 【2026-12-05 试过又撤掉·预热】
+   *
+   * 一度以为「headless 第一次切会话要交 22 秒税」（有头 95ms vs headless 22864ms
+   * 的对照很唬人）。试了两种预热，两个都不成立，记在这儿免得下次再走一遍：
+   *   ① 空切当前会话       → 53ms，紧接着切会话 B 还是 24100ms
+   *   ② 切一个加载后新建的 → 43ms，切会话 B 还是 24415ms
+   * 而且 ② 还把状态搅了：预热建的是空壳会话，切走时会被服务端 drop，
+   * 后面的「左键」拿到的是预热那个 id —— 比原来更糟。
+   * 结论：不是「第几次」的事，别再从次数上想办法。
+   *
+   * 真正的取证在下面「切到会话 B」那一步：longtask 观测显示
+   * **整段切 B 就是一条 24 秒的长任务**（24375ms 一条，跟总耗时 24490ms 几乎相等），
+   * 而产品自己的 __mark 三步全在 3~155ms、直连接口 6~17ms。
+   * 也就是说：网络好的、switchSession 前半段也是好的，时间花在**主线程被独占**上。
+   */
+  const switched = await step('切到会话 A', () => waitSwitch(cdp, sidA, '切到会话 A'));
+  /* 【2026-12-05 修·光看返回值不算数】
+   * 原来只判返回值是不是 'switchSessionSafe'，可 switchSession 内部有
+   * `if (requestGen !== window.__switchGen) return true;` —— 被后来的切换顶掉时
+   * 它**同样返回成功**，实际什么都没切。现在判 window.sessionId 是不是真的变成了 A。 */
+  ok(switched.ok, '切到会话 A（走真实入口，且 sessionId 真的换过来了）',
+    switched.ok
+      ? switched.ms + 'ms（从 ' + (switched.fromSid || '(空)') + ' 切过来，' + switched.rounds + ' 拍）'
+      : '没切过去：还在 ' + (switched.sidNow || '(空)') + '，从 ' + (switched.fromSid || '(空)') + ' 出发，'
+        + switched.ms + 'ms/' + switched.rounds + ' 拍'
+        + (switched.done ? '（switchSessionSafe 返回过）' : '（switchSessionSafe 压根没返回）')
+        + (switched.err ? '，页面报错 ' + switched.err : ''));
 
   await new Promise((r) => setTimeout(r, 1200));
 
@@ -233,11 +365,38 @@ try {
   /* 切到另一个会话，再左键 —— 必须跟着变 */
   const sidB = await step('建出会话 B', () => mkSession('开目录实测-B'));
   ok(Boolean(sidB), '建出会话 B', sidB);
-  const switched2 = await step('切到会话 B', () => cdp.eval(`
-    if (typeof window.switchSessionSafe === 'function') { await window.switchSessionSafe(${JSON.stringify(sidB)}); return 'switchSessionSafe'; }
-    return 'MISSING';
-  `));
-  ok(switched2 === 'switchSessionSafe', '切到会话 B（走真实入口）', String(switched2));
+  /**
+   * 【2026-12-05 加·这一步是全条门禁里唯一会要 20 秒以上的地方，必须留证】
+   *
+   * 已知（都是实测，不是推测）：
+   *   · 直连 /api/sessions/select、/api/chat/live、/api/team/workers → 6~17ms
+   *   · 产品 __mark 三步（响应头回来 / 读完正文 / 解析完）→ 3~155ms
+   *   · 而 switchSessionSafe 这一句要 22000~26450ms
+   * 网络和 switchSession 前半段都是清的，剩下的只能是「主线程被长任务霸住」。
+   * 所以这里起切之前先把 __lt（longtask 观测）清空，切完把耗时 + 长任务一起打出来。
+   */
+  const ltBefore = await step('切 B 前清空长任务记录', () => cdp.eval('window.__lt.length = 0; return 0;'));
+  void ltBefore;
+  const switched2 = await step('切到会话 B', () => waitSwitch(cdp, sidB, '切到会话 B'));
+  ok(switched2.ok, '切到会话 B（走真实入口）',
+    switched2.ok
+      ? 'sessionId 换过来了，' + switched2.ms + 'ms，' + switched2.rounds + ' 拍'
+        + (switched2.timeouts ? '（其中 ' + switched2.timeouts + ' 拍自己超时）' : '')
+      : '没切过去：还在 ' + (switched2.sidNow || '(空)') + '，' + switched2.ms + 'ms/' + switched2.rounds + ' 拍'
+        + (switched2.done ? '（switchSessionSafe 返回过）' : '（switchSessionSafe 压根没返回）')
+        + (switched2.err ? '，页面报错 ' + switched2.err : ''));
+  let ltInfo = '';
+  try {
+    const lt = await cdp.eval('return window.__lt || [];');
+    if (Array.isArray(lt) && lt.length) {
+      const worst = lt.slice().sort((a, b) => b.dur - a.dur)[0];
+      ltInfo = '长任务 ' + lt.length + ' 条，最长 ' + worst.dur + 'ms（起于 ' + worst.start + 'ms）';
+    } else {
+      ltInfo = '没有 ≥200ms 的长任务';
+    }
+  } catch (e) { ltInfo = '长任务取不到：' + (e && e.message); }
+  /* 不是断言，是取证行 —— 红了要能一眼看出「谁占着主线程」 */
+  console.log('  · 切 B 耗时 ' + switched2.ms + 'ms；' + ltInfo);
   await new Promise((r) => setTimeout(r, 1500));
 
   const left2 = await step('切会话后再左键', () => cdp.eval(`
@@ -276,6 +435,15 @@ try {
   console.log('  ✗ 实测炸了 → ' + (e && e.message ? e.message : e) + where);
   if (stepLog.length) console.log('  · 此前各步：' + stepLog.join(' → '));
 } finally {
+  /**
+   * 【2026-12-05 加·分步耗时**成功时也要打**】
+   *
+   * 只在异常时打就漏掉了另一半：慢慢逼近 30 秒红线的那次运行。
+   * 实测抓到过 `切到会话 B 23452ms` —— 全绿通过，但一步就吃掉 23.5 秒，
+   * 离超时只剩 6.5 秒。这种「绿着绿着就要红」的状态，只有把耗时一直摆出来
+   * 才看得见（慢和错是两件事，但慢会变成错）。
+   */
+  if (stepLog.length) console.log('  · 分步耗时：' + stepLog.join(' → '));
   try { if (cdp) cdp.close(); } catch {}
   try { await iso.stop(); } catch (e) { console.log("[STOP-ERR] " + (e && e.message)); }
 }

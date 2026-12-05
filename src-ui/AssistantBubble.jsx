@@ -55,13 +55,24 @@ function TypedText({ text, animate, streaming, segKey, className, attrs }) {
         const dt = last ? Math.min(0.12, Math.max(0, (now - last) / 1000)) : 0.016;
         last = now;
         const gap = target - cur;
-        /* 150 字/秒 = 正常阅读速度；一次来一大坨时临时提速，免得拖成「卡住」 */
-        const cps = gap > 300 ? 420 : 150;
-        cur = Math.min(target, cur + Math.max(1, Math.round(cps * dt)));
+        /* 【2026-11-23 真流式】小步增量直接落地，不做二次「打字」。
+         * 服务端本来就是 150 字/秒推过来的，这里再按 150 字/秒播一遍 = 双重延迟，
+         * 字一多就积压、屏幕上就是「一顿一顿」。只有一次来一大坨（补画 / 快照模式）
+         * 才保留吐字动画，用来平滑突现。 */
+        if (gap <= 60) {
+          cur = target;
+        } else {
+          /* 150 字/秒 = 正常阅读速度；一次来一大坨时临时提速，免得拖成「卡住」 */
+          const cps = gap > 300 ? 420 : 150;
+          cur = Math.min(target, cur + Math.max(1, Math.round(cps * dt)));
+        }
         curRef.current = cur;
         // Markdown rebuilds its DOM for each visible prefix. Keep the typing clock,
         // but batch intermediate prefixes and always publish the final one immediately.
-        if (cur === target || now - lastPublish >= 50) {
+        /* 【2026-11-24】50ms → 100ms：打字机每发布一次就要把整段 Markdown
+           重建一遍 DOM，多会话/多子Agent 并发时这是主线程的大头。100ms 一次
+           视觉上照样是「一个字一个字冒」，重画量直接砍半。 */
+        if (cur === target || now - lastPublish >= 100) {
           lastPublish = now;
           setShown(cur);
         }

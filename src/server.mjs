@@ -19,6 +19,9 @@ import { spectatorsOf, isSpectator, setSpectators, forgetSpectatorSession } from
 // 顶栏那个「小鱼」按钮：默认在场，禁用后这个会话后面的话她一个字都不发。
 import { fishOn, setFishOn, forgetFishSession } from './fish-presence.mjs';
 import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
+/* 【2026-12-06 加】删会话要清「压缩史」那本账（按会话 id 一个文件）。
+ * 不清就是孤儿，且 id 复用时会串到新会话头上（见 forgetCtxLive 的注释）。 */
+import { forgetCtxLive } from './ctx-live.mjs';
 /* 【2026-11-19 加】工具「正在跑」的落盘账。历史不是唯一证据 —— 整轮没落盘时
  * 只有这本账知道「她刚才调过什么」。见 src/tool-journal.mjs 顶部注释。 */
 import { liveTools } from './tool-journal.mjs';
@@ -445,6 +448,11 @@ function forgetEverythingAboutSession(id) {
    * 实测 4 个文件 / 10.5MB，其中 7.6MB 属于已经被压缩过好几轮的老会话。
    * 走 .trash 不 unlink：那是主人亲口打的字被截断前的样子，他可能想找回。 */
   step('oversize', () => forgetOversize(id));             // 超窗截断前的原文
+  /* 【2026-12-06 加·第八种形态】`.state/ctx-live/<会话id>.json` 存的是这个会话的
+   * 压缩史（压过几次、每次从多少到多少）。**id 一个文件**，跟 peers/plan 同形，
+   * 静态哨兵扫 `x[sessionId] =` 扫不到它 —— 是新写的那条门禁当场抓出来的。
+   * 不清的后果：id 复用之后新会话一开口，实况块就说「你已经压过 5 次」。 */
+  step('ctx-live', () => forgetCtxLive(id));              // 上下文实况 / 压缩史
   return done;
 }
 
@@ -11162,6 +11170,35 @@ const server = createServer(async (req, res) => {
      *  这个重开就只剩副作用 —— 所以整段拿掉。
      *  现在规矩很干脆：主人亲手退出 = 真退出，绝不自己爬起来。
      *  只有我调 /api/app/restart（带 byTool）时，才由那条路径自己处理重开。 */
+    /* 【2026-12-06 加·退出前等它们真落完盘】
+     *
+     * 主人原话：「一切落盘机制都要求必须实时落盘，我不想看到手动停止，
+     * 或退出重进后最新的那部分消息（包括工具调用消息等）没有落盘或没在界面上显示」。
+     *
+     * 原来这段 abort 完立刻就 `json(res,200)` 返回，主进程只再等 300ms 就 app.exit(0)。
+     * 而 abort 只是「发个信号」—— 真正把这一轮接回历史、写会话、删草稿的是
+     * 各轮自己的 finally，里面要 commitWireBack + saveSession（几百 KB 的会话文件）。
+     * 300ms 内跑不完的部分就随进程一起消失：屏幕上刚才明明还在的工具卡，
+     * 重进就没了。
+     *
+     * 现在：abort 之后**等 runningTurns 里这几条真的消失**（finally 会删）
+     * 再返回，最多等 3 秒 —— 等不到也照样返回，绝不把退出卡死。
+     * 所以下面主进程那 300ms 是从「已经落完盘」开始算的，不是从「刚发完信号」算的。
+     */
+    if (ids.length) {
+      const _deadline = Date.now() + 3000;
+      await new Promise((resolve) => {
+        const tick = () => {
+          let left = 0;
+          try {
+            for (const id of ids) if (runningTurns.has(String(id))) left++;
+          } catch { left = 0; }
+          if (!left || Date.now() > _deadline) return resolve();
+          setTimeout(tick, 40);
+        };
+        tick();
+      });
+    }
     json(res, 200, { ok: true, count: ids.length, ids });
     return;
   }
@@ -13444,21 +13481,28 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
      */
     const commitToolsNow = () => {
       try {
-        // wire 里所有 tool 结果，按 tool_call_id 归堆
-        const doneIds = new Set();
-        for (const m of wireMessages) {
-          if (m && m.role === 'tool' && m.tool_call_id) doneIds.add(String(m.tool_call_id));
-        }
         let added = 0;
         for (const m of wireMessages) {
           if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls) || !m.tool_calls.length) continue;
           if (m.context || committed.has(m) || wireSeenBefore.has(m) || seenBefore.has(m)) continue;
-          // 这一组必须每个 id 都有结果，否则先不接（等下一次）
-          let all = true;
-          for (const tc of m.tool_calls) {
-            if (!doneIds.has(String(tc && tc.id ? tc.id : ''))) { all = false; break; }
-          }
-          if (!all) continue;
+          /**
+           * 【2026-12-06 改·「工具还在跑」的那一组也要先落盘】
+           *
+           * 主人原话：「一切落盘机制都要求必须实时落盘，我不想看到手动停止，
+           * 或退出重进后最新的那部分消息（包括工具调用消息等）没有落盘」。
+           *
+           * 原来这里是「这一组必须每个 id 都有结果，否则先不接」——
+           * 一组三个工具只要有一个还没回来，**整组（assistant + 所有已回来的结果）
+           * 一条都不落盘**。而跑长工具（装包、全量回归、跑脚本）时这组能挂好几分钟，
+           * 这段时间里进程一没（任务管理器结束、断电、崩溃），
+           * 屏幕上刚才明明还看得见的工具卡，重进就整片消失。
+           *
+           * 为什么敢先落「缺结果的组」：发给模型的**不是** history，是 llm.mjs 再走
+           * 一遍 `wireMessage()` —— 它的 `closeOpen()`（llm.mjs:531-538）会给每个
+           * 没回传的 id 补一条「（这条工具结果没有回传）」。所以历史上的悬空
+           * tool_calls 不会 400；后面结果真的回来时，下面那段再接着往上补。
+           */
+          /* 去重照旧：已经在别处接过的不再接 */
           // 指纹去重：最近 40 条里已经有同一批就不接
           const key = m.tool_calls.map((t) => String(t && t.id ? t.id : '')).join(',');
           const tailFrom = Math.max(0, history.length - 40);
@@ -15036,12 +15080,40 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
                 if (_um && _um.role === 'user' && !_um.context) { _lastUser = _q; break; }
               }
               let _landed = false;
+              let _landedText = '';
               for (let _q = _s.messages.length - 1; _q > _lastUser; _q--) {
                 const _am = _s.messages[_q];
-                if (_am && _am.role === 'assistant' && !_am.context) { _landed = true; break; }
+                if (_am && _am.role === 'assistant' && !_am.context) {
+                  _landed = true;
+                  const _c = typeof _am.content === 'string' ? _am.content : '';
+                  _landedText = _c + '\n' + _landedText;
+                }
               }
-              if (!_landed) {
+              /**
+               * 【2026-12-06 修·「停止」把最后那段正文吃掉】
+               *
+               * 主人原话：「我不想看到手动停止……后最新的那部分消息没有落盘」。
+               *
+               * 原来这里的判据是 `if (!_landed)` —— 而 `_landed` 是「这一轮有没有
+               * 落过 assistant」。可**每跑完一批工具，commitToolsNow 就会落一条
+               * assistant**（带 tool_calls 的那条，正文是工具前那句旁白）。
+               * 于是最常见的那种场面 —— 她调完一组工具、正在说最后那段话时主人点停止 ——
+               * 整轮已经有 assistant 了，`_landed` 为真，草稿里那段刚说出来的正文
+               * **整段被丢掉**，只有思考被挂上去。
+               * 屏幕上刚才还看得见的话，重进就没了。
+               *
+               * 现在改成看「这段话落没落过」而不是「这一轮落过没有」：
+               * 草稿里的正文在历史里找不到，就补一条进去。
+               */
+              const _flatLanded = _landedText.replace(/\s+/g, '');
+              const _flatMine = _body.replace(/\s+/g, '');
+              const _alreadyIn = !!(_flatMine && _flatLanded && _flatLanded.includes(_flatMine));
+              if ((_body && !_alreadyIn) || (!_body && !_landed)) {
                 const _msg = { role: 'assistant', content: _body, _text: _body, _stopped: true, at: Date.now() };
+                /* 【2026-12-06】盖轮次号 —— 前端靠 `_turn` 判断「直播那半是不是已经落进历史」，
+                 * 不打这个标，重画时同一段话会跟直播残留叠成两条。
+                 * 跟 commitToolsNow 那边同一口径，别只改一处。 */
+                try { if (live && live.turnId) _msg._turn = live.turnId; } catch {}
                 /* 【2026-11-17】思考一起带上：这是这一轮真想过的东西，
                  * 不接回来的话柜子里就是空白，主人说"消息全消失"就是这个。 */
                 if (_think) _msg._reasoning = _think;

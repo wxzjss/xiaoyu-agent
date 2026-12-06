@@ -81,6 +81,11 @@ import {
 } from './compress.mjs';
 // 压缩要我亲手挑重点（2026-10-30 主人原话：不许外包给模型）。
 import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate, clearSelfNote } from './self-compress.mjs';
+/* 【2026-12-06 加】上下文实况：让她每轮都看得见「用了多少 / 窗口多大 / 压过几次」。
+ * 这个模块只管**记账**和**拼文案**，绝不改历史、绝不发请求 —— 所以放在这里无所谓同步。 */
+import { noteUsage, realUsageOf, noteCompress, ctxLiveText, compressLogOf } from './ctx-live.mjs';
+/* 这一轮的压缩水位（自动档按模型窗口算，主人也可以关掉/写死）。 */
+import { effectiveContextLimit } from './settings.mjs';
 // 【2026-11 全面重做压缩】内核：到线就动手，不再等我看见提示才想起来压。
 // 老的那套 `thinHistory`（trim-tools.mjs）不再用了 —— 它只在「这一轮的工具过程」里擦，
 // 历史里几百条旧工具结果碰都不碰，而后者才是大头。slimHistory 是它的超集。
@@ -659,7 +664,31 @@ export function contextMessage(sessionId = 'default', opts = {}) {
    * 而它只有 175 字、一个字都不会变 —— 恒定块不许排在易变块后面，这条现在是门禁。
    */
   const _memT = retargetOwnerText(memory, _who);
-  return [_head, _tail, _silent, _docs, _memT, _plan, _now].filter(Boolean).join('\n\n');
+  /**
+   * 【2026-12-06 加·上下文实况】
+   *
+   * 主人原话：「要求 ai 能实时看到当前会话的上下文情况以及当前模型的上下文上限
+   * （这一点绝对要是真实的，不要出问题）」。
+   *
+   * 原来整段提示里**一个 token 数字都没有** —— 她能看到的只有量线越过某档时
+   * 才冒出来的那一句〔量线 40%〕，而且那还是本地按字符估的。
+   * 于是「上下文快满了」这件事她只有等程序喊才知道，估算一偏她就永远看不见。
+   *
+   * 现在挂在**最末尾**（`_now` 之后）：这个块每轮都在变（时间、水位），
+   * 放在前面会把记忆本、清单、项目说明的缓存全顶掉。放最后，一文钱不亏。
+   *
+   * 取不到真数就明写「还不知道 / 这是估的」，**绝不拿估算冒充真值** ——
+   * 那正是主人这次点名不许出的问题。
+   */
+  let _ctxLive = '';
+  try {
+    const _m = String(modelNameForSession(sessionId) || '');
+    _ctxLive = ctxLiveText(sessionId, { model: _m, limit: effectiveContextLimit(_m) });
+  } catch (e) {
+    try { console.warn('[ctx-live] 实况块拼失败（不影响这一轮）：' + String((e && e.message) || e)); } catch {}
+    _ctxLive = '';
+  }
+  return [_head, _tail, _silent, _docs, _memT, _plan, _now, _ctxLive].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -1818,6 +1847,18 @@ for (let round = 0; round < config.maxRounds; round++) {
       warnedRec.tier = 0;
       warnedRec.at = 0;
       midWarned = 0;
+      /* 【2026-12-06 加】记账：这次压了多少 → 到多少。
+       * 「连续提醒压缩好几次」这件事只靠当前水位看不出来，得有这本账。
+       * 记失败不许影响压缩本身。 */
+      try {
+        noteCompress(sessionId || ctxNow()?.sessionId || '', {
+          before: Number(compressed.before) || 0,
+          after: Number(compressed.after) || 0,
+          limit: Number(compressed.limit) || 0,
+          tier: String(compressed.trigger || ''),
+          at: Date.now(),
+        });
+      } catch {}
       /**
        * 【2026-11-17】这份笔记已经用掉了，作废掉（写墓碑）。
        *
@@ -2396,6 +2437,9 @@ for (let round = 0; round < config.maxRounds; round++) {
       usageTotal = sumUsage(usageTotal, usage);
       // 最后一次请求的原始用量：它的 prompt_tokens 就是「当前上下文有多大」
       lastUsage = { ...usage };
+      /* 【2026-12-06 加】把真数记进实况账 —— 下一轮 contextMessage 里那段
+       * 「上下文实况」全靠它。只认真实 prompt_tokens，估的一律不进这个账。 */
+      try { noteUsage(sessionId, { tokens: Number(usage.prompt_tokens ?? 0), model: turnModel, at: Date.now() }); } catch {}
 
       /**
        * 拿这一轮的真实用量，校准一下估算。
@@ -3129,7 +3173,25 @@ for (let round = 0; round < config.maxRounds; round++) {
        */
       if (win > 0) {
         try {
-          const midTokens = estimateTokens(messages, sessionId);
+          /**
+           * 【2026-12-06 改·量线先用真数，估的只当兜底】
+           *
+           * 原来一律 `estimateTokens(messages, sessionId)` —— 纯本地按字符估。
+           * 校准系数（calibRatio）就是为了补这个偏差才存在的，实测同一份历史
+           * 估算 47,439 而网关报 76,603（差 1.6 倍）。估算偏一点没关系，
+           * 偏了还在**每档边界**上判「该不该喊」，就会喊错：
+           * 明明 68% 报成 70%（白喊一次「极限」），或者 72% 报成 65%（一句不吭）。
+           * 主人报的「系统连续提醒压缩了好几次还提醒压缩」，一半是这个来的。
+           *
+           * 现在：这一轮只要拿到过网关回执，就用那条真实 prompt_tokens 当水位
+           * （它**就是**当前上下文大小）；一次回执都没拿到时才用估算。
+           * 两者差着量级，不能混着用，所以只在「有真数」和「没真数」之间切换，
+           * 不做加权平均 —— 平均出来的数既不是真值也不是估算，最没法解释。
+           */
+          const _real = realUsageOf(sessionId);
+          const _realNow = _real && _real.tokens > 0 && lastUsage && Number(lastUsage.prompt_tokens) > 0
+            ? _real.tokens : 0;
+          const midTokens = _realNow > 0 ? _realNow : estimateTokens(messages, sessionId);
           /**
            * 【2026-11-01 修·压缩完必须能重新提醒】
            *

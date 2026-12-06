@@ -172,9 +172,27 @@ if (typeof buildMerged === 'function') {
       if (r.length > 1 && !asst[at].actionOwner) {
         errs.push('多段轮的链尾没打 actionOwner（渲染层靠它放行）');
       }
+      /* ③ 「复制」放的是同一条 div 里的 .bubble —— 按钮搬到链尾之后，
+       *    不把整轮正文汇到链尾，复制就只拷到最后一段（以前挂链头时只拷第一段，
+       *    一样是断的，只是断在另一头）。 */
+      if (r.length > 1) {
+        const wantCopy = [];
+        for (const i of r) {
+          for (const b of (asst[i].bubbles || [])) {
+            const s = String(b == null ? '' : b);
+            if (s) wantCopy.push(s);
+          }
+        }
+        const got = Array.isArray(asst[at].copyBubbles) ? asst[at].copyBubbles : null;
+        if (!got) {
+          errs.push('多段轮的链尾没有 copyBubbles —— 复制只会拷到最后一段');
+        } else if (got.join('\u0001') !== wantCopy.join('\u0001')) {
+          errs.push('copyBubbles 是 [' + got.join(' | ') + ']，应为整轮 [' + wantCopy.join(' | ') + ']（复制会漏段）');
+        }
+      }
     }
 
-    /* ③ 用量行别在搬家路上掉/重 */
+    /* ④ 用量行别在搬家路上掉/重 */
     if (usageRows !== c.want.usageRows) {
       errs.push('用量行 ' + usageRows + ' 行，应 ' + c.want.usageRows + ' 行' +
         (usageRows < c.want.usageRows ? '（用量掉没了）' : '（重复显示）'));
@@ -240,6 +258,29 @@ t.ok('渲染层放行链尾（if (it.cont && !it.actionOwner) return）',
       mOwner.index > mBase.index,
       mOwner.index > mBase.index ? '' : '写在前面会被 .cont 那条盖掉');
   }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * ④ 复制：按钮得真的拿到整轮正文，而不是自己那条 div 里的
+ * ══════════════════════════════════════════════════════════════════════════ */
+{
+  const html = fs.readFileSync('public/index.html', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  /* 注释里那段说明也提到 getText，所以先剥注释再找实现，免得被自己的注释骗过 */
+  const m = /function attachCopyBtn\s*\(([^)]*)\)/.exec(html);
+  t.ok('attachCopyBtn 收第二个参数（整轮正文的取法）', !!m && m[1].split(',').length >= 2,
+    m ? '签名：(' + m[1] + ')' : '没找到 attachCopyBtn 实现');
+  t.ok('attachCopyBtn 真的用了它（不是收了参数不用）',
+    /typeof\s+getText\s*===\s*'function'/.test(html) && /getText\s*\(\)/.test(html));
+
+  /* 【先剥注释再找】上一次栽过：注释里写着「把整轮正文汇总到 copyBubbles 上」，
+   * 正则照样匹配到 —— 于是把注入改成 `const _cb = null` 门禁仍然报绿。
+   * 判据要落在**真的读了 it.copyBubbles**，不是读到一句说明。 */
+  const jsxNC = jsx.replace(/\/\*[\s\S]*?\*\//g, '');
+  const callM = /window\.attachCopyBtn\s*\(\s*w\s*,\s*([\s\S]{0,300}?)\)\s*;/.exec(jsxNC);
+  const secondArg = callM ? callM[1].trim() : '';
+  t.ok('渲染层真的读了 it.copyBubbles 再交给复制按钮',
+    /\bit\.copyBubbles\b/.test(jsxNC) && secondArg.length > 8 && !/^undefined$/.test(secondArg),
+    callM ? '第二个实参：' + secondArg.slice(0, 80) : '没有以 (w, …) 的形式调用 attachCopyBtn');
 }
 
 t.done();

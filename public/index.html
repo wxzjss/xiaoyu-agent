@@ -9867,7 +9867,19 @@ function renderDiffView(body, files) {
  * 重建一遍，选区一断就白选（这就是「复制不了」的真身）。
  * 给个按钮，一次点完，不跟流式打架。
  */
-function attachCopyBtn(wrap) {
+/**
+ * 【2026-12-06 加·第二个参数：整轮正文的取法】
+ *
+ * 这个按钮一直是「只看自己这一条 div 里的 .bubble」。可一轮「说 → 调工具 → 再说」
+ * 在 2026-11-26 之后被拆成**好几个** .msg，于是复制永远只能拿到其中一段：
+ * 以前按钮挂链头 → 只拷到第一段；现在按钮挂链尾 → 只拷到最后一段。
+ * 一样是断的，只是断在另一头。
+ *
+ * 所以给调用方留一个口子：传了 getText 就用它（items.js 在收尾 pass 里把整轮的
+ * 正文汇总到链尾的 copyBubbles 上），没传就仍然走下面这套 DOM 兜底
+ * —— MateBubble 那边没传，行为一个字不变。
+ */
+function attachCopyBtn(wrap, getText) {
   if (!wrap || wrap.querySelector('.copyBtn')) return;
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -9877,12 +9889,18 @@ function attachCopyBtn(wrap) {
   btn.onclick = async () => {
     let t = '';
     try {
-      // 流式中的气泡 textContent 只是"已经画出来的"，_rawText 才是全文
-      const bs = [...wrap.querySelectorAll('.bubble')];
-      t = bs.map((b) => (typeof b._rawText === 'string' ? b._rawText : b.textContent) || '')
-        .join('\n\n')
-        .trim();
-    } catch {}
+      if (typeof getText === 'function') t = String(getText() || '');
+    } catch (e) { t = ''; }
+    if (!t.trim()) {
+      try {
+        // 流式中的气泡 textContent 只是"已经画出来的"，_rawText 才是全文
+        const bs = [...wrap.querySelectorAll('.bubble')];
+        t = bs.map((b) => (typeof b._rawText === 'string' ? b._rawText : b.textContent) || '')
+          .join('\n\n')
+          .trim();
+      } catch {}
+    }
+    t = String(t || '').trim();
     if (!t) {
       btn.textContent = '没文字';
       setTimeout(() => { btn.textContent = '⧉ 复制'; }, 1200);

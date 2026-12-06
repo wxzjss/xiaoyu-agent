@@ -1359,6 +1359,21 @@ export function buildMerged(snap) {
     if (!_tail.model) _tail.model = _head.model || '';
     if (!_tail.replyChars) _tail.replyChars = _head.replyChars;
     if (!_tail.userChars) _tail.userChars = _head.userChars;
+    /* 【2026-12-06 加·「复制」得拷整轮，不是只拷搬家后落在尾巴那一段】
+     * 复制按钮读的是 `wrap.querySelectorAll('.bubble')` —— 它只看自己那一条 div。
+     * 一轮被拆成多条 .msg 之后，按钮挂哪头就只能拷到哪一段（以前挂链头 = 只拷到
+     * 第一段，现在挂链尾 = 只拷到最后一段，一样是断的）。
+     * 这里把整轮各段的正文按顺序汇总到链尾，渲染层把它当 getText 传给复制按钮。 */
+    {
+      const _all = [];
+      for (let _k = _i; _k <= _lastAsstIdx; _k++) {
+        const _y = items[_k];
+        if (_y && _y.kind === 'assistant' && Array.isArray(_y.bubbles)) {
+          for (const _b of _y.bubbles) { const _s = String(_b == null ? '' : _b); if (_s) _all.push(_s); }
+        }
+      }
+      if (_all.length) _tail.copyBubbles = _all;
+    }
     _head.actionMoved = true;                        /* 渲染层/样式：这条不再给按钮留位 */
   }
 

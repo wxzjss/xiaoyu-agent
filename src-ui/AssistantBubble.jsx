@@ -158,7 +158,16 @@ export default function AssistantBubble({ it, ask, streaming, modelBadge }) {
     try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
     try { window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []); } catch (e) {}
     try { window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts); } catch (e) {}
-    try { window.attachCopyBtn && window.attachCopyBtn(w); } catch (e) {}
+    /* 【2026-12-06 加·复制要拷整轮】
+     * 不带第二个参数时，复制只读自己这条 div 里的 .bubble —— 多段轮的按钮
+     * 现在挂在链尾，那样就只能拷到最后一段。items.js 收尾时把整轮正文汇总到
+     * 链尾的 copyBubbles 上，这里原样交给它；没有这个字段（单段轮）就不传，
+     * 走老路。 */
+    try {
+      const _cb = it.copyBubbles;
+      window.attachCopyBtn && window.attachCopyBtn(w,
+        Array.isArray(_cb) && _cb.length ? () => _cb.join('\n\n') : undefined);
+    } catch (e) {}
   }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text]);
 
   /* 超过 4 万字的长回复折起来（阈值和原来一致；短回复一个字都不折） */

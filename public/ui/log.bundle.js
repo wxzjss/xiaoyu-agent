@@ -8485,6 +8485,19 @@
       if (!_tail.model) _tail.model = _head.model || "";
       if (!_tail.replyChars) _tail.replyChars = _head.replyChars;
       if (!_tail.userChars) _tail.userChars = _head.userChars;
+      {
+        const _all = [];
+        for (let _k = _i; _k <= _lastAsstIdx; _k++) {
+          const _y = items[_k];
+          if (_y && _y.kind === "assistant" && Array.isArray(_y.bubbles)) {
+            for (const _b of _y.bubbles) {
+              const _s = String(_b == null ? "" : _b);
+              if (_s) _all.push(_s);
+            }
+          }
+        }
+        if (_all.length) _tail.copyBubbles = _all;
+      }
       _head.actionMoved = true;
     }
     const _liveEnded = snap.live?.running === false && !awaitingHistory;
@@ -9122,7 +9135,11 @@
       } catch (e) {
       }
       try {
-        window.attachCopyBtn && window.attachCopyBtn(w);
+        const _cb = it.copyBubbles;
+        window.attachCopyBtn && window.attachCopyBtn(
+          w,
+          Array.isArray(_cb) && _cb.length ? () => _cb.join("\n\n") : void 0
+        );
       } catch (e) {
       }
     }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text]);

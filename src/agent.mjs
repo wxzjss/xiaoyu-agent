@@ -985,9 +985,22 @@ const _truncIds = new Map();
          * 修法跟 resumeNote 同一套：给它们各自一个专属标记，重建时放行。
          * 标记在生成处打（server.mjs 的 prelude / 开场提示），不在这里猜。
          */
+        /* 【2026-12-06 加·`_sysNote` 要跟着重建活下来】
+         *
+         * 主人要求：「AI 能看到的系统提示、系统提醒要像上下文一样可以落盘，
+         * 但也要像上下文一样可被压缩」。
+         *
+         * 光让 sessions-core 读回来还不够 —— 这里是**每一轮开头**把 messages 清空重拼，
+         * 判据是 `!m.context`。`_sysNote` 全都带 context:true（前端不画成主人说的话），
+         * 于是哪怕读回来了，这一轮一开头又整条踢掉，等于白落盘。
+         *
+         * 所以放行它。放行之后它就跟普通历史一样：一直在上下文里，
+         * 直到压缩把它折进摘要（compress.mjs 那边同步放开了 _sysNote 的素材资格）。
+         */
         const withoutCtx = rest.filter((m) => !m.context || isSummary(m) || (m && m.resumeNote === true)
           || (m && m._prelude === true)
-          || (m && m._turnStartHint === true));
+          || (m && m._turnStartHint === true)
+          || (m && m._sysNote === true));
         messages.length = 0;
         messages.push(...sys, { role: 'user', content: ctx, context: true }, ...withoutCtx);
       }
@@ -2119,6 +2132,8 @@ for (let round = 0; round < config.maxRounds; round++) {
                * 前端画成大大的 SysNote 框。主人要求重续全程静默，这里同样去掉。
                * 也加 _dropRetryHint：一次性指令，别沉淀进历史（不然写 8 次就是 8 条）。 */
               _dropRetryHint: true,
+              /* 【2026-12-06】显式退货：截断续写指令是一次性的，不许读盘回来、不许接回历史 */
+              _sysDropped: true,
               context: true,
             });
             _truncated = false;
@@ -2309,6 +2324,8 @@ for (let round = 0; round < config.maxRounds; round++) {
               _internal: true,
               /* 标记：这是断流重试的临时指令，**不进历史、不参与压缩、下一次重试前摘掉** */
               _dropRetryHint: true,
+              /* 【2026-12-06】再接一道显式退货闸：读盘/接回历史时也认这条，别靠文案例外 */
+              _sysDropped: true,
               context: true,
             });
             /* 断流瞬间强制落盘（不推任何界面提示） */
@@ -3237,7 +3254,7 @@ for (let round = 0; round < config.maxRounds; round++) {
         }
       } catch { /* 摘旧提示失败不影响这一轮 */ }
       for (const _m of _repeatHits) {
-        messages.push({ role: 'user', content: String(_m.content || ''), _internal: true, _dropRetryHint: true, context: true });
+        messages.push({ role: 'user', content: String(_m.content || ''), _internal: true, _dropRetryHint: true, _sysDropped: true, context: true });
       }
     }
   }

@@ -126,7 +126,10 @@ export function preludeContextMessage() {
    * 而且是静默的：界面上看不出来，模型只是从此不知道「之前聊过什么」。
    * 判据见 agent.mjs 的 withoutCtx。
    */
-  return { role: 'user', content: body, context: true, _prelude: true };
+  /* 【2026-12-06 加·`_sysDropped`】前情是**这一轮现拼的**，下一轮会按当时的 folded
+   * 重新拼一份。落盘只会变成同一段话存 N 份，读回来还会跟新一轮的叠着。
+   * 所以显式标退货：读盘 / 接回历史时一律丢掉，靠「重算」而不是「记账」。 */
+  return { role: 'user', content: body, context: true, _prelude: true, _sysDropped: true };
 }
 
 /** 给界面/接口用的状态：有哪些前情、在哪、多少字。别把正文一起吐出去。 */

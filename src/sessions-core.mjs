@@ -188,7 +188,29 @@ const ALERT_USER_RE = /^\s*⚠/;
  * 所以「哪些 user 消息会被丢掉」「正文怎么洗」不能抄两份 —— 抄两份迟早改一处漏一处。
  * 这里把 sanitizeLoadedMessages 的两条规则抽成函数，清洗和投影走同一份代码。 */
 
-/** 这条 user 消息会不会被 sanitize 丢掉（系统告警 / 量线提醒 / 程序插的）。非 user 消息永不被丢。 */
+/**
+ * 这条 user 消息会不会被 sanitize 丢掉。
+ *
+ * 【2026-12-06 主人要求·AI 能看到的系统提示要能落盘】
+ *
+ * 主人原话：「要求ai能看到的系统提示，系统提醒之类的内容要像上下文一样可以落盘，
+ * 但也要像上下文一样可被压缩」。
+ *
+ * 原来的毛病很具体：`_sysNote` 的消息**写得进会话文件**（saveSession 原样写 messages），
+ * 但读回来时这一条判据把它整个扔了 —— 于是「重启了」「程序提示：清单还剩 3 步」
+ * 这类提醒只在那一轮存在，下次打开会话就再也看不见。她自己也就"记不起来有这个提示"。
+ *
+ * 现在把两件事拆开判（MEMORY 第 11 条：守语义不守字面）：
+ *   · **要不要给模型看** → `_sysNote` 要留（它就是被设计成"仅 AI 可见"的）
+ *   · **要不要当成主人说的话** → 仍然不算（数句数 / 预览 / 空壳判断都另有一套判据）
+ *
+ * 真正该死的是「冒充主人的东西」：`⚠` 开头的告警、老版本直接以主人口吻写进去的
+ * 「〔量线…」「〔压缩…」。这两类照旧丢。
+ *
+ * 例外：`_sysDropped` 标记的一条都不留 —— 给「这一轮用完就该消失的引子」
+ * （开场提示、续跑警告、断流重试指令）留一个显式的退货通道，别让它们沉淀成历史。
+ * 见 agent.mjs refreshSystem 里的说明。
+ */
 function isDroppedUserMessage(m) {
   if (!m || m.role !== 'user') return false;
   // content 可能是字符串，也可能是 [{type:'text',text:...}, ...] 这种多段结构
@@ -198,11 +220,34 @@ function isDroppedUserMessage(m) {
     const t = m.content.find((x) => x && typeof x.text === 'string');
     head = t ? t.text : '';
   }
+  /* 【2026-12-06】显式退货：这一轮才生成的引子，不许进历史、不许读回来。
+   * 判据是标记而不是文案 —— 文案会改，这个标记是生成处自己打的。 */
+  if (m._sysDropped === true) return true;
   if (ALERT_USER_RE.test(head)) return true; // 系统告警，不是主人说的话
-  if (m._sysNote === true) return true; // 程序自己插的量线提醒，不是主人说的话
   // 【2026-10-31 补】老会话里已经写进去的「〔量线／〔压缩」提醒也一并遮掉 —— 那是程序插的，不是主人说的。
   if (/^\s*〔(量线|压缩|程序自动插入)/.test(String(m.content || ''))) return true;
+  /* 【2026-12-06】`_sysNote` 不再丢 —— 它要被读回来、继续发给模型。
+   * 但注意：下面 pickPreview / count / empty-shell 那几处仍然各自排除 _sysNote，
+   * 所以列表预览、句数、空会话判断都还是「主人说的才算」，不会因为这条改动跑偏。 */
   return false;
+}
+
+/**
+ * 【2026-12-06 加·「主人说的话」和「AI 能看到的提示」是两件事】
+ *
+ * isDroppedUserMessage 那条判据现在回答的是「要不要读回来给模型看」，
+ * 而列表预览 / 句数 / 空会话判断要问的是另一个问题：「这一条算不算主人说过话」。
+ *
+ * 以前两个问题共用一条判据（_sysNote 一律丢），所以混在一起不显。
+ * 现在 _sysNote 要留下来，就必须把第二个问题单独问 —— 否则列表预览会变成
+ * 「（程序提示：清单还剩 3 步）」，句数也会把提醒算成主人说的。
+ */
+function isOwnerSaid(m) {
+  if (!m || m.role !== 'user' || m.context || m.summary) return false;
+  if (m._sysNote === true) return false;   // 程序插的提示，不是主人打的字
+  if (m._sysDropped === true) return false;
+  if (ALERT_USER_RE.test(String(typeof m.content === 'string' ? m.content : ''))) return false;
+  return true;
 }
 
 /** 正文清洗（剥 <thinking> / 角色标签 / 压缩记忆）。只在是字符串时才动，三条规则依序套用 —— 与 sanitize 逐步等价。 */
@@ -836,7 +881,10 @@ function pickPreview(messages, fromRaw) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (!m || m.role !== 'user' || m.context) continue;
-    if (fromRaw && isDroppedUserMessage(m)) continue; // sanitize 会丢掉它，列表里同样看不见
+    /* 【2026-12-06 改】以前这里问的是「sanitize 会不会丢掉它」，
+     * 现在该问「算不算主人说的话」（见 isOwnerSaid 的说明）——
+     * _sysNote 会保留下来了，但它不是主人打的字，照样不进预览。 */
+    if (fromRaw && !isOwnerSaid(m)) continue;
     const raw = fromRaw ? cleanContentOf(m) : m.content;
     const body = Array.isArray(raw) ? raw.filter((p) => p && p.type === 'text').map((p) => p.text).join(' ') : raw;
     let text = String(body ?? '').replace(/\s+/g, ' ').trim();
@@ -988,7 +1036,9 @@ async function listItemAsync(id) {
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     if (!m || m.role !== 'user' || m.context) continue;
-    if (isDroppedUserMessage(m)) { dropped++; continue; }
+    /* 【2026-12-06】句数只数主人说的（见 isOwnerSaid）；算「总条数 - 丢掉数」
+     * 那个 hasContent 时，_sysNote 现在不丢了，所以它要算进「留着」的那一堆。 */
+    if (!isOwnerSaid(m)) { dropped++; continue; }
     count++;
   }
   return {

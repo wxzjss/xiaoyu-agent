@@ -4286,7 +4286,11 @@ async function startPeerTurn(sessionId) {
     for (const m of wire) {
       if (seen.has(m)) continue;
       // system / 规则副本归系统提示管，不进历史（历史里永远只有开头那一条 system）。
-      if (m && (m.role === 'system' || m.context || m._sysNote === true)) continue;
+      /* 【2026-12-06】system / 每轮重算的 context 照旧不接，
+       * 但 `_sysNote` 要接回历史（主人要求：AI 看得见的系统提示要落盘、可压缩）。
+       * 详见 commitWireBack 里那段说明。 */
+      if (m && (m.role === 'system' || (m.context && m._sysNote !== true))) continue;
+      if (m && m._sysDropped === true) continue;
       /* 【2026-11-15】`_collapsed` 是给模型看的「旧工具结果收起」副本，
        * 不是新消息 —— 接进历史就是 238 条重复 tool（见 collapseOldToolBodies 注释）。 */
       if (m && m._collapsed === true) continue;
@@ -4662,7 +4666,11 @@ async function startQueuedTurn(sessionId, queue = null) {
     repairHistory(history);
     for (const m of wire) {
       if (seen.has(m)) continue;
-      if (m && (m.role === 'system' || m.context || m._sysNote === true)) continue;
+      /* 【2026-12-06】system / 每轮重算的 context 照旧不接，
+       * 但 `_sysNote` 要接回历史（主人要求：AI 看得见的系统提示要落盘、可压缩）。
+       * 详见 commitWireBack 里那段说明。 */
+      if (m && (m.role === 'system' || (m.context && m._sysNote !== true))) continue;
+      if (m && m._sysDropped === true) continue;
       /* 【2026-11-15】收起的旧工具结果副本不进历史（同 collapseOldToolBodies 注释） */
       if (m && m._collapsed === true) continue;
       seen.add(m);
@@ -5224,6 +5232,9 @@ async function resumeInterruptedTurn(onlySessionId) {
        * 判据是 `!m.context` —— 这条警告也是 user+context，会被当成「旧副本」踢掉。
        * 之前「点名被打断的工具」一直没生效，根子就在这儿。 */
       resumeNote: true,
+      /* 【2026-12-06】同上：续跑警告是「这一次续上」的引子，不是事实记录。
+       * 这一轮用完就该消失（跑完由下面按文案开头摘掉），不许沉淀成历史。 */
+      _sysDropped: true,
     });
     const wire = history.slice();
     // 【2026-10-31 主人要求】老的、已经收起来的工具结果不进上下文，只留一句摘要；
@@ -5394,7 +5405,11 @@ async function resumeInterruptedTurn(onlySessionId) {
     repairHistory(history);
     for (const m of wire) {
       if (seen.has(m)) continue;
-      if (m && (m.role === 'system' || m.context || m._sysNote === true)) continue;
+      /* 【2026-12-06】system / 每轮重算的 context 照旧不接，
+       * 但 `_sysNote` 要接回历史（主人要求：AI 看得见的系统提示要落盘、可压缩）。
+       * 详见 commitWireBack 里那段说明。 */
+      if (m && (m.role === 'system' || (m.context && m._sysNote !== true))) continue;
+      if (m && m._sysDropped === true) continue;
       /* 【2026-11-15】收起的旧工具结果副本不进历史（同 collapseOldToolBodies 注释） */
       if (m && m._collapsed === true) continue;
       seen.add(m);
@@ -13277,7 +13292,18 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         committed.add(m);
         // 只接对话轮次；system / context 是每轮重算的，不进历史
         if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'tool') continue;
-        if (m.context) continue;
+        /* 【2026-12-06 改·`_sysNote` 要接回历史】
+         *
+         * 主人要求：AI 能看到的系统提示要像上下文一样落盘、也一样可被压缩。
+         *
+         * 这里原来一刀切 `if (m.context) continue` —— 而 `_sysNote` 全都带
+         * context:true（那是给它「别在界面上冒充主人说话」用的），于是它连同
+         * 人设副本一起被挡在历史外：写得进 wire、进不了 history、也就存不进文件。
+         *
+         * 现在按标记分：`_sysDropped` 的照旧不接（这一轮才生成的引子），
+         * 其余 context 也照旧不接，只有 `_sysNote` 放行。 */
+        if (m.context && m._sysNote !== true) continue;
+        if (m._sysDropped === true) continue;
         /* 【2026-11-15 修·收起的旧工具结果副本被当成新消息接回历史】
          * collapseOldToolBodies 给模型那份换的是**新对象**，这里靠对象身份分不出
          * 新旧 → 每条都会 push 一次。实测一次续跑多出 238 条重复 tool
@@ -13782,6 +13808,10 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
              * 因为它本来就是 context 消息（不进历史、不进摘要），摘掉即彻底消失。
              */
             _turnStartHint: true,
+            /* 【2026-12-06】跟 `_sysNote` 的区别：这条是**每一轮现拼的定调引子**，
+             * 不是「发生过的一件事」。落盘只会变成每轮一条的废话（以前就踩过）。
+             * 显式标 `_sysDropped`，读盘/接回历史时一律退货 —— 有无这条标记是门禁的判据。 */
+            _sysDropped: true,
           }]);
         } catch {}
         return runAgent({

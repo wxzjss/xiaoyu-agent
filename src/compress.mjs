@@ -705,7 +705,22 @@ function renderForSummary(messages) {
      *
      * 判据取 `context === true` 而不是文案：文案会改，这个标记不会。
      */
-    if (m.context === true && !m[SUMMARY_FLAG]) continue;
+    /**
+     * 【2026-12-06 改·`_sysNote` 要能像上下文一样被折进来】
+     *
+     * 主人要求：「AI 能看到的系统提示、系统提醒要像上下文一样可以落盘，
+     * 但也要像上下文一样可被压缩」。
+     *
+     * 上面那条 `context === true` 的排除，本意是挡「人设 / 规矩 / 前情」这类
+     * **每轮重算的框架**（它们下一轮会自己重新拼一份，折进摘要纯属重复记账）。
+     * 但 `_sysNote` 是另一回事：它是一次性发生过的事实（「重启了」「程序提示：
+     * 清单还剩 3 步」「网关抖动，正在重试」），下一轮不会重算出来 ——
+     * 不折进摘要就真的丢了。
+     *
+     * 所以给它开一条单独的口子：**允许进素材**，但标签要跟主人分开，
+     * 不能让它冒充「主人说的话」（那正是下面这段护栏当年要挡的事故）。
+     */
+    if (m.context === true && !m[SUMMARY_FLAG] && m._sysNote !== true) continue;
     /**
      * 【system 也不进素材】—— 同一条道理的另外半边
      *
@@ -732,7 +747,13 @@ function renderForSummary(messages) {
       continue;
     }
     const isOldSummary = !!m[SUMMARY_FLAG];
-    const tag = isOldSummary ? '[早期摘要]' : '[主人]';
+    /* 【2026-12-06】系统提示给一个自己的标签。
+     * 以前这里只有「[早期摘要] / [主人]」两种，`_sysNote` 一旦放进来就会挂上
+     * 「[主人]」—— 摘要模型看到的就是「主人告诉我：程序提示清单还剩 3 步」。
+     * 这正是 2026-10-27 那次事故的同一种形状（整份设定被当成主人讲的）。
+     * 判据用标记，不用文案。 */
+    const isSysNote = m._sysNote === true;
+    const tag = isOldSummary ? '[早期摘要]' : (isSysNote ? '[系统提示]' : '[主人]');
     const body = Array.isArray(m.content)
       ? m.content.filter((p) => p && p.type === 'text').map((p) => p.text).join('\n')
       : m.content;

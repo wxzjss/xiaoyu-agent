@@ -5412,6 +5412,59 @@
           </div>
         </fieldset>
 
+        <fieldset>
+          <legend>数据备份</legend>
+          <div class="field">
+            <label>会话、人设、模型配置、设置……全部打包成一个文件。换电脑、重装、改安装方式时用它一次搬完。</label>
+            <span class="hint" id="bakState">…</span>
+          </div>
+          <div class="field" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="primary" id="bakExport">备份成文件</button>
+            <button type="button" class="ghost" id="bakImportBtn">从备份恢复</button>
+            <input type="file" id="bakFile" accept=".json,application/json" hidden />
+          </div>
+          <div class="field" id="bakRestoreBox" hidden>
+            <label>恢复方式</label>
+            <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+              <label style="display:flex;gap:6px;align-items:center"><input type="radio" name="bakMode" value="merge" checked /> 只补缺的（安全，现有会话不动）</label>
+              <label style="display:flex;gap:6px;align-items:center"><input type="radio" name="bakMode" value="replace" /> 同名的覆盖（现有会话被备份里的替掉）</label>
+            </div>
+            <div style="display:flex;gap:10px;align-items:center;margin-top:8px">
+              <button type="button" class="primary" id="bakConfirm">确定恢复</button>
+              <button type="button" class="ghost" id="bakCancel">算了</button>
+            </div>
+            <span class="hint" id="bakFileInfo"></span>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>更新</legend>
+          <div class="field">
+            <span class="hint" id="updState">…</span>
+          </div>
+          <div class="field" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="ghost" id="updCheck">马上检查一次</button>
+            <button type="button" class="primary" id="updInstall" hidden>装一下</button>
+            <button type="button" class="ghost" id="updInstallNo" hidden>这次不装</button>
+            <button type="button" class="primary" id="updRestart" hidden>重启让它生效</button>
+          </div>
+        </fieldset>
+
+        <!-- 【2026-11-13 合并·mac 侧】系统通知（主人原话：「ai 回复的时候提醒下，
+             还有 qq 回复的设置提醒下，做两个开关项」）
+             点一下当场存盘（不用按底部那个「保存」），跟 QQ 面板那几个开关一个手感。 -->
+        <fieldset>
+          <legend>系统通知</legend>
+          <div class="field ntRow">
+            <span class="ntText"><b>她回完一句，提醒我</b></span>
+            <button type="button" class="ntSwitch" id="ntChat" data-on="1">开</button>
+          </div>
+          <div class="field ntRow">
+            <span class="ntText"><b>QQ 上有人找她，提醒我</b></span>
+            <button type="button" class="ntSwitch" id="ntQq" data-on="1">开</button>
+          </div>
+
+        </fieldset>
 
         <!-- 【2026-11-13 主人钦点删】【花费与用量】整块删除 -->
 
@@ -5439,78 +5492,8 @@
             </div>
           </div>
         </fieldset>
-
-
-        <fieldset id="archiveWorkPanel" hidden>
-          <legend>本地文本归档</legend>
-          <p class="hint">归档保存在这台电脑，暂不包含在下方的数据备份中。</p>
-          <div class="field">
-            <label for="archiveWorkTitle">标题</label>
-            <input type="text" id="archiveWorkTitle" maxlength="200" autocomplete="off">
-          </div>
-          <div class="field">
-            <label for="archiveWorkText">正文</label>
-            <textarea id="archiveWorkText" rows="4"></textarea>
-          </div>
-          <div class="field">
-            <label><input type="checkbox" id="archiveWorkDeliver"> 同时投递到本机收件箱</label>
-          </div>
-          <div class="field" style="display:flex;gap:10px;flex-wrap:wrap">
-            <button type="button" class="primary" id="archiveWorkSave">保存归档</button>
-            <button type="button" class="ghost" id="archiveWorkRefresh">刷新列表</button>
-          </div>
-          <p class="hint" id="archiveWorkStatus" role="status"></p>
-          <ul id="archiveWorkList"></ul>
-          <div id="archiveWorkDetail" hidden>
-            <p id="archiveWorkReceipt"></p>
-            <code id="archiveWorkDigest" style="overflow-wrap:anywhere"></code>
-            <pre id="archiveWorkContent" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto"></pre>
-            <button type="button" class="ghost" id="archiveWorkSend">投递此归档到本机收件箱</button>
-          </div>
-        </fieldset>
-
-        <fieldset>
-          <legend>数据备份</legend>
-          <div class="field">
-            <label>会话、人设、模型配置、设置……全部打包成一个文件。换电脑、重装、改安装方式时用它一次搬完。</label>
-            <span class="hint" id="bakState">…</span>
-          </div>
-          <div class="field" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-            <button type="button" class="primary" id="bakExport">备份成文件</button>
-            <button type="button" class="ghost" id="bakImportBtn">从备份恢复</button>
-            <input type="file" id="bakFile" accept=".json,application/json" hidden />
-          </div>
-          <div class="field" id="bakRestoreBox" hidden>
-            <label>恢复方式</label>
-            <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-              <label style="display:flex;gap:6px;align-items:center"><input type="radio" name="bakMode" value="merge" checked /> 只补缺的（安全，现有会话不动）</label>
-              <label style="display:flex;gap:6px;align-items:center"><input type="radio" name="bakMode" value="replace" /> 同名的覆盖（现有会话被备份里的替掉）</label>
-            </div>
-            <div style="display:flex;gap:10px;align-items:center;margin-top:8px">
-              <button type="button" class="primary" id="bakConfirm">确定恢复</button>
-              <button type="button" class="ghost" id="bakCancel">算了</button>
-            </div>
-            <span class="hint" id="bakFileInfo"></span>
-          </div>
-        </fieldset>
-
-
-        <fieldset>
-          <legend>更新</legend>
-          <div class="field">
-            <span class="hint" id="updState">…</span>
-          </div>
-          <div class="field" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-            <button type="button" class="ghost" id="updCheck">马上检查一次</button>
-            <button type="button" class="primary" id="updInstall" hidden>装一下</button>
-            <button type="button" class="ghost" id="updInstallNo" hidden>这次不装</button>
-            <button type="button" class="primary" id="updRestart" hidden>重启让它生效</button>
-          </div>
-        </fieldset>
         </div>
         <div class="setCol">
-
-
         <fieldset>
           <legend>底线</legend>
           <div class="field">
@@ -5524,8 +5507,6 @@
             <span class="hint" id="bottomLinesHint"></span>
           </div>
         </fieldset>
-
-
 
         <!-- 【2026-11-13 主人钦点删】【记账用什么钱】整块删除（币种走配置默认，不再上界面） -->
         <!-- 【2026-11-01 主人】「把设置里的【外观】分区删了，因为切换没用」
@@ -5554,7 +5535,6 @@
           </div>
         </fieldset>
 
-
         <fieldset>
           <legend>语音引擎</legend>
           <div class="field">
@@ -5571,7 +5551,6 @@
             <span class="hint" id="vrBarText"></span>
           </div>
         </fieldset>
-
 
         <fieldset>
           <legend>背景音乐</legend>
@@ -5592,21 +5571,32 @@
           </div>
         </fieldset>
 
-
-        <!-- 【2026-11-13 合并·mac 侧】系统通知（主人原话：「ai 回复的时候提醒下，
-             还有 qq 回复的设置提醒下，做两个开关项」）
-             点一下当场存盘（不用按底部那个「保存」），跟 QQ 面板那几个开关一个手感。 -->
-        <fieldset>
-          <legend>系统通知</legend>
-          <div class="field ntRow">
-            <span class="ntText"><b>她回完一句，提醒我</b></span>
-            <button type="button" class="ntSwitch" id="ntChat" data-on="1">开</button>
+        <fieldset id="archiveWorkPanel" hidden>
+          <legend>本地文本归档</legend>
+          <p class="hint">归档保存在这台电脑，暂不包含在下方的数据备份中。</p>
+          <div class="field">
+            <label for="archiveWorkTitle">标题</label>
+            <input type="text" id="archiveWorkTitle" maxlength="200" autocomplete="off">
           </div>
-          <div class="field ntRow">
-            <span class="ntText"><b>QQ 上有人找她，提醒我</b></span>
-            <button type="button" class="ntSwitch" id="ntQq" data-on="1">开</button>
+          <div class="field">
+            <label for="archiveWorkText">正文</label>
+            <textarea id="archiveWorkText" rows="4"></textarea>
           </div>
-
+          <div class="field">
+            <label><input type="checkbox" id="archiveWorkDeliver"> 同时投递到本机收件箱</label>
+          </div>
+          <div class="field" style="display:flex;gap:10px;flex-wrap:wrap">
+            <button type="button" class="primary" id="archiveWorkSave">保存归档</button>
+            <button type="button" class="ghost" id="archiveWorkRefresh">刷新列表</button>
+          </div>
+          <p class="hint" id="archiveWorkStatus" role="status"></p>
+          <ul id="archiveWorkList"></ul>
+          <div id="archiveWorkDetail" hidden>
+            <p id="archiveWorkReceipt"></p>
+            <code id="archiveWorkDigest" style="overflow-wrap:anywhere"></code>
+            <pre id="archiveWorkContent" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto"></pre>
+            <button type="button" class="ghost" id="archiveWorkSend">投递此归档到本机收件箱</button>
+          </div>
         </fieldset>
         </div>
       </div>

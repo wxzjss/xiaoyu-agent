@@ -465,7 +465,10 @@
      * 中间隔着工具柜时不加这个类，柜子照旧有自己的间距。
      */
     .msg.assistant.contNext { padding-bottom: 6px; }
-    /* 续接段本身不再需要给左下角按钮留位（它们一个都不挂，见 AssistantBubble 的 if (it.cont) return） */
+    /* 续接段默认不挂按钮，26px 在这儿是纯空隙 —— 压回 6px。
+     * 【2026-12-06 补】"默认"两个字要有牙：链尾是例外（它挂着整轮的按钮和用量行，
+     * 见下面 .cont.actionOwner 那条）。渲染层的判据也早就不是 `if (it.cont) return`，
+     * 而是 `it.cont && !it.actionOwner`（另加链头的 actionMoved）。 */
     .msg.assistant.cont { padding-bottom: 6px; }
     /**
      * 【2026-12-06 加·链尾那条仍然是续接段，但它挂着按钮和用量行】

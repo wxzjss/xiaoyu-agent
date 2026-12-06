@@ -23,8 +23,10 @@
     <!--
         【2026-11-23 加·语音转文字】想让小鱼「听懂」主人发的语音，就得调系统识别服务。
         少数机型上没有这个服务（会走降级），声明它对没有的机器无影响。
+        【2026-12-06 修】这里原来还跟了一条 `INTERNET` 权限 —— 是从上面复制粘贴
+        多出来的（第 4 行早就声明过），构建时 aapt2 每次都警告「重复声明」。
+        权限本身重复不算错误，但一条警告长期挂在那里，真出问题时就没人看了。
     -->
-    <uses-permission android:name="android.permission.INTERNET" />
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />

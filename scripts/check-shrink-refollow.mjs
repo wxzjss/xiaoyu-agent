@@ -50,6 +50,50 @@ function writeSession(dir, sid, turns) {
   }, null, 2), 'utf8');
 }
 
+/**
+ * 写盘 + **等服务端真读到这份新内容**，再往下走。
+ *
+ * 【2026-12-06 修·这条门禁一直是红的，红在它自己的前提上】
+ *
+ * `src/server.mjs` 的 `getSession` 里有一道**有意为之**的防孤儿缓存闸
+ * （`SLACK_MS = 1500`）：磁盘 mtime 只比内存里的 `updatedAt` 晚一点点时，说明
+ * 「就是我们自己刚写完」，不许把**正在跑那一轮**手里的对象换掉 —— 换掉的话她的
+ * 回复会推到一个孤儿上，收尾时写回磁盘，「她说的话全消失」。
+ *
+ * 代价是：**外部改会话文件，1.5 秒内的那一次读会被忽略。**
+ *
+ * 本门禁原来是「写完立刻 select」，正好撞在这道闸上 —— 服务端给回来的还是上一份
+ * 两条，于是 ⑥⑦ 挂在「新内容没上屏」。
+ *
+ * 怎么确认是测试写错、不是产品坏了（MEMORY 第 18 条：判假红前必须先给出机制）：
+ * 同一个文件换一个**从没被加载过**的会话 id，10 条一条不少；把两次写盘拉开 5 秒，
+ * 同一个 id 也立刻变 10 条。变量只有「距上次写盘多久」，所以是缓存窗口，不是渲染。
+ *
+ * 处置两条一起上：
+ *   ① 写盘前先等过那个窗口（`SLACK_MS` 1.5 秒，留一倍余量）；
+ *   ② 写盘后**轮询到服务端条数追上来**为止 —— 将来这道闸改了口径，
+ *      这里不会再变成「前提假红」，而是直接把「服务端几条 / 盘上几条」报出来。
+ */
+const SLACK_WAIT_MS = 3000;
+async function pushTurns(dir, sid, turns, cdp) {
+  await new Promise((r) => setTimeout(r, SLACK_WAIT_MS));
+  writeSession(dir, sid, turns);
+  const want = turns.length;
+  let got = -1;
+  for (let i = 0; i < 100; i++) {
+    got = await cdp.eval(`
+      var r = await fetch('/api/sessions/select', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: ${JSON.stringify(sid)} }),
+      }).then(function (x) { return x.json(); });
+      return r && r.session && Array.isArray(r.session.turns) ? r.session.turns.length : -1;
+    `).catch(() => -1);
+    if (got >= want) return got;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error('服务端一直没读到新内容：' + sid + ' 期望 ' + want + ' 条，实际 ' + got + ' 条');
+}
+
 let iso = null, cdp = null;
 try {
   iso = await startIsolated({ appPort: 8873 });
@@ -251,7 +295,7 @@ try {
     { role: 'assistant', content: 'QA短答' },
   ];
   for (let k = 0; k < 8; k++) moreTurns.push({ role: 'assistant', content: 'QA接着说第' + k + '段：' + '字'.repeat(80) });
-  writeSession(dir, SID_SHORT, moreTurns);
+  await pushTurns(dir, SID_SHORT, moreTurns, cdp);
 
   /* 用产品自己的路径把新内容送进屏：页面的「拉历史」入口 */
   await cdp.eval(`
@@ -314,7 +358,7 @@ try {
 
   /* 同屏追加一段（走产品路径） */
   const appendTurns = scrollTurns.concat([{ role: 'assistant', content: 'QA新来一段：' + '字'.repeat(200) }]);
-  writeSession(dir, SID_SCROLL, appendTurns);
+  await pushTurns(dir, SID_SCROLL, appendTurns, cdp);
   await cdp.eval(`
     var r = await fetch('/api/sessions/select', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

@@ -22,8 +22,8 @@
  * `config.dataDir` 在模块加载那一刻就定死了，「先设 env 再 import」不算隔离。
  */
 import { makeChecker } from './_harness_util.mjs';
+import { makeTempDir, cleanup } from './_tmp.mjs';
 import fs from 'node:fs';
-import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -92,7 +92,10 @@ t.ok('三处都用 launchEntryFor 找配方',
 /* ══════════════════════════════════════════════════════════════════════════
  * ③ 行为：真跑。子进程 + 隔离数据目录（config.dataDir 加载时就定死）
  * ══════════════════════════════════════════════════════════════════════════ */
-const tmpRoot = fs.mkdtempSync(path.join(process.env.TEMP || process.env.TMP || os.tmpdir(), 'xy-launch-'));
+/* 【临时目录走 _tmp.mjs】以前是裸 `mkdtempSync` + 行尾 `rmSync`：
+ * 中途抛 / 断言挂 / 被 taskkill / Ctrl-C 都跑不到那行，本机会攒下一堆
+ * `xy-launch-*`（MEMORY 第 52e 条：判据不是「文件里有 rmSync」，是「有没有兜底」）。 */
+const tmpRoot = makeTempDir('xy-launch-');
 const probe = `
 import fs from 'node:fs';
 import net from 'node:net';
@@ -201,7 +204,12 @@ try {
   });
   ran = { ok: r.status === 0, raw: String(r.stdout || '') + String(r.stderr || '') };
 } finally {
-  /* 【收尾】失败也要删，删完复核 —— 本机 rmSync 是"丢回收站"，不抛错也可能没删掉 */
+  /* 【收尾】失败也要删 —— makeTempDir 挂了进程退出钩子兜底，这里再主动收一次
+   * （不然下面那条「跑完不留垃圾」得等到进程退出才成立，验不了）。
+   * 删完还必须 existsSync 复核：本机 rmSync 是"丢回收站"，不抛错也可能没删掉。 */
+  cleanup();
+}
+if (fs.existsSync(tmpRoot)) {
   try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
 }
 

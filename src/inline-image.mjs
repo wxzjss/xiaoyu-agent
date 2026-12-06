@@ -204,6 +204,30 @@ export function makeInlineImageSink(prefix = 'inline') {
       return { text: out, images };
     },
 
+    /**
+     * 【2026-11-27 加·只吐文字、绝不碰图】
+     *
+     * 给「工具卡要上屏了」这种**中途**场景用的。
+     *
+     * 为什么不能直接用 flush()：flush 在 b64 态会把半张图提前存下来
+     * （`savePng(b64)` 然后 reset）。可后面还有真·base64 块在路上，
+     * 那些块失去了 b64 态就会被当成普通文字放出去 —— 屏幕上又涌一串乱码，
+     * 而且同一张图被存两份。工具卡一上屏就 flush，正好会踩这个坑。
+     *
+     * 所以这里只在 idle 态动手：把被 IDLE_HOLD 扣住的尾巴吐出来。
+     * 这是安全的 —— idle 态压着的本来就是正常文字。header / b64 一律不动。
+     *
+     * @returns {string} 可以立刻发出去的文字（可能为空串）
+     */
+    drainIdle() {
+      if (state !== 'idle' || !pending) return '';
+      let out = pending;
+      pending = '';
+      /* 末尾可能挂着标记的前半截（`<img src="` 之类），剥掉再过 —— 同 push 里的处理 */
+      out = out.replace(MD_PREFIX_RE, '').replace(IMG_TAG_RE, '');
+      return out;
+    },
+
     /** 收尾：把压着的话放出去；正在收但没等到收尾符的图，尽力存一下 */
     flush() {
       const images = [];

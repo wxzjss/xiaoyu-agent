@@ -212,6 +212,10 @@ function cleanContentOf(m) {
   if (/<\/?(thinking|think|reasoning)[\s>]/i.test(c)) c = stripThinkTags(c);
   if (/<\/?(assistant|user|system)\s*>/i.test(c)) c = c.replace(/<\/?(?:assistant|user|system)\s*>/gi, '').trim();
   if (c.indexOf('【压缩记忆') >= 0) c = stripCompressMemory(c);
+  // 剥掉模型嘴瓢漏出的 XML 伪标签（<paragraph> / </paragraph> / <toolger> 等），读盘即干净
+  if (/<\/?(?:toolger|tool_call|paragraph|tool_use|tool_result|function_calls|invoke|answer)\s*>/i.test(c)) {
+    c = c.replace(/<\/?(?:toolger|tool_call|paragraph|tool_use|tool_result|function_calls|invoke|answer)\s*>/gi, '').trim();
+  }
   return c;
 }
 
@@ -331,7 +335,8 @@ function dropRepeatedTurns(ms, maxScan = 400) {
   const start = Math.max(0, ms.length - maxScan);
   const seen = new Set();
   const kill = [];
-  for (let i = start; i < ms.length; i++) {
+  // 倒序扫：同一次生成的重复，保留**最后（最新）**那条，删更早的（主人要求「不删最新」）
+  for (let i = ms.length - 1; i >= start; i--) {
     const m = ms[i];
     if (!m || m.role !== 'assistant') continue;
     if (Array.isArray(m.tool_calls) && m.tool_calls.length) continue;
@@ -343,7 +348,8 @@ function dropRepeatedTurns(ms, maxScan = 400) {
     if (seen.has(k)) { kill.push(i); continue; }
     seen.add(k);
   }
-  for (let n = kill.length - 1; n >= 0; n--) ms.splice(kill[n], 1);
+  kill.sort((a, b) => b - a);
+  for (let n = 0; n < kill.length; n++) ms.splice(kill[n], 1);
   if (kill.length) {
     try { console.log('[dedupe] 落盘前清掉 ' + kill.length + ' 条重复的回复'); } catch {}
   }
@@ -1067,6 +1073,59 @@ export function deleteSession(id) {
       }
     } catch {}
   } catch {}
+
+  /**
+   * ══ 【2026-12-04 加·「一个会话一堆文件」—— 第六种存储形态】══
+   *
+   * 上面只搬走了**正文那一个文件**（`<id>.json`）。可同一个会话在 sessions/ 里
+   * 往往还挂着十几个派生物，它们的文件名都拿会话 id 打头、后面跟不同后缀：
+   *     <id>.json.bak-emptysummary-<时间戳>     压缩摘要前留的底
+   *     <id>.json.bak-<reason>-<数字>            各种清理/修复前留的底
+   *     <id>.1415-anti-pollution.bak.json        旧版防污染的备份
+   *     .tmp-<id>.json-<数字>                    写盘用的临时名
+   * 这些**一个都没跟着走** —— 会话删了，它们全留在原地。
+   *
+   * 实测这台机器（51 个活会话）：sessions/ 里共 115 个条目，正经会话文件只有 51 个，
+   * 另外 **64 个是残留、合计 51.9MB**（比全部正文 22.3MB 还多一倍多）。
+   * 其中能归到「已删会话」名下的有 18 个 / 25.2MB。
+   *
+   * 【为什么之前的哨兵扫不到】`check-session-forget` 第三层判的是
+   * 「`join(DIR, sidSafe(sessionId) + '.json')` 这种**精确文件名**」。
+   * 这里的形状是「**id 是前缀**，后面还挂着一长串后缀」，路径在运行时才拼起来，
+   * 源码里根本看不出 `sessionId` 参与了拼装 —— 判据形状不对，不是判漏了。
+   *
+   * 【修法为什么放在这里，不放进 forgetEverythingAboutSession】
+   * `deleteSession` 是「把文件搬进 .trash」的那一步（软删，可恢复），
+   * 而 `forgetEverythingAboutSession` 是「抹掉各种跨会话状态」。派生物是**文件**，
+   * 跟正文同属一步；放进 forget 那套里会和「本子挪进 .trash」的语义打架。
+   * 三处删会话的调用点都是 deleteSession + forget 配对，放这里三处都会走到。
+   *
+   * 【安全边界】只搬「**id 打头 + 紧跟一个分隔符**」的，绝不按 `includes(id)` 匹配 ——
+   * id 是短串（`smwf26` 这种），`includes` 会误伤 id 里恰好含这个片段的**别的会话**。
+   * 而且只动 sessions/ 下的直接子项，不下钻目录。
+   */
+  try {
+    const prefix = `${id}.`;
+    const tmpPrefix = `.tmp-${id}.json`;
+    for (const name of readdirSync(DIR)) {
+      if (name === `${id}.json`) continue;          // 正文已经搬过了
+      if (name === '.trash') continue;              // 垃圾桶本身
+      const isMine = name.startsWith(prefix) || name.startsWith(tmpPrefix);
+      if (!isMine) continue;
+      try {
+        renameSync(join(DIR, name), join(TRASH, `${name}-${Date.now()}`));
+      } catch {
+        /* 单个搬不动不该让整个删除失败：正文已经进 .trash，会话在界面上确实没了。
+         * 但**不许静默** —— 留一行，不然「搬失败了」和「本来就没有」又长得一样（第 5 条）。 */
+        try {
+          console.warn('[session-delete] 派生物没搬走 ' + name + '（会话 ' + id + '）');
+        } catch {}
+      }
+    }
+  } catch {
+    /* readdir 失败（目录都不在）不算错误：说明本来就没东西可搬 */
+  }
+
   const last = getLastSessionId();
   if (last === id) {
     const rest = listSessions();

@@ -1,6 +1,6 @@
 {
   "name": "xiaoyu-mini-agent",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "小鱼Agent —— 一个自用的极简 Agent 平台：Electron 桌面版 + OpenAI 兼容 API + 工具循环",
   "main": "electron/main.cjs",
@@ -62,6 +62,8 @@
       "scripts/make-pptx.mjs",
       "scripts/make-xlsx.mjs",
       "scripts/screen-off.ps1",
+      "scripts/mem-gc.mjs",
+      "scripts/maint.mjs",
       "package.json",
       "!**/*.bak",
       "!**/*.bak-*",

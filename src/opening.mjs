@@ -7,7 +7,7 @@
 // 历史里垫的是一对：一条 user 引子（看不见）+ 一条 assistant（就是她那张卡的开场白，看得见）。
 // 为什么还要那条 user：OpenAI 兼容的接口有不接受 assistant 打头的，垫一条引子最稳；
 // 它界面上不显示（openingHeadIndexes 只跳它一个），对模型来说却是真实发生过的一问一答。
-import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
 import { cardOpeningEnabled, setCardOpeningEnabled as _setCardOpeningEnabled } from './opening-switch.mjs';
@@ -304,8 +304,20 @@ function readState() {
 }
 
 function writeState(state) {
+  /**
+   * 【2026-12-03 加·改原子写】
+   *
+   * 这张表以会话 id 为键，一张文件装全部会话（实测已 2974 条 / 89KB）。
+   * 原来直接 `writeFileSync` 覆盖：写到一半进程被杀 / 断电 → 文件半截 → 
+   * 下次 `readState()` 解析失败 → 返回 `{}` → **所有会话都变成「没开过场」**，
+   * 每个老会话再打开都会在历史最前面多垫一条开场白。
+   * 一次写坏等于把全库的开场白记号清零，所以必须临时文件 + rename（同名替换是原子的）。
+   */
   try {
-    writeFileSync(STATE_FILE(), JSON.stringify(state), 'utf8');
+    const f = STATE_FILE();
+    const tmp = f + '.tmp';
+    writeFileSync(tmp, JSON.stringify(state), 'utf8');
+    renameSync(tmp, f);
   } catch {
     // 记不下来不影响用：万一丢了，最坏是重开一次场
   }
@@ -344,6 +356,32 @@ export function unmarkOpened(sessionId) {
   if (!Object.prototype.hasOwnProperty.call(state, sessionId)) return;
   delete state[sessionId];
   writeState(state);
+}
+
+/**
+ * 【2026-12-03 加·删会话时清记号 —— 补进 forgetEverythingAboutSession】
+ *
+ * 这个名字是给「删会话」用的：语义上就是「这个会话没了，它的开场记号一起扔掉」。
+ * 跟 unmarkOpened 是同一件事，单独导出一个名字只是为了让删会话那张清单读起来是
+ * 「清什么」，而不是一堆 unmark / clear 混着。
+ *
+ * 不修的话会怎样（这是实测的，不是推的）：
+ *   · `.state/openings.json` 已经 2974 条，其中 **2924 条（99%）指向不存在的会话**；
+ *   · `hasOpening()` 第一句就是「id 在表里 → 认为垫过开场白」；
+ *   · 而 `unmarkOpened` 全库零调用方 —— 也就是说这张表**只增不减**，
+ *     一旦某个 id 被复用（恢复会话 / 导入导出 / 手工改 json），新会话永远不垫开场白，
+ *     而且没有任何路能撤销。
+ *
+ * @returns {boolean} 真删掉了一格才 true（跟 forgetFishSession 一个口径）
+ */
+export function forgetOpening(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  const state = readState();
+  if (!Object.prototype.hasOwnProperty.call(state, sid)) return false;
+  delete state[sid];
+  writeState(state);
+  return true;
 }
 
 /** 这个会话有没有「服务端自己垫过开场白」的记号（只认记号，不看内容）。 */

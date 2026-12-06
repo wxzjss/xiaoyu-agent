@@ -71,6 +71,69 @@ export function healthReport() {
 }
 
 /**
+ * 【2026-11-27 恢复·体检不许卡住事件循环】
+ *
+ * 同步版 healthReport 递归 readdirSync/statSync 整个 .state（1.3GB / 3.4 万文件），
+ * 实测一次 10.3 秒 —— 期间事件循环被按住，主人看到的就是「未响应」。
+ *
+ * 异步版守三条：
+ *   · 只用 fsp.readdir / fsp.stat（不碰 Sync 版）；
+ *   · 每 32 个目录 setImmediate 让一次事件循环（批间让出）；
+ *   · 有总预算 budgetMs（默认 4 秒）—— 量不完就提前收工，返回已经量到的部分，
+ *     绝不为了「量全」把宿主拖死。
+ */
+export async function healthReportAsync(opts = {}) {
+  const budgetMs = Number(opts.budgetMs) > 0 ? Number(opts.budgetMs) : 4000;
+  const t0 = Date.now();
+  const overBudget = () => Date.now() - t0 > budgetMs;
+  const base = stateDir();
+  const dirStatsAsync = async (p) => {
+    let files = 0;
+    let bytes = 0;
+    if (!fs.existsSync(p)) return { files, bytes };
+    const stack = [p];
+    let batch = 0;
+    while (stack.length) {
+      if (overBudget()) break;
+      const d = stack.pop();
+      let list = [];
+      try { list = await fsp.readdir(d, { withFileTypes: true }); } catch { continue; }
+      for (const e of list) {
+        const fp = join(d, e.name);
+        if (e.isDirectory()) { stack.push(fp); continue; }
+        if (!e.isFile()) continue;
+        files++;
+        try { bytes += (await fsp.stat(fp)).size; } catch {}
+      }
+      batch += 1;
+      if (batch % 32 === 0) await new Promise((r) => setImmediate(r));
+    }
+    return { files, bytes };
+  };
+  const DIRS = [
+    'memory', 'memory/.trash', 'memory-archive', 'folded', 'chronicle',
+    'slim', 'outbox', 'ui', 'plan', 'plan/_history', 'summary-audit',
+    'tool-out', 'sessions', 'sessions/.trash',
+  ];
+  const total = await dirStatsAsync(base);
+  const items = [];
+  for (const d of DIRS) {
+    if (overBudget()) break;
+    const p = join(base, d.replace(/\//g, path.sep));
+    if (!fs.existsSync(p)) continue;
+    const s = await dirStatsAsync(p);
+    items.push({ dir: d, files: s.files, mb: +(s.bytes / 1048576).toFixed(1) });
+    await new Promise((r) => setImmediate(r));
+  }
+  items.sort((a, b) => b.mb - a.mb);
+  return {
+    stateMB: +(total.bytes / 1048576).toFixed(1),
+    stateFiles: total.files,
+    items,
+    budgetHit: overBudget(),
+  };
+}
+/**
  * 孤儿记忆本回收：memory/<id>.md 对应的会话已经不在了 → 挪进 .trash。
  * 只挪不删，主人反悔还能捞回来。
  */
@@ -81,11 +144,30 @@ export function pruneWorkerFiles(opts = {}) {
   const sDir = join(st, "sessions");
   if (!fs.existsSync(wDir)) return { moved: 0, files: [] };
   const alive = new Set();
+  /**
+   * ══ 【2026-12-03 修·读不到会话目录时不许把名册全判孤儿】══
+   *
+   * 原来 `catch { return ... }` 是安全的（直接不干活），但**下一层**有个坑：
+   * `readdirSync(sDir)` 成功、只是里面恰好没有 .json（半路被清理、或者
+   * 数据目录还没建好），alive 就是空集 → 下面每一个 worker 名册都被改名 .gone。
+   *
+   * 更根本的是：**"读成功但读到 0 个会话" 和 "真的一个会话都没有" 分不开**。
+   * 对这台机器来说两者都可能是「目录刚被别的进程动过」。
+   * 判据：sessions 目录**存在却一个 .json 都没有**时，拒绝判定孤儿
+   * —— 一个正常在用的库不可能一条会话都没有，那更可能是读取瞬间的状态。
+   */
+  let sessionEntries = [];
   try {
-    for (const f of fs.readdirSync(sDir)) {
-      if (f.endsWith(".json") && !f.includes(".bak")) alive.add(f.replace(/\.json$/, ""));
-    }
-  } catch { return { moved: 0, files: [] }; }
+    sessionEntries = fs.readdirSync(sDir);
+  } catch { return { moved: 0, files: [], unknownLive: true }; }
+  let jsonCount = 0;
+  for (const f of sessionEntries) {
+    if (f.endsWith(".json") && !f.includes(".bak")) { alive.add(f.replace(/\.json$/, "")); jsonCount++; }
+  }
+  if (!jsonCount) {
+    /* 存在但空 → 不敢动（宁可留垃圾，也不能把在用的名册改名） */
+    return { moved: 0, files: [], unknownLive: true };
+  }
   const out = [];
   for (const f of fs.readdirSync(wDir)) {
     if (!f.endsWith(".json")) continue;
@@ -106,11 +188,35 @@ export function pruneOrphans({ dryRun = false } = {}) {
 
   if (!fs.existsSync(sessDir) || !fs.existsSync(memDir)) return { moved: 0, files: [] };
 
+  /**
+   * ══ 【2026-12-03 修·「一个会话都没有」时不许把记忆本全挪走】══
+   *
+   * 这条函数搬的是 `memory/<id>.md`（每会话一本的记忆本）。
+   * 原来判据是「id 不在 sessions 列表里就是孤儿」——
+   * 而**空列表**会让所有记忆本一次性全变成孤儿，集体挪进 .trash。
+   *
+   * 触发条件不是纯理论：`readdirSync` 在杀软扫描、同步盘、ACL 抖动时都可能
+   * 返回空数组而不抛错；测试脚本删光会话也可能留下这个状态。
+   * 一旦发生，主人下次打开会话看到的就是「一本全新的空记忆本」。
+   *
+   * 修法同 mem-gc：**「读不到」和「真的没有」必须分开**。
+   *   · 抛错 / 目录打不开 → 不干活（原来就是对的，保留）
+   *   · 读成功但 0 个 .json → 也不敢判孤儿，因为正常在用的库不可能什么都没有
+   * 两处都用 unknownLive 显式说出来，不许静默变成「没有孤儿」。
+   */
+  let sessFiles;
+  try { sessFiles = fs.readdirSync(sessDir); }
+  catch { return { moved: 0, files: [], unknownLive: true }; }
+
   const alive = new Set(
-    fs.readdirSync(sessDir)
+    sessFiles
       .filter((f) => f.endsWith('.json') && !f.includes('.bak'))
       .map((f) => f.replace(/\.json$/, '')),
   );
+  if (!alive.size) {
+    /* 一个会话都没有 → 拒绝判定孤儿（见上） */
+    return { moved: 0, files: [], unknownLive: true };
+  }
 
   const trash = join(memDir, '.trash', '_orphans-' + new Date().toISOString().slice(0, 10));
   const moved = [];
@@ -150,14 +256,18 @@ export function pruneOrphans({ dryRun = false } = {}) {
 export function startHealthWatch() {
   try {
     const r = pruneOrphans();
-    if (r.moved) console.log('[state-sweep] 清理孤儿记忆本 ' + r.moved + ' 个');
+    if (r.unknownLive) {
+      /* 【2026-12-03 加】不许静默：以前这种情况和「没有孤儿」长得一模一样 */
+      console.log('[state-sweep] 读不到会话列表或列表为空，这一轮没清孤儿记忆本（不是"没有孤儿"）');
+    } else if (r.moved) console.log('[state-sweep] 清理孤儿记忆本 ' + r.moved + ' 个');
   } catch (e) {
     console.warn('[state-sweep] 清孤儿失败:', e && e.message ? e.message : e);
   }
   // 体检放到后台：它要递归走完整个 .state，是启动阶段最重的一步，别挡着开窗。
-  const runReport = () => {
+  const runReport = async () => {
     try {
-      const h = healthReport();
+      /* 【2026-11-27 恢复】改走异步版：同步版一次量 10.3 秒，等于把主进程按住。 */
+      const h = await healthReportAsync({ budgetMs: 4000 });
       if (h.stateMB >= 500) {
         const top = h.items.slice(0, 3).map((x) => x.dir + ' ' + x.mb + 'MB').join('、');
         console.log('[state-sweep] .state 已经 ' + h.stateMB + 'MB / ' + h.stateFiles + ' 个文件（占地方前几名: ' + top + '）');

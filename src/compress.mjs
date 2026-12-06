@@ -1,7 +1,7 @@
 // Context compression: when the history gets too long, fold the old turns into one summary
 // message and keep the recent tail verbatim. Nothing is deleted from disk — only the prompt
 // gets shorter. The summary is itself merged into later summaries, so it rolls forward.
-import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, readdirSync, existsSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { chat } from './llm.mjs';
 import { config } from './config.mjs';
@@ -14,9 +14,13 @@ import { effectiveContextLimit } from './settings.mjs';
 // 删它们要动不少行，而留着不可能再出错，就先留着。
 // 自动档的「拿不准」地带交给小鲸判断（带冷却，不每轮花钱）
 import { autoRatioVerdict, contextWindowOf } from './rates.mjs';
+/* 【2026-11-27 加·C-1 第二半】统一判据的桥（默认关，COMPACT_UNIFIED=1 才切）。 */
+import { autoVerdictFromCompact } from './compact-core.mjs';
 import { askWhaleCompress } from './whale-judge.mjs';
 // 折掉的原文存盘（见 folded.mjs 顶部）。存盘失败不影响压缩，只是少一层保险。
 import { saveSegment, currentSegId } from './folded.mjs';
+// 压缩后「刚才看过哪些文件」的提示（见 read-track.mjs 顶部说明）
+import { restoreHint } from './read-track.mjs';
 
 /** 摘要消息的标记（只在本地用，不进 API 请求体）。 */
 const SUMMARY_FLAG = 'summary';
@@ -279,16 +283,203 @@ function headLength(messages) {
  * 安全 = 不把 assistant(tool_calls) 和它的 tool 结果拆开。
  */
 /**
+ * ══ 【2026-12-04 加·这个目录原来只进不出】══
+ *
+ * `saveOversize` 每次截断都用 `Date.now()` 拼一个**新**文件名：
+ * 不去重、不覆盖、也不管目录里已经有多少个。而清理只有一条路 ——
+ * `forgetOversize`，也就是「主人主动删这个会话」时才会跑。
+ *
+ * 后果实测：`.state/oversize/` **4 个文件 / 10.5MB**，全部属于**还活着的**两个会话
+ * （`smwcwq8lbz3ly` 3.5MB+2.2MB、`smwhl7cen31rh` 3.9MB+0.9MB）。
+ * 会话正文里 **0 处**指向它们 —— 摘要（`messages[1]`，3534 字）把被截断的原消息
+ * 折进去了，指针随之消失。**全库 grep 不到任何读取入口**，只有写入和一句 warn。
+ *
+ * 「只有写没有读」就是必然会生孤儿的形状，而且长得没上限。
+ *
+ * 【判据方向：宁可留，绝不误删】
+ * 照 MEMORY 第 35 条（genimg / outbox 那两条）的规矩 ——
+ * **反扫活会话正文收成路径集合，不在集合里才算孤儿**。
+ * 不能只看「文件名里的 id 还在不在」：那份原文可能刚被写完、
+ * 指针还没写进正文（中间隔着一次写盘），这时候删就是真毁数据。
+ *
+ * 两道闸（照 SLIM_KEEP_MAX_FILES 那套，MEMORY 第 31 条「窄的那道等于唯一决策者」）：
+ *   · 条数闸 OVERSIZE_KEEP_MAX —— 一个会话最多留这么多份
+ *   · 只管「已经是指针都指不到的孤儿」，还活着的指针一份都不动
+ */
+const OVERSIZE_KEEP_MAX = (() => {
+  const v = Number(process.env.OVERSIZE_KEEP_MAX);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : 40;
+})();
+
+/** `.state/oversize/` 目录（跟 saveOversize 用同一个）。 */
+function oversizeDir() {
+  return join(config.dataDir, ".state", "oversize");
+}
+
+/**
+ * 收掉 `oversize/` 里的孤儿原文，返回搬走了几份。
+ *
+ * 【为什么搬进 .trash 而不是 unlink】
+ * 那是主人亲口打的那句话被截断之前的样子（`saveOversize` 上面那句注释就是为此写的）。
+ * 删会话时 `forgetOversize` 也是搬不是删 —— 口径必须一致，否则「删了还能捞回来」
+ * 这句话对一半的文件成立、对另一半不成立。
+ *
+ * @param {object[]} messages 这个会话当前的历史（用来收「还活着」的指针）
+ * @param {string} sessionId
+ * @returns {number} 真搬走的份数
+ */
+export function pruneOversizeOrphans(messages, sessionId) {
+  /**
+   * 【判据：`undefined` 不动手，空数组照常处理】
+   *
+   * 第一版写的是 `!messages.length → return 0`，结果把「这个会话没有历史」当成
+   * 「情况不明、别动」—— 可**空历史恰好就是「一个指针都没有，全是孤儿」**，
+   * 于是这个会话的原文永远收不掉。门禁 ② 当场抓出来（8 份一份没搬）。
+   *
+   * 区别对待：`messages` 是 `undefined`/`null` 说明调用点传错了参数，**这时绝不动手**
+   * （宁可留）；是空数组说明「确定没有指针」，照常回收。
+   */
+  if (messages === undefined || messages === null) return 0;
+  if (!Array.isArray(messages)) return 0;
+  const sid0 = String(sessionId || "");
+  if (!sid0) return 0;                       // 空 id 会被洗成 'unknown'，那是所有会话共用的名字
+  let dir = "";
+  try { dir = oversizeDir(); if (!existsSync(dir)) return 0; } catch { return 0; }
+
+  /* ① 反扫：这个会话正文里还挂着哪些 oversize 路径 */
+  const alive = new Set();
+  const sid = sid0.replace(/[^\w-]/g, "_");
+  for (const m of messages) {
+    const texts = [];
+    if (m && typeof m.content === "string") texts.push(m.content);
+    /* tool_calls 参数里也可能挂着路径（瘦身那条分支写过） */
+    if (m && Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        if (tc && tc.function && typeof tc.function.arguments === "string") texts.push(tc.function.arguments);
+      }
+    }
+    for (const t of texts) {
+      let at = t.indexOf("oversize");
+      while (at >= 0) {
+        const name = t.slice(at + 9).split(/[\s】"'`,;]/)[0].replace(/^[\\/]+/, "");
+        if (name.endsWith(".txt")) alive.add(name);
+        at = t.indexOf("oversize", at + 9);
+      }
+    }
+  }
+
+  /* ② 这个会话名下的文件，按时间戳从新到旧 */
+  let names = [];
+  try {
+    names = readdirSync(dir).filter((n) => n.endsWith(".txt") && n.startsWith(sid + "-"));
+  } catch { return 0; }
+  if (!names.length) return 0;
+
+  const stampOf = (n) => {
+    const m = /-(\d{10,})\.txt$/.exec(n);
+    return m ? Number(m[1]) : 0;
+  };
+  /* 认不出时间戳的不参与回收（同 pruneSlimDir 那段：「一颗老鼠屎坏一锅粥」的反面） */
+  const known = names.filter((n) => stampOf(n) > 0).sort((a, b) => stampOf(b) - stampOf(a));
+  const orphans = known.filter((n) => !alive.has(n));
+
+  /* ③ 只在「孤儿超过上限」时动手，而且只动手最老的那些。
+   * 保留量 = max(上限, 还活着的份数) —— 不能因为孤儿清完了把活着的顶掉。 */
+  const keepOrphans = Math.max(0, OVERSIZE_KEEP_MAX - alive.size);
+  if (orphans.length <= keepOrphans) return 0;
+  const drop = orphans.slice(keepOrphans);      // 新的在前 → 尾巴是最老的
+
+  let moved = 0;
+  let bad = 0;
+  for (const name of drop) {
+    try {
+      const trash = join(dir, ".trash");
+      mkdirSync(trash, { recursive: true });
+      renameSync(join(dir, name), join(trash, name));
+      /* 复核：本机 rename 可能是 shim（第 6 条） */
+      if (existsSync(join(dir, name))) bad += 1;
+      else moved += 1;
+    } catch { bad += 1; }
+  }
+  /* 不许静默（第 5 条）：搬失败要看得出来 */
+  if (bad) {
+    try { console.warn("[compress] oversize 有 " + bad + " 份孤儿没搬走（会话 " + sid0 + "）"); } catch {}
+  }
+  return moved;
+}
+
+/**
  * 把被截断的原文写到 .state/oversize/ 下，返回路径（存不了就返回空串）。
  * 为什么不直接删：主人亲手打的那句话可能几万字，丢了就真找不回来了。
  */
 function saveOversize(sessionId, index, text) {
-  const dir = join(config.dataDir, ".state", "oversize");
+  const dir = oversizeDir();
   mkdirSync(dir, { recursive: true });
   const sid = String(sessionId || "unknown").replace(/[^\w-]/g, "_");
   const file = join(dir, sid + "-" + index + "-" + Date.now() + ".txt");
   writeFileSync(file, text, "utf8");
   return file;
+}
+
+/**
+ * ══ 【2026-12-04 加·第七种存储形态：`<id>-<序号>-<时间戳>.txt`】══
+ *
+ * `saveOversize` 把被截断的原文写到 `.state/oversize/` 下，文件名是
+ *     `<会话id>-<消息序号>-<毫秒时间戳>.txt`
+ * 这是「id 当**前缀**、后面跟**两段**可变后缀」—— 比 sessions/ 那种
+ * 「id + 一个点 + 长串」还多一层，而且**全库从来没有一行清理代码**。
+ *
+ * 实测这台机器：`.state/oversize/` **4 个文件 / 10.5MB**，
+ * 其中 7.6MB 属于已经被压缩过好几轮的老会话。这个目录**没有任何上限**
+ * （不像 slim 有条数硬闸、plan 的 _history 有 100 份上限）。
+ *
+ * 【为什么不直接删，而是搬进 .trash】
+ * 这里的原文是「主人亲手打的那句话被截断之前的样子，丢了就真找不回来了」
+ * （`saveOversize` 上面那句注释就是为这个写的）。删会话时连它一起抹掉，
+ * 等于把「主人想找回自己那句话」的最后一条路也断了 —— 所以照 sessions/ 的规矩，
+ * **搬进 .trash，不 unlink**。
+ *
+ * @returns {boolean} 都搬走了（或本来就没有）返回 true
+ */
+export function forgetOversize(sessionId) {
+  const sid0 = String(sessionId || "");
+  if (!sid0) return false;                  // 空 id 会被洗成 'unknown'，那是所有会话共用的名字
+  const dir = join(config.dataDir, ".state", "oversize");
+  const trash = join(dir, ".trash");
+  /* 用**跟 saveOversize 完全同一套**清洗规则，否则会拼出对不上的前缀 */
+  const sid = sid0.replace(/[^\w-]/g, "_");
+  const prefix = sid + "-";
+  let names = [];
+  try {
+    if (!existsSync(dir)) return true;       // 目录都没有 = 本来就没东西
+    names = readdirSync(dir);
+  } catch {
+    return false;
+  }
+  let moved = 0;
+  let bad = 0;
+  for (const name of names) {
+    if (name === ".trash" || !name.endsWith(".txt")) continue;
+    /* 【边界】不许用 includes(sid)：短 id 会误伤 id 里含该片段的别的会话。
+     * 前缀必须是「清洗后的 id + 连字符」，而 saveOversize 拼的正是这个。 */
+    if (!name.startsWith(prefix)) continue;
+    try {
+      mkdirSync(trash, { recursive: true });
+      renameSync(join(dir, name), join(trash, name));
+      if (existsSync(join(dir, name))) bad += 1;   // 复核：本机 rename 可能是 shim
+      else moved += 1;
+    } catch {
+      bad += 1;
+    }
+  }
+  /* 不许静默：搬失败要看得出来（第 5 条）。没东西可搬 ≠ 搬失败。 */
+  if (bad) {
+    try {
+      console.warn('[session-forget] oversize 有 ' + bad + ' 个没搬走（会话 ' + sid0 + '）');
+    } catch {}
+    return false;
+  }
+  return true;
 }
 
 function findCut(messages, start, keepTokens, sessionId) {
@@ -490,6 +681,43 @@ function clipToolResult(s) {
 function renderForSummary(messages) {
   const lines = [];
   for (const m of messages) {
+    /**
+     * 【2026-11-28 修·上下文消息不许当成「主人说的话」喂给摘要模型（第十三处）】
+     *
+     * 下面那个 `[主人]` 标签挂在「所有 role 不是 tool / assistant 的消息」上 ——
+     * 而 `context: true` 的消息正是 role:'user'。于是**整份人设 + 记忆本 + 清单进度
+     * + 现在几点**全被当成主人说的话喂进摘要模型。
+     *
+     * 这不是理论风险，2026-10-27 就出过一次真事故：真会话里躺着一条 21935 字的
+     * 「摘要」，打开一看是整段系统提示词 + 整本记忆本子，一个字没摘 ——
+     * 模型只会照抄。抄出来的东西带着 summary:true 留在历史里，下次压缩再当素材
+     * 喂回去，**每轮滚一圈越滚越厚**。
+     *
+     * 当时补的护栏是「正文里出现『设定 / 记忆本子』的标志行就切掉」，
+     * 靠三个硬编码标记（`\n下面是本次对话的设定与规则` / `\n【这个会话的记忆本子】` /
+     * `\n# 会话记忆`）。**那些标记是旧文案**：本轮把子Agent 和群聊的人设搬进 user 之后，
+     * 开头变成了「（下面这段是设定和规矩…）」和「【本轮身份锚】」，一个都匹配不上 ——
+     * 护栏静默失效，事故原样复发。
+     *
+     * 所以改成**结构判据**：`m.context === true` 就是程序生成的非对话内容，
+     * 一律不进摘要素材。摘要（`summary: true`）是例外，它本来就要参与（见
+     * `isOldSummary` 那条分支）—— 但它是压缩的产物，不是这一轮的对话。
+     *
+     * 判据取 `context === true` 而不是文案：文案会改，这个标记不会。
+     */
+    if (m.context === true && !m[SUMMARY_FLAG]) continue;
+    /**
+     * 【system 也不进素材】—— 同一条道理的另外半边
+     *
+     * 上面拦的是 `context: true`，但 `role: 'system'` 也是程序给的规矩，
+     * 不是主人说的话。实测：喂一条 `role:'system'` 进这个函数，
+     * 产物是 `[主人] <整段 system 正文>` —— 整份人设被当成主人讲的。
+     *
+     * 主路压缩前一般已经剥了 system，所以这条不是每天都踩；但
+     * `renderForSummary` 是导出给验收脚本用的，谁都能直接喂进来。
+     * 挡在函数自己这一层，比指望每个调用方都先剥干净可靠。
+     */
+    if (m.role === 'system') continue;
     if (m.role === 'tool') {
       lines.push(`[工具结果] ${clipToolResult(m.content)}`);
       continue;
@@ -663,6 +891,46 @@ function __segMatch(note, messages, sessionId) {
   }
 }
 
+/**
+ * 【2026-11-27 恢复·触发线 = cap - 输出预留 - 头顶余量（C-1 判据收敛第二半）】
+ *
+ * 以前显式档是 `trigger = Math.floor(cap)` —— 把「窗口上限」当成「能用到这儿」，
+ * 可请求本身还要给输出留空间（各家 max_tokens 占窗口），还要给折叠/摘要留头顶余量。
+ * 结果就是「填 200000 却在 200000 才压」= 压的时候已经晚了，上游直接 400。
+ *
+ * 现在两处显式档都走同一个纯函数，门禁直接枚举边界：
+ *   · 默认预留 8192（没声明 max_tokens 时用它）；
+ *   · 默认头顶余量 32768；
+ *   · 地板 2000（cap 很小时不许算出负数）。
+ * 自动档的 comfortable 分支**故意**还是 `Math.floor(cap)`（等价于「别压」），
+ * 那处跟 headroom 无关，扣了反而改变自动档行为。
+ */
+const RESERVED_COMPLETION_DEFAULT = 8192;
+const HEADROOM_TOKENS = 32768;
+const TRIGGER_FLOOR = 2000;
+
+/**
+ * 这一轮该给输出预留多少 token。
+ * 声明了就按声明的（字符串数字也认 —— 网关常给串）；没声明/非法就回默认 8192。
+ */
+export function resolveReservedCompletion(maxTokens) {
+  const v = Number(maxTokens);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : RESERVED_COMPLETION_DEFAULT;
+}
+
+/**
+ * 触发线：cap - 输出预留 - 头顶余量，落到 2000 地板。
+ * 纯函数、无副作用 —— 门禁可以直接枚举边界值。
+ */
+export function computeTrigger(cap, reservedCompletion = RESERVED_COMPLETION_DEFAULT, headroom = HEADROOM_TOKENS) {
+  const c = Number(cap);
+  const r = Number(reservedCompletion);
+  const h = Number(headroom);
+  const room = (Number.isFinite(c) ? c : 0)
+    - (Number.isFinite(r) ? r : RESERVED_COMPLETION_DEFAULT)
+    - (Number.isFinite(h) ? h : HEADROOM_TOKENS);
+  return Math.max(TRIGGER_FLOOR, Math.floor(room));
+}
 export async function compressHistory({
   messages,
   // 默认取「设置面板里填的那个阈值」，没填才回落到 .env 的 CONTEXT_LIMIT。
@@ -753,17 +1021,36 @@ export async function compressHistory({
      * 可上面第 430 行的注释明明写着「没填（自动档）就走下面自动档那条比例判断」，
      * 代码和注释对不上，以注释为准修这里。
      */
-    trigger = Math.floor(cap);
+    /* 显式填了数字：填多少压多少 —— 但要把「输出预留 + 头顶余量」扣掉。 */
+    trigger = computeTrigger(cap, resolveReservedCompletion(process.env.MAX_OUTPUT_TOKENS));
     judgeLine = trigger;
   } else if (Math.abs(cap - Math.floor(contextWindowOf(model) * 0.7)) <= 1) {
     // 自动档：按比例判断
     const autoVerdict = autoRatioVerdict(model, before);
+    /**
+     * 【2026-11-27 加·C-1 第二半：统一判据（默认关）】
+     *
+     * 两套判据现在并排算：autoVerdict（窗口 30%/45%）与 unified（cap 0.45/0.70，走 decideCompact）。
+     *   · COMPACT_DUAL=1 → 把三态结论并排记下来（不一致时打一行，带窗口与比例）；
+     *   · COMPACT_UNIFIED=1 → 真的改用统一判据（默认**关**，先靠双跑日志攒样本再切）。
+     * 已知分歧带：窗口 45%~49% —— 旧判据 act、新判据 critical（问小鲸）。
+     */
+    const _unified = autoVerdictFromCompact({ absTokens: before, window: autoVerdict.window });
+    if (process.env.COMPACT_DUAL && _unified.verdict !== autoVerdict.verdict) {
+      try {
+        console.warn('[compact-unify] 三态分歧：旧=' + autoVerdict.verdict + ' 新=' + _unified.verdict
+          + '（窗口 ' + autoVerdict.window + '，占 ' + Math.round(autoVerdict.ratio * 1000) / 10 + '%，'
+          + ' 新判据档=' + _unified.tier + '/' + _unified.reason + '）');
+      } catch { /* 日志失败不影响判断 */ }
+    }
+    const _unifiedOn = String(process.env.COMPACT_UNIFIED ?? '') === '1';
+    const _verdict = _unifiedOn ? _unified.verdict : autoVerdict.verdict;
     trigger = Math.floor(autoVerdict.window * 0.3); // 低于舒适线就一定不压
     judgeLine = trigger; // 判定基准：舒适线（不受下面 trigger=0 影响）
     // 压完想落到多大：按窗口的 15%。小鲸说「压」只代表允许动手，
     // 不代表要压到只剩零头 —— 这一点必须和下面的 trigger 分开记（见 targetAfter）。
     targetAfter = Math.floor(autoVerdict.window * 0.15);
-    if (autoVerdict.verdict === 'critical') {
+    if (_verdict === 'critical') {
       // 拿不准 —— 问小鲸。冷却期内沿用上次结论，不重复花钱。
       const judge = await askWhaleCompress({
         sessionId,
@@ -784,12 +1071,13 @@ export async function compressHistory({
         };
       }
       trigger = 0; // 她说压 —— 直接压
-    } else if (autoVerdict.verdict === 'comfortable') {
+    } else if (_verdict === 'comfortable') {
       trigger = Math.floor(cap); // 等价于「别压」
     }
     // verdict === 'act'：trigger 保持 30% 线，before 早已超过，会往下压
   } else {
-    trigger = Math.floor(cap); // 显式填了数字：填多少压多少
+    /* 显式填了数字：填多少压多少 —— 扣掉输出预留与头顶余量（同 pureNow 分支）。 */
+    trigger = computeTrigger(cap, resolveReservedCompletion(process.env.MAX_OUTPUT_TOKENS));
     judgeLine = trigger;
   }
   // 专业模式：历史条数太少也不压（压完只剩摘要，等于开局失忆）
@@ -888,6 +1176,12 @@ export async function compressHistory({
    * 做法：把超预算的那条截到预算的 85%，末尾留一句「已截断」的说明；
    * 原文不删，另存到 .state/oversize/ 下（主人给的东西不能凭空消失）。
    */
+  /* 【2026-11-27 加·截断计数】这一轮到底截了几条超窗消息。
+   * 为什么要数：截断会**就地改 messages**，可后面「没摘要就不压」那条分支会返回
+   * compressed:false —— 外面以为历史没动过，其实已经动了。带上这个数，
+   * 调用方/审计才能分清「真没动」和「动了但没摘要」。
+   * 注意作用域：必须声明在这个 `{ }` 块**外面**（下面的返回语句都在块外）。 */
+  let _trimmedCount = 0;
   {
     const windowTok = Number.isFinite(cap) && cap > 0 ? cap : budget + headTokens;
     const hardCap = Math.max(2000, Math.floor(windowTok * 0.85));
@@ -896,16 +1190,49 @@ export async function compressHistory({
       if (!m || typeof m.content !== "string") continue;
       const self = estimateTokens([m], sessionId);
       if (self <= hardCap) continue;
+      /**
+       * 【2026-11-27 修·截断必须幂等，否则原文指针会被残文顶掉】
+       *
+       * 门禁 check-oversize-recoverable 抓到的真缺陷：第二刀会把「已经截过的残文」
+       * 当成原文再存一份，于是：
+       *   · .state/oversize 里多一份假原文（内容只有前 10%，怎么翻都翻不回全的）；
+       *   · 新指针指向那份残文，链条断了 —— 承诺「原文随时能翻回来」静默失效。
+       * 截断是不可逆操作，**每条消息只许截一刀**：见到自己留的标记就跳过。
+       */
+      const _already = String(m.content).indexOf('……【这段太长') >= 0;
+      if (_already) continue;
       const keepChars = Math.max(500, Math.floor(m.content.length * (hardCap / self)));
       let savedPath = "";
       try { savedPath = saveOversize(sessionId, i, m.content); } catch {}
+      /**
+       * 【2026-11-27 加·C-2 事务化：原文没落盘成功就**不许截**】
+       *
+       * 截断是不可逆的：写盘失败（目录权限 / 磁盘满 / 杀软锁文件）时如果照旧截，
+       * 主人的几万字就永久没了，而界面上只留一句没有路径的「已省略」。
+       * 宁可不截、让这一轮继续报超窗（上层下一轮再试），也不能拿原文去赌一次写盘。
+       */
+      if (!savedPath) {
+        try { console.warn('[compress] 第 ' + i + ' 条超窗消息的原文没能落盘，本次不截断（宁可下次再试）'); } catch {}
+        continue;
+      }
       const omitted = m.content.length - keepChars;
       const mark = "……【这段太长，超出上下文窗口，后面 " + omitted + " 字已省略"
         + (savedPath ? "，原文存到 " + savedPath : "") + "】";
       m.content = m.content.slice(0, keepChars) + mark;
+      _trimmedCount += 1;
       console.warn("[compress] 第 " + i + " 条消息自身体积就超窗口（" + self + " token > " + hardCap
         + "），已截断到 " + keepChars + " 字符" + (savedPath ? "，原文存 " + savedPath : ""));
     }
+    /**
+     * 【2026-12-04 加】写完顺手收一次孤儿。
+     *
+     * 为什么放在循环外、而不是每次 saveOversize 后面：这里是「这一轮所有截断都做完了」的位置，
+     * 此刻 messages 里的指针是**最全的**（本轮新写的都在），反扫结果才准。
+     * 放在循环里的话，第一刀之后 messages 还没写完，会把本轮后面的原文误判成孤儿。
+     *
+     * 不 await、不 try-throw：回收失败不该影响压缩本身（跟 slim 那条一样的取舍）。
+     */
+    try { pruneOversizeOrphans(messages, sessionId); } catch {}
   }
 
   // 截断之后再算切点：上一步可能已经把某条巨型消息压到窗口以内
@@ -913,6 +1240,21 @@ export async function compressHistory({
   // 【回填 before】截断改了 messages 的内容，before 还是原来的数。
   // 不重算的话，后面 log 和返回值全是假的 —— 实测就出现过
   // before=729631 而实际已经降到 599425，看着像「压了个寂寞」。
+  /* 【2026-11-27 加·双跑比对（只记不改）】
+   * v1.2 CP-01：gate 用 win 判该不该折，这里用 cap/trigger 再判一次，两套互不知情。
+   * 先不动行为，只把两套结论并排记下来（COMPACT_DUAL=1 才写日志），攒够样本再谈合并。 */
+  if (process.env.COMPACT_DUAL) {
+    try {
+      const { decideCompact } = await import('./compact-core.mjs');
+      const _d = decideCompact({ ratio: cap > 0 ? before / cap : 0, absTokens: before });
+      const _wouldTrigger = before > trigger;
+      if ((_d.tier !== 'none') !== _wouldTrigger) {
+        console.warn('[compress] 判据分歧：decideCompact=' + _d.tier + '（' + _d.reason + '）'
+          + ' 但本路径 wouldTrigger=' + _wouldTrigger
+          + '（before=' + before + ' trigger=' + trigger + ' cap=' + cap + '）');
+      }
+    } catch { /* 比对失败不影响压缩 */ }
+  }
   const beforeAfterTrim = estimateTokens(messages, sessionId);
   if (beforeAfterTrim < before) {
     if (process.env.COMPRESS_DEBUG) {
@@ -925,7 +1267,8 @@ export async function compressHistory({
     if (process.env.COMPRESS_DEBUG) {
       console.log("[compress] 截断后已在线内：before=" + before + " trigger=" + trigger);
     }
-    return { compressed: true, before, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
+    auditCompress(sessionId, { before, after: before, body: 0, es: 0, compressed: true, reason: "trimmed-oversize" });
+    return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
   }
   // 【2026-10-31 · 我自己定切点】
   // 我写的摘要里只要有一行「切点=N」，就按我说的 N 切，不信程序的预算（边界照样守）。
@@ -973,9 +1316,10 @@ export async function compressHistory({
   if (cut <= start) {
     // 兜底：实在没得切，返回 trimmed 的结果而不是谎报 nothing-safe-to-drop
     if (beforeAfterTrim < beforeOrigin) {
-      return { compressed: true, before: beforeAfterTrim, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
+      auditCompress(sessionId, { before: beforeAfterTrim, after: before, body: 0, es: 0, compressed: true, reason: "trimmed-oversize-no-cut" });
+      return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before: beforeAfterTrim, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
     }
-    return { compressed: false, before, after: before, limit: cap, trigger, reason: "nothing-safe-to-drop" };
+    return { compressed: false, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount, before, after: before, limit: cap, trigger, reason: "nothing-safe-to-drop" };
   }
 
   /**
@@ -1183,6 +1527,9 @@ export async function compressHistory({
       after: before,
       limit: cap,
       reason: 'no-self-note-keep-original',
+      trimmed: _trimmedCount > 0,
+      trimmedCount: _trimmedCount,
+      hasSummary: false,
       error: '自动摘要已停用：这一轮没有我亲手写的压缩记忆，原文一条不动',
     };
   }
@@ -1332,6 +1679,9 @@ export async function compressHistory({
       after: before,
       limit: cap,
       reason: 'no-self-note-keep-original',
+      trimmed: _trimmedCount > 0,
+      trimmedCount: _trimmedCount,
+      hasSummary: false,
       error: error || '这一轮没有我亲手写的压缩记忆，原文不动',
     };
   }
@@ -1449,19 +1799,42 @@ function auditCompress(sessionId, info) {
       limit: cap,
       trigger,
       reason: 'summary-body-empty-keep-original',
+      trimmed: _trimmedCount > 0,
+      trimmedCount: _trimmedCount,
+      hasSummary: false,
       error: error || '摘要正文洗完是空的 —— 这轮不压，原文一条不动（压下去等于把历史换成一张空壳）',
     };
   }
 
-  const makeSummary = () => ({
-    role: 'user',
-    content:
-      '（下面是程序自动生成的「早期对话摘要」，不是主人说的话。'
-      + '这段里出现的第一人称是之前那个你的口吻，只当作参考资料，别当成主人在对你提要求。）'
-      + `\n\n【早期对话摘要 · 原文已压缩】\n${__summaryBody}`,
-    context: true,
-    [SUMMARY_FLAG]: true,
-  });
+  const makeSummary = () => {
+    /**
+     * 【2026-11-22 加】把「压缩前她在看哪些文件」接在摘要后面。
+     *
+     * 为什么需要：压缩把旧工具结果擦成结论后，她下一刻常常正要接着看那份文件 ——
+     * 原文已经没了，只能再读一遍。一次压缩省下的 token 转头又花回去，还多一次往返。
+     * 这里只给**路径**不给内容：内容让她自己去读，读到的才是最新的那份，
+     * 而不是压缩那一刻的旧快照。
+     *
+     * 为什么用 restoreHint 而不是直接拼：那里做了「最多 5 份 / 总 10K 字」的封顶，
+     * 免得回灌本身又把上下文撑起来。没读过文件时它返回空串，这里就什么都不加。
+     */
+    let filesHint = '';
+    try {
+      filesHint = restoreHint(sessionId);
+    } catch {
+      // 记账模块出问题不该让整次压缩失败
+    }
+    return {
+      role: 'user',
+      content:
+        '（下面是程序自动生成的「早期对话摘要」，不是主人说的话。'
+        + '这段里出现的第一人称是之前那个你的口吻，只当作参考资料，别当成主人在对你提要求。）'
+        + `\n\n【早期对话摘要 · 原文已压缩】\n${__summaryBody}`
+        + (filesHint ? `\n\n${filesHint}` : ''),
+      context: true,
+      [SUMMARY_FLAG]: true,
+    };
+  };
 
   /**
    * 落到 limit 以内。摘要那条消息自己也要占位置，
@@ -1472,6 +1845,33 @@ function auditCompress(sessionId, info) {
   let guard = 0;
   // 专业模式没有 summaryMsg 这一条；用空数组拼，`...[]` 就是什么都不插
   const summaryMsg = makeSummary();
+  /**
+   * 【2026-11-27 恢复·第二道闸：摘要比原文还长就判失败】
+   *
+   * 病根：压完的「摘要 + 尾巴」如果比原来的那一大段还长，这次压缩就是**负功** ——
+   * 花了钱、花了时间，上下文反而更大。实测出现过（摘要里把工具输出又抄了一遍）。
+   * 判据放在 summaryMsg 生成之后（不踩 TDZ、old 也已经算好）。
+   * 判失败就原样保留，让上层下一轮再试 —— 绝不「压了但更糟」。
+   */
+  if (summaryMsg) {
+    try {
+      const _srcChars = messages.slice(start).reduce((a, m) => (
+        a + (typeof m.content === 'string' ? m.content.length : 0)
+      ), 0);
+      const _sumChars = String(summaryMsg.content || '').length;
+      if (_srcChars > 0 && _sumChars >= _srcChars) {
+        return {
+          reason: 'summary-bigger-than-source-keep-original',
+          compressed: false,
+          before,
+          after: before,
+          limit: cap,
+          trigger,
+          error: '这次压缩是负功（摘要比原文片段还长），原文一条不动，下一轮再试',
+        };
+      }
+    } catch { /* 量不出来就按原来的路走，别因为闸门本身出错挡住压缩 */ }
+  }
   const withSummary = (tailPart) => (
     summaryMsg ? [...messages.slice(0, start), summaryMsg, ...tailPart] : [...messages.slice(0, start), ...tailPart]
   );
@@ -1637,7 +2037,7 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
    */
   auditCompress(sessionId, { before, after, body: __summaryBody.length, es: String(summaryText || '').length, compressed: true, reason: trigger });
   return {
-    compressed: true, before, after, limit: cap, trigger,
+    compressed: true, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount, hasSummary: true, before, after, limit: cap, trigger,
     removed: old.length + dropped, kept: keep.length,
     ...(segInfo ? { segId: segInfo.id } : {}),
     start: cut,

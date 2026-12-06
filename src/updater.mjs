@@ -13,7 +13,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, cpSync, readdirSync, statSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { tmpRoot } from './tmpdir.mjs';
 import { config } from './config.mjs';
 import { latestRelease, pickInstaller, downloadInstaller, spawnSilentInstall, dropInstaller } from './updater-installer.mjs';
 import { inflateRawSync } from 'node:zlib';
@@ -500,7 +500,8 @@ function freshDir(base) {
   }
 }
 async function download(targetVersion) {
-  const base = join(tmpdir(), `xiaoyu-update-${targetVersion}-${Date.now().toString(36)}`);
+  /* 【2026-11-22】更新包（安装器）解压到 D:\临时 —— 一个安装器上百 MB，全压 C 盘就是这个下场 */
+  const base = join(tmpRoot(), `xiaoyu-update-${targetVersion}-${Date.now().toString(36)}`);
   let dir = base;
   tryRm(dir);
   mkdirSync(dir, { recursive: true });

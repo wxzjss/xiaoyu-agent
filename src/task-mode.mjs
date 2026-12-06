@@ -66,6 +66,13 @@ export const KEEP_TOOLS = [
    *   · ask_peer     —— 要问屋里另一个人，得能问
    *  收走它们，等于办事模式下主人叫不动她，跟「只派活别动手」不是一回事。 */
   'restart_self', 'send_file', 'ask_peer',
+  /* 【2026-11-21 加·expand_tools 必须留在办事模式里】
+   *
+   * 长尾工具的 schema 现在默认收起来了（见 tool-deferral.mjs）。
+   * 办事模式下工具又被收窄到这个白名单 —— 如果 expand_tools 不在这儿，
+   * 她就连「把某个工具展开」这一步都做不了，等于所有长尾工具在这一档下永久不可用。
+   * 它本身不是干活的手（不写文件、不跑命令），只是一扇门，留着不违约。 */
+  'expand_tools',
 ];
 
 function file() {
@@ -412,7 +419,18 @@ export function noteWorker(sessionId, worker) {
  * 拆成两个文件迟早对不齐（这一版前面刚因为「账本各记各的」重做过整个显示层）。
  */
 const MAIL_MAX = 8;          // 一个 worker 最多攒几句没读的话（防主智能体刷屏）
-const PROGRESS_MAX = 12;     // 进度只留最近这些行
+/**
+ * 【2026-11-23 主人钦点·前端可见条数不设限】
+ *
+ * 原来三个地方各截一段（名册 40 / 历史快照 40 / 直播清单 40），
+ * 主人点开子Agent 卡只能看到最后几十步 —— 想复查"它到底读了哪些文件"根本不够。
+ *
+ * 现在：**显示侧不截断**，这里只留一个防爆上限（跑几小时的长活，
+ * 名册/历史会跟着涨；2000 行 × 长约 40 字 ≈ 80KB，能接受）。
+ * 真要再超，说明这一轮该分段了，不该靠 UI 截断来掩盖。
+ */
+const PROGRESS_MAX = 2000;           // 安全上限（不是显示上限）
+const PROGRESS_KEEP_HISTORY = 2000;  // 历史快照同样不截断
 
 /** 往某个 worker 的信箱塞一句话。它会在这轮工具循环的下一个开头吃掉。 */
 export function sendWorkerMail(sessionId, workerId, text, from = '主智能体') {
@@ -447,17 +465,51 @@ export function drainWorkerMail(sessionId, workerId) {
   return mails;
 }
 
-/** worker 每干一步记一行，主智能体随时能读。 */
-export function noteWorkerProgress(sessionId, workerId, line) {
+/** worker 每干一步记一行，主智能体随时能读。
+ *
+ *  【2026-11-26 加·第 4 个参数 `meta`】
+ *  主人报「子Agent 柜子里的工具调用不能展开」—— 病根是台账里只存了一句话，
+ *  输出早在拼那句话时就被截到 110 字了，前端拿不到能展开的东西。
+ *  现在工具步额外带一份结构化 meta（args / output / ok / ms / name / round），
+ *  跟 line 并排存，历史刷新后照样能点开。
+ *
+ *  尺寸上限放在这里而不是调用方：台账是每 15 秒写一次盘的文件，
+ *  一条输出几 MB 会把整份名册撑到读不动。args 4K / output 20K 够看细节了。 */
+const PROGRESS_ARG_MAX = 4000;
+const PROGRESS_OUT_MAX = 20000;
+
+export function noteWorkerProgress(sessionId, workerId, line, meta) {
   const sid = String(sessionId || 'default');
   const key = String(workerId || '').trim();
   const body = String(line || '').trim();
-  if (!key || !body) return null;
+  if (!key) return null;
+  /* 纯文本那一路要求真有字；结构化那一路 line 可能只是标题（甚至为空），
+   * 只要 meta 里有东西就照收 —— 否则点开抽屉是空的。 */
+  if (!body && !(meta && typeof meta === 'object' && (meta.name || meta.output || meta.args))) return null;
   const list = readWorkers(sid);
   const at = list.findIndex((w) => String(w.id) === key);
   if (at < 0) return null;
   const progress = Array.isArray(list[at].progress) ? list[at].progress.slice() : [];
-  progress.push({ at: Date.now(), line: body.slice(0, 300) });
+  const rec = { at: Date.now(), line: body.slice(0, 300) };
+  if (meta && typeof meta === 'object') {
+    const _clip = (v, n) => {
+      const t = String(v == null ? '' : v);
+      return t.length > n ? t.slice(0, n) + '\n…（已截断，原长 ' + t.length + ' 字）' : t;
+    };
+    /* 空结构（连工具名都没有）就别挂 meta 了 —— 老数据一律是这个形状 */
+    if (meta.name || meta.output || meta.args) {
+      rec.meta = {
+        name: String(meta.name || '').slice(0, 80),
+        title: String(meta.title || '').slice(0, 120),
+        args: _clip(meta.args, PROGRESS_ARG_MAX),
+        output: _clip(meta.output, PROGRESS_OUT_MAX),
+        ok: meta.ok !== false,
+        ms: Number(meta.ms) || 0,
+        round: Number(meta.round) || 0,
+      };
+    }
+  }
+  progress.push(rec);
   while (progress.length > PROGRESS_MAX) progress.shift();
   list[at] = { ...list[at], progress, lastBeatAt: Date.now() };
   writeWorkers(sid, list);
@@ -567,7 +619,37 @@ export function workersSnapshot(sessionId) {
   const out = [];
   for (const w of readWorkers(sid)) {
     if (!w || !w.id) continue;
-    const steps = Array.isArray(w.progress) ? w.progress.slice(-40).map((x) => ({ kind: 'step', t: String(x).slice(0, 400) })) : [];
+    /**
+     * 【2026-11-23 修·历史卡展开全是「[object Object]」】
+     *
+     * progress 里存的是 `{ at, line }` 对象，这里原来直接 `String(x)` ——
+     * 对象转字符串就是 `[object Object]`，于是历史里子Agent卡展开是一堆
+     * 一模一样的「[object Object]」，等于啥也看不到。
+     * 取 `x.line`；兼容老数据（万一有直接存字符串的）。
+     */
+    const steps = Array.isArray(w.progress)
+      ? w.progress.slice(-PROGRESS_KEEP_HISTORY).map((x) => {
+        /* 【2026-11-26 改·带结构化数据】
+         * 每步多带一份 meta（工具名 / 参数 / 完整输出 / 成败 / 耗时）。
+         * 有 meta 的步在前端是可点开的抽屉；没有的（2026-11-26 之前的老台账）
+         * 就只有一行文字，退回原来的纯文本画法，不报错也不留空壳。 */
+        const s0 = {
+          kind: 'step',
+          t: String((x && x.line) || (typeof x === 'string' ? x : '')).slice(0, 400),
+        };
+        const m = x && typeof x === 'object' ? x.meta : null;
+        if (m && typeof m === 'object' && (m.name || m.output || m.args)) {
+          s0.tool = String(m.name || '').slice(0, 80);
+          s0.title = String(m.title || '').slice(0, 120);
+          s0.args = String(m.args || '');
+          s0.output = String(m.output || '');
+          s0.ok = m.ok !== false;
+          s0.ms = Number(m.ms) || 0;
+          s0.round = Number(m.round) || 0;
+        }
+        return s0;
+      })
+      : [];
     const st = String(w.status || 'running');
     /* 【2026-11-03 修·干完了却显示「没干成」/「干活中」】
      * finishWorker 存的状态是 'reported'（成功汇报完）与 'failed'，不是 'done'/'running'。

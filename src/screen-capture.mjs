@@ -24,7 +24,6 @@ import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync, readdirSync, statSync, unlinkSync, existsSync, readFileSync, renameSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { config } from './config.mjs';
 
 /** 截出来的东西都放这儿（跟 .state 其它东西一样，跟着数据目录走）。 */

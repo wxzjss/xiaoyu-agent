@@ -186,15 +186,46 @@ for (const sub of ['src', 'public', 'electron', 'persona', 'assets', 'scripts', 
      * **从来没被同步到生效目录** —— 接口里 existsSync 判不到文件，
      * 一路返回「找不到 scripts/screen-off.ps1」，主人点按钮就像点了块木头。
      *
-     * 现在放行两类：`scripts/voice/**` 和 `scripts/` 顶层的 .ps1。
-     * 不整个放行 scripts/ 的原因：里面还有几十个 check-*.mjs / 一次性探针，
-     * 同步过去只会让生效目录越来越脏，而且它们跟运行时无关。
+     * 那次改成放行两类：`scripts/voice/**` 和 `scripts/` 顶层的 .ps1。
+     *
+     * 【2026-11-26 修·同一个坑第二次踩，改判据】
+     *
+     * 这次轮到 `scripts/maint.mjs` —— 它在顶层，却是 .mjs 不是 .ps1，
+     * 于是又被那道「只认顶层 .ps1」的闸挡住，**代码同步不到 code/**。
+     * 后果特别阴：调度器 findScript() 找不到脚本 → 返回「打包漏了？」→
+     * 只在日志里打一行，然后**永远不清理**。跟 11-08 那个 if(false) 一样静默。
+     *
+     * 根因是判据按「路径形状」（是不是 .ps1 / 是不是在 voice/ 下）猜，
+     * 而程序到底需要哪个脚本是**已知的**。所以改成显式白名单
+     * RUNTIME_SCRIPTS —— 加新的运行时脚本请往那张表里加一行，别再靠扩展名推断。
+     * （判据要盯真正的需求，不是盯文件的形状 —— MEMORY.md 第 18 条同一个道理。）
      */
     if (sub === 'scripts') {
       const relF = relative(ROOT, f).replace(/\\/g, '/');
       const isVoice = relF.startsWith('scripts/voice/');
+      /* 运行时真的会去调用的脚本 —— 只放 src/*.mjs 里真的会
+       * exec / join(scriptsDir()) 到的那些。
+       * check-*.mjs 是门禁，不进这里（同步到生效目录只会变脏）。 */
+      const RUNTIME_SCRIPTS = new Set([
+        'scripts/maint.mjs',        // 维护子进程入口（src/maint-schedule.mjs 拉起）
+        'scripts/mem-gc.mjs',       // 孤儿回收（手动 / 调度）
+        /* 【2026-12-04 加】从 `_packed` / `_gc` 里捞回文件的工具。
+         * 它是**主人手上的救命工具**，不是门禁 —— 门禁同步到生效目录只会变脏，
+         * 可这个必须到那儿，否则出事那天主人在生效目录里找不到它。
+         * 判据：`check-restore-pack` 只验仓库那份，这一行靠 `check-runtime-scripts` 的
+         * 「白名单里的脚本都在 code/ 里」那条守着。 */
+        'scripts/restore-pack.mjs',
+        'scripts/screen-off.ps1',   // 关屏（tools-screen.mjs:58 的 join(scriptsDir(),...))
+        'scripts/qq-protocol.mjs',
+        'scripts/fetch-txt.mjs',
+        'scripts/fetch-batch.mjs',
+        'scripts/make-docx.mjs',
+        'scripts/make-pptx.mjs',
+        'scripts/make-xlsx.mjs',
+      ]);
+      const isRuntime = RUNTIME_SCRIPTS.has(relF);
       const isTopPs1 = /^scripts\/[^/]+\.ps1$/i.test(relF);
-      if (!isVoice && !isTopPs1) continue;
+      if (!isVoice && !isTopPs1 && !isRuntime) continue;
     }
     targets.push(relative(ROOT, f).replace(/\\/g, '/'));
   }

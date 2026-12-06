@@ -47,6 +47,22 @@ console.log('');
 
 const r = gc.runGc({ days, maxFiles, dryRun: !apply });
 
+/**
+ * ══ 【2026-12-03 加·「读不到」不许说成「干净」】══
+ *
+ * runGc 读不出会话列表时会返回 unknownLive。以前那种情况下
+ * `r.total` 是 0，走到下面就直接打「没有要回收的孤儿 —— 干净的」。
+ * 那句话是真的在骗人：它把一个**没敢动手**的状态说成了**本来就是干净**。
+ * （MEMORY 第 5 条：清理失败不许静默。）
+ */
+if (r.unknownLive) {
+  console.log('!! 拿不到可信的会话列表（sessions/ 或 sessions/.trash 读不出来，或读出来一个会话都没有）。');
+  console.log('   这一轮什么都没做 —— 这不是「干净」，是「不知道谁还活着，所以不敢删」。');
+  console.log('   常见原因：杀软/同步盘正锁着那个目录、权限被改、磁盘有问题、目录刚被重建。');
+  console.log('   先确认 sessions 目录能正常打开、里面有会话，再跑一次。');
+  process.exit(2);
+}
+
 if (!r.total) {
   console.log('没有要回收的孤儿 —— 干净的。');
   process.exit(0);

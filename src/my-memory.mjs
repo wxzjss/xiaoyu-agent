@@ -40,6 +40,8 @@ import {
   appendFileSync,
   renameSync,
   rmSync,
+  readdirSync,
+  statSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
@@ -239,7 +241,23 @@ export function moveMemoryOnRename(fromName, to) {
   }
 }
 
-/** 两本本子合到一起：固定记忆各自保留，滚动摘要按编号接上并重新编号。 */
+/**
+ * 两本本子合到一起：固定记忆各自保留，滚动摘要按编号接上并重新编号。
+ *
+ * 【2026-11-28 修·滚动区超员在合并这条路上也静默蒸发（同形第五处）】
+ *
+ * 原来这里是 `[...a.roll, ...a.roll+重编号的 b.roll].slice(-TURN_LIMIT)` ——
+ * 两本各 60 条、合并后 120 条，`slice(-80)` 把最前面 40 条**直接扔掉**：
+ * 不进归档、`memory_search` 也搜不到、连提示都没有。
+ *
+ * 实测：两本各 60 条 → 本子 80 条 + 归档 0 条 = 80，**蒸发 40 条**。
+ *
+ * 跟 2026-11-27 修过的「滚动区净蒸发 58 条」、本轮修的详细区四处是同一个形状：
+ * 「超出上限就 slice，slice 掉的那部分没人管」。改名合并是最容易撞上的操作
+ * —— 改一次名、两本加起来超过 80 条，最老的一批就没了。
+ *
+ * 修法和 `appendRolling` 一个待遇：**被挤出去的进归档**。
+ */
 function mergeMemoryText(primary, secondary) {
   const a = parseMemory(primary);
   const b = parseMemory(secondary);
@@ -247,21 +265,58 @@ function mergeMemoryText(primary, secondary) {
   const fixedParts = [a.fixed, b.fixed].filter((x) => x && x.trim());
   const fixed = fixedParts.join('\n\n');
 
-  const allRoll = [...a.roll, ...b.roll];
   const base = a.roll.reduce((m, r) => Math.max(m, Number(r.num) || 0), 0);
-  const roll = [
+  const mergedRoll = [
     ...a.roll,
     ...b.roll.map((r, i) => ({
       id: 'R' + String(base + i + 1).padStart(4, '0'),
       num: base + i + 1,
       text: String(r.text).replace(/^-\s*R\d+/, '- R' + String(base + i + 1).padStart(4, '0')),
     })),
-  ].slice(-TURN_LIMIT);
+  ];
+  const rollOverflow = mergedRoll.length > TURN_LIMIT
+    ? mergedRoll.slice(0, mergedRoll.length - TURN_LIMIT)
+    : [];
+  const roll = mergedRoll.slice(-TURN_LIMIT);
 
-  const detail = [a.detail, b.detail].filter((x) => x && x.trim()).join('\n');
-  const archive = [...a.archive, ...b.archive];
+  /**
+   * 【2026-11-28 修】两本的详细区直接拼起来，最多 10 行，
+   * 而 `renderMemory` 只留 5 行 —— 多出来的原来**整段蒸发**。
+   * 实测：两本各 8 行、合并后本子只留 5 行、归档 0 条，
+   * 新本子那 8 行一条不剩、旧本子前 3 行也没了。
+   * 改名合并是最容易撞上这条路的操作（改一次名就丢一批细节）。
+   */
+  const _dt = trimDetailKeepingArchive(
+    [a.detail, b.detail].filter((x) => x && x.trim()).join('\n'),
+    DETAIL_LIMIT,
+  );
+  let archive = [...a.archive, ...b.archive];
 
-  return renderMemory({ fixed, roll, detail, archive });
+  /**
+   * 滚动超员和详细超员一起归档，索引里那个「（N 条）」才是真数。
+   * 归档失败不许静默 —— 这批真的会没，留一行痕。
+   */
+  const evicted = [...rollOverflow, ..._dt.overflow];
+  if (evicted.length) {
+    try {
+      const day = new Date().toISOString().slice(0, 10);
+      const hook = archiveOverflow(evicted, day);
+      if (hook) archive = mergeArchiveIndex(archive, hook);
+      else {
+        try {
+          console.warn('[my-memory] 合并两本时挤出去的 ' + evicted.length
+            + ' 条没存进归档（本子照样合并，但这批只能从原文里找回来了）');
+        } catch {}
+      }
+    } catch (e) {
+      try {
+        console.warn('[my-memory] 合并两本时挤出去的 ' + evicted.length
+          + ' 条归档失败：' + String((e && e.message) || e));
+      } catch {}
+    }
+  }
+
+  return renderMemory({ fixed, roll, detail: _dt.kept, archive });
 }
 
 /** 现在该读/写哪一本。 */
@@ -305,6 +360,26 @@ export const MAX_CHARS = 12000;
  * 一句话：**记忆从"每轮背一遍"改成"要用时能翻到"**。
  */
 export const INJECT_ROLL = 22;
+
+/**
+ * 【2026-11-28 加·注入预算的硬下限】
+ *
+ * 为什么必须有：`composeMemory` 名义上是「拼注入文本」，但它**超预算时会写回整本**。
+ * 于是「传错预算」= 「把记忆本写坏」，而且没有任何提示。
+ *
+ * 实测（54 条滚动 + 详细区 1 条，隔离目录）：
+ *   传 undefined / NaN / Infinity → 正常（945 字，文件不动）
+ *   传 0 / -5 / null / 1          → **文件从 55 条写成 32 条**
+ * `null` 也中招 —— 默认参数只兜 `undefined`，兜不住 `null`。
+ *
+ * 这条坑我在 2026-11-28 亲手踩过一次：探针测试「非法参数容错」，依次传了
+ * `0 / -5 / Infinity`，把主人真实的 54 条滚动写成了 10 条。恢复花了两轮。
+ *
+ * 所以预算不许小于这个数。4000 的依据是下面 `fixedBudget` 自己就要
+ * `Math.max(3000, ...)` —— 预算比固定区的保底还小，本来就没有意义，
+ * 只会让「所有内容都超预算」，等于触发一次「把整本挤进归档」。
+ */
+export const MIN_COMPOSE_BUDGET = 4000;
 
 export const ZONE_FIXED = '# 固定记忆';
 export const ZONE_ROLL = '# 滚动摘要';
@@ -469,16 +544,82 @@ export function parseMemory(raw) {
 
 /** 拼回整份文件。 */
 export function renderMemory({ fixed = '', roll = [], detail = '', archive = [] } = {}) {
+  /**
+   * 【2026-11-28 加·滚动区超 TURN_LIMIT 也要喊】
+   *
+   * 跟下面详细区那条同一个道理：renderMemory 是**纯渲染函数**，
+   * 没有 day、不该有落盘副作用（上一轮就是「只读函数偷偷写盘」把真实记忆本写坏了），
+   * 所以它自己不做归档，**只在收到超出上限的东西时喊一声**。
+   *
+   * 各调用点该做的是「先把超员的归档、再传 ≤80 条进来」：
+   *   · appendRolling —— 超 80 条的走 `overflow` 进归档（早就是这么写的）
+   *   · mergeMemoryText —— 合并两本可能超，2026-11-28 已补归档
+   *   · composeMemory  —— 走 `untouched + keptRoll`，天然 ≤80
+   * 万一哪天新加一个调用点忘了，这行日志是唯一的线索。
+   */
+/**
+   * 【2026-11-28 加·roll 传错形状不许崩】
+   *
+   * `renderMemory` 是导出的，`check-*` 脚本、以后的代码都可能直接调。
+   * 实测传 `roll: '- R0001 [t] 单条'`（字符串）+ detail 空 → 
+   * `roll.slice(...).map is not a function` **直接抛错**，整次渲染失败。
+   * 而它上一行 `detail` 早就做了「可能是字符串也可能是数组」的分流 ——
+   * 同一件事只给 detail 做了、没给 roll 做，又是「两份实现修了一份」的形状。
+   *
+   * 现在把 roll 也分流：非数组就当空（宁可渲染出空滚动区，也不抛）。
+   * 目前四个调用点传的全是数组，这条只是兜底 —— 但兜底不写，
+   * 下次谁传错就是「整份记忆渲染崩掉」而不是「少一块」。
+   */
+  if (!Array.isArray(roll)) {
+    if (roll !== undefined && roll !== null && roll !== '') {
+      try {
+        console.warn('[my-memory] renderMemory 的 roll 不是数组（' + typeof roll
+          + '），已按空处理 —— 调用方应该传 [{id,num,text}] 或 [string]');
+      } catch {}
+    }
+    roll = [];
+  }
+  if (Array.isArray(roll) && roll.length > TURN_LIMIT) {
+    try {
+      console.warn('[my-memory] renderMemory 收到 ' + roll.length
+        + ' 条滚动摘要，只渲染最近 ' + TURN_LIMIT
+        + ' 条 —— 另外 ' + (roll.length - TURN_LIMIT)
+        + ' 条调用方没归档就没了，请先调 archiveOverflow');
+    } catch {}
+  }
   const rollLines = roll.slice(-TURN_LIMIT).map((r) => (typeof r === 'string' ? r : r.text));
   // detail 可能是字符串（从文件里解析出来的），也可能是数组（appendRolling 直接传数组进来）。
   // 数组走 String() 会被转成「a,b,c」连成一行 —— 所以先分流，从写这一端就别粘。
   const detailSrc = Array.isArray(detail) ? detail : String(detail ?? '').split('\n');
-  const detailLines = detailSrc
+  const detailAll = detailSrc
     // 补偿：历史上出现过两行粘成一行（「…,- R0002 …」），在这儿断开
     .flatMap((l) => String(l).split(/,(?=\s*-\s*R\d)/))
     .map((l) => l.trim())
-    .filter((l) => l !== '')
-    .slice(-DETAIL_LIMIT);
+    .filter((l) => l !== '');
+  /**
+   * 【2026-11-28 加·这里也要喊一声】
+   *
+   * 这是「详细区超员」的**第 4 个裸截断点**：`composeMemory` / `appendFixed` /
+   * `mergeMemoryText` 三处已经改成「先归档再截断」，但它们最后都要经过这里。
+   * 目前四个调用点传进来的都已经是 ≤5 行，所以打不到 —— 可这正是危险的地方：
+   * 下次谁新加一个调用点、顺手把 8 行 detail 传进来，这一行就**静默吃掉 3 行**，
+   * 没有任何痕迹（本子里没少、归档里也没有，只是从渲染结果里消失了）。
+   *
+   * 它不该自己归档：renderMemory 是**纯渲染函数**，没有 day、也不该有落盘的副作用
+   * —— 上一轮就是「只读函数偷偷写盘」把我自己的真实记忆本写坏了。
+   * 所以这里只做一件事：**传多了就喊**，让调用点自己负责归档，喊不出来才轮到排查。
+   */
+  const detailLines = detailAll.length > DETAIL_LIMIT
+    ? (() => {
+      try {
+        console.warn('[my-memory] renderMemory 收到 ' + detailAll.length
+          + ' 行详细区，只渲染最近 ' + DETAIL_LIMIT
+          + ' 行 —— 另外 ' + (detailAll.length - DETAIL_LIMIT)
+          + ' 行调用方没归档就没了，请先调 splitDetailOverflow / trimDetailKeepingArchive');
+      } catch {}
+      return detailAll.slice(-DETAIL_LIMIT);
+    })()
+    : detailAll;
 
   return [
     '# 小鱼的记忆',
@@ -598,6 +739,11 @@ function frameFixed(fixed, budget) {
   const orderIdx = [];
   for (let i = sections.length - 1; i >= 0; i--) if (!isProtected(sections[i])) orderIdx.push(i);
   let dropped = 0;
+  /**
+   * 每个小节被退掉的行（从旧到新）。回填阶段要用它把内容装回去 ——
+   * 只记总数（dropped）不够：不知道退的是哪些行，就装不回来。
+   */
+  const evictedBySection = {};
 
   for (let pass = 0; pass < 3 && size() > avail; pass++) {
     for (const i of orderIdx) {
@@ -608,12 +754,14 @@ function frameFixed(fixed, budget) {
       if (pass === 0) {
         if (!bodyLines.length) continue;
         const n = bodyLines.length;
+        (evictedBySection[i] || (evictedBySection[i] = [])).unshift(...bodyLines);
         sec.body = ['（这一节 ' + n + ' 条这次没贴进来，原文还在本子里）'];
         dropped += n;
       } else {
         if (bodyLines.length <= MIN_KEEP) continue;
         // 从最旧的开始退（本子里越靠前越旧）
         const cut = Math.min(bodyLines.length - MIN_KEEP, Math.max(1, Math.ceil((bodyLines.length - MIN_KEEP) / 2)));
+        (evictedBySection[i] || (evictedBySection[i] = [])).unshift(...bodyLines.slice(0, cut));
         sec.body = ['（这一节最旧的 ' + cut + ' 条没贴进来，原文还在本子里）', ...bodyLines.slice(cut)];
         dropped += cut;
       }
@@ -641,6 +789,134 @@ function frameFixed(fixed, budget) {
       out = render();
     }
   }
+
+  /**
+   * 【2026-11-27 修·第四轮：退过头了要装回去】
+   *
+   * 上面那套「从后往前整节退光」有个荒唐的边界，实测：
+   *   固定区 8569 字（200 条事实）→ 注入 **182 字**，一条事实都没留下；
+   *   17169 字（400 条）→ 同样 **182 字**。
+   * 预算是 12000，实际只用了 182 —— **98.5% 的预算空着，内容全退了**。
+   * 提示里只剩「这一节 200 条这次没贴进来」，等于这本子对模型形同不存在。
+   *
+   * 这跟 MEMORY 第 11 条「压缩做负功」是同一个病：门槛一刀切，退多退少不看剩余空间。
+   * `pass 0` 整节退光的本意是「先腾地方给别的节」，但它退完**从不回头看还有没有余量**。
+   *
+   * 修法：退完后再跑一遍「按预算装回去」——
+   * 从最新的往前，一条一条试着塞回去，塞得下就留。
+   * 判据只有一条：`render().length <= avail`，别的一概不管。
+   * 顺序跟退货相反（退是从旧往新退，装是从新往旧装），
+   * 这样留下的天然是**最近**的那些，跟滚动区的取向一致。
+   */
+  const refill = () => {
+    /* 有货可装的节：evictedBySection 里有记录的 */
+    const candidates = [];
+    for (let i = 0; i < sections.length; i += 1) {
+      if (!evictedBySection[i] || !evictedBySection[i].length) continue;
+      candidates.push(i);
+    }
+    if (!candidates.length) return;
+
+    /* 这一轮已经确认塞不下的节，后面的轮次不再试（省掉每轮一次 render） */
+    const full = new Set();
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      /* 每一轮给每个没满的节塞一条，直到谁都塞不下为止。
+         evictedBySection 里存的是从旧到新的退货顺序，装回去取末尾（最新的先装）。 */
+      for (const i of candidates) {
+        if (full.has(i)) continue;
+        const pool = evictedBySection[i];
+        if (!pool || !pool.length) continue;
+        const sec = sections[i];
+        const isPlaceholder = sec.body.length > 0 && /没贴进来/.test(sec.body[0]);
+        const backupBody = sec.body.slice();
+        const line = pool[pool.length - 1];
+        sec.body = isPlaceholder ? [sec.body[0], line, ...sec.body.slice(1)] : [...sec.body, line];
+        if (render().length <= avail) {
+          pool.pop();
+          progressed = true;
+        } else {
+          sec.body = backupBody;          // 塞不下就原样退回，一个字都不多占
+          /* 【别在这一节上死循环，但也别判它「彻底满了」】
+             保留 pool，只把这一节从本轮候选中剔除 —— dropped 统计才准。 */
+          full.add(i);
+        }
+      }
+    }
+    /* 装回去的那些不该再算进 dropped —— 它们在注入里了 */
+    let left = 0;
+    for (const i of Object.keys(evictedBySection)) left += (evictedBySection[i] || []).length;
+    dropped = left;
+
+    /**
+     * 【2026-11-27 修·第四轮第三块：一整节只有「一条巨长的行」时，按行退等于退光】
+     *
+     * 实测：`## 关键事实（已验证）` 底下就一行 10879 字的连续正文
+     * → 注入只剩 **178 字**（一句「这一节 1 条这次没贴进来」）。
+     * 10879 字的内容，一个字都没进上下文。
+     *
+     * 根因是整套退货逻辑的最小单位是「行」：`bodyLines.length === 1` 时，
+     * `MIN_KEEP(2)` 直接把它放过，回填又因为整行塞不下而放弃。
+     * 「一行」不代表「一条信息」—— 只要那一行很长，它就是整节的内容本身。
+     *
+     * 修法：回填装不下时，再试一次**按字符切**：
+     * 从这条长行的开头往后取，能塞多少塞多少，尾巴留一句「后面还有 N 字」。
+     * 跟滚动区/详细区的取新弃旧不同，这里必须留**前段** ——
+     * 行内没有"新旧"语义，只有一个开头是能读懂的片段。
+     */
+    for (const i of Object.keys(evictedBySection)) {
+      const pool = evictedBySection[i];
+      if (!pool || !pool.length) continue;
+      const sec = sections[i];
+      /* 只处理"这一节被退得只剩占位行"的情况；还有正文本就没事 */
+      const isPlaceholder = sec.body.length > 0 && /没贴进来/.test(sec.body[0]);
+      if (!isPlaceholder) continue;
+      const line = pool[pool.length - 1];
+      if (!line || line.length < 200) continue;   // 短的没切的价值，塞不下就是不值得
+      const room = avail - render().length - 200; // 200 给「后面还有 N 字」留位置
+      if (room < 200) break;
+      let head = line.slice(0, room);
+      const sp = Math.max(head.lastIndexOf('。'), head.lastIndexOf('；'));
+      if (sp > room * 0.5) head = head.slice(0, sp + 1);
+      const rest = line.length - head.length;
+      /* 把原来那句「这一节 N 条没贴进来」换成更准确的「贴了开头、后面还有多少」——
+         两条一起摆着，读起来像"没贴"和"贴了"同时成立，自相矛盾。 */
+      sec.body = [head, '（这一条太长，后面还有 ' + rest + ' 字没贴进来，原文在本子里）'];
+      pool.pop();
+      pool.push('（剩余 ' + rest + ' 字）');   // 占位，别让 dropped 把它算成完整一条
+      dropped = Math.max(0, dropped - 1);
+    }
+  };
+  refill();
+  out = render();
+
+  /**
+   * 【2026-11-27 修·第四轮另一半：没有任何 `## ` 小节时，字数闸整个失效】
+   *
+   * 实测：固定区写成 18106 字的连续正文（一个小节标题都不带）→ 注入 **18111 字**，
+   * 比 MAX_CHARS 多出 6111，一个字都没被退。
+   * 原因：上面所有退出逻辑都建立在「按 `## ` 切成 sections」上，
+   * 没小节时整段全在 `cur.head` 里、`body` 是空的，`bodyLines.length` 恒为 0，
+   * 每个分支都 `continue` —— 等于闸门被拆了。
+   *
+   * 正常补记（appendFixed）一定会挂到某个 `## ` 小节下，所以这条主要防
+   * `write_file` 手改本子 / 老格式导入 / 人设自带一段长正文这几种情况。
+   * 但闸不能被"数据长得不规矩"就整个失效 —— 最后必须有一道无条件兜底：
+   * 不管什么形态，`text.length` 超过 `budget` 就**按字符**截断，
+   * 并明确标出「截了 N 字，原文在本子里」。
+   */
+  if (out.length > avail) {
+    const mark = '\n\n…（固定记忆太长，这次只贴了前 ' + '\u0000' + ' 字；本子里一个字没删）';
+    /* 预留标记本身的长度，算清还能留多少正文 */
+    const reserve = mark.replace('\u0000', String(out.length)).length;
+    const keep = Math.max(0, avail - reserve);
+    let cut = out.slice(0, keep);
+    /* 尽量别切断一行（除非整段就是一行） */
+    const nl = cut.lastIndexOf('\n');
+    if (nl > keep * 0.6) cut = cut.slice(0, nl);
+    out = cut + mark.replace('\u0000', String(out.length - cut.length));
+  }
   return { text: out, dropped };
 }
 
@@ -654,38 +930,302 @@ function frameFixed(fixed, budget) {
  * 不分词、不算相似度 —— 记忆本里本来就是短句，这样够用，而且结果可预测
  * （不会出现"明明记过却搜不出来"那种玄学）。
  */
+/**
+ * 【2026-11-27 修·P0「假指针」：搜不到归档】
+ *
+ * 上面那段注释写着「更早的还在本子里」—— 成立；但注入横幅和工具描述
+ * 都明说「**更早的用 memory_search 查**」。而这一版实现只读 `activeFile()`
+ * 这一本，**从头到尾没碰过 `.state/memory-archive/*.md`** ——
+ * 那正是滚动超 80 条时 `archiveOverflow` 把最旧的写进去的地方。
+ *
+ * 实测：造 100 条，前 20 条滚进归档 → 搜第 1 条得 **0 条**。
+ * 真数据：本子滚动区 59 条 + 归档 49 条，那 49 条永远搜不到。
+ *
+ * 这不是「少个功能」，是**告诉她去一个查不到的地方查**：
+ * 她信了 → 搜 → 空 → 判定「我没记过」→ 重新问主人 / 重新踩同一个坑。
+ * 比干脆不给她这个工具更糟（第 16 条那种「指针说假话」的第 4 次复发）。
+ *
+ * ── 怎么加，才不会把查询拖慢 ──
+ * 归档是纯 append 的、一天一个文件，只会越来越多。全读进内存迟早会出事
+ * （第 14 条那次「同步 IO 全扫 16958 个文件卡 128 秒」就是这个形状）。
+ * 所以：
+ *   · 按文件名（= 日期）**倒序**，先读最近 `ARCHIVE_HOT_DAYS` 天（热段）；
+ *   · 热段一条没命中，再往前补扫冷段，最多 `ARCHIVE_COLD_MAX_FILES` 个文件
+ *     （**不是"只读 30 天"** —— 那样更早的记录永远搜不到，实测第 1~30 天全空，
+ *     见下面那段 2026-11-28 的修订）;
+ *   · 单个文件超过 `ARCHIVE_MAX_BYTES` 就只读尾部（归档是老东西在前面、
+ *     新的追加在后面，而"更早的记录"恰恰是前面…… 所以不能只读尾部。
+ *     改成：先按完整读，但一天的文件真到那么大时，记忆本本身早就该归档整编了）;
+ *   · 任何一天读失败只跳过那一天，不许让整个搜索报错。
+ *
+ * ── 跨本子 ──
+ * 本子是**按人设分的**（`memoryFileFor`）。换过人设之后，旧本里的记忆
+ * 同样搜不到 —— 所以她"想不起来以前定过的规矩"还有第二个来源。
+ * 这里一并搜，命中标注是哪一本。
+ */
+/**
+ * 【2026-11-28 修·「更早的用 memory_search 查」又说谎了（第 5 次）】
+ *
+ * 上面这一大段解释「加归档阅读时怎么不拖慢查询」，做法是
+ * `recentArchiveFiles()` 只取**最近 30 天**（`ARCHIVE_SCAN_DAYS`）。
+ * 可横幅对她说的是「**更早的**用 memory_search 查」—— 没加任何时间限定。
+ *
+ * 实测（造 60 天归档，每天一条带独特标记）：
+ *   第 31~60 天（较新）→ 搜得到
+ *   **第 1~30 天（更早）→ 0 条**
+ * 而记忆本是**长期**的。一个月前定下的规矩，正是她最需要想起来的那种。
+ * 这跟第 16 轮「假指针」、第 22 轮「参数假指针」是同一个病族的第 5 次复发：
+ * **让她去查一个部分查不到的地方**。
+ *
+ * ── 修法：不按天数切，按「扫描预算」分级 ──
+ *
+ * 「只扫 30 天」和「扫全部」都不是对的答案：
+ *   · 只扫 30 天 → 老记录永远搜不到（上面实测）
+ *   · 一上来扫全部 → 三年后每天 1MB 归档，光读盘就卡死（第 14 条那个形状）
+ *
+ * 所以改成**两段式**：先扫最近 `ARCHIVE_HOT_DAYS` 天（够快，覆盖绝大多数查询）；
+ * 这一段一条都没搜到时，再往前补扫更老的（`ARCHIVE_COLD_MAX_FILES` 封顶）。
+ * 判据是「有没有命中」，而不是「今天几号」——
+ * 只要记忆里真有这个词，就一定翻得到；没有的话最多多花一次读盘。
+ */
+const ARCHIVE_HOT_DAYS = 30;
+/* 冷段最多再翻多少个文件 —— 挡住「三年归档一次全读」那种极端情况。
+   一天一个文件，600 天 ≈ 两年，对短句搜索够用了。 */
+const ARCHIVE_COLD_MAX_FILES = 600;
+const ARCHIVE_MAX_BYTES = 4 * 1024 * 1024;
+
+/** 归档目录里的全部日期文件，按日期**倒序**（文件名就是 YYYY-MM-DD.md，字符串序 == 日期序）。 */
+function allArchiveFiles() {
+  const dir = join(STATE(), 'memory-archive');
+  let names = [];
+  try { names = readdirSync(dir); } catch { return []; }
+  return names
+    .filter((n) => /^\d{4}-\d{2}-\d{2}\.md$/.test(n))
+    .sort()
+    .reverse()
+    .map((n) => ({ day: n.slice(0, 10), path: join(dir, n) }));
+}
+
+/** 兼容老名字：只取最近若干天（热段）。 */
+function recentArchiveFiles(maxDays = ARCHIVE_HOT_DAYS) {
+  return allArchiveFiles().slice(0, Math.max(1, maxDays));
+}
+
+/**
+ * 把所有本子文件列出来（当前人设 + 其它人设）。
+ * 当前那本排最前 —— 打分时它天然占优（同样的命中，新的更值钱）。
+ */
+function allMemoryFiles() {
+  const cur = activeFile();
+  const out = [{ label: '', path: cur, current: true }];
+  const dir = join(STATE(), 'my-memory');
+  let names = [];
+  try { names = readdirSync(dir); } catch { names = []; }
+  for (const n of names) {
+    if (!/\.md$/.test(n)) continue;
+    const p = join(dir, n);
+    if (p === cur) continue;
+    out.push({ label: n.replace(/\.md$/, ''), path: p, current: false });
+  }
+  return out;
+}
+
 export function searchMemory(query, limit = 8) {
   const q = String(query || '').trim();
   if (!q) return [];
-  let raw = '';
-  try { raw = readTextNoBom(activeFile()); } catch { return []; }
-  const { fixed, roll, detail } = parseMemory(raw);
-
   const terms = q.split(/[\s,，、。;；!！?？]+/).filter((t) => t.length >= 1);
   if (!terms.length) return [];
 
-  const pool = [
-    ...roll.map((r) => ({ kind: '滚动', text: String(r.text || '') })),
-    ...String(detail ?? '').split('\n').filter((l) => l.trim()).map((t) => ({ kind: '详细', text: t })),
-    ...String(fixed ?? '').split('\n').filter((l) => l.trim().startsWith('- ')).map((t) => ({ kind: '固定', text: t })),
-  ];
+  /** 命中打分：命中几个词就是几分。位置加权只在本子内部用，跨来源不比较。 */
+  const hitOf = (text) => {
+    let hit = 0;
+    for (const t of terms) if (String(text).includes(t)) hit += 1;
+    return hit;
+  };
 
   const scored = [];
-  for (let i = 0; i < pool.length; i += 1) {
-    const it = pool[i];
-    let hit = 0;
-    for (const t of terms) if (it.text.includes(t)) hit += 1;
-    if (!hit) continue;
-    scored.push({ ...it, score: hit * 10 + Math.round((i / Math.max(1, pool.length)) * 5) });
+
+  /**
+   * ① 本子（当前人设优先，其它人设也算）
+   *    位置加权沿用老逻辑（越靠后越新），这样同一本里"新的那条"优先。
+   */
+  for (const file of allMemoryFiles()) {
+    let raw = '';
+    try { raw = readTextNoBom(file.path); } catch { continue; }
+    if (!raw) continue;
+    const { fixed, roll, detail } = parseMemory(raw);
+    const pool = [
+      ...roll.map((r) => ({ kind: '滚动', text: String(r.text || '') })),
+      ...String(detail ?? '').split('\n').filter((l) => l.trim()).map((t) => ({ kind: '详细', text: t })),
+      ...String(fixed ?? '').split('\n').filter((l) => l.trim().startsWith('- ')).map((t) => ({ kind: '固定', text: t })),
+    ];
+    for (let i = 0; i < pool.length; i += 1) {
+      const it = pool[i];
+      const hit = hitOf(it.text);
+      if (!hit) continue;
+      scored.push({
+        kind: file.current ? it.kind : it.kind + '·' + file.label,
+        text: it.text,
+        score: hit * 10 + Math.round((i / Math.max(1, pool.length)) * 5),
+        order: i,
+      });
+    }
   }
-  scored.sort((a, b) => b.score - a.score);
+
+  /**
+   * ② 归档（这才是横幅叫她去查的地方）
+   *
+   * 归档按天分文件，越新的天分数略高一点点 —— 但那点分数不能盖过"命中词多"，
+   * 否则搜一个只在三个月前记过的词，会被一条只命中一个词的新记录压掉。
+   * 所以：分数主体仍是 `hit*10`，天数只做同分时的次级排序（`order`）。
+   *
+   * 【2026-11-28 改·两段式，老记录也要搜得到】
+   * 原来只扫最近 30 天 → 第 1~30 天的记录搜不到（实测 0 条），
+   * 而横幅说的是「**更早的**用 memory_search 查」，又一个假指针。
+   * 现在：先扫热段（最近 30 天，快）；**热段一条没命中就往前补扫**，
+   * 封顶 `ARCHIVE_COLD_MAX_FILES` 个文件，挡住「三年归档一次全读」。
+   * 判据是「有没有命中」而不是「今天几号」。
+   */
+  const scanArchiveRange = (files, orderBase) => {
+    let found = 0;
+    for (let di = 0; di < files.length; di += 1) {
+      const d = files[di];
+      let st = null;
+      try { st = statSync(d.path); } catch { continue; }
+      if (!st || st.size > ARCHIVE_MAX_BYTES) continue;
+      let raw = '';
+      try { raw = readTextNoBom(d.path); } catch { continue; }
+      /**
+       * 【2026-11-28 修·裸行归档了却搜不到（第七处）】
+       *
+       * 原来只认两种形状：`- R0001 [时间] …` 和 `- 任意文字`。
+       * 可归档里的条目**不一定带 `- `** —— `splitDetailOverflow` 挤出来的
+       * 详细区行是原样搬过去的，而详细区可能存在裸行：
+       *   · 主人手工编辑过本子
+       *   · 别的会话「整文件写回」把格式冲掉了（这条是常事，见长期记忆）
+       *   · 老版本写入、后续格式改过
+       * 实测：详细区 8 行里混 2 行裸文本 → 被挤进归档文件里**明明有**，
+       * `memory_search` 却返回 0 条（归档里 `RAWDET02` 逐字节都在）。
+       * **写进去了、搜不出来**，比根本没写进去更坏：看归档索引会以为"记着了"。
+       *
+       * 现在只跳过真正无意义的行：标题（`#`）、引用（`>`）、空行。
+       * 宁可多搜几行无关文字，也不能把真有内容的行过滤掉。
+       */
+      const lines = raw.split('\n')
+        .map((l) => l.trim())
+        .filter((t) => t !== '' && !t.startsWith('#') && !t.startsWith('>'));
+      for (let i = 0; i < lines.length; i += 1) {
+        const t = lines[i].trim();
+        const hit = hitOf(t);
+        if (!hit) continue;
+        found += 1;
+        scored.push({
+          kind: '归档·' + d.day,
+          text: t,
+          /* 天数归一化到 0~5：越新的天加成越高，但最多 +5，压不过一个命中词（+10） */
+          score: hit * 10 + Math.round((1 - di / Math.max(1, files.length)) * 5),
+          /* 同分时：归档内部按行序，越靠后越新 */
+          order: orderBase + (files.length - di) * 1000 + i,
+        });
+      }
+    }
+    return found;
+  };
+
+  const allDays = allArchiveFiles();
+  const hot = allDays.slice(0, ARCHIVE_HOT_DAYS);
+  const hotHits = scanArchiveRange(hot, 100000);
+  if (hotHits === 0 && allDays.length > hot.length) {
+    /* 热段没命中 → 往前翻，但封顶，避免「三年归档一次全读」 */
+    const cold = allDays.slice(hot.length, ARCHIVE_COLD_MAX_FILES);
+    scanArchiveRange(cold, 200000);
+  }
+
+  scored.sort((a, b) => (b.score - a.score) || (a.order - b.order));
   return scored.slice(0, Math.max(1, Math.min(30, Number(limit) || 8)));
 }
 
-export function composeMemory(maxChars = MAX_CHARS) {
-  ensureFile();
+/**
+ * 组装「给模型看的那一段」。
+ *
+ * @param {number} maxChars 总字数上限
+ * @param {string} [file] 读哪一本。不给就按当前人设（老行为，一个字不变）。
+ *
+ * 【2026-11-27 加 `file` 参数·P0-5「自建智能体的注入没有闸」】
+ *
+ * 原来这个函数写死 `activeFile()`，所以自建智能体（`readMemoryFor`）那条路
+ * **根本用不上它** —— 那条路直接把文件全文拼进提示，没有 22 条注入上限、
+ * 没有 `MAX_CHARS` 字数上限、没有横幅、没有「关着只能看」的警告。
+ * 实测一份 44799 字节的本子，自建身份注入 44799 字节（≈3 万 token），
+ * 内置身份同一份只注入 125 字。
+ *
+ * 加个 `file` 参数，让两条路共用同一套截断逻辑 ——
+ * **不是复制一份"给自建用的 composeMemory"**，本次四个 bug 的共同形状
+ * 就是"同一件事两份实现，修了一份忘了另一份"。
+ */
+/**
+ * @param {number} [maxChars] 预算
+ * @param {string|null} [file] 读哪本（null = 当前人设那本）
+ * @param {object} [opts]
+ * @param {boolean} [opts.write=true] 超预算时允不允许写回本子
+ *
+ * 【2026-11-28 加 opts.write —— 被这个「只读函数会写盘」坑了第二次，必须给它一个开关】
+ *
+ * 这个函数最初的设计是：正文超字数就把挤出去的条目归档并**写回本子**。
+ * 注释当时写着「只读函数里做写入是没办法的事 —— 不写就等于丢掉」，
+ * 那个取舍本身有道理（不留归档就是真丢）。
+ *
+ * 但代价是**每一个调用它的人都会意外改本子**，今天栽了第二个跟头：
+ *   第一次（第 24 轮）：传 `maxChars=0` 测容错 → 所有内容都"超预算"
+ *     → 把主人真实的 54 条滚动写成 10 条（靠归档恢复）。
+ *   第二次（本轮）：群聊要按 4000 预算取记忆 → 它照做，顺手把
+ *     54 条里 42 条挤进了归档、本子从 16700 字节掉到 7779。
+ *     **这次是我自己写的调用**，而我在注释里还写着"群聊要小预算"，
+ *     完全没想到"小预算"在这个函数里等于"写小本子"。
+ *
+ * 所以给调用方一个明确的开关：
+ *   · `write: true`（默认）—— 主路 `memoryText()` 用。挤出就归档 + 写回，行为不变。
+ *   · `write: false` —— **只读预览**。按预算截断给文本，一个字节都不落盘。
+ *     群聊、`memoryInfo()`、以及任何"只是想知道现在长什么样"的调用都该用它。
+ *
+ * 判据不是"谁在调"，是"要不要留下副作用"。默认保持 true 是为了
+ * 主路行为逐字不变 —— 那条路每轮都跑，改它的风险远大于收益。
+ */
+export function composeMemory(maxChars = MAX_CHARS, file = null, opts = {}) {
+  /* 【不许写盘】显式 false 才关；传任何别的东西（undefined/1/'x'）都按默认允许写 */
+  const allowWrite = !(opts && opts.write === false);
+  /**
+   * 【2026-11-28 加·预算兜底】在函数**第一行**就把非法预算挡掉。
+   *
+   * 不能只在调用方判：`composeMemory` 是导出的，`check-*` 脚本、
+   * `memory-selftest`、以后的代码都可能直接调它。
+   * 而且这里一旦带着坏预算往下跑，副作用是**写盘**，事后没法回滚。
+   *
+   * 三种坏值都要兜：`null`（默认参数兜不住）、负数、0、以及被转成 NaN 的字符串。
+   * 兜法是「退回默认」，不是「抛错」—— 抛错会让「读记忆」这件事整轮失败，
+   * 比用一个保守预算读出来更糟。
+   */
+  const budgetRaw = Number(maxChars);
+  const budget = Number.isFinite(budgetRaw) && budgetRaw >= MIN_COMPOSE_BUDGET
+    ? Math.floor(budgetRaw)
+    : MAX_CHARS;
+  if (budget !== budgetRaw) {
+    try {
+      console.warn('[my-memory] composeMemory 收到的预算不合法（' + String(maxChars)
+        + '），已按 ' + budget + ' 处理 —— 这个函数超预算会写盘，坏预算会写坏本子');
+    } catch {}
+  }
+  /**
+   * 【2026-11-28 加·file 参数兜底】同上一条的道理：`file` 传错（数字、空串、
+   * 对象）时 `readTextNoBom` 会抛错，被下面的 catch 兜住 → **返回一片空白**。
+   * 那样「读记忆」这件事静默变成「没有记忆」，比抛错还难查 —— 她只是突然什么都不记得了。
+   * 所以非字符串一律当「没传」，走当前人设那本。
+   */
+  const fileOk = typeof file === 'string' && file.trim() !== '';
+  const target = fileOk ? file : activeFile();
+  if (!fileOk) ensureFile();
   let raw = '';
-  try { raw = readTextNoBom(activeFile()); } catch { return { text: '', keptRoll: 0, totalRoll: 0 }; }
+  try { raw = readTextNoBom(target); } catch { return { text: '', keptRoll: 0, totalRoll: 0 }; }
 
   const { fixed, roll, detail, archive } = parseMemory(raw);
   const detailLines = String(detail ?? '').split('\n').filter((l) => l.trim() !== '');
@@ -696,8 +1236,42 @@ export function composeMemory(maxChars = MAX_CHARS) {
 
   const totalRoll = roll.length;
   // 【2026-11-05】注入只给最近 INJECT_ROLL 条，其余留在本子里等她查
-  let keptRoll = roll.slice(-INJECT_ROLL);
-  let keptDetail = detailLines.slice(-DETAIL_LIMIT);
+  /**
+   * 【2026-11-27 修·P0「净蒸发 58 条」】
+   *
+   * 原来这里算的是「注入用的 keptRoll = 最近 22 条」，然后下面写回文件时
+   * **直接拿 keptRoll 当整本的滚动区**（`roll: keptRoll`）——
+   * 可 keptRoll 从头就只有 22 条，最前面 80-22=58 条压根不在里面，
+   * 也不在 evicted 里（evicted 只从 keptRoll 里往外丢）。
+   *
+   * 结果：只要这一轮超字数触发一次写回，R1~R58 就**既没留在文件里、
+   * 也没进归档**，彻底蒸发。实测 80 条的库调用一次 composeMemory：
+   * 蒸发 67 条、归档救回 9 条、**永久丢失正好 58 条**。
+   *
+   * 修法：分清「给模型看的」和「库里存的」。
+   *   · injectFrom = 只注入最近 INJECT_ROLL 条的起点
+   *   · keptRoll   = 注入的那一段（被挤时会缩短）
+   *   · 写回文件   = roll.slice(0, injectFrom) 这 58 条（从没被碰过，必须留）
+   *                  + keptRoll（没被挤掉的）
+   * 被挤掉的照旧进归档，一条都不许凭空消失。
+   */
+  const injectFrom = Math.max(0, roll.length - INJECT_ROLL);
+  let keptRoll = roll.slice(injectFrom);
+  /**
+   * 【2026-11-28 修】详细区超员**先归档再截断**，不许裸 slice。
+   *
+   * 原来这里是 `detailLines.slice(-DETAIL_LIMIT)` —— 详细区一旦超过 5 行
+   * （两本合并后最多 10 行、老版本留过更多行的都会撞上），
+   * 前面的行直接被扔掉：不进归档、`memory_search` 也搜不到。
+   * 和 2026-11-27 修过的「滚动区净蒸发」是同一个形状，只是这次在详细区。
+   */
+  const _detailTrim = splitDetailOverflow(detailLines, DETAIL_LIMIT);
+  let keptDetail = _detailTrim.kept;
+  /* 【2026-11-28】超员那几条先"记账"、不在这里落盘：
+     真正写归档走下面那个统一出口（`evicted` 那一块），
+     免得这一处写一次、下面再写一次，同一批在归档里出现两遍、
+     「（N 条）」这个数字也跟着虚高。 */
+  const evictedDetailSnap = _detailTrim.overflow;
   let keptFixed = fixed;
   let keptArchive = archive;
 
@@ -732,7 +1306,7 @@ export function composeMemory(maxChars = MAX_CHARS) {
    * 剩下的位置留给滚动和详细。
    */
   keptFixed = tidySections(keptFixed);
-  const fixedBudget = Math.max(3000, Math.floor(maxChars * 0.62));
+  const fixedBudget = Math.max(3000, Math.floor(budget * 0.62));
   // 待办是手上的活口，不能因为字数紧就被退光：先单独给它留最多 1800 字（还不占别的预算）
   keptFixed = keepSectionIntact(keptFixed, '## 待办', 1800);
   if (keptFixed.length > fixedBudget) {
@@ -750,19 +1324,37 @@ export function composeMemory(maxChars = MAX_CHARS) {
    * 现在丢掉之前先把它们攒起来，最后一并归档，并在索引里记一笔。
    */
   const evicted = [];
+  /**
+   * 【2026-11-27 修·第三轮：详细区被字数挤掉也进 evicted】
+   *
+   * 下面第二圈 `while (keptDetail.length > 0 && text.length > maxChars)`
+   * 原来是**裸 `slice(1)`** —— 挤掉就没了。而滚动条那圈会 `evicted.push` 进归档。
+   * 两条路一个留档、一个蒸发，跟 2026-10-30 修过的那次滚动条问题一模一样。
+   *
+   * 后果实测（造 80 条 + 最后 5 轮带 3000 字 detail + 固定区压爆）：
+   * 调一次 composeMemory → FE76/FE77 的 **detail 正文既不在本子、也不在归档、
+   * memory_search 也搜不到**，永久丢失 2 条。摘要还在，细节没了，没任何提示。
+   *
+   * 顺带记一条教训：**第一版探针判「tag 还在不在」是假通过** ——
+   * 摘要行和 detail 行共用同一个 R 编号，tag 出现在磁盘上完全可能是
+   * "摘要还在、detail 早没了"。判据必须判 detail 独有的正文。
+   * 这跟 MEMORY 第 17 条同源：判据要钉危害本身，不要钉一个顺带还在的痕迹。
+   */
+  const evictedDetail = [];
   // 再兜一层：先丢最旧的滚动条，再丢详细区
-  while (keptRoll.length > 0 && text.length > maxChars) {
+  while (keptRoll.length > 0 && text.length > budget) {
     evicted.push(keptRoll[0]);
     keptRoll = keptRoll.slice(1);
     text = build();
   }
-  while (keptDetail.length > 0 && text.length > maxChars) {
+  while (keptDetail.length > 0 && text.length > budget) {
+    evictedDetail.push(keptDetail[0]);
     keptDetail = keptDetail.slice(1);
     text = build();
   }
-  if (text.length > maxChars) {
+  if (text.length > budget) {
     keptArchive = [];
-    const framed = frameFixed(keptFixed, maxChars - 320);
+    const framed = frameFixed(keptFixed, budget - 320);
     keptFixed = framed.text;
     text = build();
   }
@@ -771,24 +1363,71 @@ export function composeMemory(maxChars = MAX_CHARS) {
    * 把这次因为字数挤出去的滚动条真正落盘归档。
    * 只读函数里做写入是没办法的事 —— 不写就等于丢掉，宁可多一个副作用也不让记录蒸发。
    * 归档失败也不能影响记忆本本身的输出，所以整块包在 try 里。
+   *
+   * 【2026-11-27 修·P0】写回的滚动区 = 「从没碰过的那段」+「还留着的这段」。
+   * 只写 keptRoll 就是上面说的净蒸发 58 条的根源 —— 那段不在 keptRoll 里，
+   * 也没机会进 evicted，一写就没了。
+   *
+   * 【2026-11-28 修】`evictedDetailSnap`（详细区超员那几条）也并进来。
+   * 原来详细区的超员根本不进这里 —— 它被 `slice(-DETAIL_LIMIT)` 在上游就扔了，
+   * 连"被字数额度挤掉"这个名分都没有，所以永远走不到归档。
+   * 现在两批一起归档、一起写回，详细区超员和滚动条超员一个待遇。
    */
-  if (evicted.length) {
+  const _allEvicted = [...evicted, ...evictedDetailSnap, ...evictedDetail];
+  /**
+   * 【只读预览：按预算截断，但一个字节都不落盘】
+   *
+   * 走到这里说明超预算了。`allowWrite === false` 时**跳过归档、跳过写回** ——
+   * 因为调用方只是想"按小预算看看现在长什么样"（群聊就是），
+   * 让它顺手改本子是把副作用强加给一个读取动作。
+   *
+   * 跳过后 `text` 仍然是按预算截断的版本（下面的 render 早就拼好了），
+   * 所以调用方拿到的内容完全一样，只是磁盘不动。
+   */
+  if (_allEvicted.length && allowWrite) {
     try {
       const day = new Date().toISOString().slice(0, 10);
-      const hook = archiveOverflow(evicted, day);
-      if (hook) {
-        // 索引写回文件（下次 read 才看得到「归档里有这几条」）
-        const nextArchive = mergeArchiveIndex(archive, hook);
-        writeFileSync(
-          activeFile(),
-          renderMemory({ fixed, roll: keptRoll, detail: keptDetail, archive: nextArchive }),
-          'utf8',
-        );
+      /**
+       * 滚动条和详细区一起归档 —— 两边都是"被挤出去的记录"，
+       * 只是所在的小节不同。合并成一批写，索引里那个「（N 条）」才是真数。
+       */
+      const hook = archiveOverflow(_allEvicted, day);
+      /**
+       * 【2026-11-27 修·hook 为空时也必须写回】
+       *
+       * 上面存档失败会返回 null。老代码只有 `if (hook)` 才写文件 ——
+       * 也就是说**存档失败的时候，那批记录既不在归档里、也不在文件里**，
+       * 消失得比原来还彻底。现在改成：不管存没存成，写回都做，
+       * 只是归档索引那一行有没有的区别。
+       */
+      const nextArchive = hook ? mergeArchiveIndex(archive, hook) : archive;
+      const untouched = injectFrom > 0 ? roll.slice(0, injectFrom) : [];
+      writeMemAtomic(
+        target,
+        renderMemory({ fixed, roll: [...untouched, ...keptRoll], detail: keptDetail, archive: nextArchive }),
+      );
+      if (!hook) {
+        try {
+          console.warn('[my-memory] 超字数那 ' + _allEvicted.length
+            + ' 条（滚动 ' + evicted.length + ' + 详细超员 ' + evictedDetailSnap.length
+            + ' + 详细挤掉 ' + evictedDetail.length
+            + '）没存进归档（本子已写回，但这批只能从 memory_search 找不到）');
+        } catch {}
       }
-    } catch {}
+    } catch (e) {
+      /* 【2026-11-27 修·不许静默】原来这里是空的 catch {}。
+       * 归档写不进去 = 这批记录真的要没了，必须留一行日志，否则没人会知道。 */
+      try { console.warn('[my-memory] 超字数归档没做成（这批记录可能丢）：' + String((e && e.message) || e)); } catch {}
+    }
   }
 
-  return { text, keptRoll: keptRoll.length, totalRoll, evicted: evicted.length };
+  return {
+    text,
+    keptRoll: keptRoll.length,
+    totalRoll,
+    evicted: evicted.length,
+    evictedDetail: evictedDetail.length + evictedDetailSnap.length,
+  };
 }
 
 /** 下一个编号：从文件里现有的最大编号 +1，不用模型自己数。 */
@@ -811,12 +1450,21 @@ function archiveOverflow(overflow, day) {
   // 而且写失败被 catch 静默吞掉，事后完全查不出为什么。
   const rows = overflow
     .map((r) => (typeof r === 'string' ? r : r && r.text))
-    .filter((x) => typeof x === 'string' && x.trim() !== '');
+    .filter((x) => typeof x === 'string' && x.trim() !== '')
+    /**
+     * 【2026-11-28 修·统一成列表项】归档文件是给人看也给她读的清单，
+     * 里面混进裸文本行时，`memory_search` 的行过滤曾经把整行丢掉
+     * （搜索侧已放宽，但**存的时候就存整齐**才是根上的做法）。
+     * 裸行补 `- `，已有前缀的原样保留，多行内容每行都补。
+     */
+    .flatMap((x) => String(x).split('\n'))
+    .map((l) => l.replace(/\s+$/, ''))
+    .filter((l) => l.trim() !== '')
+    .map((l) => (/^\s*[-*+]\s/.test(l) ? l : '- ' + l.trim()));
   if (!rows.length) return null;
-  const lines = rows.join('\n');
   try {
     if (!existsSync(p)) appendFileSync(p, `# 记忆归档 · ${day}\n\n`, 'utf8');
-    appendFileSync(p, lines + '\n', 'utf8');
+    appendFileSync(p, rows.join('\n') + '\n', 'utf8');
   } catch (e) {
     // 不再静默失败：写不进去要留个痕，不然归档丢了都不知道
     try { console.warn('[my-memory] 归档写失败 ' + p + ': ' + (e && e.message)); } catch {}
@@ -836,6 +1484,74 @@ function mergeArchiveIndex(archive, hook) {
   const prevCount = prev ? Number((/（(\d+) 条）/.exec(prev) || [])[1] || 0) : 0;
   const total = prevCount + hook.count;
   return [...lines, `- ${hook.path}（${total} 条）`];
+}
+
+/** 详细区某一行是不是「只是摘要的副本」——没传 detail 时 detailLine === line，形状固定。 */
+function isPlainSummaryCopy(l) {
+  return /^-\s*R\d+\s*\[[^\]]*\]\s*摘要：/.test(String(l).trim());
+}
+
+/**
+ * 详细区超员：**算出该挤掉哪些、该留哪些**。纯函数，不落盘。
+ * 返回 `{ kept, overflow }`，`overflow` 已剔掉「只是摘要副本」的那些。
+ *
+ * 【2026-11-28 修·详细区超员在三条路上静默蒸发】
+ *
+ * 2026-11-27 修过一次「净蒸发 58 条」，修的是**滚动区**：
+ * 写回时只拿注入用的 `keptRoll` 当整本，前面那段既不在文件也不在归档。
+ * 同一个形状在**详细区**还剩三处没修，全是裸 `slice(-DETAIL_LIMIT)`：
+ *
+ *   · `composeMemory()` —— 超字数写回时（这条路最常走，每轮都调）
+ *   · `appendFixed()`   —— 往固定区钉一条时顺带重渲染整本
+ *   · `mergeMemoryText()` —— 两本合并（`a.detail + b.detail` 最多 10 行）
+ *
+ * 实测（隔离目录，详细区 8 行独有正文，预算逼出写回）：
+ * 本子只剩 5 行、归档 0 条，**前 3 行永久消失** —— `memory_search` 也搜不到，
+ * 因为搜索只读本子 + 归档。而 `memory_add` 的工具描述对她写的是
+ * 「想留得更细一点就写在这儿，不占滚动条的编号」，听着像"多写没坏处"。
+ *
+ * 为什么收成一份：本次连修的四个 bug 共同形状都是「同一件事两份实现，
+ * 修了一份忘了另一份」。截断规则只许有这一处，其余路径都调它。
+ *
+ * 副本（`摘要：`开头的那些）不算丢失 —— 摘要本体在滚动区，超 80 条时
+ * 会走 `overflow` 正常归档，重复收一遍只会让「（N 条）」这个数字虚高。
+ */
+function splitDetailOverflow(allLines, limit = DETAIL_LIMIT) {
+  const src = Array.isArray(allLines) ? allLines : String(allLines ?? '').split('\n');
+  const lines = src
+    .map((l) => String(l).replace(/\s+$/, ''))
+    .filter((l) => l.trim() !== '' && !l.trim().startsWith('>'));
+  if (lines.length <= limit) return { kept: lines, overflow: [] };
+  const kept = lines.slice(-limit);
+  const overflow = lines.slice(0, lines.length - limit).filter((l) => !isPlainSummaryCopy(l));
+  return { kept, overflow };
+}
+
+/**
+ * 详细区超员：算出该挤掉哪些，**当场归档**，返回留下的。
+ * 给不走 composeMemory 那条统一出口的路径用（appendFixed / 合并两本）。
+ * 归档失败也不抛 —— 但必须留一行痕，不许静默。
+ */
+function trimDetailKeepingArchive(allLines, limit = DETAIL_LIMIT, day) {
+  const { kept, overflow } = splitDetailOverflow(allLines, limit);
+  if (!overflow.length) return { kept, overflow, hook: null };
+  let hook = null;
+  const d = day || new Date().toISOString().slice(0, 10);
+  try {
+    hook = archiveOverflow(overflow, d);
+    if (!hook) {
+      try {
+        console.warn('[my-memory] 详细区超员挤出去的 ' + overflow.length
+          + ' 条没存进归档（本子照样只留 ' + limit + ' 条，这批只能从原文里找回来了）');
+      } catch {}
+    }
+  } catch (e) {
+    try {
+      console.warn('[my-memory] 详细区超员挤出去的 ' + overflow.length
+        + ' 条没存进归档：' + String((e && e.message) || e));
+    } catch {}
+  }
+  return { kept, overflow, hook };
 }
 
 /**
@@ -884,7 +1600,27 @@ export function appendRolling(summary, extra = {}) {
   const id = nextTurnId();
   const now = new Date();
   const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const day = stamp.slice(0, 10);
+  /**
+   * 【2026-11-30 修·同一天的归档被拆进两个文件】
+   *
+   * 归档文件按 `day` 分：`memory-archive/<day>.md`。这里原来是
+   * `stamp.slice(0, 10)` —— 取的是**本地**日期；而另外三条会归档的路径
+   * （`composeMemory` / `appendFixed` / `mergeMemoryText`）取的都是
+   * `new Date().toISOString().slice(0, 10)` —— **UTC** 日期。
+   *
+   * 本机在 UTC+8，于是本地 00:00~08:00 这 8 小时里两者不同名：
+   * 同一批「今天被挤出去的记忆」被写进两个文件（本地日期那个 + UTC 昨天那个），
+   * 归档索引里出现两行、条数各算一半，主人按天翻归档会看到内容对不上。
+   *
+   * 统一到 UTC，跟其它三条路径一致（**改这三处，不是改它们三处**）：
+   * 归档文件名是已经落盘的既有约定，跟着多数派走才不会新旧混着分叉。
+   * 注意 `stamp` 本身保持本地时间不变 —— 那是给人看的时间戳，本地才对。
+   *
+   * 这个 bug 是怎么露出来的：门禁在全量回归里（本地 07:46 / UTC 前一日 23:46）
+   * 读 `新 UTC 日.md` 读不到东西，判「丢了 1,2,3,4」；单独跑（本地 08:13 同 UTC 日）
+   * 又全绿。**偶发不是偶发，是两个日期口径撞在一起了。**
+   */
+  const day = new Date().toISOString().slice(0, 10);
 
   const line = `- ${id} [${stamp}] 摘要：${clean}`;
   const nextRoll = [...roll, { id, num: Number(id.slice(1)), text: line }];
@@ -901,9 +1637,45 @@ export function appendRolling(summary, extra = {}) {
     .flatMap((l) => l.split(/,(?=\s*-\s*R\d)/))
     .map((l) => l.trim())
     .filter((l) => l !== '');
-  const nextDetail = [...prevDetail, detailLine].slice(-DETAIL_LIMIT);
+  const withNew = [...prevDetail, detailLine];
+  /**
+   * 【2026-11-27 修·second pass「详细区被挤掉就永久消失」】
+   *
+   * 详细区只留 `DETAIL_LIMIT(5)` 条，第 6 轮开始时最老那条就被 `slice` 掉了 ——
+   * **直接消失**：不进归档（归档只收滚动条 `overflow`）、也搜不到
+   * （`searchMemory` 只读本子 + 归档）。
+   *
+   * 而 `memory_add` 的工具描述对她说的是「可选。想留得更细一点就写在这儿，
+   * 它只进「最近详细区」，**不占滚动条的编号**」—— 听着像"多写点没坏处"，
+   * 完全没提"只留 5 轮"。她照这句话写了细节，过 6 轮就再也翻不到，
+   * 摘要还在、细节没了，而且没有任何提示。
+   *
+   * 实测：12 轮之后第 1~7 轮的 detail 全部搜不到（0 条），摘要全都在。
+   *
+   * 修法跟滚动条一个待遇：**被挤出去的也进归档**，一样能 `memory_search` 搜到。
+   * 归档行保持原样（`- Rxxxx [时间] 细节正文`），搜索端不需要额外适配。
+   *
+   * 【2026-11-28 改·收成一份实现】
+   * 这里原来是第四份手写的「截断 + 挑出该归档的」——
+   * 跟 `splitDetailOverflow` 同一件事两份实现。本次连修的四个 bug
+   * 共同形状就是「两份实现，修了一份忘了另一份」，所以合并：
+   * 「副本（`摘要：`开头的）不算丢失」这条判据也在 `splitDetailOverflow` 里，
+   * 不用在这儿再抄一遍。
+   */
+  const _dt = splitDetailOverflow(withNew, DETAIL_LIMIT);
+  const nextDetail = _dt.kept;
+  let finalArchive = nextArchive;
+  if (_dt.overflow.length) {
+    try {
+      const dhook = archiveOverflow(_dt.overflow, day);
+      if (dhook) finalArchive = mergeArchiveIndex(finalArchive, dhook);
+    } catch (e) {
+      /* 不许静默：这批细节真要没了，得留一行 */
+      try { console.warn('[my-memory] 详细区挤出去的 ' + _dt.overflow.length + ' 条没存进归档：' + String((e && e.message) || e)); } catch {}
+    }
+  }
 
-  writeMemAtomic(activeFile(), renderMemory({ fixed, roll: keptRoll, detail: nextDetail, archive: nextArchive }), 'utf8');
+  writeMemAtomic(activeFile(), renderMemory({ fixed, roll: keptRoll, detail: nextDetail, archive: finalArchive }), 'utf8');
   return { id, path: activeFile(), count: keptRoll.length, limit: TURN_LIMIT, archived: overflow.length };
 }
 
@@ -977,7 +1749,20 @@ export function appendFixed(section, text) {
   // 小节之间统一隔一个空行。2026-10-30 加：不隔空行的话，`## 文件/路径/命令`
   // 会跟下一节的条目粘在一起，parseMemory 按标题切段时整节内容就错位了。
   const spacedFixed = tidySections(nextFixed);
-  writeMemAtomic(activeFile(), renderMemory({ fixed: spacedFixed, roll, detail, archive }), 'utf8');
+  /**
+   * 【2026-11-28 修】这里原来直接 `renderMemory({..., detail, ...})`。
+   * 而 `renderMemory` 内部又是裸 `slice(-DETAIL_LIMIT)` ——
+   * 详细区一旦超 5 行（合并过的本子、老版本留多行的都会撞上），
+   * 钉一条固定事实就顺手把最旧的几行 detail 抹掉，不进归档也搜不到。
+   * 现在先归档再截断，跟滚动区一个待遇。
+   */
+  const _dt = trimDetailKeepingArchive(detail, DETAIL_LIMIT);
+  const _dArchive = _dt.hook ? mergeArchiveIndex(archive, _dt.hook) : archive;
+  writeMemAtomic(
+    activeFile(),
+    renderMemory({ fixed: spacedFixed, roll, detail: _dt.kept, archive: _dArchive }),
+    'utf8',
+  );
   return { path: activeFile(), section: head };
 }
 
@@ -986,13 +1771,49 @@ export function appendFixed(section, text) {
  *
  * 就算本子还是空的，也要把**路径**报出来 ——
  * 否则新开局时我拿到一片空白，连该往哪写都不知道。
+ *
+ * 【2026-11-27 加 `who` 参数·P0-5】
+ *
+ * 自建智能体原来走 `readMemoryFor(who)` —— 直接读文件全文，**什么都没包**：
+ * 没横幅、没路径、没「关着只能看」的警告、没 `memory_search` 提示，
+ * 也没有 `composeMemory` 的 22 条 / 12000 字上限。实测一份 44799 字节的本子，
+ * 自建身份注入 44799 字节（≈3 万 token），内置身份同一份只注入 125 字。
+ *
+ * 现在两种身份走同一个函数：传 `who` 就按 `who` 那本算，不传就是老行为。
+ * **`memoryText()` 本身就是一个没有 who 的 `memoryText(null)`。**
+ *
+ * @param {{id?:string,name?:string}|null} [who] 不给就按当前人设
  */
-export function memoryText() {
+/**
+ * 组装"我看到的记忆本"那段文本。
+ *
+ * @param {object|null} who 按哪个身份那本（null = 当前人设那本）
+ * @param {number} [maxChars] 预算。不传就是 MAX_CHARS（12000），主路行为一个字节不变。
+ *
+ * 【2026-11-28 加 maxChars 参数 —— 群聊要用，但绝不能复制第二份实现】
+ *
+ * 起因：`group.mjs` 的群聊路径原来只调 `buildSystemPrompt()`，压根没有记忆本。
+ * 我第一版在 group.mjs 里自己写了一段「composeMemory(4000) 加个横幅」——
+ * **这就是计划书里反复记的「同一件事两条实现」病**（P0-5 那个 bug 的同一个形状）。
+ *
+ * 那条自造的路漏了三样 `memoryText()` 本来就有的东西：
+ *   ① `memoryOff()` 的「关着只能看」警告 —— 主人关掉长期记忆后，群聊照样把本子塞进去，
+ *      而且不告诉她"现在不能写"，她只会在群里一遍遍试 memory_add；
+ *   ② 「文件：<路径>」（她要更新本子得知道往哪写）；
+ *   ③ 空本子时的引导语。
+ *
+ * 所以正确做法是**这个函数多收一个预算**，让群聊也走它 —— 一份实现，两处用。
+ * 传非法值时退回 MAX_CHARS（跟 composeMemory 同一个兜底口径）。
+ */
+export function memoryText(who = null, maxChars = MAX_CHARS) {
+  /* 预算兜底：跟 composeMemory 同一口径，非法值退回默认，绝不把坏预算传下去 */
+  const _b = Number(maxChars);
+  const _budget = Number.isFinite(_b) && _b >= MIN_COMPOSE_BUDGET ? Math.floor(_b) : MAX_CHARS;
   /**
    * 【关着的时候：本子照给，但先说清「只能看不能写」】—— 2026-10-28
    *
    * 上一版这里是 `if (memoryOff()) return '';` —— 一个字都不给，
-   * 连路径都不给（理由写得很足：她顺着路径 read_file 就把本子全拿到了）。
+   * 连路径都不给（理由写得很足：她顺着路径 read_file 就把本子全拿下来了）。
    * 但那是替主人拿的主意。主人要的是「关掉之后还能翻，只是不许添」。
    *
    * 现在：内容照常拼进去，头尾各加一句状态 ——
@@ -1002,19 +1823,64 @@ export function memoryText() {
    * 她不知道自己在做不该做的事，只会一遍遍试。
    */
   const off = memoryOff();
-  const { text } = composeMemory();
+  /**
+   * 自建身份读自己那本；内置走老的 `composeMemory()`（不传 file，行为不变）。
+   * 【注意】给自建身份传了 file 之后**不能**再 `ensureFile()` ——
+   * 那会顺手把默认人设那本建出来，等于替主人写了一本他不要的本子。
+   */
+  const targetFile = who && (who.id || who.name) ? memoryFileFor(who) : null;
+  /**
+   * 【2026-11-28 修·缩小预算的调用不许写盘】
+   *
+   * `composeMemory` 超预算会把挤出去的条目归档并**写回本子**。
+   * 主路（`_budget === MAX_CHARS`）每轮都跑，那个写回是必要的 —— 挤出不留档就是真丢。
+   * 但**缩预算的调用不该有副作用**：传 4000 只是想"少看点"，不是想把本子改小。
+   *
+   * 我本轮真栽了一次：群聊按 4000 取记忆 → 54 条里 42 条被归档、本子 16700→7779 字节。
+   * 判据很简单：`_budget < MAX_CHARS` 就是"缩预算预览"，一律只读。
+   * 主路预算没变，行为逐字不变。
+   */
+  const _isPreview = _budget < MAX_CHARS;
+  const { text } = targetFile
+    ? composeMemory(_budget, targetFile, { write: !_isPreview })
+    : composeMemory(_budget, null, { write: !_isPreview });
+  /**
+   * 【自建身份的空本子要去把文件建出来】
+   * 走 `memoryText()` 老路时 `composeMemory()` 内部有 `ensureFile()`；
+   * 传了 file 之后不会建，所以这里补一次 —— 否则新加的自建身份永远是空的，
+   * 她连"该往哪写"都拿不到。
+   */
+  if (targetFile) {
+    try {
+      if (!existsSync(targetFile)) {
+        ensureDir();
+        /**
+         * 【这里原来写的是 `SKELETON` —— 但那是 `session-memory.mjs` 的导出，
+         * 本模块根本没有这个名字。`ReferenceError` 被 catch 吞掉，
+         * 于是「新加的自建身份」永远建不出本子，而外面看着一切正常。
+         *
+         * 门禁 ⑰ 抓到的就是这个：注入文本说「文件：<路径>」，可那个文件不存在。
+         * —— 又一条「指针说假话」，只是这次假在路径上。 */
+        writeMemAtomic(targetFile, template(), 'utf8');
+      }
+    } catch (e) {
+      /* 不许静默：建不出来她就会按一个不存在的路径去写 */
+      try { console.warn('[my-memory] 自建身份的本子建不出来 ' + targetFile + ': ' + String((e && e.message) || e)); } catch {}
+    }
+  }
   const banner = off
     ? '【我的记忆本】（这不是这次对话的内容，是我自己攒下来的）\n⚠ 长期记忆现在是**关着**的：这本子我只能看，不能往里写，也不能改。'
     : '【我的记忆本】（这不是这次对话的内容，是我自己攒下来的）';
   const footer = off
     ? '\n（上面这些是关掉之前记下的。现在不要调 memory_add / memory_pin，也别用 write_file 去改本子 —— 写了也不会进去。）'
     : '';
+  const shownPath = targetFile || activeFile();
   if (!text) {
     const head = off
-      ? ['【我的记忆本】', `文件：${activeFile()}`, '（现在还是空的。⚠ 长期记忆关着，我现在只能看，不能往里写。）']
+      ? ['【我的记忆本】', `文件：${shownPath}`, '（现在还是空的。⚠ 长期记忆关着，我现在只能看，不能往里写。）']
       : [
           '【我的记忆本】',
-          `文件：${activeFile()}`,
+          `文件：${shownPath}`,
           /**
            * 【2026-10-29：这一行里的「主人」也是漏点】
            *
@@ -1027,7 +1893,7 @@ export function memoryText() {
         ];
     return head.join('\n');
   }
-  return [banner, `文件：${activeFile()}`, '', text + footer].join('\n');
+  return [banner, `文件：${shownPath}`, '', text + footer].join('\n');
 }
 
 /** 给界面/自检看的状态。 */

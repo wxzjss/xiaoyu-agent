@@ -1,4 +1,4 @@
-﻿// Minimal web server: static UI + one SSE endpoint that runs the agent.
+// Minimal web server: static UI + one SSE endpoint that runs the agent.
 
 import { createServer } from 'node:http';
 import { readFile, open as pvOpen } from 'node:fs/promises';
@@ -6,15 +6,18 @@ import { writeFileSync, createReadStream, statSync, readFileSync as pvReadFileSy
 import { createHash } from 'node:crypto';
 import { join, resolve, relative, extname, isAbsolute as isAbsolutePath } from 'node:path';
 import { config } from './config.mjs';
+import { createArchiveWork } from './archive-work.mjs';
 /* 【2026-11-08 加·整轮空闲看门狗】以前只有「等模型」那层有超时，卡在别处没人管 */
 import { createTurnWatchdog } from './harness/turn-watchdog.mjs';
+/* 【2026-11-27 加·B1-4】首字延迟 / 整轮耗时打点（只写指标文件，不进对话、不上屏）。 */
+import { noteTurnLatency } from './harness/telemetry.mjs';
 import { TURN_IDLE_MAX_MS, TOOL_MAX_MS, LLM_IDLE_MS } from './deadline.mjs';
 // 小鲸在场的开关。必须在顶层导入：以前写在接口分支里用 await import，
 // 出了分支 whaleOn 就没了，而每轮收尾那句 if (whaleOn()) 还在 —— 每轮都崩。
-import { whaleOn, setWhaleOn, markWhaleSpoke, whaleSpokeThisTurn } from './whale-presence.mjs';
-import { spectatorsOf, isSpectator, setSpectators } from './spectator.mjs';
+import { whaleOn, setWhaleOn, markWhaleSpoke, whaleSpokeThisTurn, forgetWhaleSession } from './whale-presence.mjs';
+import { spectatorsOf, isSpectator, setSpectators, forgetSpectatorSession } from './spectator.mjs';
 // 顶栏那个「小鱼」按钮：默认在场，禁用后这个会话后面的话她一个字都不发。
-import { fishOn, setFishOn } from './fish-presence.mjs';
+import { fishOn, setFishOn, forgetFishSession } from './fish-presence.mjs';
 import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
 /* 【2026-11-19 加】工具「正在跑」的落盘账。历史不是唯一证据 —— 整轮没落盘时
  * 只有这本账知道「她刚才调过什么」。见 src/tool-journal.mjs 顶部注释。 */
@@ -22,13 +25,15 @@ import { liveTools } from './tool-journal.mjs';
 import { startSelfwake, stopSelfwake, noteReplied, noteSpoke, shouldFire, getState as selfwakeState } from './selfwake.mjs';
 import { startCron, listTasks, addTask, removeTask, setEnabled as cronSetEnabled, markRan as cronMarkRan, dueTasks } from './cron.mjs';
 // 启动自检用：查每个工具是不是都有中文 description / 参数说明。
-import { checkToolDocs, setPeerWake, setPeerDeliver, setRunningProbe, setSessionRenamer, runWithToolContext, tools as allTools, killOrphanChildren } from './tools.mjs';
+import { checkToolDocs, setPeerWake, setPeerDeliver, setRunningProbe, setSessionRenamer, runWithToolContext, tools as allTools, killOrphanChildren, forgetToolOut } from './tools.mjs';
 import { checkSkills } from './skills.mjs';
 import { browse, readImageDataUrl, readImageBytes, composeUserContent, composeUserMessage, isImagePath } from './attach.mjs';
 import { mimeOf, fileKindOf, fmtSize, outboxPath, sendCheck } from './outbox.mjs';
-import { getOverride, setOverride } from './session-overrides.mjs';
+import { getOverride, setOverride, clearOverride } from './session-overrides.mjs';
 // 任务清单（界面面板用）：跟小鱼自己的 plan 工具是同一份数据，别另存一套
-import { planPublicView, planUiAction, readPlanTxt, loadPlan, planHasOpenSteps } from './plan.mjs';
+import { planPublicView, planUiAction, readPlanTxt, loadPlan, planHasOpenSteps, forgetPlan } from './plan.mjs';
+// 超窗截断后留下的原文（.state/oversize/），第七种存储形态：删会话要一起搬走
+import { forgetOversize } from './compress.mjs';
 // localVersion：更新器眼里「本地该是哪一版」。跟正在跑的版本可能不是一个数 ——
 // 见下面 /api/health 里 running/target 的注释。
 import { localVersion } from './updater.mjs';
@@ -38,13 +43,13 @@ import { preludeContextMessage, preludeInfo, addPreludeFromPath } from './prelud
 import { ensureMemory, copyMemory, trashMemory, memoryInfo, readMemory, writeMemory, appendDigest, appendFixed, wipeMemory, snapMemory, SKELETON, saveTurnThink, lastTurnThink, digTurnThink } from './session-memory.mjs';
 // 记忆本整本界面：小鲸那本是跨会话的，也要给主人看（见 /api/memory/book）
 import { readWhaleMemory, memoryPath as whaleMemoryPath } from './whale-memory.mjs';
-import { editMessage, undoEdit, editInfo, editDigest, digestLines, syncMemoryAfterEdit, unsyncMemoryAfterEdit, locateByMsgAt } from './edit.mjs';
+import { editMessage, undoEdit, editInfo, editDigest, digestLines, syncMemoryAfterEdit, unsyncMemoryAfterEdit, locateByMsgAt, purgeMemoryForMessages } from './edit.mjs';
 // 整份数据备份：会话 / 人设 / 模型配置 / 设置，换电脑或重装时救命用。
 import { backupSummary, buildBackup, restoreBackup } from './backup.mjs';
 // 进行中那一轮的草稿：边跑边落，进程被杀也不会把已经说出来的话全丢。
 import { saveDraft, readDraft, draftAsMessage, dropDraft, makeDraftThrottle } from './turn-draft.mjs';
 // 中途投递信箱：主人一边看她干活一边插的话排在这里（照 dsh 的 steering，见 inbox.mjs）
-import { steer, clearInbox, inboxCount, peekInbox, purgeStale as purgeStaleInbox, dropAlreadyLanded } from './inbox.mjs';
+import { steer, clearInbox, inboxCount, peekInbox, purgeStale as purgeStaleInbox, dropAlreadyLanded, forgetInbox } from './inbox.mjs';
 /* 【2026-11-15 加】后台任务跑完叫醒（主人：「回归类全改成后台跑，跑完自动叫醒该会话ai」） */
 /* 【2026-11-17】删掉 6 条旧书架路由后，只剩 initKnowledge 还在用 ——
  * 启动时建一次索引（server.mjs 里 initKnowledge() 那行）。
@@ -54,6 +59,8 @@ import { steer, clearInbox, inboxCount, peekInbox, purgeStale as purgeStaleInbox
 import { initKnowledge } from './knowledge.mjs';
 // 崩溃后续跑：临死前记下「谁被打断了」，下次启动接着做（见 resume.mjs）
 import { markInterrupted, takeInterrupted, peekInterrupted, dropInterrupted, listInterrupted, markAllPlanned } from './resume.mjs';
+// 睡眠/休眠醒来后续跑：检测在 electron/main.cjs，判断与编排在这里（见 wake-resume.mjs）
+import { createWakeResumer, wakeStallMs } from './wake-resume.mjs';
 /**
  * 【QQ小鱼】2026-11-01 加。
  *
@@ -184,9 +191,11 @@ import {
   exportCard,
   importCard,
   cardFileName,
+  /* 【2026-12-03】删会话时清「谁在说话」+「屋里还有谁」（2061/7204 个死键的来源） */
+  forgetAgentSession,
 } from './agents.mjs';
 // 管理员权限：按会话的开关键（见 admin-mode.mjs 文件头）。
-import { adminOn, setAdminOn, adminSessions } from './admin-mode.mjs';
+import { adminOn, setAdminOn, adminSessions, forgetAdminSession } from './admin-mode.mjs';
 import {
   wipeWorkers as wipeTaskWorkers,
   taskOn,
@@ -198,13 +207,15 @@ import {
   forgetSession as forgetTaskSession,
 } from './task-mode.mjs';
 /* 【2026-11-11 团队模式】后台派发/停/回传的通道注入与启动清理（src/team.mjs） */
-import { setTeamChannels, markInterruptedWorkers, resumeInterruptedWorkers, stopWorker, isWorkerAlive, BOOT_AT, startWorkerReaper } from './team.mjs';
+import { setTeamChannels, markInterruptedWorkers, resumeInterruptedWorkers, stopWorker, isWorkerAlive, BOOT_AT, startWorkerReaper, forgetWorkerTrace } from './team.mjs';
 // 【陪看屏幕】最近看过的几帧 + 帧目录（界面点开看大图用，见 /api/screen/frames）
 import { recentFrames, turnOffScreen, turnOnScreen } from './tools-screen.mjs';
+// 【2026-11-22 加】读文件记账本：会话删了要跟着撕，否则内存里攒一堆没人认领的 id
+import { forgetSession as forgetReadTrack } from './read-track.mjs';
 /* 【增强提示词】输入框那颗星星的一次性改写调用（src/enhance-prompt.mjs，2026-11-11） */
 import { enhancePrompt } from './enhance-prompt.mjs';
-import { frameDir as screenFrameDir, prune as pruneFrames } from './screen-capture.mjs';
-import { getFeatures, featureNameOfTool, getEnabledMap, featureOnFor, setFeatureScoped, GLOBAL_ONLY_FEATURES, TOOL_FEATURE, TOOL_OWNERS, exportFeatures, exportFeaturesTo, importFeatures, removeCustomFeature, featureNumber, setFeatureNumber } from './features.mjs';
+import { frameDir as screenFrameDir, prune as pruneFrames, capture as captureScreen } from './screen-capture.mjs';
+import { getFeatures, featureNameOfTool, getEnabledMap, featureOnFor, setFeatureScoped, GLOBAL_ONLY_FEATURES, TOOL_FEATURE, TOOL_OWNERS, exportFeatures, exportFeaturesTo, importFeatures, removeCustomFeature, featureNumber, setFeatureNumber, metaToolNames, forgetFeatureSession } from './features.mjs';
 import {
   identityState,
   currentIdentity,
@@ -219,10 +230,14 @@ import {
   setIdentityAsDefault,
   restoreIdentityDefault,
   identityBlock,
-  identityOn, pinOthersBeforeSwitch, listIdentities } from './identity.mjs';
+  identityOn, pinOthersBeforeSwitch, listIdentities,
+  /* 【2026-12-03】删会话时清「这个会话是谁在说话」（53 键 29 死，且它管着安全词权限） */
+  forgetIdentitySession } from './identity.mjs';
 // 同一个人连着说 → 拼成一段。实现在 merge-voice.mjs，抽出去是为了能真跑一遍验。
 import { mergeSameVoice } from './merge-voice.mjs';
 import { extractInlineImages } from './gen-image.mjs';
+/* 【2026-12-03】删会话时忘掉它的常驻目标（goals.json 以 sessionId 为键、只增不减） */
+import { forgetGoalSession } from './borrowed-tools.mjs';
 import { makeInlineImageSink } from './inline-image.mjs';
 import {
   getSkinState,
@@ -249,7 +264,7 @@ import {
 } from './plugins.mjs';
 import { getTTSState, writeTTS, speak } from './tts.mjs';
 import { runtimeInfo, installRuntime, removeRuntime, readyPythons, readyFfmpeg, ensureVoiceRuntimeInBackground } from './voice-runtime.mjs';
-import { postMail, peekMail, takeMail, claimMail, ackSessionMail, formatMail, peerInfo, mailCount } from './peer.mjs';
+import { postMail, peekMail, takeMail, claimMail, ackSessionMail, formatMail, peerInfo, mailCount, forgetSessionPeer } from './peer.mjs';
 import { getThinking, setThinking, LEVELS, levelFor, detectSessionLevels } from './thinking.mjs';
 import { getChatStyle, setChatStyle } from './chatstyle.mjs';
 import {
@@ -284,6 +299,7 @@ import {
   setCardOpeningEnabled,
   unmarkOpened,
   wasOpened,
+  forgetOpening,
 } from './opening.mjs';
 import {
   listModels,
@@ -297,11 +313,140 @@ import {
   endpointFor,
   restoreEnvModel,
   probeEndpoint,
+  launchEntryFor,
 } from './models.mjs';
+/**
+ * 【2026-12-06 接线·主人 11-25 要的「模型没开就自动拉起」】
+ *
+ * 这个模块 11-25 就写好了（探端口、按配方 spawn、等就绪、并发去重），
+ * 但**全库一个调用方都没有** —— 功能只有一个壳，主人点了「测连通」还是连不上。
+ * 现在接三个入口：启动时、测连通、拉一下。三条都只对**本机地址 + 配了配方**的
+ * 那条生效，远程服务商一律跳过（`ensureLocalUp` 自己会判，这里不重复判断）。
+ */
+import { ensureLocalUp, warmActiveLocal } from './local-launch.mjs';
 /* 【2026-11-16 严检】本机 DeepSeek 的 import 一并删掉（模块已不存在） */
 import { loadRewinds, effectiveIndexes, createRewind, undoLastRewind, restoreWorkspace, restoreMemory } from './rewind.mjs';
 /* 【2026-11-15 加】折叠存档：让主人能在界面上翻原文、把某一段恢复回会话 */
-import { listSegments, readSegment } from './folded.mjs';
+import { listSegments, readSegment, clearSession as clearFoldedSession } from './folded.mjs';
+/* 【2026-11-30 加】展开表按会话记账 —— 会话删了要把那一桶扔掉，
+ * 见下面 forgetEverythingAboutSession 的说明。 */
+import { forgetSession as forgetExpandBook } from './tool-expand-book.mjs';
+
+/**
+ * 【2026-11-30 修·「会话删了要清什么」这张清单散在三处、已经漂移】
+ *
+ * 这个仓里跟会话绑定的状态越加越多：会话记忆本、办事模式的 worker 账、
+ * 读文件记账本、按会话的人设选择、工具展开表、折叠存档……
+ *
+ * 而「删会话」有三个入口（自动丢弃空壳 / 单个删除 / 批量删除），
+ * **每一处都手写了一串 try { xxx(id) } catch {}**。三份清单肉眼可见地不一致：
+ *
+ *   · `folded.mjs` 的 `clearSession` —— 注释写着「删会话时一起删，免得越攒越多」，
+ *     **全库一个调用方都没有**，折叠存档永远只增不减；
+ *   · `tool-expand-book.mjs` 的 `forgetSession` —— 注释写着「会话关掉时清账，
+ *     别让进程越跑越肥」，**同样一个调用方都没有**；
+ *   · 批量删除那处**漏了 `clearSessionPersona`**（单个删除有），
+ *     于是批量删掉的那批会话，在 `.state/persona-session.json` 里留下永久死条目。
+ *
+ * 危害不是「内存多几百字节」这一层：这些表都以 sessionId 为键，一旦某个 id 被复用
+ * （恢复会话、导入导出、主人手工改 json 都可能），残留状态就**串到另一个会话身上**
+ * —— 展开表串了只是白背几个 schema，人设串了是新会话顶着别人的设定开口。
+ *
+ * 修法不是把三处补齐（下次加第七种状态照样漏），是**清单只留一份**：
+ * 所有「会话没了要清什么」都写在这个函数里，三个入口一律调它。
+ * 以后加新的会话级状态，只改这一处。
+ *
+ * ── 2026-11-30 补第二批（又是同一个病，量出来的） ──
+ *
+ * 这几张**按 sessionId 存盘**的表，全库同样一处都不清，已经积成垃圾场：
+ *
+ *   · `.state/fish-on.json`         3970 键，**3926 个死会话（98.9%）**
+ *   · `.state/whale-on.json`        4831 键，**4784 个死会话（99.0%）**
+ *   · `.state/session-overrides.json` 458 键，**409 个死会话（89.3%）**
+ *       └ 它的 `clearOverride()` 注释明写「会话没了就把它的覆盖一起删掉，别留垃圾」，
+ *         **全库 0 个调用方** —— 注释许的愿，一行代码都没兑现。
+ *
+ * 为什么这次非要清：三张表都以 sessionId 为键。id 一旦被复用（恢复会话、
+ * 导入导出、手工改 json 都可能），残留状态就串到新会话身上 ——
+ * 模型/思考强度错位、小鱼被意外静音、小鲸没被邀请却自己冒出来。
+ *
+ * chronicle（岁月史书）不进这张清单：`buildChronicle` 每次建库都按「sessions 目录
+ * 里还有没有这个 id」重算一遍，`for (const id of byId.keys()) if (!seen.has(id)) byId.delete(id)`
+ * 会把死书和 docs/index 一起撤掉，它自己就是清理者，重复清反而容易和建库抢写。
+ */
+function forgetEverythingAboutSession(id) {
+  const done = [];
+  const step = (name, fn) => {
+    try { fn(); done.push(name); } catch (e) {
+      /* 不许静默：清不掉会变成跨会话串账，必须留一行 */
+      try { console.warn('[session-forget] ' + name + ' 没清掉 ' + id + ': ' + String((e && e.message) || e)); } catch {}
+    }
+  };
+  step('memory', () => trashMemory(id));                 // 本子挪进 .trash，不直接删
+  step('worker', () => forgetTaskSession(id));           // 办事模式 worker 只属于这个会话
+  step('read-track', () => forgetReadTrack(id));         // 看过哪些文件的记账
+  step('persona', () => clearSessionPersona(id));        // 这个会话用过哪套人设
+  step('expand-book', () => forgetExpandBook(id));       // 展开过哪些工具（原来从没清过）
+  step('folded', () => clearFoldedSession(id));          // 折叠存档（原来从没清过）
+  step('override', () => clearOverride(id));             // 模型 / 思考强度覆盖（原来从没清过）
+  step('fish-on', () => forgetFishSession(id));          // 小鱼在不在（原来从没清过）
+  step('whale-on', () => forgetWhaleSession(id));        // 叫不叫小鲸（原来从没清过）
+  /**
+   * 【2026-12-03 加·第二批漏网的四张表】—— 都是「以 sessionId 为键、只增不减」，
+   * 实测死键率 99% / 50% / 37 / 100%：不修的话 id 一旦被复用就跨会话串账，
+   * 而且清不掉的时候外面看不出来（见 step 里那行 warn）。
+   */
+  step('drafts', () => { dropDraft(id); });              // 这一轮的半截草稿（37 个全是死的）
+  step('opening-mark', () => forgetOpening(id));         // 开过场的记号（2924/2974 是死的）
+  step('admin-mode', () => forgetAdminSession(id));      // 管理员开关（18 键 9 死）
+  step('feature-by-session', () => forgetFeatureSession(id)); // 按会话的功能开关（2/3 死）
+
+  /**
+   * ══ 【2026-12-03 第三批·④⑥ 动态哨兵认出来的四张】══
+   *
+   * 前面那两批是靠「按注释找 + 按 sessionId 扫」找出来的，这一批是**结构扫描**
+   * 找出来的（⑥ 哨兵原来其实也是硬编码名单，见脚本里的修正说明）。
+   * 实测死键率：agents.bySession **2056/2061（99.8%）**、
+   * agents.groupBySession **7173/7204（99.6%）**、identity.bySession 29/53、
+   * goals 2/4 —— 合计七千多个死键，此前一个都没清过。
+   */
+  step('agents', () => forgetAgentSession(id));           // 谁在说话 + 群聊屋里还有谁
+  step('identity', () => forgetIdentitySession(id));      // 这个会话是谁在说话（管着安全词权限）
+  step('spectator', () => forgetSpectatorSession(id));    // 旁观者名单
+  step('goals', () => forgetGoalSession(id));             // 常驻目标
+  /* 【2026-12-03 加】信箱是「一个会话一个文件」，不是一张表 —— 上面那套
+   * 静态哨兵扫的是 `x[sessionId] =`，永远扫不到它。实测 .state/peers/ 38 个
+   * 文件全部是死会话的，而 peer.mjs 唯一的清理手段 sweep() 只按「30 天」
+   * 判、生产上 0 个调用方。id 一旦复用，上一个会话收到的私信（带着发信人
+   * 身份和指令）会原样出现在新会话里。 */
+  step('peer-mailbox', () => forgetSessionPeer(id));      // 会话之间递的私信
+  /* 【2026-12-03 加】worker 轨迹也是「一个会话一个目录」，同样扫不到。
+   * 实测 17 个目录全是死会话的，reapDeadWorkersOnce 只收 worker 不删目录。 */
+  step('worker-trace', () => forgetWorkerTrace(id));      // 子 Agent 的逐步日志
+  /* 【2026-12-03 加】超长工具输出的原文目录也是「一个会话一个目录」。
+   * TOOL_OUT_KEEP=200 只数单个会话内的文件，整个目录没有上限 ——
+   * 实测 32 个目录全是死会话的、1172 个文件 36.2MB。 */
+  step('tool-out', () => forgetToolOut(id));              // 超长工具输出的原文
+  /* 【2026-12-03 加】每个会话在 .state/plan/ 下有最多三个文件（.json/.txt/.board.md），
+   * key 就是 sessionId。pruneSaveArchives 只管 _history/ 子目录的 100 份上限，
+   * 主目录本身没有上限也没有按会话清。实测 98 个文件 / 38 个 key 全死 / 10.1MB —— 
+   * 是所有「按会话命名」的地方里体积最大的一处，而且会直接进提示词。 */
+  step('plan', () => forgetPlan(id));                     // 这个会话的任务清单
+  /* 【2026-12-03 加】信箱也是「一个会话一个文件」。这一轮之前删会话这条路上
+   * **没有任何人清它**：`clearInbox` 全库只有 /api/stop 一个调用点（那是「这一轮
+   * 停手」，不是「删会话」），`purgeStale` 只按 30 分钟过期、管不着「会话没了」。
+   * 只有「主人插了话 → 立刻点停止 → 把这个会话删掉」这一小串会留下文件，
+   * 所以实测当天是 0 个 —— 但那就是 MEMORY 第 26 条的形状：没调用点比有 bug 更危险。 */
+  step('inbox', () => forgetInbox(id));                   // 压着还没送进去的插话
+  /* 【2026-12-04 加·第七种形态】`.state/oversize/` 里放的是「超窗被截断的原文」，
+   * 文件名是 `<会话id>-<序号>-<时间戳>.txt` —— **id 当前缀、后面两段可变后缀**，
+   * 比 sessions/ 那种「id + 一个点 + 长串」还多一层。
+   * 全库 grep 结果：**一行清理代码都没有**，这个目录也没有任何上限。
+   * 实测 4 个文件 / 10.5MB，其中 7.6MB 属于已经被压缩过好几轮的老会话。
+   * 走 .trash 不 unlink：那是主人亲口打的字被截断前的样子，他可能想找回。 */
+  step('oversize', () => forgetOversize(id));             // 超窗截断前的原文
+  return done;
+}
 
 
 /**
@@ -336,7 +481,12 @@ import { qrSvg, pairingUrl } from './qrcode.mjs';
 import { startHealthWatch, pruneOrphans, pruneWorkerFiles } from './state-sweep.mjs';
 import { ensureAgentPresets } from './agent-presets.mjs';
 import { workersSnapshot } from './task-mode.mjs';
-import { rotateArchive, compactTrash } from './mem-rotate.mjs';
+/* rotateArchive / compactTrash 现在由维护子进程调（scripts/maint.mjs），
+ * 主进程不再直接用它们 —— 保留 import 会让人误以为启动路径还在跑同步 IO。 */
+/* 【2026-11-26 加】维护批处理的调度层：只拉起 detached 子进程，不在主进程干活。
+ * 原来这里是直接调 compactTrash/rotateArchive（同步 IO），11-08 被 if(false) 停用，
+ * 之后一直没人补 —— 回收站就这样攒了 11898 个文件。 */
+import { scheduleMaintenance } from './maint-schedule.mjs';
 import {
   isSessionId,
   newSessionId,
@@ -596,7 +746,7 @@ function clipTool(s, max) {
  * 失败时 agent.mjs 会把内容写成 `ERROR: xxx`，所以 ok 能从内容里认出来；
  * 结果压根没落盘（那一轮被打断了）就给 null，界面显示「没跑完」，别冒充失败。
  */
-function toolListOf(m, toolResults) {
+function toolListOf(m, toolResults, toolDurs) {
   if (!Array.isArray(m.tool_calls) || !m.tool_calls.length) return [];
   const out = [];
   for (const c of m.tool_calls) {
@@ -605,12 +755,15 @@ function toolListOf(m, toolResults) {
     const raw = toolResults.has(id) ? toolResults.get(id) : null;
     let ok = null;
     if (raw !== null) ok = !/^\s*ERROR:\s*/.test(raw);
+    /* 【2026-11-27 恢复】耗时从落盘消息的 _durMs 索引里取；老会话没有就是 0（界面不画）。 */
+    const ms = Number((toolDurs && toolDurs.get(id)) || 0) || 0;
     out.push({
       id,
       name: String(f.name || '工具'),
       args: clipTool(f.arguments || '', TOOL_ARGS_MAX),
       ok,
       output: raw === null ? '' : clipTool(raw, TOOL_OUT_MAX),
+      ...(ms > 0 ? { ms } : {}),
     });
   }
   return out;
@@ -696,8 +849,12 @@ function publicSession(session) {
   // 历史里 role:'tool' 的消息本身不是「谁说的话」，只带 tool_call_id。
   // 先按 id 建索引，等会儿把结果挂回对应的那条 assistant 上（工具调用就是这么配对的）。
   const toolResults = new Map();
+  /* 【2026-11-27 恢复】工具耗时索引：agent 把毫秒写在 role:'tool' 消息的 _durMs 上，
+   * 这里按 tool_call_id 建一张表，交给 toolListOf 挂到 turn.tools[].ms —— 刷新后也能显示。 */
+  const toolDurs = new Map();
   for (const x of all) {
     if (x && x.role === 'tool' && x.tool_call_id) toolResults.set(String(x.tool_call_id), String(x.content ?? ''));
+    if (x && x.role === 'tool' && x.tool_call_id && Number(x._durMs) > 0) toolDurs.set(String(x.tool_call_id), Number(x._durMs));
   }
   let foldNoteShown = false;   // 折叠存档的交代只补一条
   for (let i = 0; i < all.length; i++) {
@@ -805,7 +962,7 @@ function publicSession(session) {
     });
     // 只调了工具、一个字没说的那条 assistant 消息（content 是 null），
     // 以前被这句 `continue` 整个丢掉 —— 那正是「退出再回来工具调用全消失」的直接原因。
-    const tools = m.role === 'assistant' ? toolListOf(m, toolResults) : [];
+    const tools = m.role === 'assistant' ? toolListOf(m, toolResults, toolDurs) : [];
     if (!text && !atts.length && !tools.length) continue;
     const edited = Object.prototype.hasOwnProperty.call(editedAt, i);
     if (m.role === 'user') {
@@ -1768,7 +1925,7 @@ async function whaleMaybeReply({ session, userText, send, sessionId, live = null
        *   · 40 轮：够她把一件事查完干完，又不至于像小鱼那样跑 200 轮收不住。
        */
       noTools: false,
-      maxRounds: 40,
+      maxRounds: Infinity,
       sessionId,
       /**
        * 【小鲸也得知道现在是谁在跟她说话】—— 身份功能（主人 2026-10-27 定）
@@ -2502,7 +2659,28 @@ function journalLiveEvent(sid, live, ev) {
   try {
     if (!sid || !live || !ev) return;
     if (!liveJournalHeads.has(live)) startLiveJournal(sid, live);
-    __diagAppend(liveJournalFor(sid), JSON.stringify({ k: 'ev', ev }) + '\n', 'utf8');
+    /* 【2026-11-26 加·落盘的每一条都必须带编号（兜底）】
+     *
+     * 上面 `appendLiveCacheRaw` 有好几个 return 分支（合并 / push / 封顶 notice / 压薄），
+     * 每一处都得自己盖 seq/rev —— 合并分支就漏了（实测 `smvwf26l5ap3c.jsonl`
+     * 57 条 ev 里 54 条没有编号，text 21/21 全无）。一处一处补必然还会再漏，
+     * 所以在这里兜一层：**落盘前谁没编号就照内存补上**。
+     *
+     * 补法：没 seq 就取「它在 events 里的位置」，没 rev 就取 live.rev。
+     * 找不到位置（事件已不在数组里，比如被封顶丢掉的）就跳过这次落盘 ——
+     * 写一条无编号的坏数据，比不写更坑。
+     */
+    let _ev = ev;
+    if (typeof _ev.seq !== 'number' || typeof _ev.rev !== 'number') {
+      const _evs = Array.isArray(live.events) ? live.events : [];
+      const _i = _evs.indexOf(_ev);
+      if (typeof _ev.seq !== 'number') {
+        if (_i < 0) return;                    // 不在数组里：不落无编号的坏数据
+        _ev = { ..._ev, seq: _i };
+      }
+      if (typeof _ev.rev !== 'number') _ev = { ..._ev, rev: Number(live.rev) || 0 };
+    }
+    __diagAppend(liveJournalFor(sid), JSON.stringify({ k: 'ev', ev: _ev }) + '\n', 'utf8');
   } catch {}
 }
 
@@ -2523,36 +2701,22 @@ function dropLiveJournal(sid, live) {
  * 一处一处加必然漏 —— 那种漏法表现为「有些卡重启后不见了」，最难查。
  * 包一层就只有一个入口，谁也漏不掉。
  */
-/* ══════════ 【2026-11-15 加·工具调过 50 次就催她报进度】══════════
+/* ══════════ 【2026-11-28 删·工具调过 50 次就催她报进度】══════════
  *
- * 主人原话：「增加当前正在运行的柜子里的工具调用数超过 50 时让系统提示她汇报工作进度
- * （50，55，60，65......）分别提醒一次，就像压缩提示一样。」
+ * 主人原话：「把连续调用 50（50、60、70......）轮就必须汇报进度的功能删了」。
  *
- * 【为什么需要】一段活干到几十次工具调用，屏幕上只有一排工具卡，
- * 主人完全不知道她走到哪了 —— 这就是他说的「柜子里的工具调用数」。
+ * 这段是 11-15 加的：tool_start 累计到 50 次起、每 20 次给她插一条 _sysNote，
+ * 催她停下来报进度（11-16 还按他要求把屏幕上那条 notice 去掉，只留她可见的那条）。
+ * 现在整个机制不要了 —— 干的活长短由她自己判断，不该被一个固定刻度打断。
  *
- * 【怎么做·跟压缩提示同一套】
- *   ① 屏幕上推一条 notice（前端画成 sysnote 小条，跟「本轮内容太多…」那条一模一样）；
- *   ② 同时给她插一条 _sysNote 的系统提示（只她可见、不进对话正文），
- *      让她停下来说一两句进度。用的是 steer()，就是「递话插进当前轮」那条通道。
- * 两个都发：只发①他不一定注意到她没说话；只发②屏幕上看不出为什么她突然汇报了。
+ * 删掉的东西（别再有人照旧版本接回去）：
+ *   · TOOL_NUDGE_* 两个刻度常量（起始轮 / 间隔轮）
+ *   · maybeNudgeProgress() 整个函数（含 live._toolCalls / live._nudged 记账）
+ *   · appendLiveCache 里那句 `try { maybeNudgeProgress(live, out); } catch {}`
+ *   · 对应门禁 scripts/check-tool-nudge.mjs（改判成「这套机制不存在」）
  *
- * 【为什么是 50 起、每 5 次一次】主人点名要的刻度。计的是**这一轮**的 tool_start 条数，
- * 换一轮就归零（live 对象每轮新建）。同一次刻度只提醒一次 —— 用 live._nudged 记账，
- * 否则一个阈值会在重放/重复事件里被催好几遍。
+ * 判断「要不要汇报进度」现在完全归她的判断力，不再有程序侧触发器。
  */
-/**
- * 【2026-11-15 再改·主人点名：每 20 次提醒一次，不设上限】
- *
- * 主人原话：「把 55、60、65、75、80、85…的间隔五次工具调用就提醒一次删了，
- * 改成间隔 20 次提醒一次」「不要设 100 上限，而是只要没回复消息，就一直提醒」。
- *
- * 所以：第 50 次起，50 / 70 / 90 / 110 … 每 20 次一条，**永远不停**。
- * 「没回复消息」由下面那段管：她一开口说正文就把计数清零、从头再数，
- * 于是只要她一直憋着不吭声，工具越调越多，提醒就一直跟着来。
- */
-const TOOL_NUDGE_START = 50;   // 第 50 次开始提醒
-const TOOL_NUDGE_EVERY = 20;   // 之后每 20 次一条，没有上限
 
 /**
  * 【2026-11-16 主人钦点】每发一条消息（非插话）、以及重启续上时，都要先问自己一句
@@ -2567,58 +2731,37 @@ const TOOL_NUDGE_EVERY = 20;   // 之后每 20 次一条，没有上限
  */
 const TURN_MODE_HINT = '【判断当前是在闲聊还是在工作，然后再按底线的【闲聊时】与【工作时】要求做】';
 
-function maybeNudgeProgress(live, ev) {
-  try {
-    if (!live || !ev) return;
-    /**
-     * 【2026-11-15 补·她一说话就从头计数】
-     *
-     * 主人问：「是否是只要发过一次消息就从新调用的工具开始重新计数？」
-     * 原来的实现是**整轮累计** —— 前 100 次工具提醒过之后，这一轮后面再干活
-     * 就再也不提醒了（因为刻度已经走过）。他要的是「每报完一次进度，重新从 50 数」。
-     * 所以这里在「她说了正文」的那一刻把账清零：
-     *   · 计数归零 → 下一批工具从 1 开始数，攒到 50 再提醒；
-     *   · _nudged 也一起清 → 同一轮里第二轮 50 次照样会提醒（不清就永远不会再提醒）。
-     * 只认正文 text（notice 是我们自己推的小条，不算她说话）。
-     */
-    if (ev.type === 'text' && !ev.notice) {
-      live._toolCalls = 0;
-      live._nudged = {};
-      return;
-    }
-    if (ev.type !== 'tool_start') return;
-    live._toolCalls = (Number(live._toolCalls) || 0) + 1;
-    const n = live._toolCalls;
-    if (n < TOOL_NUDGE_START) return;
-    const hit = ((n - TOOL_NUDGE_START) % TOOL_NUDGE_EVERY) === 0;
-    if (!hit) return;
-    if (!live._nudged || typeof live._nudged !== 'object') live._nudged = {};
-    if (live._nudged[n]) return;
-    live._nudged[n] = 1;
-    const sid = String(live.sessionId || '');
-    /* 【2026-11-16 主人钦点·这条小条不要画在屏幕上】
-     *
-     * 原话：「改柜子里有 50 次工具调用开始会有的提示为仅小鱼Agent可见的系统提示，
-     * 这个提示我自己不想看见」。
-     *
-     * 原来这里是「两个都发」：推一条 notice 画成屏幕小条 + 给她插一条 _sysNote。
-     * 主人明确不想看见那行字 —— 而且她收到提示后本来就会开口报进度，
-     * 那句话才是他该看到的。所以屏幕上那条删掉，只留给她本人的系统提示。 */
-    /* 真正提示她本人（只她可见的系统提示，不冒充主人说话） */
-    try {
-      if (sid) {
-        steer(sid, '（程序提示：这一轮你已经调用了 ' + n + ' 次工具。先停下来跟主人报一句进度——做到哪一步了、还差什么、下一步先做哪件。一两行就够，报完接着干，别从头复述。）', { _sysNote: true });
-      }
-    } catch {}
-  } catch { /* 提醒本身出错绝不能影响这一轮 */ }
-}
-
 function appendLiveCache(live, ev) {
   const out = appendLiveCacheRaw(live, ev);
+  /**
+   * 【2026-11-27 加·B1-4 首字延迟 / 整轮耗时】
+   *
+   * 这里是**所有**直播事件的唯一漏斗，所以量在最准：
+   *   · firstTextMs：本轮开工（live.startedAt）→ 第一段有字的正文，主人感受到的「她在想」就是这段；
+   *   · totalMs：开工 → 轮末（done/aborted/error），整轮多久；
+   *   · 一条轮只记一次（_latencyLogged 防重复）。
+   * 只写 .state/harness-metrics.jsonl，不产生任何界面事件（静默不变）。
+   */
+  try {
+    if (live && ev) {
+      const _t0 = Number(live.startedAt) || 0;
+      if (!live.firstTextMs && ev.type === 'text' && String(ev.text || '').trim() && _t0 > 0) {
+        live.firstTextMs = Math.max(0, Date.now() - _t0);
+      }
+      if (!live._latencyLogged && (ev.type === 'done' || ev.type === 'aborted' || ev.type === 'error') && _t0 > 0) {
+        live._latencyLogged = true;
+        noteTurnLatency({
+          sessionId: String(live.sessionId || ''),
+          firstTextMs: Number(live.firstTextMs) || 0,
+          totalMs: Math.max(0, Date.now() - _t0),
+          outcome: String(ev.type),
+        });
+      }
+    }
+  } catch { /* 打点失败绝不影响直播推流 */ }
   try {
     if (out && live && live.sessionId) journalLiveEvent(live.sessionId, live, out);
   } catch { /* 落盘不影响这条事件本身 */ }
-  try { maybeNudgeProgress(live, out); } catch {}
   return out;
 }
 
@@ -2836,12 +2979,26 @@ function appendLiveItem(items, ev) {
   /* 排队轮会复用现有清单。轮末用不可枚举属性封口，避免跨轮拼接正文；
    * rate_limited 属于同一轮的重试，照常接着写。 */
   if (ev.type === 'done' || ev.type === 'aborted' || ev.type === 'error') {
-    for (let i = items.length - 1; i >= 0; i--) {
-      const it = items[i];
-      if (!it) continue;
-      if (it.k !== 'text') break;          // 最后一条不是正文，本来就已经断开
-      try { Object.defineProperty(it, '__segEnd', { value: true, enumerable: false, configurable: true }); } catch { it.__segEnd = true; }
-      break;
+    /* 【2026-11-27 恢复】封口要钉在**最近那条正文**上，别只钉「最后一条」。
+     * 以前最后一条不是 text（比如收尾前还想了两句 → think）就 break，等于没封 ——
+     * 下一轮开头那句话于是并进了上一轮的收尾里（跨轮粘连）。 */
+    /* 【2026-11-27 修·两种轮末语义不一样】
+     *   · done（这一轮真结束了）—— 封口钉在**最近那条正文**上：收尾前可能还夹着 think，
+     *     不往后找就会漏封，下一轮开头那句并进上一轮（cross-turn 粘连）；
+     *   · aborted / error（这一轮被打断）—— 只封「最后一条就是正文」的情形：
+     *     被打断时后面还挂着 think 的，那句正文本来就没说完，不封（否则续写的半句被劈成两个气泡）。 */
+    if (ev.type === 'done') {
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        if (!it || it.k !== 'text') continue;
+        try { Object.defineProperty(it, '__segEnd', { value: true, enumerable: false, configurable: true }); } catch { it.__segEnd = true; }
+        break;
+      }
+    } else {
+      const p = items.length ? items[items.length - 1] : null;
+      if (p && p.k === 'text') {
+        try { Object.defineProperty(p, '__segEnd', { value: true, enumerable: false, configurable: true }); } catch { p.__segEnd = true; }
+      }
     }
     return;
   }
@@ -2850,14 +3007,18 @@ function appendLiveItem(items, ev) {
   if (ev.type === 'text') {
     const t = String(ev.text || '');
     if (ev.notice) { if (t) items.push({ k: 'note', t }); return; }
+    /* 【2026-11-27 恢复·think 里有空行 = 断开】她一句思考里出现空行，代表「这段想完了」，
+     * 后面这句是新段落 —— 不许并回前一段（不然屏幕上就是「（A）（B）」粘成一条）。 */
+    const _break = items.__break === true;
+    if (_break) items.__break = false;
     const p = last();
-    if (p && p.k === 'text' && !p.__segEnd) { p.t += t; return; }
+    if (p && p.k === 'text' && !p.__segEnd && !_break) { p.t += t; return; }
     /* 【2026-11-14 修·正文被思考切成两段】last() 是 think 时，
      * 说明这段话被思考块隔开了 → 往前找那条 text 并把新字**并回去**。
      * 规则：**只有 think 透明** —— 遇到别的（工具卡 / note / worker / whale）就停，
      * 那是真的分段线，不许跨过去合并。
      * （原来这里直接 push 一条新 text → 屏幕上同一句话变成两个气泡。） */
-    if (p && p.k === 'think' && !p.__segEnd) {
+    if (p && p.k === 'think' && !p.__segEnd && !_break) {
       for (let i = items.length - 2; i >= 0; i--) {
         const x = items[i];
         if (!x) break;
@@ -2878,6 +3039,8 @@ function appendLiveItem(items, ev) {
     const p = last();
     if (p && p.k === 'think') p.t += t;
     else items.push({ k: 'think', t });
+    /* 【2026-11-27 恢复】思考里出现空行 → 下一段正文另起一条（判据就在这里，别删）。 */
+    if (/\n\s*\n/.test(t)) items.__break = true;
   } else if (ev.type === 'tool_start') {
     /* 【2026-11-11 加】startedAt 从事件上读（agent 发 tool_start 时带 ts）——
      * 前端工具卡「正在跑 · Xs」的动态耗时靠它。旧事件没带就是 0，前端不画耗时。 */
@@ -2921,8 +3084,19 @@ function appendLiveItem(items, ev) {
       const lb = lastOf('tool');
       if (lb && String(lb.id || '') === id) it = lb;
     }
-    if (it) { it.status = ev.ok ? 'ok' : 'err'; it.output = String(ev.output || ''); }
-    else items.push({ k: 'tool', id, name: String(ev.name || ''), args: '', status: ev.ok ? 'ok' : 'err', output: String(ev.output || ''), startedAt: 0 });
+    /* 【2026-11-27 恢复·工具耗时】优先用事件里带的 ms（agent 真算的那个）；
+     * 老事件没有 ms 就按这张卡的 startedAt 现算 —— 至少直播时能出个数字。 */
+    /* 【2026-11-27 修·不许自己编耗时】只用事件里带的 ms。
+     * 以前 fallback 到 `Date.now() - startedAt`：
+     *   ① 重放（从头算清单）时 Date.now() 是「现在」，同一批事件两次重算得到不同数字 → 增量/重放永远不等；
+     *   ② 时间戳异常（startedAt 很小/未来）会算出天文数字，界面上「完成 · 1795754117 秒」。
+     * 老事件没有 ms 就不画耗时（主人要的是「没有就别冒充」），不猜。 */
+    const _ms = (() => {
+      const fromEv = Number(ev.ms);
+      return Number.isFinite(fromEv) && fromEv >= 0 ? fromEv : 0;
+    })();
+    if (it) { it.status = ev.ok ? 'ok' : 'err'; it.output = String(ev.output || ''); if (_ms > 0) it.ms = _ms; }
+    else items.push({ k: 'tool', id, name: String(ev.name || ''), args: '', status: ev.ok ? 'ok' : 'err', output: String(ev.output || ''), startedAt: 0, ...(_ms > 0 ? { ms: _ms } : {}) });
   } else if (ev.type === 'whale' || ev.type === 'agent') {
     /* 【2026-11-10 修·空气泡（A6）】空 say 不落清单（源头不产生）。
      * 注意 whale_stream_start 的空占位**不在此列**（见下）：它是分段语义的一部分。 */
@@ -3064,9 +3238,40 @@ function appendLiveItem(items, ev) {
      * 两条路径读到同一个数；事件没带就留 0（前端 fmtDur 对 <=0 不显示，不崩）。 */
     if (ev.kind === 'end') it.endedAt = Number(ev.endedAt) || 0;
     const _st = String(ev.text || '').trim();
+    /* 【2026-11-27 定】start 那句话也算卡片的第一步（check-worker-step-expand 明确要求
+     * 「start + toolstep + 纯文本」三步都在，点开能看到她从头到尾干了什么）。 */
     if (_st && (ev.kind === 'step' || ev.kind === 'start' || ev.kind === 'mail')) {
       it.steps.push({ kind: String(ev.kind || 'step'), t: _st });
-      if (it.steps.length > 40) it.steps.splice(0, it.steps.length - 40);
+      /* 【2026-11-23 主人钦点·前端可见条数不设限】原来只留最后 40 步，
+       * 子Agent 卡点开就是一小截。现在跟名册同口径（2000 是防爆上限，不是显示上限）。 */
+      if (it.steps.length > 2000) it.steps.splice(0, it.steps.length - 2000);
+    }
+    /**
+     * 【2026-11-26 加·主人报「子Agent 柜子里的工具调用不能展开」】
+     *
+     * 原来这里**只认 step / start / mail 三种带 text 的**，结构化那一步（toolstep）
+     * 因为没有 text 直接被丢掉 —— 前端只剩纯文本流水，一个抽屉都点不开。
+     *
+     * 现在单开一支：推一个带 meta 的 step。字段名跟 task-mode 的 workersSnapshot
+     * 完全一致（t/tool/title/args/output/ok/ms），历史与直播两条路渲染同一个组件。
+     *
+     * 为什么不再往 text 里塞一个字：几个 MB 的 output 塞进 `t` 会让
+     * 「纯文本流水」那条路（日志 / watch_worker）跟着变肥，那是另一条职责。
+     */
+    if (ev.kind === 'toolstep' && ev.meta && typeof ev.meta === 'object') {
+      const m = ev.meta;
+      it.steps.push({
+        kind: 'toolstep',
+        t: String(m.title || m.name || ''),
+        tool: String(m.name || ''),
+        title: String(m.title || ''),
+        args: String(m.args || ''),
+        output: String(m.output || ''),
+        ok: m.ok !== false,
+        ms: Number(m.ms) || 0,
+        round: Number(m.round) || 0,
+      });
+      if (it.steps.length > 2000) it.steps.splice(0, it.steps.length - 2000);
     }
   }
   /* 【2026-11-10 D7·file/sentfile 合成】由上面「收编（A2）」那个分支承担
@@ -3130,6 +3335,23 @@ function appendLiveCacheRaw(live, ev) {
         text: String(_last0.text || '') + String(ev.text || ''),
         rev: live.rev,
       };
+      /* 【2026-11-26 修·落盘那份 ev 从来没盖过编号】
+       *
+       * 实测 `smvwf26l5ap3c.jsonl`：ev 事件 57 条，**54 条没有 seq/rev**，
+       * 其中 text 21/21 全无、reasoning 33/34 无 —— 而 peer_mail / tool_end 这些
+       * 走「push 新事件」分支的，条条都有。差别就在这里：
+       *
+       *   journalLiveEvent 落盘写的是这个函数**返回的那个 ev**，
+       *   而合并分支一直 `return ev`（原始 delta 对象），只把数组里那条补了 rev。
+       *   于是落盘的每一条都是裸事件 —— 谁去读日志都会以为「这些事件拉不到增量」，
+       *   我这次就被骗了一轮。**它不骗前端**：SSE 增量读的是内存 events 里的 rev，
+       *   那条确实有。所以这是个「只骗后来人」的不自洽，但必须修 ——
+       *   数据本身该自洽，别把排查成本留给下一个人。
+       *
+       * seq 跟被并进去那条同位置（它俩表达的是同一条累积事件），rev 用新的。
+       */
+      ev.seq = typeof _last0.seq === 'number' ? _last0.seq : live.events.length - 1;
+      ev.rev = live.rev;
       return ev;
     }
     if (live.events.length < LIVE_MAX_EVENTS) {
@@ -3422,9 +3644,8 @@ function dropIfEmptyShell(keepId) {
   if (why) return null;
   try {
     if (!deleteSession(id)) return null;
-    try { trashMemory(id); } catch {}
-    try { forgetTaskSession(id); } catch {}
-    try { clearSessionPersona(id); } catch {}
+    /* 本子/worker/记账/人设/展开表/折叠存档 —— 清单只有一份，见 forgetEverythingAboutSession */
+    forgetEverythingAboutSession(id);
     sessions.delete(id);
     try { diagLog('drop-empty-shell', id + ' → 切到 ' + String(keepId || '') + '（' + verdict.why + '）'); } catch {}
     return id;
@@ -5557,6 +5778,7 @@ function isLoopbackReq(req) {
 
 /** 现在监听的实际端口（listen 之前是 0，配对页拿到也没用，所以用它兜底） */
 let listeningPort = 0;
+let archiveWork;
 
 /**
  * 最近一次「模型地址通不通」的体检结果，给界面上的提示条用。
@@ -5592,6 +5814,34 @@ async function refreshProbe(baseURL) {
   }
   return lastProbe;
 }
+
+/**
+ * 【2026-11-25 加·睡眠/休眠醒来后续跑】
+ *
+ * 检测在 electron/main.cjs（powerMonitor 的 suspend/resume + 5 秒心跳做时间跳变
+ * 二次确认），判定为真唤醒后 POST /api/wake/resume 打进来，这里负责：
+ *   ① 先探活（网没回来就 5s/15s/45s 退避，最多 3 次）；
+ *   ② 扫「标记 running 但超过 XY_WAKE_STALL_MS 没新事件、且没有活的流」的会话；
+ *   ③ 掐掉残骸、记一笔 resume.json，然后走**已有的** resumeInterruptedTurn 接回来。
+ *
+ * 为什么不另写一套续跑：开机续跑、退出续跑、崩溃续跑走的都是
+ * resumeInterruptedTurn（diag 里那条 resume-enter）。睡醒本质上就是
+ * 「这一轮被冻住了」的另一种断法，接回来该是同一套 —— 两套迟早会分叉。
+ */
+const wakeResumer = createWakeResumer({
+  runningTurns,
+  liveLogs,
+  getSession,
+  markInterrupted,
+  resumeInterruptedTurn,
+  refreshProbe,
+  activeEndpoint,
+  diagLog,
+  env: process.env,
+});
+/* 让门禁 / 排障能确认它真的被建起来了（没被 tree-shake 掉、阈值读得到）。 */
+globalThis.__xyWakeResumer = wakeResumer;
+globalThis.__xyWakeStallMs = () => wakeStallMs(process.env);
 
 function currentPort() {
   try {
@@ -5786,6 +6036,55 @@ const server = createServer(async (req, res) => {
       });
     }
     if (gate.ok && !isLocalReq) touchDevice(req);
+  }
+
+  // 归档只允许本机同源页面操作。手机配对凭据不扩展这项权限。
+  if (url.pathname === '/api/archive-work' || url.pathname.startsWith('/api/archive-work/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    const host = req.headers.host || '';
+    const origin = req.headers.origin;
+    if (!isLocalReq || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host)
+        || (origin && origin !== `http://${host}`)
+        || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) {
+      return json(res, 403, { error: '只能在电脑本机操作文本归档' });
+    }
+
+    const base = '/api/archive-work';
+    const id = url.pathname === base ? null : url.pathname.slice(base.length + 1);
+    try {
+      const archive = archiveWork ??= createArchiveWork(config.dataDir);
+      if (req.method === 'GET' && id === null) {
+        return json(res, 200, { items: await archive.list() });
+      }
+      if (req.method === 'GET' && id) {
+        const item = await archive.read(id);
+        return item ? json(res, 200, item) : json(res, 404, { error: '找不到这条归档' });
+      }
+      if (req.method === 'POST' && id === null) {
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+          return json(res, 415, { error: '请提交 JSON 格式的归档内容' });
+        }
+        // JSON 转义一个字符最多占六字节，传输限制与正文存储限制分开。
+        const limit = 6 * 1024 * 1024 + 2048;
+        if (Number(req.headers['content-length']) > limit) {
+          req.resume();
+          return json(res, 413, { error: '归档请求太大' });
+        }
+        const raw = await bodyBuffer(req, limit);
+        let input;
+        try { input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); }
+        catch { return json(res, 400, { error: '归档请求不是有效的 UTF-8 JSON' }); }
+        return json(res, 200, await archive.create(input));
+      }
+      res.setHeader('Allow', id === null ? 'GET, POST' : 'GET');
+      return json(res, 405, { error: '归档接口不支持这项操作' });
+    } catch (e) {
+      if (e.status === 413) return json(res, 413, { error: '归档请求太大' });
+      if (e.code === 'INVALID_ARCHIVE_INPUT') return json(res, 400, { error: e.message, code: e.code });
+      if (e.code === 'ARCHIVE_CONFLICT') return json(res, 409, { error: '同一归档编号已有不同内容', code: e.code });
+      if (e.code === 'ARCHIVE_CORRUPT') return json(res, 500, { error: '归档或收件文件校验失败', code: e.code });
+      return json(res, 500, { error: '归档操作失败，请稍后重试', code: 'ARCHIVE_IO' });
+    }
   }
 
   // ---- 手机配对 ----
@@ -6164,7 +6463,32 @@ const server = createServer(async (req, res) => {
       return json(res, 400, { error: 'invalid JSON body' });
     }
     try {
-      return json(res, 200, await testModel(payload ?? {}));
+      /* 【2026-12-06 接线·「测连通」先把本机服务拉起来】
+       * 主人点这颗按钮时心里想的是「到底通不通」，而不是「因为我没开服务所以不通」。
+       * 只等 20 秒：按钮上还挂着人，等太久比不通更难受；超时就把拉起的失败原因
+       * 一并带回去，界面能说清是「没起来」还是「起来了但连不上」。
+       * 远程地址 / 没配配方的那条，ensureLocalUp 直接返回 skipped/noRecipe，
+       * 行为跟接线前一模一样 —— 不能因为这次改动去动别人的网络请求。 */
+      let _launch = null;
+      try {
+        const _le = launchEntryFor({ id: payload && payload.id, baseURL: payload && payload.baseURL });
+        if (_le) {
+          _launch = await ensureLocalUp(_le, { waitMs: 20_000 });
+          if (_launch && _launch.started) {
+            try { console.log('[模型] 测连通前自动拉起本地服务：' + _le.name); } catch {}
+          }
+        }
+      } catch (e2) {
+        _launch = { ok: false, error: String((e2 && e2.message) || e2) };
+      }
+      const _tested = await testModel(payload ?? {});
+      if (_launch && _launch.started) {
+        return json(res, 200, {
+          ..._tested,
+          launched: { ok: _launch.ok === true, pid: _launch.pid ?? null, error: _launch.error || '' },
+        });
+      }
+      return json(res, 200, _tested);
     } catch (err) {
       return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
     }
@@ -6226,8 +6550,26 @@ const server = createServer(async (req, res) => {
      */
     let _keyList = [];
     let _keyCount = 0;
+    /** 拉列表时实际用的是哪把 key（只给「尾 4 位」这种脱敏描述，供界面说清楚） */
+    let _usedKeyHint = '';
     if (!_base0) return json(res, 400, { ok: false, error: '先填接口地址' });
     if (!/^https?:\/\//i.test(_base0)) return json(res, 400, { ok: false, error: '接口地址要以 http:// 或 https:// 开头' });
+
+    /* 【2026-12-06 接线·「拉一下」也要先把本机服务拉起来】
+     * 同一件事的三个入口（启动 / 测连通 / 拉一下），主人 11-25 那句话里的
+     * 三个场景一个都不能少。否则主人配好配方、先点「拉一下」——
+     * 界面只会说「拉不到模型列表」，看起来像地址填错了。
+     * 这里等 20 秒，失败不拦路：照常往下问 /models，让界面报真实的错误。 */
+    let _discoverLaunched = null;
+    try {
+      const _dle = launchEntryFor({ baseURL: _base0 });
+      if (_dle) {
+        _discoverLaunched = await ensureLocalUp(_dle, { waitMs: 20_000 });
+        if (_discoverLaunched && _discoverLaunched.started) {
+          try { console.log('[模型] 拉列表前自动拉起本地服务：' + _dle.name); } catch {}
+        }
+      }
+    } catch (e2) { _discoverLaunched = { ok: false, error: String((e2 && e2.message) || e2) }; }
 
     /**
      * 【2026-11-10 修·「拉一下」永远 401（主人报「拉一下会没拉到」）】
@@ -6243,6 +6585,37 @@ const server = createServer(async (req, res) => {
      * 主人没填就代表「用已保存的那个」，这正是他的意思。
      */
     if (!_key0) {
+      /**
+       * 【2026-11-22 主人问「为什么我没有填 API Key，点拉一下也会拉出模型列表」】
+       *
+       * 答案就是下面这段兜底：没填 key 时，服务端会拿「这个地址上已经存过的 key」去问。
+       * 这个兜底本身是必要的 —— 编辑已有模型时前端拿不到 key（后端从不回传明文），
+       * 不兜底就永远 401（那是 11-10 修过的老 bug）。
+       *
+       * 但它被用到了「新增模型」身上，就变成了主人说的那种莫名其妙：
+       * 新表单明明空着 key，却拉出了一堆模型，主人根本不知道拿谁的身份拉的。
+       *
+       * 现在按表单种类分开：
+       *  · 编辑已有模型（payload.editing = true）→ 照旧兜底，并回一个 keyHint 让界面说清是哪把；
+       *  · 新增模型 + 没填 key → 直接拒绝，让主人先把 key 填上。
+       *    这不是刁难：没有 key 就不知道这堆模型属于谁，拉出来也不敢用。
+       */
+      /* 【2026-11-22 二次修·别把「用已存 key」正当地拦掉】
+       *
+       * 上一版写成 `if (!payload.editing) 直接 400`，太一刀切了：
+       * 脚本走 /api/models/discover 时 key 传空串、也不带 editing，
+       * 但那个地址上**明明存着 key**（前面刚 /api/models/save 过），
+       * 这正是「主人不填 key，用已保存的那把」的正当用法 —— 被拦成了 400。
+       *
+       * 真正的意图窄得多：**新增模型**时，如果这个地址上从来没存过 key，
+       * 那就没资格拉列表（不知道这批模型属于谁）。
+       * 所以判据从「是不是编辑态」换成「这个地址上有没有已存的 key」：
+       * 有 → 照旧兜底（并回 keyHint 说清是哪把）；没有 → 才拒绝。 */
+      let _hasSaved = 0;
+      try { _hasSaved = keysForBaseURL(_base0, { kind: String((payload && payload.kind) || '') }).length; } catch { _hasSaved = 0; }
+      if (!_hasSaved) {
+        return json(res, 400, { ok: false, error: '先填 API Key 再拉 —— 不然不知道这批模型属于哪一个账号' });
+      }
       try {
         /* 注意：不能用 listModels() 的返回去找 key（它只回 hasKey，从来不带 apiKey）。
          * 必须走 keysForBaseURL —— 它是专门为这件事开的口子。 */
@@ -6252,6 +6625,7 @@ const server = createServer(async (req, res) => {
           /* 【只取第一把】排序已经把「跟表单类型一致的那把」排在前面（keysForBaseURL 的 ranked）。
            * 一把一份列表 —— 合并多把就是 11-18 主人报的那个「拉出不属于这个 key 的模型」。 */
           _keyList = [_found[0].key];
+          _usedKeyHint = '已保存的 ' + _found[0].kind + ' Key（尾 ' + String(_found[0].key).slice(-4) + '）';
           try {
             diagLog('models-discover-keypick', '按地址选了 ' + _found[0].kind + '(尾' + _found[0].key.slice(-4) + ')'
               + '，同地址共 ' + _found.length + ' 把 key');
@@ -6260,6 +6634,10 @@ const server = createServer(async (req, res) => {
           try { diagLog('models-discover-nokey', 'base=' + _base0 + ' 没有已保存的 key，按无 key 请求'); } catch {}
         }
       } catch (e) { /* 拿不到就用空 key 去试（有些自建站不校验） */ }
+      /* 编辑态但一把已存 key 都没有 —— 那也一样得让主人填，别拿空 key 去撞 */
+      if (!_keyList.length) {
+        return json(res, 400, { ok: false, error: '这个地址上没有存过 Key，先填一把再拉' });
+      }
     } else {
       /* 主人自己填了 key：就只问这一把，别自作主张再去试别的 */
       _keyList = [_key0];
@@ -6328,7 +6706,7 @@ const server = createServer(async (req, res) => {
       try { diagLog('models-discover', `ok base=${_b} keys=${_keyList.length} count=${_allIds.length}`); } catch {}
       /* keyCount = 这个地址上还存着几把 key。界面据此提示「还有 N 把 key」，
        * 但列表本身只属于刚问的那一把 —— 不再混在一起。 */
-      return json(res, 200, { ok: true, ids: _allIds, url: _okUrl, keys: _keyList.length, keyCount: _keyCount || _keyList.length });
+      return json(res, 200, { ok: true, ids: _allIds, url: _okUrl, keys: _keyList.length, keyCount: _keyCount || _keyList.length, keyHint: _usedKeyHint });
     }
     if (!_allIds.length) {
       /* 日志里只记地址和失败原因 —— key 一个字都不写 */
@@ -7252,6 +7630,44 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true, note: '显示已恢复' });
     } catch (e) {
       return json(res, 500, { error: String(e?.message ?? e) });
+    }
+  }
+
+  /**
+   * 【主动截一张】2026-11-28 加（前端移植第一批·第 11 项）
+   *
+   * 跟「最近看过」是两件事，别混：
+   *   · 「最近看过」= 她自己抬头看屏幕时留下的帧，主人事后回看
+   *   · 这里 = **主人主动**让她看一眼，拍完就把这张塞进当前对话
+   *
+   * 【为什么单独一条接口，而不是复用工具 screen_look】
+   * 工具那条路是给模型自己调的，会进 tool_calls、要在柜子里画一张卡。
+   * 主人按按钮是「我让你看」，不该在对话里凭空多一次工具调用 ——
+   * 所以这里只落一个文件，把 id 交回前端，由前端决定怎么塞。
+   *
+   * 【关着也允许拍】
+   * 「陪看屏幕」那个开关管的是**她自作主张看**；主人亲手按的那一下不受它管，
+   * 否则主人想看还得先去功能面板开开关，等于用开关惩罚自己。
+   */
+  if (req.method === 'POST' && url.pathname === '/api/screen/capture') {
+    try {
+      const r = await captureScreen({ width: 1600, quality: 78, tag: 'manual' });
+      if (!r || !r.ok) return json(res, 500, { ok: false, error: (r && r.error) || '截屏失败' });
+      return json(res, 200, {
+        ok: true,
+        id: r.id,
+        /* path 要回：前端的附件链路（appendAttach → runTurn）认的是**本地路径**，
+         * 不是 dataUrl。截图本来就落在这台机器的帧目录里，直接把路径给它，
+         * 点「拍一张」等于从盘上挑了一张图，跟手动选图走完全同一条路。 */
+        path: r.full,
+        name: '屏幕截图.png',
+        /* 只回 id 不回 small 绝对路径：前端看图统一走 /api/frames/<id>?size=... */
+        width: (r.meta && r.meta.small && r.meta.small.width) || 0,
+        height: (r.meta && r.meta.small && r.meta.small.height) || 0,
+        title: (r.meta && r.meta.title) || '',
+      });
+    } catch (e) {
+      return json(res, 500, { ok: false, error: String(e?.message ?? e) });
     }
   }
 
@@ -9424,7 +9840,8 @@ const server = createServer(async (req, res) => {
       isModelCustom: Boolean(picked),
       isLevelCustom: Boolean(level) && String(level) !== NEW_SESSION_DEFAULT_LEVEL,
       models: listModels().models.map((m) => ({ id: m.id, name: m.name || m.model, active: m.id === ep.id })),
-      levels: await detectSessionLevels(ep),
+      /* 【2026-11-27 恢复·切会话不许等上游】wait:false：立刻给本地档位，探测在后台跑，下次就有准信。 */
+      levels: await detectSessionLevels(ep, fetch, { wait: false }),
       defaultLevelName: LEVELS.find((l) => l.id === defaultLevel)?.name || '默认',
     };
   }
@@ -10286,6 +10703,10 @@ const server = createServer(async (req, res) => {
     const msg = session.messages[i];
     // 该条本身保留（含它挂着的工具消息），只砍 i 之后的所有
     const removed = session.messages.length - (i + 1);
+    /* 【2026-11-28 加·砍掉的尾巴在记忆本子里还留着】
+     * 只删 messages 不够 —— 记忆本子里那句摘要照样在，下一句她还记得。
+     * 删除前先把要砍的那些消息抓出来（删完就没有了），删完再按正文清记忆。 */
+    const _goneMsgs = removed > 0 ? session.messages.slice(i + 1) : [];
     if (removed > 0) {
       /* 【2026-11-15 修·同 message-delete】砍掉的尾巴也要先登记指纹，
        * 否则 saveSession 合流会把它们当成「没落盘的插话」一条条接回来（复活 + 乱序）。 */
@@ -10306,6 +10727,16 @@ const server = createServer(async (req, res) => {
       });
     }
     saveSession(session);
+    /* 【2026-11-28】回退砍掉的那些，记忆里的小结也要清掉。
+     * 不静默吞错：清了 0 行是正常的（本子里本来就没提过），清的时候报错要留痕。 */
+    if (_goneMsgs.length) {
+      try {
+        const _pg = purgeMemoryForMessages(id, _goneMsgs);
+        if (_pg.changed) console.log('[rewind-hard] 记忆里清掉 ' + _pg.changed + ' 行对应的小结');
+      } catch (e) {
+        console.warn('[rewind-hard] 清记忆失败（对话已删、本子里可能还留着）：' + String((e && e.message) || e));
+      }
+    }
     console.log('[rewind-hard] session=' + id + ' at=' + i + ' kept=' + (msg && msg.role) + ' removed=' + removed);
     return json(res, 200, { ok: true, session: publicSession(session), removed });
   }
@@ -10372,6 +10803,11 @@ const server = createServer(async (req, res) => {
       session._deletedKeys = [..._dead];
     }
     // 真删：splice 出数组
+    /* 【2026-11-28 加·删掉的那句，记忆本子里还留着】
+     * 上一段只解决了「盘上复活」，没解决「本子里还记着」——
+     * 主人删完界面上确实没了，可下一句她照样接得上，因为记忆摘要还在。
+     * 删除前先抓下来（splice 之后就没了），删完按正文清本子。 */
+    const _goneMsgs = drops.map((k) => all[k]).filter(Boolean);
     for (let i = drops.length - 1; i >= 0; i--) all.splice(drops[i], 1);
     // ② 已有回退点/快照下标重映射：删掉的位置之后全部前移
     const shift = (x) => { let v = x; for (const d of drops) { if (v >= d) v--; } return v; };
@@ -10385,6 +10821,15 @@ const server = createServer(async (req, res) => {
     session.rewinds = list;
     session.updatedAt = Date.now();
     saveSession(session);
+    /* 【2026-11-28】把记忆里对应的小结也清掉；清失败要留痕，不许静默。 */
+    if (_goneMsgs.length) {
+      try {
+        const _pg = purgeMemoryForMessages(id, _goneMsgs);
+        if (_pg.changed) console.log('[msg-delete] 记忆里清掉 ' + _pg.changed + ' 行对应的小结');
+      } catch (e) {
+        console.warn('[msg-delete] 清记忆失败（对话已删、本子里可能还留着）：' + String((e && e.message) || e));
+      }
+    }
     return json(res, 200, { ok: true, deleted: drops, session: publicSession(session) });
   }
 
@@ -10456,18 +10901,8 @@ const server = createServer(async (req, res) => {
     const why = refuseDeleteReason(id);
     if (why) return json(res, 409, { error: why, refused: true, id });
     const ok = deleteSession(id);
-    // 本子跟着会话走：挪进 .state/memory/.trash，不直接删（主人可能想找回）
-    try {
-      trashMemory(id);
-    } catch {}
-    // 办事模式开出来的 worker 只属于这个会话，会话没了就该跟着走
-    try {
-      forgetTaskSession(id);
-    } catch {}
-    // 人设按会话：这条会话没了，它「用过哪套人设」的记录也没意义了
-    try {
-      clearSessionPersona(id);
-    } catch {}
+    /* 本子 / worker / 读文件记账 / 人设 / 展开表 / 折叠存档 —— 清单只有一份 */
+    forgetEverythingAboutSession(id);
     sessions.delete(id);
     const list = listSessions();
     const last = getLastSessionId();
@@ -10495,12 +10930,9 @@ const server = createServer(async (req, res) => {
       }
       try {
         const ok = deleteSession(id);
-        try {
-          trashMemory(id);
-        } catch {}
-        try {
-          forgetTaskSession(id);
-        } catch {}
+        /* 这一处原来漏了 clearSessionPersona —— 批量删掉的会话在
+         * .state/persona-session.json 里留下永久死条目。现在三处共用同一份清单。 */
+        forgetEverythingAboutSession(id);
         sessions.delete(id);
         if (ok) done.push(id);
         else failed.push(id);
@@ -10566,6 +10998,23 @@ const server = createServer(async (req, res) => {
     // 不 await：那一轮可能要跑几分钟，接口先回，界面靠 /api/live 跟着看。
     resumeInterruptedTurn().catch((e) => console.warn('[resume] 手动续跑失败：', String(e?.message ?? e)));
     return json(res, 200, { ok: true, sessionId: info.sessionId });
+  }
+
+  // 睡眠/休眠醒来：POST /api/wake/resume
+  //
+  // 谁在调：electron/main.cjs 的 powerMonitor 'resume'（已做时间跳变二次确认）。
+  // 只收本机回环 —— 这是个「让服务端自己爬起来干活」的口子，不能从局域网捅进来。
+  //
+  // 不 await：探活退避 + 挨个续跑可能好几十秒，Electron 那边是发完就走。
+  if (req.method === 'POST' && url.pathname === '/api/wake/resume') {
+    if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: 'loopback only' });
+    let payload = {};
+    try { payload = await body(req); } catch { payload = {}; }
+    const gapMs = Number(payload && payload.gapMs) || 0;
+    try { diagLog('wake-http', '收到唤醒通知 gapMs=' + gapMs); } catch {}
+    wakeResumer.onWake({ gapMs })
+      .catch((e) => { try { diagLog('wake-http-fail', String(e && e.message ? e.message : e)); } catch {} });
+    return json(res, 202, { ok: true, accepted: true, gapMs });
   }
 
   // 退出前的收尾：POST /api/app/quitting
@@ -12015,6 +12464,41 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
        */
       if (res.writableEnded || res.destroyed) return;
       try {
+        /**
+         * 【2026-11-27 加·真增量 ipt（服务端这一半）】
+         *
+         * 契约：text / reasoning 帧带 ipt = { i, len }
+         *   i   = 这条内容在 live.items 里的下标（think 也算一条 item）
+         *   len = 这条 item 到这一帧为止的累计字数
+         * 前端按 i 记账：len 对不上就说明漏帧 → 退回快照对账，绝不硬猜。
+         *
+         * 为什么在 send() 里算、而不在 onEvent 里自己数：
+         *   appendLiveCache(live, ev) 已经把这一帧并进 items 了，此刻
+         *   「落在哪个 item、现在多长」是唯一真相。自己数会踩两个坑：
+         *   ① 正文被思考块隔开时会并回上一条 text；② reasoning 是另一条 think item。
+         * 算不出来就不带（前端退回快照）——宁慢一帧，不许画错。
+         */
+        try {
+          if (_cached && (_cached.type === 'text' || _cached.type === 'reasoning')) {
+            const _k = _cached.type === 'reasoning' ? 'think' : (_cached.notice ? 'note' : 'text');
+            const _items = (live && Array.isArray(live.items)) ? live.items : null;
+            if (_items) {
+              let _found = false;
+              for (let _i = _items.length - 1; _i >= 0; _i -= 1) {
+                const _it = _items[_i];
+                if (_it && _it.k === _k && typeof _it.t === 'string') {
+                  _cached.ipt = { i: _i, len: _it.t.length };
+                  _found = true;
+                  break;
+                }
+              }
+              /* 【2026-11-27 补·空帧】流刚开、items 里还没有这条内容时，
+               * 上面找不到 item。但它照样是「第 0 条、长度 0」——给这个兜底 ipt，
+               * 前端账本才好从 0 开始对账；没有它就变成「前两帧没带 ipt」被判漏帧。 */
+              if (!_found) _cached.ipt = { i: 0, len: 0 };
+            }
+          }
+        } catch { /* 带不上 ipt 也不能影响这一帧 */ }
         res.write(`data: ${JSON.stringify(_cached)}
 
 `);
@@ -13260,24 +13744,18 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
               + '鱼就叫「xx鱼」、猫娘类叫「xx猫」、人类或别的身份叫「xx人」，2~6 个字。'
               + '起完接着干。')
             : '';
-          /* 【2026-11-16 根治·清单全勾完还逼我找「未完成的内容」】
-           * 原来这句是无条件的：不管清单什么状态，都叫我「根据清单上未完成的内容」决定干什么。
-           * 清单早就全 done 了也照样这么喊，我一读就回头去历史里翻旧清单，
-           * 越翻越觉得自己没做完 —— 主人看到的「墨迹两小时怀疑自己」就是这么来的。
-           * 现在按实时清单分三种说法：全勾完就说「没有了，别回头重做」。 */
-          let _planLine = '如果当前不是闲聊，那么请先整理清单，然后根据清单上未完成的内容决定是否调用子Agent。';
-          try {
-            const _pNow = loadPlan(sessionId);
-            const _stNow = (_pNow && Array.isArray(_pNow.steps)) ? _pNow.steps : [];
-            const _openNow = _stNow.filter((x) => x && x.status !== 'done' && x.status !== 'skipped');
-            if (!_stNow.length) {
-              _planLine = '这一轮还没建清单 —— 先 plan create 把要做的几步列出来，再动手。';
-            } else if (!_openNow.length) {
-              _planLine = '清单 ' + _stNow.length + ' 步已经全部打勾做完了 —— 没有剩余步骤。以前做过的别再回头重做、别再重新验证已经成立的事；主人有新要求就照新要求做，没有就把这一轮收工。';
-            } else {
-              _planLine = '清单还剩 ' + _openNow.length + ' 步没打勾，照那几步往下做（别从头重来），然后决定要不要调用子Agent。';
-            }
-          } catch {}
+          /* 【2026-11-22 主人要求·清单那段从开场提示里撤掉】
+           *
+           * 主人原话：「把我发送消息（非插话消息）后显示的关于列清单的系统提示内容删掉」。
+           *
+           * 删的是这一整段（原来按实时清单分三种说法：没建清单催你建、清单没做完催你照做、
+           * 全勾完了说别回头）。它每轮都重申一遍「先整理清单」，正是让她反复回去
+           * 重排清单、越翻越觉得自己没做完的那根线。
+           *
+           * 清单这件事本身没废：底线里还写着「做任务前必须先列清单再做」，
+           * 进度块（progressBlock）也照旧把清单末尾带上；只是**不再在开场提示里
+           * 单独喊一遍**。所以这里留空，不再拼 _planLine。
+           */
           /* 【2026-11-16 加·上一轮想清楚的结论，跨轮带一句】
            * 只带结论不带原文：她上一轮那两万字思考留在历史里给自己看，
            * 这一句（≤200 字）才是「我现在脑子里装着什么」，防的是重新想一遍。 */
@@ -13286,7 +13764,6 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           wireMessages = wireMessages.concat([{
             role: 'user',
             content: '【每轮开始·第一条】' + '\n' + TURN_MODE_HINT + '\n当前会话名：「' + _nameNow + '」。' + _nameAsk
-              + '\n' + _planLine
               + (_thinkEcho ? '\n上一段我想清楚的：' + _thinkEcho : '')
               + '\n如果需要跑回归以及耗时长的工具调用时，请优先让子Agent跑。',
             context: true,
@@ -13562,9 +14039,47 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
             for (const _k of ['reasoning', 'text']) {
               if (_opAcc[_k] && _opAcc[_k].length) { send({ type: _k, text: _opAcc[_k] }); _opAcc[_k] = ''; }
             }
+            /**
+             * 【2026-11-27 修·短句被内联图收集器扣住 → 工具卡跑到开场白前面】
+             *
+             * 内联图收集器在 idle 态**恒定扣住末尾 24 字**（IDLE_HOLD，为了能剥掉
+             * 被切碎的 `<img src="` 前缀）。这本来只是几十毫秒的事，
+             * 但工具事件一到，上面只冲了 _opAcc，被收集器扣住的那 24 字还在里面压着 ——
+             * 于是「我看看这个文件。」这种十几字的开场白整句发不出去，
+             * 屏幕上先弹出工具卡，那句话要等到这一轮结束才补出来，顺序整个反了。
+             *
+             * 实测：全库 2209 段 assistant 正文里 246 段（11.1%）短于 24 字，
+             * 这些段在实时屏幕上会**整段消失**。
+             *
+             * 这里用 drainIdle 而不是 flush：只吐文字、绝不动正在收的图
+             * （flush 会把半张图提前存下来，后面真正的 base64 块就漏成乱码了）。
+             */
+            try {
+              const _dg = _imgSink.drainIdle();
+              if (_dg) {
+                draftText += _dg;
+                if (reg.draft) reg.draft.text = draftText;
+                send({ type: 'text', text: _dg });
+                if (shouldDraft(draftText.length)) {
+                  saveDraft(sessionId, {
+                    text: draftText,
+                    reasoning: draftReasoning,
+                    toolCalls: draftTools,
+                    startedAt: draftStartedAt,
+                  });
+                }
+              }
+            } catch { /* 吐不出来就照旧，别把工具卡耽误了 */ }
             /* 【2026-11-11 加】ts 跟着转发：前端实时流的工具卡也算耗时 */
+            /* 【2026-11-27 修·ms 被吞在转发这一跳】
+             * agent.mjs:2800 明明算好了 `ms: _durMs` 一起发出来，
+             * 可这里转发时只挑了 id/name/ok/output/images —— **ms 就丢在这一行**。
+             * 后果：实时看到的工具卡永远不显示耗时（刷新页面走历史反而有，因为
+             * 历史那条是 items.js:495 从 t.ms 读的）。前端 items.js:709 早就
+             * 写好了 `ms: Number(it.ms) || 0`，等的就是这个字段。
+             * 补上即可，不用动别处。 */
             if (ev.type === 'tool_start') send({ type: 'tool_start', id: ev.id, name: ev.name, args: ev.args, ts: ev.ts });
-            else send({ type: 'tool_end', id: ev.id, name: ev.name, ok: ev.ok, output: ev.output, images: ev.images || 0 });
+            else send({ type: 'tool_end', id: ev.id, name: ev.name, ok: ev.ok, output: ev.output, images: ev.images || 0, ms: ev.ms || 0 });
           }
         },
       });
@@ -13586,6 +14101,37 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       try {
         for (const _k of ['reasoning', 'text']) {
           if (_opAcc[_k] && _opAcc[_k].length) { send({ type: _k, text: _opAcc[_k] }); _opAcc[_k] = ''; }
+        }
+      } catch {}
+      /**
+       * 【2026-11-27 修·这 24 字以前真的发不出去】
+       *
+       * 上面那个收尾 flush 只冲了 `_opAcc`（碎片合并那层），**没冲 `_imgSink`**
+       * —— 而内联图收集器 idle 态恒定扣住末尾 24 字（IDLE_HOLD）。
+       *
+       * 那原本不是问题：13708 行有个 `done` 分支会 flush 收集器。
+       * 可 **`done` 是服务端自己 send 的**（14595 行），
+       * 压根不经过 agent 的 onEvent（`grep "type: 'done'" src/agent.mjs` 是空的）
+       * —— 那条分支永远不执行。而 `flush_draft` 只在断流时发。
+       *
+       * 结果：正常跑完一轮，最后 24 字永远烂在收集器里，屏幕比历史少一截，
+       * 刷新页面（前端从历史重画）才回来。实测 34 字的句子只上屏 10 字，
+       * 丢的是「数据很干净，没有异常。然后她抬起头，说了句晚安。」
+       *
+       * 这里用 flush 而不是 drainIdle：这是**真收尾**，
+       * 还在 b64 态的半张图也该尽力存下来，否则图就永久丢了。
+       */
+      try {
+        const _f = _imgSink.flush();
+        if (_f.images.length) {
+          for (const im of _f.images) {
+            try { sentFiles.push({ path: im.path, kind: 'image' }); } catch {}
+          }
+        }
+        if (_f.text) {
+          draftText += _f.text;
+          if (reg.draft) reg.draft.text = draftText;
+          send({ type: 'text', text: _f.text });
         }
       } catch {}
       commitWireBack();
@@ -13688,6 +14234,13 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
             for (const _k2 of ['reasoning', 'text']) {
               if (_opAcc[_k2] && _opAcc[_k2].length) { send({ type: _k2, text: _opAcc[_k2] }); _opAcc[_k2] = ''; }
             }
+            /* 【2026-11-27 加】出错时也要把内联图收集器压着的尾巴放出去 ——
+             * 否则「话说一半就没了」这个老毛病换个地方再犯一次。 */
+            const _fErr = _imgSink.flush();
+            if (_fErr.images.length) {
+              for (const im of _fErr.images) { try { sentFiles.push({ path: im.path, kind: 'image' }); } catch {} }
+            }
+            if (_fErr.text) { draftText += _fErr.text; send({ type: 'text', text: _fErr.text }); }
           } catch {}
         }
       /**
@@ -14570,6 +15123,46 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
            *     （它推的那条框架消息 _sysNote=true，她读得到、界面不画）；
            *   · 超了上限才在历史里落一条 note（系统提示，不冒充谁说话）。
            *   · 账在正常收尾（commitWireBack）时清零。 */
+          /**
+           * 【2026-11-22 加·凭证类错误不许重试（主人报「每做一会就自己停了」）】
+           *
+           * 现场（本机 diag.log）：整段会话反复撞 api.a6api.vip 的
+           *   HTTP 500 → 503 → 500 → `stuck-retry-fail`
+           * 主人看到的就是「每做一会自己停」。实测那把 Key 现在直接回 **401
+           * 「API Key 无效、已删除或已禁用」** —— 也就是说上游从故障变成了凭证失效。
+           *
+           * 关键区别：
+           *   · 5xx / 429 / 网络抖动 → 真的可能过一会儿就好，重试有意义；
+           *   · 401 / 403 / 余额不足 / Key 无效 → **重试一万次也一样**，
+           *     把自动接回额度（半小时 10 次）白白烧光，
+           *     最后只留一句「上游连着几次都没接上」，主人根本不知道要换 Key。
+           *
+           * 所以这几类先单拎出来：不消耗接回额度，直接落一条**能照着做**的提示。
+           */
+          const _authLike = /LLM HTTP (401|403)|invalid_api_key|API Key 无效|已删除、已禁用|Insufficient|INSUFFICIENT_BALANCE|余额不足|unauthorized|Authentication|invalid.*key/i.test(errText);
+          if (_authLike) {
+            try { diagLog('upstream-auth-dead', sessionId + ' ' + String(errText).slice(0, 220)); } catch {}
+            try {
+              const _s = getSession(sessionId);
+              if (_s && Date.now() - (upNotedAt.get(sessionId) || 0) > 60_000) {
+                upNotedAt.set(sessionId, Date.now());
+                _s.messages.push({
+                  role: 'assistant',
+                  note: true,
+                  content: '',
+                  text: '（停了 —— 不是网络抖，是这把模型的 Key 不能用了：'
+                    + String(errText).replace(/^LLM HTTP \d+[:：]?\s*/, '').slice(0, 120)
+                    + '。换一把 Key（或者换个模型）再喊我一声就行，重试接回没意义。）',
+                  at: Date.now(),
+                  __turnErr: true,
+                });
+                try { saveSession(_s); } catch {}
+              }
+            } catch {}
+            /* 不再 scheduleStuckRetry —— 接回额度留给真的可能恢复的故障（5xx / 网络） */
+            try { commitWireBack(); } catch {}
+            return;
+          }
           const _upLike = /LLM HTTP (5\d\d|429)|ECONN|fetch failed|socket|network|terminated|temporarily unavailable/i.test(errText);
           if (_upLike) {
             const _now = Date.now();
@@ -15415,6 +16008,21 @@ export function __emitExitForTest(code = 75) {
   emitExit(code);
 }
 
+/**
+ * 测试专用出口：把「直播清单怎么合」暴露出去。
+ *
+ * 为什么要这个口子：主人报的「发消息被工具调用显示截断」是**流式过程中**的形态，
+ * 落盘的正文一直是完整的（我核过 9 个真实会话，工具轮带的正文条条收尾正常）。
+ * 也就是说病只在 appendLiveItem 这条合并路上，而它是模块内私有函数 ——
+ * 不起服务、不花钱跑模型就没法验。与其花真钱跑一轮，不如把纯函数露出来直接喂事件。
+ *
+ * appendLiveItem 是纯的（只动传进去的数组，不碰全局），露出来没有副作用。
+ */
+export const __appendLiveItemForTest = (items, ev) => {
+  appendLiveItem(items, ev);
+  return items;
+};
+
 /* ────────────────────────────────────────────────────────────────
  * 【掐轮之后，自己接回来】
  *
@@ -15627,7 +16235,9 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
 
 
   /* 【2026-11-13 修·重启慢】boot-lag 实锤主进程事件循环被同步卡 11.3s（+2.7→+14s），
-   * 但探针只能在事后喊疼，指不出卡在哪个函数。装 CPU 剖析器：启动后自动采 25 秒，
+   * 但探针只能在事后喊疼，指不出卡在哪个函数。装 CPU 剖析器：启动后自动采 60 秒
+   * （2026-11-25 从 25 秒拉长：实测大卡顿全在 34–46.4 秒，25 秒窗口根本够不着，
+   * 采出来的火焰图 21 秒是 idle，白白误导一整轮排查），
    * 存 .state/boot-cpu.cpuprofile —— 卡在哪一行，火焰图数据自己说话。 */
   try {
     import('node:inspector').then((inspector) => {
@@ -15637,7 +16247,13 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       return post('Profiler.enable')
         .then(() => post('Profiler.setSamplingInterval', { interval: 1000 }))   // 1ms 采样，定位毫秒级热点
         .then(() => post('Profiler.start'))
-        .then(() => new Promise((r) => setTimeout(r, 25000)))
+        /* 【2026-11-25 修·剖析窗口够不着真卡顿】原来只采 25 秒，可 boot-lag 三次实测
+         * 卡顿都落在启动第 36–41 秒（36744ms / 40928ms / 41013ms），剖析早就停了，
+         * 存下来的 cpuprofile 里 21 秒是 idle —— 于是「剖析说没热点、探针说卡 10 秒」
+         * 互相打脸，白查一整轮。全量翻 diag.log，大卡顿全落在启动第 34–46 秒
+         * （34006ms/3643ms、36744ms/6188ms、40928ms/9916ms、41013ms/10379ms、
+         *  46443ms/15955ms），最晚一处在 46.4 秒。窗口跟探针同寿（60 秒）才兜得住。 */
+        .then(() => new Promise((r) => setTimeout(r, 60000)))
         .then(async () => {
           try {
             const r = await post('Profiler.stop');
@@ -15967,6 +16583,11 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
      * 等于给她的眼睛又戴回眼罩，而且**任何检查都不报错**。
      */
     const registered = new Set([...TOOL_FEATURE.keys(), ...TOOL_OWNERS.keys()]);
+    /* 【2026-11-22 修】元工具（META_TOOLS，现在只有 expand_tools）不算漏登记。
+     * 它本来就不属于任何功能，是由 isToolEnabled 里显式放行的那扇门 ——
+     * 不加这一句的话，每次启动都刷一条假警，久了就没人看这条告警了，
+     * 真的漏登记时反而漏过去。 */
+    for (const n of metaToolNames()) registered.add(n);
     for (const t of allTools) {
       if (!registered.has(t.name)) {
         problems.push(t.name + ': 没登记到 features 的功能表（会被静默关闭，永远用不了）');
@@ -16306,6 +16927,19 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
          */
         try { if (typeof warmEnv === 'function') warmEnv().catch(() => {}); } catch {}
         try { if (typeof refreshDevice === 'function') refreshDevice().catch(() => {}); } catch {}
+        /**
+         * 【2026-12-06 接线·开机把「当前选中的那条」本地模型拉起来】
+         *
+         * 主人 11-25：「启动小鱼Agent时…如果没开就自动开」。
+         * 只拉**当前选中 + 配了配方 + 本机地址**的那一条，其余静默跳过；
+         * 失败只打一行日志，绝不让主程序起不来（`warmActiveLocal` 内部全包了 try）。
+         * 不 await：主人要的是「窗口已经能点了，服务在后台热起来」，
+         * 而不是开机多等十几秒白屏。
+         */
+        try {
+          const _warm = launchEntryFor({ id: (listModels() || {}).activeId });
+          if (_warm) warmActiveLocal(_warm).catch(() => {});
+        } catch { /* 配方读不出来不影响启动 */ }
         try {
           const _warmEnvTimer = setInterval(() => { try { warmEnv().catch(() => {}); } catch {} }, 10 * 60 * 1000);
           const _warmDevTimer = setInterval(() => { try { refreshDevice().catch(() => {}); } catch {} }, 60 * 1000);
@@ -16328,6 +16962,21 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
        * 2026-11-14 那轮把打印弄丢了，正则永远匹配不到 → startIsolated 必抛错 → 全量回归一启动就红。
        */
       console.log('running: ' + url);
+
+      /* 【2026-11-26 加·MCP 外部工具接入】不 await：外部 server 要 spawn + 握手，
+       * 而上一行 running: 是隔离实例判「服务起来了」的唯一凭据，await 会让全量回归变慢/误判超时。
+       * 放在服务端而不是 electron/main.cjs：node src/server.mjs 与回归实例都不经过 Electron。 */
+      try {
+        import('./mcp.mjs')
+          .then((m) => m.loadAndRegisterMcpTools())
+          .then((r) => {
+            if (r && r.tools && r.tools.length) {
+              const ok = (r.servers || []).filter((s) => s && s.ok).map((s) => s.id);
+              console.log('[mcp] 已接入外部工具 ' + r.tools.length + ' 个' + (ok.length ? '（server: ' + ok.join(', ') + '）' : ''));
+            }
+          })
+          .catch(() => { /* 接不上绝不影响启动 */ });
+      } catch { /* 同上 */ }
       /**
        * 【2026-11-11 加·「干活中途退出重启后，我很早以前发过的消息跑到聊天最底下」】
        *
@@ -16446,38 +17095,26 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       }
       /* 【2026-11-03 记忆系统严检】归档轮转 + 回收站压缩：一天最多跑一次。
        * 不是删，是打包成 .jsonl.gz —— 要翻还能翻，占的地方小一个量级。
-       * 回收站超过 7 天、归档超过 30 天才压，阈值给得够宽。 */
+       * 回收站超过 2 天、归档超过 30 天才压，阈值给得够宽。 */
+      /* 【2026-11-26 修·把 11-08 停用掉的那块真正补上】
+       *
+       * 11-08 的结论是对的（维护批处理不该跑在主进程里），但当时只写了注释
+       * 「要跑就单独起脚本/子进程」，**脚本一直没建**。于是从 11-03 到 11-26，
+       * 回收站一个文件都没被清过：11898 个 / 60MB（memory 5992 + sessions 5906
+       * + oversize 3），最老的 11-01。
+       *
+       * 「先 if(false) 停掉、之后再做」= 永远不做。这里补上缺的那一环：
+       * scheduleMaintenance() 只做一件轻活 —— 判断该不该跑，该就
+       * **拉起一个 detached 子进程然后立刻撒手**，不扫目录、不 stat、不 gzip。
+       * 真正的活全在 scripts/maint.mjs 里（src/maintenance.mjs 的异步内核）。
+       *
+       * 子进程那边还顺手关了 safe-delete：本机 shim 把 unlinkSync 换成
+       * 「丢 Windows 回收站」，每个文件 322ms（原生 1ms）。回收站里再套一层
+       * 回收站毫无意义 —— 可恢复性由我们自己打的 .jsonl.gz 保证。 */
       try {
-        const mark = join(config.dataDir, '.state', '.last-rotate');
-        let last = 0;
-        try { last = Number(__rotRead(mark, 'utf8')) || 0; } catch {}
-        if (Date.now() - last > 86400000) {
-          /* 【2026-11-05 加·延后 15 秒再跑】
-           * 主人报「双击图标启动那么慢」。这段原来是 listen 回调里**同步**跑的，
-           * 阈值改 2 天之后要压 2335 个文件，直接把事件循环堵死 —— 端口通了但界面点不动。
-           * 现在延后 15 秒：先把界面服务出来，打包在后面慢慢做。 */
-          /* 【2026-11-08 停用】这三段延后任务仍然全是同步 IO，
-           * 启动后 6 秒 / 15 秒接连连跑，跟 BOM 清扫一起把主进程堵成「未响应」。
-           * 「延后」只是把卡顿挪到窗口露面之后，并没有解决堵死。
-           * 维护类批处理不该跑在 Electron 主进程里 —— 要跑就单独起脚本/子进程。 */
-          if (false) {
-          /* 【2026-11-05 改·7 天 → 2 天】
-           *
-           * 回收站已经堆到 73MB / 2974 个文件：今天 565 个、1-7 天 2382 个、
-           * 7 天以上只有 24 个。也就是说 7 天这条线几乎不起作用 ——
-           * 该压的早就压完了，剩下的全是「一周内删的」，一直压不动、一直涨。
-           *
-           * 回收站的本意是「手滑删了还能捞回来」，给两天够用了；
-           * 而且压缩是打包成 .tar.gz，不是删除，真要翻还是能翻。
-           */
-          const t = compactTrash({ days: 2 });
-          const a = rotateArchive({ days: 30 });
-          const n = t.reduce((s, x) => s + x.packed, 0) + a.packed;
-          if (n) console.log('[rotate] 打包回收 ' + n + ' 个老文件（回收站 7 天 / 归档 30 天）');
-          __rotWrite(mark, String(Date.now()), 'utf8');
-          }
-        }
-      } catch (e) { /* 轮转挂了不能拖累服务 */ }
+        const r = scheduleMaintenance();
+        if (r && r.started) { /* 已在 scheduleMaintenance 里打过日志 */ }
+      } catch (e) { /* 维护拉起失败不能拖累服务 */ }
       /* 【2026-11-05 改·清理也挪到启动之后】
        *
        * 主人报启动十几秒，主因是轮转（已延后）。这三个虽然量小，

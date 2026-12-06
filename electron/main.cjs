@@ -523,9 +523,64 @@ function sweepOrphanWelcome() {
   }
 }
 
+/**
+ * 【2026-11-25 加·睡眠/休眠醒来后续跑】
+ *
+ * 主人原话：「我希望能给小鱼Agent加上电脑从睡眠或休眠状态恢复后续跑」。
+ *
+ * 为什么这件事只能主进程做：`powerMonitor` 是 Electron 的 API，纯 Node 的
+ * 服务端拿不到「系统刚睡醒」这个信号。
+ *
+ * 但判断和续跑不放在这儿 —— 这里只做两件事：
+ *   ① 把 suspend / resume 挂上，交给 src/wake-resume.mjs 的检测器；
+ *   ② 判定为真唤醒后，POST /api/wake/resume 通知服务端。
+ * 探活、退避、扫睡死的会话、走已有 resume 路径，全在服务端（那边才看得见
+ * runningTurns / liveLogs / resume.json）。主进程不掺和业务，出问题也好查。
+ *
+ * 【为什么要心跳 + 时间跳变二次确认】
+ * Windows 上锁屏解锁、显示器重新点亮也会来一发 'resume'，那不是睡过。
+ * 检测器里配了 5 秒心跳，醒来看 `now - lastBeat` 有没有超过 30 秒 ——
+ * 两条都满足才算真睡过，见 wake-resume.mjs 的 createWakeDetector。
+ */
+function notifyWake(info) {
+  const s = serverInfo;
+  if (!s || !s.url) {
+    console.log('[wake] 服务端还没起来，这次唤醒不通知');
+    return;
+  }
+  const gapMs = Number(info && info.gapMs) || 0;
+  fetch(`${s.url}/api/wake/resume`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ gapMs, at: Date.now() }),
+  })
+    .then((r) => r.json())
+    .then((r) => console.log('[wake] 服务端回话：', JSON.stringify(r)))
+    .catch((e) => console.warn('[wake] 通知服务端失败：', String(e && e.message ? e.message : e)));
+}
+
+/** 挂 powerMonitor 的睡眠/唤醒监听。失败只打一行日志，绝不影响启动。 */
+async function setupPowerWake() {
+  try {
+    const { powerMonitor } = require('electron');
+    const mod = await importSrc('src/wake-resume.mjs');
+    const det = mod.createWakeDetector({
+      onWake: (info) => notifyWake(info),
+      diagLog: (tag, msg) => console.log(`[wake] ${tag}${msg ? ' ' + msg : ''}`),
+    });
+    det.start();
+    powerMonitor.on('suspend', () => det.onSuspend());
+    powerMonitor.on('resume', () => det.onResume());
+    /* 留给排障：devtools 里 __xyWakeDetector.state() 能看到心跳基准 */
+    globalThis.__xyWakeDetector = det;
+    console.log('[wake] 睡眠/唤醒监听已挂上（心跳 ' + mod.WAKE_HEARTBEAT_MS + 'ms）');
+  } catch (e) {
+    console.warn('[wake] 睡眠监听挂不上（不影响使用）：', String(e && e.message ? e.message : e));
+  }
+}
+
 async function startServer() {
   const { startServer: run } = await importSrc('src/server.mjs');
-
   /**
    * 把「真·重启」注给服务端。
    *
@@ -919,11 +974,21 @@ function clearWindowBorderColor(bw) {
       ' $col=[int]0x000a0a0a; [void][XyDwm.M]::DwmSetWindowAttribute($h,34,[ref]$col,4);' +
       ' $col=[int]0x000a0a0a; [void][XyDwm.M]::DwmSetWindowAttribute($h,35,[ref]$col,4);';
 
-    require('node:child_process').execFileSync(
-      'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { stdio: 'ignore', timeout: 8000 },
-    );
+    /* 【2026-11-28 改·同步 → 异步】
+     * 原来这里是 execFileSync：窗口正要显示的那一帧里硬等 PowerShell 起进程 +
+     * Add-Type 编译 C#（实测 656ms，机器忙时 timeout 8000 就是最长僵 8 秒）。
+     * 那一下整个主进程不转 —— 页面白、点不动、看起来像卡死。
+     * 现在跟 sweepOrphanWelcome（本文件 500 行左右）一个写法：execFile 回调式，
+     * 立刻返回，DWM 属性晚几百毫秒刷上去，视觉上没有差别（本来就是隐藏边框）。
+     * 失败只打一行日志，绝不让程序起不来。
+     * ⚠️ electron/ 目录不进 scripts/sync-live.mjs，这里改完必须重新打包才生效。 */
+    const { execFile } = require('node:child_process');
+    execFile('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps],
+      { windowsHide: true, timeout: 8000 },
+      (err) => {
+        if (!err) return;
+        try { console.log('[frame] 边框没还原成系统默认（不影响使用）：' + String(err.message || err)); } catch {}
+      });
   } catch (e) {
     try { console.log('[frame] 边框没还原成系统默认（不影响使用）：' + (e && e.message)); } catch {}
   }
@@ -1492,6 +1557,10 @@ if (!gotLock) {
      */
     setTimeout(sweepOrphanWelcome, 3000).unref?.();
     await createWindow(false);
+    /* 【2026-11-25 加】睡眠/唤醒监听：createWindow 里已经把服务端拉起来了，
+     * 这里挂上 powerMonitor。用 await 是因为要 import 检测器模块，很快；
+     * 挂不上也只打日志，不影响任何已有功能。 */
+    await setupPowerWake();
     // 自检结果回来之后，如果它说「需要重启才生效」，把界面重载一次就好，不再阻塞任何人。
     selfCheckDone.then((updated) => {
       if (!updated) return;
@@ -1705,10 +1774,47 @@ ipcMain.handle('app:pick', async (e, opts = {}) => {
   }
 });
 
-ipcMain.handle('app:openWorkspace', async () => {
+/**
+ * 【2026-11-25 主人问·「打开工作目录」打开的是整体还是每个会话自己的】
+ *
+ * 原来这里写死 `config.workspace` —— 那是**共享根**，所有会话的文件都堆在它下面
+ * （实测主人机器上 37 个文件，全是不同会话不同时期的一次性脚本，谁也分不清哪条是哪条）。
+ *
+ * 可实际上工作区早就按会话分开了（`workspace.mjs` 的 `workspaceFor`，
+ * 每个会话就是 `<共享根>/sessions/<sid>`），界面上右上角那句「工作目录」也早就是会话目录。
+ * 只有这个按钮还指着根 —— 点开是 37 个陌生文件，跟屏幕上写的那个路径不是同一个地方。
+ *
+ * 现在：传 sid 就打开**那个会话自己的目录**，没传/不合法就退回共享根。
+ * 目录不存在会当场建出来（跟 workspaceFor 同一个懒创建口径），
+ * 免得「点开说路径不存在」。
+ *
+ * @param {string} [sessionId] 当前会话 id
+ * @returns {Promise<{ok:boolean, path:string, perSession:boolean, error?:string}>}
+ */
+ipcMain.handle('app:openWorkspace', async (_e, sessionId) => {
   const { config } = await importSrc('src/config.mjs');
-  const { error } = await shell.openPath(config.workspace);
-  if (error) dialog.showErrorBox('打开工作目录失败', error);
+  const { openTargetFor } = await importSrc('src/workspace.mjs');
+  const sid = String(sessionId || '').trim();
+  let target = '';
+  let perSession = false;
+  try {
+    const got = openTargetFor(sid);
+    target = got.path;
+    perSession = got.perSession;
+  } catch {
+    try { target = config.workspace; } catch { target = ''; }
+  }
+  if (!target) {
+    const msg = '拿不到工作目录路径';
+    try { dialog.showErrorBox('打开工作目录失败', msg); } catch {}
+    return { ok: false, path: '', perSession: false, error: msg };
+  }
+  const { error } = await shell.openPath(target);
+  if (error) {
+    try { dialog.showErrorBox('打开工作目录失败', error + '\n\n' + target); } catch {}
+    return { ok: false, path: target, perSession, error };
+  }
+  return { ok: true, path: target, perSession };
 });
 
 /* ---------------- 输入法跟着系统语言走 ---------------- */

@@ -7,8 +7,17 @@ import { endpointFor } from './models.mjs';
 import { getOverride } from './session-overrides.mjs';
 import { withTimeout, stallGuard, guardedStream, LLM_IDLE_MS } from './deadline.mjs';
 import { join } from 'node:path';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, existsSync } from 'node:fs';
 import { config } from './config.mjs';
+/**
+ * 【2026-11-28 加】从撕断的 arguments 里捞瘦身原文指针。
+ *
+ * 静态导入是安全的：`compact-core.mjs` 只依赖 config / compress，
+ * **不反向依赖 llm**（已核对它的 import 清单），不构成环。
+ * 判据**不在本文件重写** —— 直接用 compact-core 那份（含 looksLikePath 收紧），
+ * 「同一件事只许有一份实现」是本轮最大的教训。
+ */
+import { __slimPolicy } from './compact-core.mjs';
 
 /**
  * 这个错误是不是「连接被中途掐断」。
@@ -533,6 +542,86 @@ export function normalizeToolPairing(list) {
     if (!m || typeof m !== 'object') continue;
 
     if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      /* 【2026-11-26 加·撕断的 arguments 会让整个会话永久 400】
+       *
+       * 病理：老版本的瘦身代码（`slimArgsKeepingJson` 上线之前）直接对
+       * tool_calls.function.arguments 整段做 `clipMiddle`，留下一串**未闭合的 JSON**：
+       *     {"content": "【压缩记忆...（中间省略 12000 字）…xyz[已瘦身·参数原文 N 字...]
+       * 而此刻这条 assistant 消息是原样透传发给上游的（WIRE_KEYS 是顶层白名单，
+       * tool_calls 数组内部一个字段都不动）。
+       *
+       * 实测存量：真实数据里 **1267 条**这样的坏参数，覆盖 run_command(1003) /
+       * spawn_worker(75) / edit_file(60) 等 13 种工具。补后缀一条都修不好 ——
+       * clipMiddle 是从中间砍的，中间那段永远没了。
+       *
+       * 危害：校验严格的网关见到非法 arguments 会 400，而这条消息在历史里，
+       * **每一轮都会重发**，于是那个会话从此一句话都发不出去。
+       *
+       * 修法：出门前逐条验，不合法的换成合法占位 JSON。宁可让模型看到
+       * 「参数已被压缩」这句实话，也不能让它整个会话变成哑巴。
+       *
+       * ══ 【2026-11-26 修·差点把内存里的历史改坏】 ══
+       *
+       * 第一版直接改 `m.tool_calls[i].function.arguments` —— 错的。
+       * `wireMessage` 只做**浅拷贝**（顶层键复制），`tool_calls` 数组和里面的
+       * 对象全是**共享引用**。改它就等于改内存里的 messages。
+       *
+       * 实测确认（这个门禁现在会验）：改完之后 `JSON.stringify(入参)` 变了。
+       * 后果不是理论上的：
+       *   ① 下一轮这些消息被原样写给磁盘 → **主人的会话文件被改**；
+       *   ② 界面上工具参数变成一句占位符，看着像「工具没跑」；
+       *   ③ 原本能靠 offset/limit 翻回原文的调用记录，指针被抹掉了。
+       *
+       * 所以必须**先克隆再改**：tool_calls 数组新开一份，里面的小对象也新开。
+       * 这跟 normalizeToolPairing 一直以来的约定一致 ——「只动发出去的这一份」。
+       */
+      let patched = null;
+      for (let i = 0; i < m.tool_calls.length; i += 1) {
+        const c = m.tool_calls[i];
+        const fn = c && c.function;
+        if (!fn || typeof fn.arguments !== 'string') continue;
+        let nextArgs = null;
+        if (fn.arguments === '') {
+          nextArgs = '{}';
+        } else {
+          let ok = true;
+          try { JSON.parse(fn.arguments); } catch { ok = false; }
+          if (!ok) {
+            /* 记一笔，别静默 —— 出现说明有人在往历史里写坏参数 */
+            try {
+              console.warn('[wire] 发现非法 tool_calls.arguments（' + (fn.name || '?')
+                + '，' + fn.arguments.length + ' 字），已替换成合法占位');
+            } catch {}
+            /**
+             * ══ 【2026-11-28 修·兜底那句话本身在撒谎】══
+             *
+             * 原来无论原文还在不在，都写死一句「原文已不可用」。
+             * 实测存量 1279 条非法参数残骸里 **1227 条的原文就好端端躺在盘上** ——
+             * 它们是老版本瘦身时把 JSON 撕断留下的，指针（`.state/slim/...`）完好，
+             * read_file 一下就能拿回来。对着这种说「已不可用」，就是 MEMORY 第 16 条
+             * 那种假指针倒过来犯：**能读的说读不到**，下一个「我」只能重跑工具。
+             *
+             * 现在：能解析出指针且文件还在 → 把**真路径**写进占位，让模型自己读；
+             * 真拿不到才说「已不可用」。判据复用 compact-core 的 pointerPath
+             * （含 existsSync 与 looksLikePath 两道闸），不在出门路径上另写一套。
+             */
+            let note = '这条工具参数在历史压缩时被截断了，原文已不可用（不是工具本身失败）';
+            try {
+              const p = __slimPolicy.pointerPath(fn.arguments);
+              if (p && existsSync(p)) {
+                note = '这条工具参数在历史压缩时被截断了。完整原文仍在：' + p
+                  + '（不是工具本身失败；要看原文用 read_file 读它）';
+              }
+            } catch { /* 判不出来就退回原来那句保守说法 */ }
+            nextArgs = JSON.stringify({ _note: note });
+          }
+        }
+        if (nextArgs === null) continue;
+        /* 延迟克隆：只有真要改的那一条才复制，不变量就别动 */
+        if (!patched) patched = m.tool_calls.slice();
+        patched[i] = Object.assign({}, c, { function: Object.assign({}, fn, { arguments: nextArgs }) });
+      }
+      if (patched) m.tool_calls = patched;
       // 上一组还没闭合就来了新的一组：把上一组补齐
       closeOpen();
       open = { ids: new Set(m.tool_calls.map((c) => c && c.id).filter(Boolean)) };
@@ -884,6 +973,9 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
   }
 
   const acc = new Map(); // index -> {id, name, arguments}
+  /* 【2026-11-27 恢复·截断打标】finish_reason=length 说明上游按 token 上限硬掐了：
+   * 已经攒着的 tool_calls 参数可能只有半截。这里先记一个旗，等真正交出那批时带标。 */
+  let _lenCut = false;
   const decoder = new TextDecoder();
   let buf = '';
   /**
@@ -986,7 +1078,8 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
              * 既然已经确定要交工具调用，尾巴就是正文，不会再变成 XML 标记了，先放出去。 */
             const _t0 = _xmlGuard.flush();
             if (_t0) yield { type: 'text', text: _t0 };
-            yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name) };
+            /* 【2026-11-27 恢复】finish=length 之后交出：参数可能半截，带 'json' 档。 */
+            yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name), ...(_lenCut ? { maybeTruncated: 'json' } : {}) };
             acc.clear();
           } catch {}
         }
@@ -1048,7 +1141,7 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
           const _t1 = _xmlGuard.flush();
           if (_t1) yield { type: 'text', text: _t1 };
         } catch {}
-        yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name) };
+        yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name), ...(_lenCut ? { maybeTruncated: 'json' } : {}) };
         acc.clear();
       }
       /* 【2026-11-14 修·正文被截断的信号发不出去】
@@ -1056,7 +1149,12 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
        * agent.mjs 一直在等这个信号好接着续写，可这里从来没人发过
        * → 她这轮就半句断掉，看着像「说到一半不说了」。
        * 现在把信号发出去（agent 侧收到后把半句落历史、再要一次接着写）。 */
-      if (finish === 'length') yield { type: 'truncated' };
+      if (finish === 'length') {
+      /* 【2026-11-27】打旗：这批 tool_calls（如果后面还有交付）的参数可能被截断。
+       * 不在这里直接打标，是因为此刻 acc 还没交出去（交付发生在 [DONE] 兜底那支）。 */
+      _lenCut = true;
+      yield { type: 'truncated' };
+    }
     }
     }
     if (!sawFinish) {
@@ -1085,7 +1183,14 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
       let _xc = [];
       if (!acc.size && (_xmlGuard.hit || /<(?:tool_call|invoke|run_command)\b/i.test(_xmlAcc))) {
         _xc = parseXmlToolCalls(_xmlAcc, _toolNames);
-        if (_xc.length) yield { type: 'tool_calls', toolCalls: _xc };
+        if (_xc.length) {
+          /* 【2026-11-27 恢复】这条路的 arguments 是本地 JSON.stringify 拼的，**永远合法**，
+           * 所以只能看标签闭合判缺尾：开标签多于闭标签 = 参数被截在半路 → 'xml' 整批拦。 */
+          const _open = (_xmlAcc.match(/<(?:invoke|tool_call|call)\b/gi) || []).length;
+          const _close = (_xmlAcc.match(/<\/(?:invoke|tool_call|call)\s*>/gi) || []).length;
+          const _xmlMark = _open > _close ? 'xml' : '';
+          yield { type: 'tool_calls', toolCalls: _xc, ...(_xmlMark ? { maybeTruncated: _xmlMark } : {}) };
+        }
       }
       /**
        * 扣住了、却没认成工具调用 —— 那多半是模型在**讲解**这段格式（或者名字不认识）。
@@ -1105,7 +1210,9 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
          * 续写要靠它接上，丢了就等于「同一句话少一截」 */
         const _t2 = _xmlGuard.flush();
         if (_t2) yield { type: 'text', text: _t2 };
-        yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name) };
+        /* 【2026-11-27 恢复】流被掐断时攒着的 tool_calls 参数**必然**可能半截 → 'json' 档。
+         * agent 侧逐条试 JSON.parse：解析得动的照常跑，解析不动的拦下并回一条能看懂的错。 */
+        yield { type: 'tool_calls', toolCalls: [...acc.values()].filter((t) => t.name), maybeTruncated: 'json' };
         acc.clear();
       } catch {}
     }
@@ -1390,7 +1497,40 @@ export function createXmlCallGuard(knownNames) {
     '<(?:(?:tool_call|invoke|call|run_command)' + (_extra.length ? '|' + _extra.join('|') : '') + ')\\b',
     'i',
   );
-  const KEEP = 24;
+  /**
+   * 【2026-11-22 修·「话说到一半被工具卡截断」的真凶就是这里】
+   *
+   * 原来这里写死 `KEEP = 24`：**不管后面还有没有字**，永远把最后 24 个字符
+   * 扣在手里不放。设计初衷是好的 —— 标记 `<tool_call` 可能被切在两块之间，
+   * 得留几个字才能拼出完整标记。可它有两个致命后果：
+   *
+   *   ① 这 24 字要等**整条流结束**才交出去，而工具卡是**先**交的 →
+   *      屏幕上的顺序变成「正文少了最后 24 字 → 一串工具卡 → 那 24 字补在后面」，
+   *      主人看到的就是「话被工具截成两截」。
+   *      实测（修理鱼 18:17）：全文 45 字，屏上只剩 21 字，差 24 —— 一字不差。
+   *      被扣住的正是「istant 说的话、工具结果）是不是实时落盘：」。
+   *   ② 更糟的是**每一段**正文都被这样砍掉 24 字尾巴，只要这段后面跟了工具调用，
+   *      这 24 字就永远到不了屏幕上（历史里有、直播里没有 = 刷新前后对不上）。
+   *
+   * 现在的判据只看「**这段尾巴像不像标记的开头**」：
+   *   · 最后一个 '<' 后面那串，确实是某个工具名的前缀 → 扣着等下一块（该扣）
+   *   · 其余情况（绝大多数正文）→ **一个字都不扣，立刻放出去**
+   * 这样正文永远不会被腰斩，标记也照样不会被切成两半漏到屏幕上。
+   */
+  const _nameList = ['tool_call', 'invoke', 'call', 'run_command'].concat(_extra.map((x) => x.toLowerCase()));
+  const _maxNameLen = _nameList.reduce((n, x) => Math.max(n, x.length), 0);
+  /** 这段正文的尾巴里，有没有可能是「标记刚刚开了个头」——只扣它，别的一个字不动 */
+  const holdLen = (s) => {
+    const p = s.lastIndexOf('<');
+    if (p < 0) return 0;
+    const tail = s.slice(p + 1);
+    if (!tail) return 1;                                  // 只到了一个 '<'
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tail)) return 0;  // 出现了不可能出现在标记里的字 → 不是标记
+    if (tail.length > _maxNameLen) return 0;               // 比最长的工具名还长 → 肯定不是
+    const low = tail.toLowerCase();
+    if (_nameList.some((n) => n === low || n.startsWith(low))) return tail.length + 1;
+    return 0;
+  };
   let pend = '';
   let held = '';
   let hit = false;
@@ -1409,9 +1549,10 @@ export function createXmlCallGuard(knownNames) {
         pend = '';
         return before;
       }
-      if (pend.length <= KEEP) return '';
-      const out = pend.slice(0, pend.length - KEEP);
-      pend = pend.slice(-KEEP);
+      const hold = holdLen(pend);
+      if (hold <= 0) { const out = pend; pend = ''; return out; }
+      const out = pend.slice(0, pend.length - hold);
+      pend = pend.slice(-hold);
       return out;
     },
     /** 流正常结束：把尾巴交出去（命中过就交空的，剩下的交给 held） */
@@ -1452,7 +1593,14 @@ export function createThinkStripper() {
     let guard = 0;
     while (s && guard++ < 200) {
       if (!inThink) {
-        const m = s.match(OPEN_RE);
+        /* 【2026-11-27 恢复·孤立结束标签】
+         * 逐块剥的残渣经常只剩一个孤零零的 `</thinking>`：它在 !inThink 分支里，
+         * 旧逻辑只找起始标签 → 结束标签原样当正文吐出去 → 屏幕上出现「</thinking>」或空气泡。
+         * 现在把两种标签一起找，谁先到处理谁；孤立的结束标签直接丢掉（它不是正文）。 */
+        const om0 = s.match(OPEN_RE);
+        const cm = s.match(CLOSE_RE);
+        /* 只有「结束标签在前」才当残渣剥掉；起始标签在前就交给下面的 inThink 分支。 */
+        const m = (cm && (!om0 || cm.index < om0.index)) ? cm : om0;
         if (!m) {
           const keep = partialLen(s);
           out += keep ? s.slice(0, s.length - keep) : s;
@@ -1460,6 +1608,10 @@ export function createThinkStripper() {
           break;
         }
         out += s.slice(0, m.index);
+        if (cm && m === cm) {
+          s = s.slice(m.index + m[0].length);   // 孤立结束标签：剥掉，继续扫后面
+          continue;
+        }
         const gt = s.indexOf('>', m.index);
         if (gt < 0) { buf = s.slice(m.index); break; }   // 起始标签还没写完
         s = s.slice(gt + 1);

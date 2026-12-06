@@ -302,12 +302,22 @@ export function thinkingFormatOf(ep) {
 /** 会话选择器只列出已确认的档位。自动是本地策略，始终可选。 */
 const modelCapabilityCache = new Map();
 
-export async function detectSessionLevels(ep, fetchModel = fetch) {
+/**
+ * 【2026-11-27 恢复·wait:false 快路径】
+ *
+ * 病根（2026-11-25 实测）：切会话时 /api/session-config 会 await 这里去问上游 `/models`，
+ * 超时 1.5 秒、两层循环串行 —— 最坏卡好几秒；切到正在跑的会话更明显（顶栏图要 882~1804ms）。
+ *
+ * 约定：`opts.wait === false` = 调用方**不许等上游**：
+ *   · 立刻返回本地能算出来的档位（已配置的 / 默认的）；
+ *   · 探测照旧在后台跑（同一个 cache entry），跑完下次调用就能用上 —— 不能白探。
+ */
+export async function detectSessionLevels(ep, fetchModel = fetch, opts = {}) {
   if (Array.isArray(ep?.thinkingLevels) || !ep?.model || !ep?.baseURL) return sessionLevelsFor(ep);
   const key = createHash('sha256').update(JSON.stringify([ep.baseURL, ep.model, ep.apiKey])).digest('hex');
   let entry = modelCapabilityCache.get(key);
   if (!entry || entry.until <= Date.now()) {
-    entry = { until: Date.now() + 60_000 };
+    entry = { until: Date.now() + 60_000, done: false, value: undefined };
     entry.result = (async () => {
       try {
         const url = new URL(ep.baseURL);
@@ -340,9 +350,15 @@ export async function detectSessionLevels(ep, fetchModel = fetch) {
         entry.until = Date.now() + 600_000;
         return levels.map((level) => level === 'none' ? 'off' : level);
       } catch { return undefined; }
-    })();
+    })().then((v) => { entry.done = true; entry.value = v; return v; });
     modelCapabilityCache.set(key, entry);
     if (modelCapabilityCache.size > 128) modelCapabilityCache.delete(modelCapabilityCache.keys().next().value);
+  }
+  /* 【2026-11-27】快路径：不 await。
+   *   · 后台已经探完了（entry.done）→ 用探到的结果（否则「白探」，下次还得再问一遍）；
+   *   · 还在探 → 先给本地保底档位，绝不卡在这里等上游。 */
+  if (opts && opts.wait === false) {
+    return sessionLevelsFor(entry.done ? { ...ep, thinkingLevels: entry.value } : ep);
   }
   return sessionLevelsFor({ ...ep, thinkingLevels: await entry.result });
 }
@@ -350,13 +366,34 @@ export async function detectSessionLevels(ep, fetchModel = fetch) {
 export function sessionLevelsFor(ep) {
   const format = thinkingFormatOf(ep);
   const configured = ep?.thinkingLevels;
-  // 官方 deepseek-flash 的开关已实测见 fieldsForLevel，其他模型不能仅凭方言推断。
-  const verified = format === 'deepseek' && hostOf(ep?.baseURL) === 'api.deepseek.com'
-    && ep?.model === 'deepseek-flash' ? ['off'] : [];
-  const supported = Array.isArray(configured) ? configured : verified;
-  // 当前传输在其余方言下只能发送开关，不能区分多个强度。
-  return LEVELS.filter(({ id }) => id === 'auto'
-    || (supported.includes(id) && (format === 'openai' || id === 'off')));
+  /* 【2026-11-22 回滚·主人要求「思考档位恢复多档可选」】
+   *
+   * 上一版这里把「官方 deepseek 只认开关」的实测结论放大成了全局规则：
+   * verified 只给 ['off']，再被下面的 `format === 'openai' || id === 'off'` 一卡，
+   * 官方 deepseek 的会话里就只剩一个「自动」—— 主人的选择直接消失了。
+   *
+   * 那条实测本身没错（api.deepseek.com 官方确实固定强度），但**不能拿它去限制
+   * 中转站**：实测 api.gonka24.com 的 deepseek-v4-flash-0731，low 和 high 的
+   * 思考链长度、措辞明显不同（low 会先写「分析用户的请求」的分点，high 直接一句结论），
+   * medium / xhigh / max 全部 200，只有字面值 'off' 会 400。
+   *
+   * 所以分两层：
+   *  · 模型自己报了 supported_reasoning_efforts / thinkingLevels → 信它
+   *  · 没报 → 按方言给「保守但可用」的一组（openai 兼容一律给全档）
+   * 官方 deepseek 仍按实测只给 off（它真不区分强度，给多了是骗主人）。
+   */
+  const isOfficialDeepseek = format === 'deepseek' && hostOf(ep?.baseURL) === 'api.deepseek.com';
+  const fallback = isOfficialDeepseek ? ['off'] : null;
+  const supported = Array.isArray(configured) ? configured : fallback;
+  if (supported) {
+    return LEVELS.filter(({ id }) => id === 'auto' || supported.includes(id));
+  }
+  /* 没配置也没探测结果：
+   *  · openai 兼容（含所有中转站、Ollama、乱七八糟的网关）→ 全档都放出去试，
+   *    比只给一个「自动」强；真不认的档位网关会报错，主人自己会切回来。
+   *  · deepseek / zai / qwen 方言：传输层只有一个开关，给 off + 一档 on 就够。 */
+  if (format === 'openai') return LEVELS.slice();
+  return LEVELS.filter(({ id }) => id === 'auto' || id === 'off' || id === 'medium');
 }
 
 /**

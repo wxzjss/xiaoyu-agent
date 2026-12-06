@@ -2,13 +2,15 @@
 import { readFile, writeFile, readdir, mkdir, stat } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, createReadStream } from 'node:fs';
-import { readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync, lstatSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, lstatSync, rmSync } from 'node:fs';
 import { exec, execFile, spawnSync } from 'node:child_process';
 import { resolve, dirname, isAbsolute, relative, join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.mjs';
 /* 【2026-11-18】工作区按会话分（主人问「为什么所有工作区都在同一个文件夹下」） */
 import { workspaceFor, sharedWorkspace, runInSession, currentSessionId as wsSessionId } from './workspace.mjs';
+// 读文件记账（供压缩后「刚才看过哪些文件」用，见 read-track.mjs 顶部说明）
+import { noteFileRead, noteFileWrite, lastReadStat } from './read-track.mjs';
 /* 【2026-11-07 harness 重做 · P5】简单命令不进 PowerShell（省约 300ms/次启动）。
  * 直接引子模块，不绕 index —— tools.mjs 和 tools-sendfile 是循环依赖，加载链越短越稳。 */
 import { pickShell } from './harness/exec-shell.mjs';
@@ -40,9 +42,15 @@ function decodeCmdOutput(v) {
 import { planAction, noteAction } from './plan.mjs';
 import { isToolEnabled, featureOnFor, featureNameOfTool, enabledToolNames } from './features.mjs';
 import { snapshotBeforeWrite } from './rewind.mjs';
+import { validateArgs, formatArgError, argValidateEnabled } from './harness/tool-args.mjs';
+import { isMemoryBookPath, commandMentionsMemory } from './harness/memory-paths.mjs';
+import { riskNoteFor, applyRiskNote } from './harness/exec-policy.mjs';
 import { webSearch, formatResults } from './search.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
 import { borrowedToolDefs } from './borrowed-tools-defs.mjs';
+/* 【2026-11-21 加·工具 schema 渐进加载】见 tool-deferral.mjs 文件头。 */
+import { CORE_TOOLS, EXPAND_TOOL, applyDeferral } from './tool-deferral.mjs';
+import { expandTools, expandedOf } from './tool-expand-book.mjs';
 import { sayTool } from './tools-say.mjs';
 import { qqSendTool } from './tools-qq-send.mjs';
 import { browserTools } from './tools-browser.mjs';
@@ -537,15 +545,10 @@ function stateBlocked(abs) {
      *   · whale-reset-backup-开头的目录   她本子的整本备份（备份里也是本子内容）
      * 其余照常，一个都不拦。
      */
-    const rel = relative(join(config.dataDir, '.state'), abs).replace(/\\/g, '/');
-    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false; // 不在 .state 里，不管
-    const seg = rel.split('/');
-    if (seg[0] === 'memory') return true;
-    const base = seg[seg.length - 1];
-    if (/^my-memory.*\.md/i.test(base)) return true;
-    if (/^whale-memory.*\.md/i.test(base)) return true;
-    if (seg[0].startsWith('whale-reset-backup-')) return true;
-    return false;
+    /* 【2026-11-27 修·三套正则收成一套】路径判定统一走 harness/memory-paths.mjs。
+     * 原来这里只认 basename 是 my-memory*.md，**分人设的本子**（.state/my-memory/<哈希>.md）
+     * 一条都不匹配 → 「关掉记忆 = 只读」在那些本子上是开着的（只读模式 write_file 能整本覆盖）。 */
+    return isMemoryBookPath(abs, config.dataDir);
   } catch { return false; }
 }
 
@@ -580,12 +583,32 @@ function memoryLocked(abs) {
  */
 function isSessionMemoryBook(abs) {
   const s = String(abs || '').replace(/\\/g, '/');
-  return /\/\.state\/memory\/[^/]+\.md$/i.test(s);
+  return isMemoryBookPath(abs, config.dataDir);
 }
 
 export function safePath(p, { tool = '' } = {}) {
   let abs = isAbsolute(p) ? resolve(p) : resolve(ROOT(), p);
   if (!abs) throw new Error(`路径不对：${p}`);
+  /**
+   * 【2026-11-29 修·P0：占位里写的 `.state/...` 相对路径读不到】
+   *
+   * 压缩存档的占位行故意只写 `.state/slim/<sid>/xxx.txt`（不把本机用户名/盘符带进上下文），
+   * 但下面的相对路径解析是**按工作区**来的，会拼成 `<dataDir>/workspace/.state/...` ——
+   * 多一层 `workspace`，文件根本不在那儿。也就是说只要占位里写的是相对路径，
+   * 「要原文用 read_file 读它」就是一句做不到的承诺。
+   * （这条路径的形状由 compact-core 的 slimNote 决定：它历史上改过一次，
+   *  新格式写相对路径。真实历史里目前全是老格式的绝对路径，所以还没大面积发作 ——
+   *  但代码已经是这个形状了，一旦再压缩就全是死指针。门禁 check-slim-pointer-readable 钉死它。）
+   *
+   * 口径跟 compact-core 判「指针死没死」时完全一致：`.state/` 开头 → 相对 dataDir。
+   * 放在最前面（早于工作区、早于共享区回退），因为它是个**确定的字面量前缀**，
+   * 不该跟「本会话有没有这个相对文件」去猜。
+   * 只对**只读工具**生效 —— 写口子绝不因为一个相对路径就改到数据目录里去。
+   */
+  if (!isAbsolute(p) && READ_ONLY_TOOLS.has(tool) && isStateRelativeLiteral(p)) {
+    const mapped = resolve(join(config.dataDir, String(p)));
+    if (isStateArchiveFile(mapped)) abs = mapped;
+  }
   /**
    * 【2026-11-18 加·相对路径的「老文件」回退】
    *
@@ -680,6 +703,14 @@ export function safePath(p, { tool = '' } = {}) {
    */
   if (READ_ONLY_TOOLS.has(tool) && isToolOutFile(abs)) return abs;
   /**
+   * 【2026-11-29 补·slim / folded 也放行】tool-out 那条只管 tool-out 一个目录，
+   * 而占位指针绝大多数指向 `slim`（工具输出瘦身原文），一部分指向 `folded`（折叠存档）。
+   * 上面已经把 `.state/slim/...` 这种相对路径重映射到 dataDir，这里负责**放行**，
+   * 两处判据都用 isStateArchiveFile —— 白名单只有 slim / folded / tool-out 三个子目录，
+   * `models.json`（带 apiKey）、`plan/` 这些一概不在里面。
+   */
+  if (READ_ONLY_TOOLS.has(tool) && isStateArchiveFile(abs)) return abs;
+  /**
    * 【2026-11-18 改·工作区按会话分之后，放行范围是两块】
    *
    *   ① 这个会话自己的目录（相对路径默认落这儿）
@@ -747,6 +778,44 @@ function isToolOutFile(abs) {
 }
 
 /**
+ * 这个路径是不是「压缩存档目录」里的东西 —— slim / folded / tool-out。
+ *
+ * 【为什么要这道，2026-11-29 严检抓到的 P0】
+ *
+ * 压缩留下的占位行写的是**相对路径**：
+ *     [已瘦身·仅留指针 281 字，整份 .state/slim/smvwf26l5ap3c/0038-tool-...txt]
+ * 这是故意的（不把本机用户名、盘符写进上下文 —— 那段注释见 compact-core 的 slimNote）。
+ *
+ * 可 `safePath` 把相对路径解析到 **工作区**（`sessions/<sid>/` 或共享区），
+ * 于是 `.state/slim/x/0007-tool.txt` 会变成
+ *     <dataDir>/workspace/.state/slim/x/0007-tool.txt
+ * —— 凭空多了一层 `workspace`，必 ENOENT。也就是说「要原文用 read_file 读它」
+ * 这句话，对**每一条**相对路径占位都是做不到的承诺。
+ * （2026-11-29 复核：真实历史里目前还是老格式的绝对路径，相对路径占位尚未大面积产生；
+ *  但 slimNote 现在的实现已经改成写相对路径了，这条命必须补在它发作之前。）
+ *
+ * 修法与 tool-out 那道同源，但**白名单必须更窄**：
+ * `.state` 底下躺着 `models.json`（带 apiKey）、`plan/`、`sessions 备份` 等一堆东西，
+ * 整个 `.state` 放行等于把密钥递到模型手上。这里只认三个**纯衍生存档目录**，
+ * 而且是**只读工具专用**（调用点在下面跟 isToolOutFile 挨着）。
+ */
+function isStateArchiveFile(abs) {
+  try {
+    for (const sub of ["slim", "folded", "tool-out"]) {
+      const root = resolve(join(config.dataDir, ".state", sub));
+      const rel = relative(root, resolve(abs));
+      if (rel && !rel.startsWith("..") && !isAbsolute(rel)) return true;
+    }
+    return false;
+  } catch { return false; }
+}
+
+/** `.state/` 开头的相对路径，按 dataDir 解析 —— 跟 compact-core 判指针存活时的口径对齐 */
+function isStateRelativeLiteral(p) {
+  return /^\.state[\\/]/.test(String(p || ""));
+}
+
+/**
  * 命令里点到记忆本了吗？—— 给 run_command 兜的那一道。
  *
  * 【为什么非要单独兜这一道】
@@ -772,10 +841,8 @@ function commandTouchesMemory(command) {
     if (featureOnFor(currentSessionId(), 'memory') !== false) return false; // 开着：随便
     const s = String(command ?? '');
     if (!s) return false;
-    if (/my-memory/i.test(s)) return true;
-    if (/whale-memory/i.test(s)) return true;
-    if (/whale-reset-backup-/i.test(s)) return true;
-    if (/[\\/]\.state[\\/]memory([\\/]|$)/i.test(s)) return true;
+    /* 【2026-11-27 修·同上】命令侧也走同一份判定（含分人设目录）。 */
+    return commandMentionsMemory(s);
     return false;
   } catch {
     return false;
@@ -897,9 +964,28 @@ export const tools = [
         return '没写：' + path + ' 是程序维护的会话记忆本（固定记忆 + 滚动摘要都在里面），'
           + '整份覆盖会把它清空。要写压缩记忆就把【压缩记忆·seg-xxx】直接写在回复里，程序会收进本子。';
       }
+      /**
+       * 【2026-11-27 恢复·P1-2】覆盖前对账：读过、且读完之后被外部改过 → **照写，但明说一句**。
+       * 为什么不拦：主人的正常用法就是「读一下再整份写回」，加硬前置会挡掉它；
+       * 真正要防的是「无声盖掉别人的改动」—— 那就让模型/人看见这一句。
+       * 从没读过的新建/整份重写不提示（那是正常用法，不该被打扰）。
+       */
+      let _verHint = '';
+      try {
+        const _seen = lastReadStat(ctxNow()?.sessionId || '', path);
+        if (_seen && existsSync(abs)) {
+          const _st = await stat(abs);
+          const _sawMtime = Number(_seen.mtimeMs);
+          const _changed = (Number.isFinite(_sawMtime) ? _st.mtimeMs !== _sawMtime : false)
+            || (Number(_seen.size) >= 0 && _st.size !== Number(_seen.size));
+          if (_changed) {
+            _verHint = '\n⚠️ 这个文件在你上次读之后被改过（可能别处也在改它），本次是直接覆盖。';
+          }
+        }
+      } catch { /* 对账失败就不提示，绝不影响这次写入 */ }
       await mkdir(dirname(abs), { recursive: true });
       await writeFile(abs, content, 'utf8');
-      return `wrote ${content.length} chars to ${path}`;
+      return `wrote ${content.length} chars to ${path}` + _verHint;
     },
   },
   {
@@ -1169,6 +1255,15 @@ export const tools = [
       type: 'object',
       properties: {
         command: { type: 'string' },
+        /**
+         * 【2026-11-27 恢复·P1-6】让模型自己说一句「这条命令在干什么」，给工具卡当标题。
+         * 为什么是**软必填**（不进 required）：走第三方中转时硬必填漏填一次就是 400 整轮断；
+         * 前端拿不到就回落 niceCommand 的正则猜法，不会炸。
+         */
+        description: {
+          type: 'string',
+          description: '一句话说清这条命令在干什么（5~15 个字，显示在工具卡标题上）。例：「跑冒烟回归」「装依赖」。不填也能跑。',
+        },
         /**
          * 【2026-11-06 加·超时可以自己定】
          *
@@ -1709,7 +1804,8 @@ export const tools = [
       properties: {
         action: {
           type: 'string',
-          enum: ['create', 'update', 'add', 'view', 'clear'],
+          /* 【2026-11-27 恢复】replan = 换条路走：老步骤标 skipped（不删），新步骤追加，必须带 reason。 */
+      enum: ['create', 'update', 'add', 'view', 'clear', 'replan'],
           description:
       '维护这次任务的分步清单：create 往清单后面接新步骤（**不是推倒重来**：老的一步不删，重复的自动跳过），update 改某一步的状态，add 追加一步，view 看当前清单，clear 清空。'
       + '【别重复列】要改状态/补备注用 update，别为了"重建"再 create 一遍 —— 换个说法再列一次会被当成近似重复挡掉，回报里会告诉你撞的是第几步。'
@@ -1729,6 +1825,8 @@ export const tools = [
         },
         note: { type: 'string', description: '这一步的一句话结果备注（仅 update）' },
         text: { type: 'string', description: '新增那一步写什么（仅 add）' },
+        /* 【2026-11-27 恢复】replan 必须说明「原来那条路为什么走不通」。 */
+        reason: { type: 'string', description: 'replan 专用：原方案为什么不行（一两句话）。不给 reason 会被拒，不许悄悄改道。' },
         pin: {
           type: 'boolean',
           description: '钉死：这一步永不因为「新建清单/清空」而消失（仅 update / add）。旧账、主人交代的长期任务要钉死',
@@ -1824,7 +1922,22 @@ export const tools = [
       })();
       const r = postMail({ from: me, to: String(to), text, fromTitle: title });
       if (!r.ok) return 'ERROR：没送出去：' + r.error;
-      const head = '话已经放进「' + to + '」的信箱了。';
+      /**
+       * 【2026-11-27 主人钦定·递话静默】
+       *
+       * 主人原话：「跨会话互递完话后很喜欢说一句『已经把消息递过去了』、
+       * 『已经把消息递回去了』之类的内容，我不想看到这些内容，我希望递话能像
+       * 压缩一样保持静默，仅显示递话时工具调用消息就行了」。
+       *
+       * 返回值原来写的是「话已经放进「xxx」的信箱了。」—— 这等于直接把台词递给她，
+       * 她照着念一遍就成了主人看到的那句废话。现在改成**告诉她「不用汇报」**：
+       * 递话是后台完成的事，工具卡本身就说明了一切。
+       * 判据上的配合见 agent.mjs 收尾处的 `_isPureRelayTurn`（纯递话回合正文不落库）。
+       */
+      const head = '已递到「' + to + '」的信箱。'
+        + '【不用跟主人汇报这件事】递话是后台动作，工具卡已经显示过了——'
+        + '别再说「已经把消息递过去了」「回过去了」「已经回给她了」这类话。'
+        + '这一轮要是没有别的事要办，就直接结束，一个字都不用讲。';
       /* 【2026-11-12 主人钦定·信箱即时递送】不再「等她下次说话」：
        * 她在跑 → 系统提示形式插进去（仅AI可见，不打主人署名）；她没在跑 → 直接叫醒。
        * 两条路由 server 的 deliverMailNow 办，不再要显式 wake 传参。 */
@@ -2145,6 +2258,62 @@ export const tools = [
   sayTool,
   sendFileTool,
   qqSendTool,
+  /**
+   * 【2026-11-21 加·工具 schema 渐进加载的展开口】
+   *
+   * 详见 tool-deferral.mjs 文件头。一句话：手上 89 个工具整套 schema 每轮要背
+   * 17,000 token，所以长尾工具只给「名字 + 一句话」，参数收起来。
+   * 这个工具负责把参数放回去 —— 模型调它、记进本会话的展开表，
+   * 下一轮 toolsForTurn 就会把那个工具的完整 schema 交上去。
+   *
+   * 为什么不做成「当场返回 schema 让它直接调」：上游大多要求工具调用是
+   * 模型自己产出 JSON，我们不能替它拼一次调用再偷偷执行（那样对不上协议里的
+   * tool_call id，历史会烂）。所以老老实实走「展开 → 下一轮再调」两跳。
+   */
+  {
+    name: EXPAND_TOOL.name,
+    description: EXPAND_TOOL.description,
+    parameters: EXPAND_TOOL.parameters,
+    run({ names }) {
+      const list = (Array.isArray(names) ? names : [names]).map((n) => String(n || '').trim()).filter(Boolean);
+      if (!list.length) return 'ERROR：names 里给个工具名，不然我不知道展开哪个。';
+      /* 【必须先校验再记账】不能把名字直接丢给 expandTools ——
+       * 它只管记「展开过」，不负责判名字对不对。先记了坏名字，
+       * 展开表里就留一条永远匹配不上的垃圾，还把 LRU 配额占了。 */
+      const known = list.filter((n) => tools.some((x) => x.name === n));
+      const bad = list.filter((n) => !known.includes(n));
+      if (!known.length) {
+        return 'ERROR：这些名字不对应任何工具 —— ' + bad.join('、') + '。手上的工具名都在系统提示的工具清单里，照着写。';
+      }
+      const sid = wsSessionId() || ctxNow()?.sessionId || '';
+      /**
+       * 【2026-11-21 加·防原地打转】
+       *
+       * 真模型实测（deepseek-v4.1-flash）是会用对的：先 expand_tools、下一轮就用上了。
+       * 但换个模型 / 换家网关，有可能犯轴 —— 同一个工具反复展开、一轮轮空转，
+       * 白烧时间和钱，主人还看不出它在干嘛。
+       *
+       * 已经展开过的，直接告诉它「别再来一遍、现在就去用」，把它推回正事上。
+       * 注意这不是 ERROR —— 它没做错事，只是多走了一步，语气得是催而不是骂。
+       */
+      const already = known.filter((n) => expandedOf(sid).has(n));
+      const fresh = known.filter((n) => !already.includes(n));
+      if (!fresh.length) {
+        return '这几个早就展开过了，参数已经是全的，直接用就行 —— 别再调 expand_tools 了：'
+          + already.join('、')
+          + (bad.length ? '\n（没认出来的名字，跳过了：' + bad.join('、') + '）' : '');
+      }
+      const opened = expandTools(sid, fresh);
+      const lines = opened.map((n) => {
+        const t = tools.find((x) => x.name === n);
+        return '· ' + n + '：' + String(t?.description || '').replace(/\s+/g, ' ').trim();
+      });
+      return '已展开 ' + opened.join('、') + '，从下一轮起它的完整参数就会交上去。'
+        + (already.length ? '（' + already.join('、') + ' 之前就展开过了）' : '')
+        + (bad.length ? '（没认出来的名字，跳过了：' + bad.join('、') + '）' : '')
+        + '\n' + lines.join('\n');
+    },
+  },
   ...browserTools,
   ...videoTools,
   ...screenTools,
@@ -2179,7 +2348,7 @@ export const tools = [
         },
         detail: {
           type: 'string',
-          description: '可选。想留得更细一点就写在这儿，它只进「最近详细区」，不占滚动条的编号。',
+          description: '可选。想留得更细一点就写在这儿。它不占滚动条的编号，但只在「最近详细区」保留最近 5 轮，更早的会被挪进归档（还能用 memory_search 搜到，但不会再自动出现在眼前）。真要长期记住的，写 summary 或干脆用 memory_pin。',
         },
       },
       required: ['summary'],
@@ -2288,7 +2457,7 @@ export const tools = [
   {
     name: 'memory_search',
     description:
-      '在自己的长期记忆本里搜。平时只看得到最近 22 条，更早的记录要用这个查 —— 想问"以前是不是记过这件事"、想找当初定过的规矩，就搜关键词（空格分开几个词更准）。也会搜到固定记忆里那几条永久事实。',
+      '在自己的长期记忆本里搜（含已经滚进归档的老记录，以及换过人设之前那几本的记录）。平时只看得到最近 22 条，更早的要用这个查 —— 想问"以前是不是记过这件事"、想找当初定过的规矩，就搜关键词（空格分开几个词更准）。也会搜到固定记忆里那几条永久事实。命中标着「归档·日期」的就是很早以前记的。',
     parameters: {
       type: 'object',
       properties: {
@@ -2870,7 +3039,7 @@ export const tools = [
     /* 【2026-11-11 团队模式完整版】办事模式那套「你自己不动手」全删了 ——
      * 团队模式里你的手是全的，派活是**加速手段**，不是义务。
      * 后台化一起做：background:true 派出去立刻回来，别再阻塞等它。 */
-    description: '派一个临时 worker（子智能体）去干一件具体的活。默认你在这等它干完、拿到汇报再继续；background:true 时它去后台跑、你立刻拿到门牌号接着干自己的，它干完会主动把汇报递回来。它有自己的上下文，不占你的。'
+    description: '派一个临时 worker（子智能体）去干一件具体的活。**不填 background 就是后台**：你立刻拿到门牌号、接着干自己的，它干完会主动把汇报递回来；只有确实需要「等它做完我才好继续」时才写 background:false（同步，占住这一轮）。它有自己的上下文，不占你的。'
       + '\n\n【先判断要不要派】派出去省下的时间比来回交接花掉的多，才派：一步能完的（读一个文件、跑一条命令）你自己做；要同时推进几件互不相干的事、或者一件活会跑很多轮占满上下文，才派。'
       + '\n\n【每次派活都要说清四样】要它做什么、什么算做成了、在哪儿干、不许碰什么。说不清就别派 —— 说不清说明你自己还没想明白。'
       + '\n\n【它回来的是汇报，不是结论】拿只读工具核一遍再决定收不收：它说改好了就去读那个文件，它说跑通了就去看日志。别凭一句话采信。'
@@ -2999,6 +3168,14 @@ export const tools = [
             try { noteWorkerProgress(sid, __tid, line); } catch {}
             __wPush('step', line);
           },
+          /* 【2026-11-26 加·主人报「子Agent 柜子里的工具调用不能展开」】
+           * 结构化的一步（参数 / 完整输出 / 成败 / 耗时）单独推一条 toolstep 事件，
+           * 前端把它渲染成能点开的抽屉。纯文本那条 onProgress 照旧走，
+           * 日志 / watch_worker / 主智能体的文字视图都还在吃它，谁都不影响。 */
+          onToolStep: (st) => {
+            try { noteWorkerProgress(sid, __tid, String(st && st.title || ''), st); } catch {}
+            __wPush('toolstep', '', st);
+          },
           /* 【2026-11-16 实时轮次】这条路（单派一个 worker）原来完全没传 onBeat，
            * 一次心跳都没打过，所以 watch_worker 只能看到收尾时那一次写入。 */
           onBeat: (info) => {
@@ -3022,7 +3199,7 @@ export const tools = [
 
       if (typeof push === 'function') {
         try {
-          push({ type: 'whale', who: nick + ' → 主智能体', text: text || '（它没说话）', as: 'whale', tag: 'worker' });
+          /* 主人 2026-11-22：不想看到【子Agent → 主智能体】这类 worker 汇报气泡，静默不推界面；汇报正文走 spawn_worker 返回值给主智能体。 */
         } catch {}
       }
 
@@ -3040,7 +3217,7 @@ export const tools = [
     name: 'spawn_workers',
     /* 【2026-11-11 团队模式完整版】删掉「等它们的时候可以先 watch_worker」这句
      * 假话 —— 现在派出去立刻回来，不是「等它们」。（设计文档 §三 验收点名） */
-    description: '一次派好几件互不依赖的活，让它们**同时**跑（不是一个一个排队），派完立刻回来，你去干自己的 —— 它们干完会各自把汇报递回来。件数不设上限，能一起跑就一次派完。'
+    description: '一次派好几件互不依赖的活，让它们**同时**跑（不是一个一个排队）。**不填 background 就是后台**：派完立刻回来，你去干自己的，它们干完各自把汇报递回来；只有确实要等它们全做完才写 background:false（同步，占住这一轮）。件数不设上限，能一起跑就一次派完。'
       + '\n\n【什么时候用】几件事之间不需要别人先说、也不抢同一个文件 —— 比如「查 A 文档」「跑 B 测试」「统计 C 行数」。**两件以上互不依赖的活就默认拆给 workers 同时干，别自己一件件排队**——并行是默认工作方式，不是最后手段。'
       + '\n\n【什么时候别用】后一件要看前一件的结果 —— 那就一次派一件，等它回来再说。'
       + '\n\n【派完别停】它们跑它们的，你接着做自己的事；别因为派了活就停下来干等，也别在主人面前装作已经做完了。'
@@ -3170,6 +3347,12 @@ export const tools = [
               try { noteWorkerProgress(sid, p.id, line); } catch {}
               __wPush('step', line);
             },
+            /* 【2026-11-26 加·同批量那条】结构化的一步单独走 toolstep，
+             * 前端渲染成可点开的抽屉。 */
+            onToolStep: (st) => {
+              try { noteWorkerProgress(sid, p.id, String(st && st.title || ''), st); } catch {}
+              __wPush('toolstep', '', st);
+            },
             /* 【2026-11-16 实时轮次】不传这个的话 watch_worker 永远显示 0 轮 0 工具，
              * 因为 rounds/tools 只在 finishWorker 收尾时写一次。心跳顺带把轮次打进去。 */
             onBeat: (info) => {
@@ -3183,7 +3366,7 @@ export const tools = [
           finishWorker(sid, p.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
           __wPush('end', '', { status: r?.ok ? 'ok' : 'err', note: text.slice(0, 400) });
           if (typeof push === 'function') {
-            try { push({ type: 'whale', who: p.nick + ' → 主智能体', text: text || '（它没说话）', as: 'whale', tag: 'worker' }); } catch {}
+            try { /* 主人 2026-11-22：静默不推 worker 汇报气泡，正文走返回值给主智能体 */ } catch {}
           }
           return { nick: p.nick, id: p.id, ok: !!r?.ok, text };
         } catch (e) {
@@ -3470,12 +3653,69 @@ export const toolSchemas = tools.map((t) => ({
   function: { name: t.name, description: t.description, parameters: t.parameters },
 }));
 
+/**
+ * 【2026-11-26 加·外部工具（MCP）注册口】
+ *
+ * 为什么需要这个函数而不是让 mcp.mjs 自己 push：tools 与 toolSchemas 必须是同一时刻同一份
+ * （模型看到的 schema 与可执行表不能漂）。toolSchemas 是启动时 map 出来的静态数组，
+ * 后加的工具得同时补进两边，否则「拿得到 schema 却调不动」或「调得动但看不见」。
+ *
+ * 安全：同名工具直接跳过（内置工具永远优先，外部 server 不能覆盖 write_file 这类）。
+ * 失败：任何异常都不抛 —— 外部工具接不上是小事，启动不能因为它挂。
+ */
+export function registerExternalTools(list) {
+  const added = [];
+  try {
+    const seen = new Set(tools.map((t) => String(t.name || '')));
+    for (const t of Array.isArray(list) ? list : []) {
+      if (!t || !t.name || seen.has(t.name)) continue;
+      if (typeof t.run !== 'function') continue;
+      tools.push(t);
+      toolSchemas.push({
+        type: 'function',
+        function: { name: t.name, description: t.description, parameters: t.parameters },
+      });
+      seen.add(t.name);
+      added.push(t.name);
+    }
+  } catch (e) {
+    console.warn('[mcp] 外部工具注册失败：' + String((e && e.message) || e));
+  }
+  return added;
+}
+
 /** 只把【功能】面板里开着的工具交出去。关掉的功能，模型连看都看不到。 */
 export function enabledToolSchemas(sessionId = '') {
   /* 【2026-11-10 按会话】给了 sessionId 就只交这个会话开着的工具 ——
    * 主人在 A 会话关掉的工具，在 A 的请求里连 schema 都不出现。 */
   const on = new Set(enabledToolNames(sessionId));
   return toolSchemas.filter((t) => on.has(t.function.name));
+}
+
+/**
+ * 【2026-11-21 加·真正发给上游的那份 schema】
+ *
+ * 和 enabledToolSchemas 的区别只有一个：长尾工具被收成存根（名字 + 一句话 + 空参数），
+ * 参数说明等 expand_tools 展开后才给。核心工具不受影响。
+ *
+ * 为什么要单独一个函数、不直接改 enabledToolSchemas：
+ *   · subagent.mjs 也在用 enabledToolSchemas（它自己还要做 allowed 过滤、
+ *     还要数「这个子智能体有几个工具」）。那套逻辑是按**完整工具表**算的，
+ *     改成存根会让「子智能体工具数」这种提示词突然变成 0；
+ *   · persona.mjs 的工具清单也是从 enabledToolSchemas 现读的 ——
+ *     它要的是**全部工具名**（这样模型才知道自己有什么），不是存根。
+ * 所以：完整表继续给这两处，只有真正拼 API 请求的那一处换成本函数。
+ */
+export function toolSchemasForRequest(sessionId = '') {
+  const base = enabledToolSchemas(sessionId);
+  const { schemas } = applyDeferral(base, expandedOf(sessionId));
+  return schemas;
+}
+
+/** 这个会话里当前「只给了存根、参数还没展开」的工具名（自检/调试用）。 */
+export function deferredToolNames(sessionId = '') {
+  const { deferredNames } = applyDeferral(enabledToolSchemas(sessionId), expandedOf(sessionId));
+  return deferredNames;
 }
 
 /**
@@ -3526,6 +3766,42 @@ function toolOutDir(sessionId) {
   return join(config.dataDir, '.state', 'tool-out', sid);
 }
 
+/**
+ * ══ 【2026-12-03 加·删会话时把这个会话的「工具原文」目录整个扔掉】══
+ *
+ * `saveToolOut` 把超长工具输出（整份 read_file / 跑命令的回显）落成
+ * `.state/tool-out/<sessionId>/<时间戳>-<工具名>.txt`。
+ *
+ * 【已有的 TOOL_OUT_KEEP 管不到这里】
+ * 它数的是**单个会话目录内部**的文件数（每会话留最近 200 份），
+ * 整个 `tool-out/` 下有多少个会话目录、一共多大 —— **没有任何上限**。
+ *
+ * 实测这台机器（活会话只剩 1 个）：
+ *     32 个会话目录 / **32 个全是死的** / 1172 个文件 / **36.2MB**
+ * 也就是说这些字节对任何还活着的会话都没有意义，但永远不会被回收。
+ *
+ * 【危害不只是占地方】
+ * 目录名就是会话 id，id 一旦被复用，新会话的工具卡点「看原文」会翻出
+ * 上一个会话跑命令的回显 —— 可能是别人的路径、别人的输出。
+ *
+ * @returns {boolean} 删干净了（或本来就没有）返回 true
+ */
+export function forgetToolOut(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  let dir = '';
+  try { dir = toolOutDir(sid); } catch { return false; }
+  try {
+    if (!existsSync(dir)) return true;      // 本来就没有 = 已经干净
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* 删不掉要如实说「没删成」，不能跟「没东西删」混成同一个 true（记忆第 5 条） */
+    return false;
+  }
+  /* 复核：rmSync 在本机是「丢回收站」的 shim，返回值不可信（记忆第 6 条） */
+  return !existsSync(dir);
+}
+
 /** 把整份输出落盘，返回路径（存不了返回空串 —— 截断照样要做）。 */
 async function saveToolOut(sessionId, name, text) {
   try {
@@ -3553,8 +3829,63 @@ async function saveToolOut(sessionId, name, text) {
 }
 
 /** 出门闸门本体：超阈值就截成「头 + 尾 + 落盘路径」。 */
-async function clipToolResult(name, r, sessionId) {
+async function clipToolResult(name, r, sessionId, rawArgs) {
   const out = r && r.output;
+  /**
+   * 【2026-11-27 修·记账读不到路径的真因】
+   * runTool 把 rawArgs **原样**传进来，而它通常是 JSON 字符串（模型给的就是串）。
+   * 旧代码这里写 `rawArgs.path` —— 字符串上取属性永远 undefined → 读/写记账一条都没记上
+   * （P1-2 对账、P1-4 压缩提示全成了摆设）。这里先统一解析成对象。
+   */
+  let _args = null;
+  try {
+    _args = rawArgs == null ? null
+      : (typeof rawArgs === 'string' ? (rawArgs.trim() ? JSON.parse(rawArgs) : null) : rawArgs);
+  } catch { _args = null; }
+
+  /**
+   * 【2026-11-22 加】读文件成功就记一笔，供压缩后「刚才看过哪些文件」用。
+   *
+   * 为什么从 rawArgs 拿路径：read_file 成功时**直接返回字符串正文**（见 run 里
+   * `return page.content`），返回值里根本没有 path 字段。只有「读到的是图片」那种
+   * 才返回 { text }。所以路径只能从入参拿。
+   *
+   * 为什么放闸门前面：截没截断都算「她看过这个文件」，记的是路径不是内容。
+   *
+   * 为什么要求 ok：失败那次她其实什么都没看到，记下来反而误导。
+   */
+  if (name === 'read_file' && r && r.ok) {
+    try {
+      const p = _args && typeof _args.path === 'string' ? _args.path : '';
+      if (p) {
+        const body = typeof out === 'string' ? out : String((out && out.text) || '');
+        /* 【2026-11-27 恢复·P1-2】把「读那一刻的 mtime/size」也记下来 —— 覆盖前对账靠它判「有没有被改过」。 */
+        let _st = null;
+        try {
+          const _abs = safePath(p, { tool: 'read_file' });
+          const _s = statSync(_abs);
+          _st = { mtimeMs: _s.mtimeMs, size: _s.size };
+        } catch { /* 拿不到 stat 就只记路径 */ }
+        noteFileRead(sessionId, p, body ? body.split('\n').length : 0, 'read', _st);
+      }
+    } catch {
+      // 记账失败不该影响工具本身返回什么
+    }
+  }
+  /**
+   * 【2026-11-27 恢复·P1-4】写文件成功也记一笔 —— 压缩提示里要能说「你改过哪些文件」。
+   * 为什么跟 read 分开：只读影响「要不要重读」，写过影响「改没改对」；
+   * 压缩后不知道改过什么，最容易重复改或漏改（这比多读一次文件贵得多）。
+   * 写类三个工具都记：write_file / edit_file / apply_patch。
+   */
+  if ((name === 'write_file' || name === 'edit_file' || name === 'apply_patch') && r && r.ok) {
+    try {
+      const p = _args && typeof _args.path === 'string' ? _args.path : '';
+      if (p) noteFileWrite(sessionId, p, 0);
+    } catch {
+      // 记账失败不影响工具本身
+    }
+  }
 
   /**
    * 【2026-11-17 主人查上下文时揪出的真凶·对象型返回整段不截】
@@ -3628,10 +3959,32 @@ async function clipToolResult(name, r, sessionId) {
  * 实现上借 runWithToolContext：它会把 override 合并进当前链路那份上下文，
  * ctxNow() 读到的就是新信号，**不碰全局 CTX**，并发会话也不会串。
  */
+/**
+ * 【2026-11-26 加·命令策略分类的消费点】
+ * 只给成功的 run_command 追加一句提示（不弹窗、不拦截）。放在出口而不是 run_command 内部：
+ * 那个工具有七八个 return 分支，逐个加必漏；出口只有一处，且能同时覆盖字符串/对象两种结果。
+ */
+function _noteCommandRisk(name, r, rawArgs) {
+  if (name !== 'run_command' || !r || r.ok === false) return r;
+  try {
+    const args = typeof rawArgs === 'string' ? (rawArgs.trim() ? JSON.parse(rawArgs) : {}) : (rawArgs || {});
+    const cmd = String((args && args.command) || '');
+    if (!cmd) return r;
+    const note = riskNoteFor(cmd);
+    if (!note) return r;
+    try { console.warn('[exec-policy] ' + note + ' :: ' + cmd.slice(0, 120)); } catch { /* 日志失败不影响结果 */ }
+    return applyRiskNote(r, cmd);
+  } catch (e) {
+    console.warn('[exec-policy] 分类失败，按无风险处理：' + String((e && e.message) || e));
+    return r;
+  }
+}
+
 export async function runTool(name, rawArgs, sessionId, overrideSignal) {
   const run = async () => {
     const r = await runToolInner(name, rawArgs, sessionId);
-    return await clipToolResult(name, r, sessionId);
+    const clipped = await clipToolResult(name, r, sessionId, rawArgs);
+    return _noteCommandRisk(name, clipped, rawArgs);
   };
   // 【2026-11-08 严检补】sessionId 可能是空的（会话外跑、启动自检）。空的时候别往 ctx 里塞
   // 一个 undefined —— runWithToolContext 里是 { ...CTX, ...ctx }，塞进去会把全局那份好值盖成空。
@@ -3649,9 +4002,51 @@ export async function runTool(name, rawArgs, sessionId, overrideSignal) {
   return run();
 }
 
+/**
+ * 【2026-11-27 恢复·P1-8】编辑距离（Levenshtein）。
+ * 为什么要它：工具名拼错（read_fil / run_comman）时只回一句 unknown tool，
+ * 模型只会换个名字再试一次，来回烧好几轮；给候选它一次就能改对。
+ * 名字都很短（<40 字符），O(n*m) 直接算，不需要优化。
+ */
+function _editDistance(a, b) {
+  const s = String(a == null ? '' : a);
+  const t = String(b == null ? '' : b);
+  if (s === t) return 0;
+  if (!s.length) return t.length;
+  if (!t.length) return s.length;
+  let prev = new Array(t.length + 1);
+  for (let j = 0; j <= t.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= s.length; i += 1) {
+    const cur = new Array(t.length + 1);
+    cur[0] = i;
+    for (let j = 1; j <= t.length; j += 1) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = cur;
+  }
+  return prev[t.length];
+}
+
 async function runToolInner(name, rawArgs, sessionId) {
   const tool = tools.find((t) => t.name === name);
-  if (!tool) return { ok: false, output: `unknown tool: ${name}` };
+  if (!tool) {
+    /* 【2026-11-27 恢复】拼错了就给候选：编辑距离算出来的，不是硬编的对照表。 */
+    const _names = tools.map((t) => String(t.name || '')).filter(Boolean);
+    const _lower = String(name || '').toLowerCase();
+    const _cands = _names
+      .map((n) => ({ n, d: _editDistance(_lower, n.toLowerCase()) }))
+      .filter((x) => x.d <= Math.max(2, Math.floor(x.n.length / 3)))
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 3)
+      .map((x) => x.n);
+    return {
+      ok: false,
+      output: `unknown tool: ${name}` + (_cands.length
+        ? '。你是不是想用：' + _cands.join(' / ') + '？'
+        : '。这个工具不存在；可用工具见系统提示里的工具列表，别自己编名字。'),
+    };
+  }
   if (!isToolEnabled(name, sessionId)) {
     const feat = featureNameOfTool(name) || name;
     return { ok: false, output: `「${feat}」现在是关着的，用不了这个工具。要用的话先在顶部【功能】里打开。` };
@@ -3706,6 +4101,21 @@ async function runToolInner(name, rawArgs, sessionId) {
   } catch {
     return { ok: false, output: `invalid JSON arguments for ${name}` };
   }
+  /* 【2026-11-26 加·工具参数校验】插在 JSON.parse 之后、动作之前 —— 再往后就有副作用了。
+   * 只硬错 required/type/enum；schema 里没声明的字段只 warning 不改；校验器自己崩了必须放行。 */
+  try {
+    if (argValidateEnabled()) {
+      const _va = validateArgs(tool.parameters, args);
+      if (_va && _va.ok === false) {
+        /* 字段名必须是 _errCode —— agent 解构的就是它；叫 errorCode 会被静默丢掉。 */
+        return { ok: false, output: formatArgError(name, _va.errors || []), _errCode: 'INVALID_ARGS' };
+      }
+      if (_va && _va.coerced && _va.coerced !== args) args = _va.coerced;
+    }
+  } catch (e) {
+    console.warn('[tool-args] 校验层自己出错，按放行处理：' + String((e && e.message) || e));
+  }
+
   // 写类工具动手前先留个底，回退时靠它把文件还原回去。
   /* 【2026-10-30】原来是 CTX.snap（模块模板，永远空），回退快照可能一直没留上。改成本轮上下文。 */
   const _snapNow = (() => { try { return ctxNow()?.snap; } catch { return null; } })();

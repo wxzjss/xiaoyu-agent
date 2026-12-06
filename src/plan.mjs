@@ -1,4 +1,4 @@
-﻿// Autopilot: the multi-step task board (plan + notes) that survives across turns.
+// Autopilot: the multi-step task board (plan + notes) that survives across turns.
 // Ported from the autopilot skill: plan / note / progress injection.
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, unlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -437,6 +437,62 @@ try {
   SESS_DIR = join(config.dataDir, ".state", "sessions");
 } catch {}
 
+/**
+ * ══ 【2026-12-03 加·删会话时把这个会话的清单整套扔掉】══
+ *
+ * 每个会话在 `.state/plan/` 下有**最多三个文件**（同一个 key、同一个目录）：
+ *   · `<key>.json`        —— 清单本体
+ *   · `<key>.txt`         —— 给她看的清单正文
+ *   · `<key>.board.md`    —— 活档案（只追加，用来「被谁砍了都能照它重建」）
+ * key 就是 sessionId。
+ *
+ * 【为什么之前一直没坏】`pruneSaveArchives` 管的是 `_history/` 子目录的 100 份上限，
+ * **主目录本身没有任何上限、也没有按会话清**。也就是说：只要不撞上 id 复用，
+ * 这些文件就一直在盘上躺着，谁也不会发现。
+ *
+ * 实测这台机器（活会话只剩 1 个）：
+ *   `.state/plan/` **98 个文件 / 38 个 key / 38 个 key 全是死的 / 10.1MB**
+ * 这在所有「按会话命名」的目录里是**体积最大的一处**。
+ *
+ * 【危害】key 就是 sessionId，id 一旦被复用，新会话一开口就顶着
+ * **上一个会话没做完的清单**接着干 —— 看起来完全合理，主人根本看不出这是别人的。
+ * 这跟 goals.json 那一处是同一个形状，但 plan 会直接进提示词（progressBlock）。
+ *
+ * 【为什么不复用 loadPlan/savePlan】`savePlan(key, emptyState())` 语义是
+ * 「把这个会话的清单清空、但文件留着」—— 新会话进来读到一份空清单，
+ * 跟「从来没有过清单」在 `planEmptyHint` 那里表现不一样。清理要的是**彻底不存在**。
+ *
+ * @returns {boolean} 三份都清干净了（或本来就没有）返回 true
+ */
+export function forgetPlan(key) {
+  const k = String(key || '');
+  if (!k) return false;               // 空 key 会被洗成 'default'，那是所有会话共用的名字
+  let n = 0;
+  /* 逐个删，不许「一个失败就整批放弃」—— 三份里删掉两份比一份都没删好。
+   * 但**只要有任何一个没删成，就必须报 false**，不能跟「本来就没有」混在一起（第 5 条）。 */
+  for (const f of [fileFor(k), txtFileFor(k), boardFileFor(k)]) {
+    try {
+      if (!existsSync(f)) continue;   // 本来就没有 = 这一份不用删
+      unlinkSync(f);
+      /* 复核：本机 rmSync/unlink 是「丢回收站」的 shim，返回值不可信（第 6 条）。
+       *
+       * 【已如实标注：这一行是**不可达的防御**，没有门禁守住它】
+       * 实测本机 `fs.unlinkSync` 只有两种表现：正常删掉（`existsSync` 立刻 false），
+       * 或者抛 `EPERM`（目标被占成目录那类情形）→ 被上面的 catch 接走。
+       * 也就是说**走到这一行的时候它必然已经是 false**，所以给这一行做注入
+       * 永远不会变红（2026-12-03 实测：把这里改成空操作，82 条照样全绿）。
+       * 留着它是因为 `rmSync` 那条确实是 shim；但**不许把「注入没红」当成
+       * 「这里测过了」**——这一行真正被守住的只有下面那条「删不掉要报 false」
+       * （注入 catch 里的 return false 才红）。 */
+      if (existsSync(f)) return false;
+      n += 1;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function loadPlan(key = 'default') {
   try {
     const data = JSON.parse(readFileSync(fileFor(key), 'utf8'));
@@ -634,36 +690,44 @@ function pruneSaveArchives() {
 
 function archiveFinishedSteps(key, state) {
   try {
-    const steps = Array.isArray(state.steps) ? state.steps : [];
-    const finished = steps.filter((st) => st && (st.status === 'done' || st.status === 'skipped'));
-    if (finished.length <= ARCHIVE_KEEP_DONE) return 0;
-
-    // 按在清单里出现的先后排（不按 id：老清单删过步，id 会有空洞）
-    const ranked = finished
-      .map((st) => ({ st, idx: steps.indexOf(st) }))
-      .sort((a, b) => a.idx - b.idx);
-
-    // 【2026-11-08 修】原来这里一次只收 10 条、然后循环。
-    // 循环会把「最新做完的那几条」也当成最老的收走，而且收完还重编号，
-    // 外面拿着的 stepId 全错位 —— 打勾会改到别的步骤上。
-    //
-    // 现在：只收一批，收「最老的 10 条」，剩下的（包括最新的）一条不动；
-    // 收完绝对不重编号 —— id 就是身份证，动了就没人认得出谁是谁。
-    const take = ranked.slice(0, finished.length - ARCHIVE_KEEP_DONE).map((x) => x.st);
-    const takeSet = new Set(take);
-
-    // 【2026-11-15 主人新规矩】只要打勾的 done 超 10 条就清最旧的，只留 10 条；
-    // pinned 也不例外 —— 归档里有底，不算丢。
-    const movable = take;
-    if (!movable.length) return 0;
-    const movableSet = new Set(movable);
-
-    // 先单独存一份档：只放这批，别把没做完的也写进去
-    archivePlan(key, { ...state, steps: movable, notes: [] }, 'done-over');
-
-    // 从当前清单摘掉（id 原样保留，绝不重编号）
-    state.steps = steps.filter((st) => !movableSet.has(st));
-    return movable.length;
+    const archivedFrom = Array.isArray(state.steps) ? state.steps.length : 0;
+    let total = 0;
+    /**
+     * 【2026-11-27 恢复·摘完要再数一遍】
+     *
+     * 以前只搬一刀就返回：清单里 done 一旦攒到 30 条，这一次搬完剩 20 条，
+     * 而下一轮打勾只新增 1 条 → 每次都「搬 11 条/剩 10 条」，看着对，实则每次都在搬；
+     * 更糟的是某些路径（一次改多步、导入、批量勾）一下多出十几条 done，
+     * 一刀搬不完，剩下的就永远超着 —— 主人问过「清单怎么还有 40 多条」。
+     *
+     * 现在：搬一批 → **再数一遍还剩多少** → 还超就接着搬，直到 ≤ ARCHIVE_KEEP_DONE。
+     * guard 上限防死循环（正常 1~2 轮就收工）。
+     * id 原样保留，绝不重编号（id 是身份证，动了外面拿着的 stepId 就打错勾）。
+     */
+    for (let guard = 0; guard < 40; guard += 1) {
+      const left = (Array.isArray(state.steps) ? state.steps : [])
+        .filter((st) => st && (st.status === 'done' || st.status === 'skipped'));
+      if (left.length <= ARCHIVE_KEEP_DONE) break;
+      // 按在清单里出现的先后排（不按 id：老清单删过步，id 会有空洞）
+      const ranked = left
+        .map((st) => ({ st, idx: state.steps.indexOf(st) }))
+        .sort((a, b) => a.idx - b.idx);
+      const take = ranked.slice(0, left.length - ARCHIVE_KEEP_DONE).map((x) => x.st);
+      if (!take.length) break;
+      const takeSet = new Set(take);
+      /* 只存这批，别把没做完的也写进去；这三个字段让读档的人一眼认出「这不是完整清单」。 */
+      archivePlan(key, {
+        ...state,
+        steps: take,
+        notes: [],
+        partial: true,
+        archivedCount: take.length,
+        archivedFrom: archivedFrom,
+      }, 'done-over');
+      state.steps = state.steps.filter((st) => !takeSet.has(st));
+      total += take.length;
+    }
+    return total;
   } catch {
     return 0;
   }
@@ -965,6 +1029,60 @@ export function planAction(key, args = {}) {
      * 改的是同一个 state 对象，返回的文案/状态跟落盘天然一致。 */
     savePlan(key, state);
     return { text: `第 ${id} 步 → ${status}${_tickLine}\n${formatPlan(state)}`, state };
+  }
+
+  if (action === 'replan') {
+    /**
+     * 【2026-11-27 恢复·P1-8 第一层「变通能力」的机制部分】
+     *
+     * 主人 2026-10-31 红线：「清单内容只可增加，无论是否做完，全部保留，严禁删除，严禁覆盖」。
+     * 所以「换条路走」不许删步骤 —— 老步骤标成 skipped（带原因，可审计），新步骤追加。
+     * 必须带 reason：只换不提原因 = 悄悄改道，事后没人知道原方案为什么不行。
+     */
+    const reason = clean(args.reason ?? args.why, 300);
+    if (!reason) {
+      return { text: 'ERROR：replan 需要 reason（原来那条路为什么走不通，一两句话说清），没给 reason 我不改道。', state };
+    }
+    const steps = (Array.isArray(args.steps) ? args.steps : [])
+      .map((s) => clean(typeof s === 'string' ? s : s?.text, 300))
+      .filter(Boolean)
+      .slice(0, MAX_STEPS);
+    if (!steps.length) {
+      return { text: 'ERROR：replan 需要 steps（换成哪几步），只给 reason 我给不出新路。', state };
+    }
+    /* ① 老步骤一条不删：还没落地的标成 skipped，原因写进 note。 */
+    let marked = 0;
+    for (const st of state.steps || []) {
+      if (!st || st.status === 'done' || st.status === 'skipped') continue;
+      st.status = 'skipped';
+      st.note = 'replan：' + reason;
+      marked += 1;
+    }
+    /* ② 归档腾位置（done/skipped 收走、id 不重排）；腾不出来也不许动老步骤。 */
+    try { archivePlan(key, state, 'replan'); } catch { /* 归档失败不影响接新步骤 */ }
+    const room = Math.max(0, MAX_STEPS - (state.steps || []).length);
+    const fresh = [];
+    for (const text of steps) {
+      if (fresh.length >= room) break;
+      const dup = findSameStep([...(state.steps || []), ...fresh.map((x) => ({ id: 0, text: x }))], text);
+      if (dup) continue;
+      fresh.push(text);
+    }
+    if (!fresh.length) {
+      /* 6h：装不下就如实说，且**什么都没动**（老步骤只标了 skipped，没有删）。 */
+      return {
+        text: 'ERROR：清单满了，新方案一步都没接上。清单容量上限 ' + MAX_STEPS
+          + ' 步；老步骤什么都没动（只把 ' + marked + ' 步标成 skipped）。'
+          + '要接新步骤：先对已完成/已作废的做归档，或者用 action:"add" 一步一步补。\n' + formatPlan(state),
+        state,
+      };
+    }
+    for (const text of fresh) state.steps.push({ id: nextStepId(state), text, status: 'pending', note: '' });
+    savePlan(key, state);
+    return {
+      text: `改了路线（原因：${reason}）：${marked} 步标成 skipped（一条没删），接上 ${fresh.length} 步新方案。\n${formatPlan(state)}`,
+      state,
+    };
   }
 
   if (action === 'add' || action === 'append') {

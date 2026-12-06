@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 子智能体：叫一个「小鲸」出来，独立跑一轮完整的干活循环。
  *
  * 跟主人的那个「我」完全分开：
@@ -317,6 +317,70 @@ function bottomLineText(who) {
  */
 const DEFAULT_MAX_ROUNDS = Infinity;
 /**
+ * 【2026-11-27 恢复·子Agent 轮数规则（主人 2026-11-24 钦点）】
+ *
+ * 原话：「子Agent 的 40 轮上限就停改为不设上限，但每 40 轮系统提醒该子Agent
+ *        必须汇报一次进度，如果没汇报那就 50 轮时再提醒一次，以此类推，直到汇报为止」
+ *
+ * 为什么要这么细：不设上限之后，一个跑飞的子Agent 可能闷头干一小时、主人完全看不见；
+ * 而「催一次」不够 —— 她那次没交，就再也不会催了。所以按 10 轮步长一路催下去。
+ */
+export const WORKER_REPORT_FIRST_ROUND = 40;
+export const WORKER_REPORT_RETRY_STEP = 10;
+
+/**
+ * 【2026-11-30 修·门禁设的开关，源码压根没读】
+ *
+ * `check-worker-report-nudge` 第一版就在设 `SUB_REPORT_FIRST_ROUND=3` /
+ * `SUB_REPORT_RETRY_STEP=2` / `XY_TEST_TOOL_ROUNDS=6`，注释还写着「形状跟生产环境
+ * 的 40/10 完全一致，只是压小了好跑」。
+ *
+ * 但这三个名字**全库只有那个门禁自己在设，源码里一个字都没读** ——
+ * 于是它一直在跑生产的 40 轮，而夹具只跑 7 轮，**催汇报永远到不了**。
+ * 断言②一直红，看着像「文案对不上」，实际是**这条链路从来没被验证过**。
+ * （门禁自己还有第二层坑：`SUB_REPORT_FIRST_ROUND` 设在 `startIsolated()` **之前**没问题，
+ *   但 `startIsolated` 的 env 是 `{...process.env}` 才带过去 —— 这一点侥幸是对的。）
+ *
+ * 现在真读了。判据：只在**明确设了数字**时生效，没设/设成乱七八糟就回生产值，
+ * 绝不因为环境里有个空串就把 40 变成 0（那会让第一次就催，白炸一轮）。
+ *
+ * 【2026-11-30 再修·别用间接读取】
+ * 第一版写成 `envInt('SUB_REPORT_FIRST_ROUND', 40)` —— 名字是个**字符串参数**，
+ * 源码里从头到尾没有 `process.env.SUB_REPORT_FIRST_ROUND` 这几个字。
+ * 后果是任何「静态扫一遍这个开关有没有被读」的手段全部失效：
+ * 门禁自己写了条 ⑤g 去扫 `process.env.<名字>`，当场红在自己身上。
+ * 更要紧的是下一个「我」来查「这个开关生效没有」时，grep 不到就等于没有。
+ * 改回字面读取 —— **能被 grep 到，本身就是一个可审计的性质**。 */
+function envInt(raw, fallback) {
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+/** 运行时口径（门禁要压小步长就改这两个环境变量，生产不设 = 40/10） */
+export const reportFirstRound = () => envInt(process.env.SUB_REPORT_FIRST_ROUND, WORKER_REPORT_FIRST_ROUND);
+export const reportRetryStep = () => envInt(process.env.SUB_REPORT_RETRY_STEP, WORKER_REPORT_RETRY_STEP);
+
+/**
+ * 下一次该在第几轮催（参数/返回都是 0 基轮序号）。
+ *   · 交了进度 → 从这一轮起再数 40 轮（第 40 轮交，第 80 轮再催）；
+ *   · 没交     → 顺延 10 轮（40 → 50 → 60 …）。
+ * 垃圾输入回到第 40 轮，绝不返回负数。
+ *
+ * 【2026-11-30 补·first / step 可传】
+ * 原来这两个数写死成常量。可首催那一处（`nextReportAsk` 的初值）已经改成读运行时口径了 ——
+ * 门禁把首催压到 3 轮时，第 3 轮催过、交了进度，这里却还按 +40 算 → 下一次第 43 轮。
+ * 两处口径分叉，压小的门禁就只验到「第一次催」，验不到「催了之后重新计数」。
+ * 默认值仍是生产常量，所以不传第三、四参时行为跟以前一字不差（`check-worker-rounds` 不受影响）。
+ */
+export function nextReportAskAfter(idx, outcome, first = WORKER_REPORT_FIRST_ROUND, step = WORKER_REPORT_RETRY_STEP) {
+  const r = Number(idx);
+  /* 垃圾输入：回到「第 40 轮该催」这个初始态，绝不返回负数，也不额外加步长。 */
+  if (!Number.isFinite(r) || r < 0) return first - 1;
+  const base = Math.floor(r);
+  if (String(outcome || "") === "reported") return base + first;
+  return base + step;
+}
+/**
  * 默认总超时。
  *
  * 【2026-11-16 一起改成不设上限】轮数都不限了，再卡 30 分钟就没意义。
@@ -357,6 +421,7 @@ const SUB_IDLE_MS = Number(process.env.SUB_IDLE_TIMEOUT_MS) > 0
  * @param {boolean} [opts.allowWrite] 允许它写文件 / 跑命令
  * @param {string} [opts.model]       指定模型（不传就跟主人当前用的那个）
  * @param {(msg:string)=>void} [opts.onProgress] 进度回调（主智能体看不到，日志用）
+ * @param {(step:object)=>void} [opts.onToolStep] 结构化的工具步回调（step 见下方 onToolStep 注释）
  */
 /**
  * 程序本体所在目录（electron / src / public 那一层的父目录）。
@@ -443,6 +508,17 @@ export async function runSubagent({
   model = '',
   sessionId = '',
   onProgress = () => {},
+  /* 【2026-11-26 加·主人报「子Agent柜子里的工具调用不能展开」】
+   *
+   * 原来她干活的每一步只走 onProgress 一句话：`跑命令 ✓ EXIT=1 …`
+   * 输出在**拼这句话的时候**就被截到 110 字了，参数更是只剩「人最关心的那个值」。
+   * 前端拿到的是纯文本，所以柜子里只能是一整段 <pre>，点不出任何抽屉 ——
+   * 想看完整命令和完整输出，一个字都找不回来。
+   *
+   * 现在多加一条结构化通道：一步一个对象，带 args / output（各有上限）/ ok / ms。
+   * onProgress 那条老路**保留不动**（日志、watch_worker 的纯文本视图都还在吃它），
+   * 两条并行，谁都不破坏谁。 */
+  onToolStep = null,
   /**
    * 【2026-11-16 心跳】每跑完一个工具、每进一轮都调一次（只管「还活着」，不传内容）。
    *
@@ -550,6 +626,14 @@ export async function runSubagent({
   // 她说过的最后一句结论，到这里兜着 —— 万一中途抛出、或者调用方那条路断了，
   // finally 里还能把它投进信箱，主人至少能看到她说的话。
   let lastSaid = '';
+/* 【2026-11-27 恢复】催进度的状态机：
+ *   nextReportAsk —— 下一次该在第几轮催（0 基）；
+ *   reportAskedAt —— 上一次在第几轮催的（用来判「催过之后她还在干」）；
+ *   reportPending —— 已经催了、正等她那条进度回复；她回的话先当进度，不当收工。 */
+let nextReportAsk = reportFirstRound() - 1;
+let reportAskedAt = -1;
+let reportPending = false;
+const progressReports = [];
   // 她的话要是已经由调用方（ask_subagent）投过一次，这里就不重复投了。
   // 子智能体自己不知道外面投没投，所以这里按「调用方有没有拿到结论」判断：
   // 拿到 ok 结论的，外面那条路会投；只有异常/半路断掉时才轮到 finally 兜底。
@@ -654,6 +738,23 @@ export async function runSubagent({
       );
     }
     const allowed = allowedWhale;
+    /**
+     * 【2026-11-29 查过一遍·这里**故意**不做存根化，理由是有证据的，不是偷懒】
+     *
+     * 主线（agent.mjs → toolSchemasForRequest）会走 applyDeferral：常驻工具给全量、
+     * 长尾工具只给「名字 + 参数骨架」，省下约 15% 体积。子智能体这条路原来没接，
+     * 我一度以为是漏的 —— 实测后发现**接了会更糟**：
+     *
+     *   · 只读分支的白名单（READONLY_TOOLS + WRITE_TOOLS）**不含 `expand_tools`**。
+     *     存根上写着「写法拿不准就先调 expand_tools」，可这个子智能体根本没有那个工具 ——
+     *     等于给了一张「详情请见背面」的卡片，背面对他永远是空白。
+     *   · 而且子智能体是一次性任务（跑完就交结果），它没有主循环那种「下一轮再展开」的余量。
+     *     让它为一份参数说明多跑一轮请求，省下的那点体积还不够多出来的这一轮花销。
+     *
+     * 所以这里保留全量表。真要接裁剪，前提是**先**把 expand_tools 加进白名单 ——
+     * 那是一次单独的决定（多给一个元工具 vs 省几百 token），不该顺手裹在这轮修复里。
+     * 门禁 check-tool-deferral 里钉了这条：子智能体若走存根，白名单必须有 expand_tools。
+     */
     const toolSchemas = noTools ? [] : enabledToolSchemas(gateSessionId).filter((t) => allowed.has(t.function.name));
 
 
@@ -731,6 +832,30 @@ export async function runSubagent({
     /* 【屋里现在有谁】这一轮真在的人。拿不到就是空串，提示词一个字都不多。 */
     let rosterText = '';
     try { rosterText = rosterPrompt(sessionId, { selfName: name || '' }); } catch { rosterText = ''; }
+
+    /**
+     * 【现在几点·2026-11-30 补】
+     *
+     * 查了一遍子Agent 的提示词：**整份 9.4KB 里没有一个时间信息**，
+     * `grep 'new Date' / '今天' / '星期'` 全是 0 命中。
+     *
+     * 这条路径不是「跑几秒就完」的：办事模式一轮能跑几十分钟，
+     * 中途要写文件、按日期建目录、在报告里写「今天做了 X」。
+     * 没有钟点她只能瞎猜 —— 更糟的是她**不知道自己不知道**，
+     * 会照训练语料里的年份说「今天是 2024 年某月」。
+     *
+     * 为什么只给「现在几点 + 星期」这两样，不像主路那样带电量/亮度/窗口：
+     * 那些是给「陪着主人」用的，子Agent 是干活的，多一样都是噪声。
+     */
+    let nowText = '';
+    try {
+      const _d = new Date();
+      const _p2 = (n) => String(n).padStart(2, '0');
+      const _wd = ['日', '一', '二', '三', '四', '五', '六'][_d.getDay()];
+      nowText = '【现在】' + _d.getFullYear() + '-' + _p2(_d.getMonth() + 1) + '-' + _p2(_d.getDate())
+        + ' ' + _p2(_d.getHours()) + ':' + _p2(_d.getMinutes())
+        + '（星期' + _wd + '）—— 写文件、按日期取名、说「今天」之前，以这个为准，别凭印象。';
+    } catch { nowText = ''; }
 
     const systemPrompt = [
       /**
@@ -845,6 +970,7 @@ export async function runSubagent({
        * 现在把真实名单塞进来，人设里那些死名字就不会被当真。
        */
       ...(rosterText ? [rosterText, ''] : []),
+      ...(nowText ? [nowText, ''] : []),
       '【你在什么地方】（很重要，先读这段）',
       '你每被叫起来一次，脑子里都是空的 —— 上一趟说过什么、干过什么，不记得。',
       '但你**有本子**：下面那段就是你自己攒下的，写着的就是真事，直接拿来用。',
@@ -986,44 +1112,49 @@ export async function runSubagent({
     ].filter((x) => x !== null && x !== undefined).join('\n');
 
 
-    /**
-     * 【为什么设定要发两份：system 一份、user 一份】
-     *
-     * 主人测出来的（四组对照，用「第一个字只回甲」这种能一眼验的探针）：
-     *   只用 system 写指令            → 不遵守
-     *   system 后面垫一条 assistant   → 不遵守
-     *   system 改成数组格式           → 不遵守
-     *   同样的话塞进 user 里          → 立刻遵守，回了「甲」
-     * 请求抓过，system 确实发出去了、一个字没丢 —— 是那一头（网关）不认 system。
-     *
-     * 主程序 src/agent.mjs 早就发现同一件事（注释里写着：1.9k 字 system 报
-     * prompt_tokens=57，同样文字作为 user 报 ~1400），所以它每轮发两条。
-     * 这里照抄那套机制：system 原样保留（能认 system 的网关会更稳），
-     * 再把同一份设定塞进 user，前面加一句引导语，让模型知道「下面是设定，
-     * 接下来才是要办的事」——不然它会把设定当成任务的一部分去执行。
-     */
     // 调试用：把拼好的提示词原样吐出来，好查她到底看到了什么
     if (__debugPrompt) {
       console.log('__PROMPT_START__');
       console.log(systemPrompt);
       console.log('__PROMPT_END__');
     }
+    /**
+     * 【2026-11-28 修·设定必须放在 user，不能只放 system（第十一处）】
+     *
+     * 上面 1035~1050 行那段注释记着主人亲手做的四组对照：
+     *   只用 system 写指令            → 不遵守
+     *   system 后面垫一条 assistant   → 不遵守
+     *   system 改成数组格式           → 不遵守
+     *   同样的话塞进 user 里          → 立刻遵守，回了「甲」
+     * 而且抓包确认 system 真发出去了、一个字没丢 —— **是网关不认 system**。
+     *
+     * 可紧接着的实现却写着「设定本身走 system 那条（模型都认），这里只留一句提醒」。
+     * **注释记的结论和实现选的做法正好相反**，而且错的是实现这一侧。
+     * 这是「注释与实现相反」第 3 次（前两次在 contextMessage 的顺序上）。
+     *
+     * 为什么一直没被发现：**没有任何门禁验过子Agent 的设定发在哪一侧**。
+     * `check-worker-persona` 只验「人设有没有拼进去」，不验位置。
+     *
+     * 修法与主路对齐（`agent.mjs` 2026-11-07 那次已经想清楚了）：
+     *   · system **只留一句身份锚** —— 能认 system 的网关会更稳，短一点不吃亏；
+     *   · 完整设定（人设 / 规矩 / 说话方式 / 本子 / 工作区）**放 user**；
+     *   · 再说一句「下面是这次要办的事」，让她分得清设定和任务。
+     *
+     * 【为什么不再重复一遍人设来省钱】原来 11-06 那条注释考虑的是省 token：
+     * 整段贴两遍、跑 5 轮白付 7500 token。这个考虑现在依然成立 —— 所以
+     * 不是「两边都放整份」，而是「system 放锚、user 放全部」，总量反而比原来少。
+     */
+    const sysAnchor = [
+      '【本轮身份锚】你就是下面那条消息里写的那个人：名字、脾气、称呼、规矩，全按那条来。',
+      '那条消息里的人是这次派活的正式设定，不是参考资料 —— 逐条照做，效力等同于 system。',
+    ].join('\n');
     const messages = [
-      { role: 'system', content: systemPrompt },
+      { role: 'system', content: sysAnchor },
       {
         role: 'user',
-        /**
-         * 【2026-11-06 改·人设不再塞两遍】
-         *
-         * 原来这里把 systemPrompt 整段又贴了一遍（上面 role:'system' 已经有一份），
-         * 3000 字左右 ≈ 1500 token，而 messages 每轮都整份重发 ——
-         * 一个跑 5 轮的 worker 就白付 7500 token 的输入。
-         *
-         * 主人要「办事模式比正常快」，这是最直接能省的一笔。
-         * 设定本身走 system 那条（模型都认），这里只留一句提醒。
-         */
         content:
-          '（设定和规矩见上面的 system 消息，一直有效直到这次任务结束。）'
+          '（下面这段是设定和规矩，从这一刻起一直有效直到这次任务结束。）\n\n'
+          + systemPrompt
           + '\n\n——— 下面是这次要办的事 ———\n\n' + cleanTask,
         context: true,
       },
@@ -1072,6 +1203,26 @@ export async function runSubagent({
           }
         }
       } catch {}
+
+      /* 【2026-11-27 恢复】催了但她没停手（没交进度、还在干活）→ 顺延 10 轮，
+       * 不能原地不动变成「只催一次」。 */
+      if (reportAskedAt >= 0 && round > reportAskedAt) {
+        nextReportAsk = reportAskedAt + reportRetryStep();
+        reportAskedAt = -1;
+      }
+      /* 到点了就催一份进度（只在「本轮不设上限」时才启用 —— 有上限的调用方自有它的节奏）。 */
+      if (round === nextReportAsk && !Number.isFinite(maxRounds)) {
+        reportPending = true;
+        reportAskedAt = round;
+        messages.push({
+          role: 'user',
+          content: '（到第 ' + (round + 1) + ' 轮了：先花两句话交一份**进度汇报**（做到哪儿、还差什么、下一步）。'
+            + '这是进度汇报，不是收工 —— 交完接着干，别收尾。）',
+          context: true,
+        });
+        /* 催她交一次进度：只催进度，不收她的工 */
+        try { if (onProgress) onProgress('（系统）到第 ' + (round + 1) + ' 轮，催她交一次进度'); } catch {}
+      }
 
       if (abortCtrl.signal.aborted) {
         return { ok: false, text: `超时了（${Math.round(timeoutMs / 1000)} 秒还没查完）。已经查到的：\n${trace.join('\n') || '（无）'}`, timedOut: true };
@@ -1217,7 +1368,28 @@ export async function runSubagent({
           clean = kept.join('\n').trim();
         }
 
-        lastSaid = clean || '';
+        /* 【2026-11-27 恢复】她这条要是「催来的进度」而不是收工 —— 收下、记进 progressReports、
+         * 塞回上下文让她接着干。以前没有这道拦截：催进的进度会被当成最终结论交出去，
+         * 主人看到的就是「她干了 40 轮，然后交了两句进度就收工」。 */
+        const __finalText = clean || '';
+        if (reportPending) {
+          reportPending = false;
+          reportAskedAt = -1;
+          const _rep = String(__finalText || '').trim();
+          if (_rep) {
+            progressReports.push(_rep);
+            try { if (onProgress) onProgress(_rep); } catch {}
+            messages.push({ role: 'assistant', content: _rep });
+            messages.push({
+              role: 'user',
+              content: '（收到，进度记下了。这不是收工：接着干，剩下的做完再汇报收尾。）',
+              context: true,
+            });
+            nextReportAsk = nextReportAskAfter(round, 'reported', reportFirstRound(), reportRetryStep());
+            continue;
+          }
+        }
+        lastSaid = __finalText;
         saidDelivered = true; // 正常返回，ask_subagent 那边会投，别重复
         finishedOk = true;
         outcomeText = clean || '';
@@ -1277,6 +1449,7 @@ export async function runSubagent({
         onProgress(`${label}${__argHint}`);
 
         let out;
+        const __tStart = Date.now();
         if (!allowed.has(tc.name)) {
           out = { ok: false, output: `「${tc.name}」不在你这个子智能体的权限里（只能查、不能改）。` };
         } else {
@@ -1296,6 +1469,21 @@ export async function runSubagent({
           const __first = (__o.split('\n').find((x) => x.trim()) || '').trim();
           try { if (onBeat) onBeat({ round, tool: String(tc.name || '') }); } catch {}
           onProgress(`${label} ${out.ok ? '✓' : '✗'} ${__first.slice(0, 110)}${__o.length > 110 ? ' …' : ''}`);
+          /* 【2026-11-26 加】结构化那一路：带上完整参数与完整输出（各自有上限，
+           * 免得一趟读大文件就把台账撑爆）。前端柜子里的抽屉就靠这一份。 */
+          try {
+            if (typeof onToolStep === 'function') {
+              onToolStep({
+                name: String(tc.name || ''),
+                title: String(label || ''),
+                args: String(tc.arguments || ''),
+                output: __o,
+                ok: Boolean(out.ok),
+                ms: Date.now() - __tStart,
+                round: Number(round) || 0,
+              });
+            }
+          } catch { /* 结构化失败绝不影响她干活 */ }
         }
         toolCount += 1;
 

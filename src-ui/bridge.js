@@ -62,7 +62,7 @@ export function thinkPeek(text) {
  *
  * 两刀一起下才治得住：
  *   ① 【同步】内置卡的颜色是产品规格的一部分，不该等一次网络往返。
- *      这儿内置一份，第一帧就是对的（小鲸的蓝、旁白的紫白）。
+ *      这儿内置一份，第一帧就是对的（小鱼的粉、小鲸的蓝）。
  *      自定义卡还是以 /api/agents 为准。
  *   ② 【回填后重渲染】表拉回来如果和内置值不同（自定义卡、改过色），
  *      调一次 store 的 bump —— LogView 订阅着版本号，会整屏重算一遍颜色。
@@ -78,13 +78,20 @@ const MATE_DEFAULT_COLOR = '#e6e6e6';
 
 /**
  * 内置卡的名字→色（跟服务端 agents.mjs 内置卡上的 color 对齐）。
- * 这三张卡是随程序发的，颜色不随用户改，所以可以写死。
+ * 这几张卡是随程序发的，颜色不随用户改，所以可以写死。
+ *
+ * 【2026-11-27 删·发布只留小鱼和小鲸】
+ * 原来这里还有 `'小白曦': '#e6e6e6'` 和 `'旁白': '#c8a8e8'` 两条。
+ * 主人要求发布物里不再带这两个智能体，名字也不许出现 —— 而这张表会被
+ * esbuild 编进 `public/ui/log.bundle.js`（进 asar），中文还会被转成 `\uXXXX`，
+ * 普通 grep 根本查不到。所以必须在这里删掉源头，别指望发布扫描能拦。
+ *
+ * 删掉不影响功能：主人机器上若还留着同名自建卡，首帧用默认灰 `#e6e6e6`，
+ * 等 `/api/agents` 回来再按真实颜色 bump 一帧（下面第 ② 条机制兜着）。
  */
 const BUILTIN_MATE_COLORS = {
   '小鱼': '#f0a6a0',
   '小鲸': '#5b9bd5',
-  '小白曦': '#e6e6e6',
-  '旁白': '#c8a8e8',
 };
 
 /**
@@ -229,6 +236,23 @@ export function fmtSize(n) {
   return n ? String(n) : '';
 }
 
+/**
+ * 【2026-11-23 加·主人：柜子里的【完成】要带耗时】
+ *
+ * 「完成 · 1分23秒」。口径跟 WorkerCard 原来的那份**完全一致**（x秒 / x分x秒 / x时x分），
+ * 所以提到这里来共用 —— 两个界面同一件事不能有两种写法。
+ * 不到 1 秒返回 ''，调用处就不画「· 」，不给「完成 · 0秒」这种噪音。
+ */
+export function fmtDur(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const s = Math.floor(ms / 1000);
+  if (s < 1) return '';
+  if (s < 60) return s + '秒';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + '分' + (s % 60) + '秒';
+  return Math.floor(m / 60) + '时' + (m % 60) + '分';
+}
+
 /** 时间：只画「时:分」，完整时间放 title */
 export function fmtTime(ts) {
   const n = Number(ts);
@@ -256,4 +280,53 @@ export function formatArgs(args) {
     }
   }
   return String(args);
+}
+
+/** 【2026-11-24 主人要求】工具卡一句话里带上「读了什么文件 / 改了什么文件」。
+ *  只取最能说明目标的那一个字段，抹成一行，太长截断；取不到就返回空串。 */
+export function toolTarget(name, args) {
+  try {
+    /**
+     * 【2026-11-24 修·历史会话里 args 是一整串 JSON】
+     *
+     * 主人截图里那种「读文件 {"path": "D:…」就是这一处：从盘上翻回来的工具消息，
+     * `args` 是 `{"path":"…"}` 这种**字符串**（落盘时 stringify 过），原样当目标
+     * 显示等于把原始 JSON 甩到界面上。跟 index.html 的 toolArgsOf 一个口径：
+     * 能 parse 就先 parse，parse 不动（半截 JSON）才原样用。
+     */
+    let a = args;
+    if (typeof a === 'string') {
+      const s = a.trim();
+      if (s.startsWith('{') || s.startsWith('[')) {
+        try {
+          const o = JSON.parse(s);
+          if (o && typeof o === 'object') a = o;
+        } catch (e) { /* 半截 JSON：保持原样，走下面的截断 */ }
+      }
+    }
+    let raw = '';
+    if (typeof a === 'string') raw = a;
+    else if (a && typeof a === 'object') {
+      const keys = ['path', 'file', 'filePath', 'filepath', 'dir', 'folder', 'pattern',
+        'query', 'url', 'command', 'cmd', 'text', 'name', 'id', 'title'];
+      for (const k of keys) {
+        const v = a[k];
+        if (typeof v === 'string' && v.trim()) { raw = v.trim(); break; }
+      }
+    }
+    raw = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return '';
+    /* 半截 JSON（`{"command":` / `[{"path"`）—— 参数没解析成功就是一段机器文本，
+     * 放界面上只会像乱码，宁可这一截空着（标题那边还有工具名兜着）。 */
+    if (/^[[{]/.test(raw)) return '';
+    // 本地路径只留最后两段（…\data\code\src\agent.mjs → code\src\agent.mjs）
+    if (/^[A-Za-z]:[\\/]|^\\\\/.test(raw) && !/\s/.test(raw)) {
+      const parts = raw.split(/[\\/]/).filter(Boolean);
+      if (parts.length > 3) raw = '…\\' + parts.slice(-2).join('\\');
+    }
+    if (raw.length > 56) raw = raw.slice(0, 56) + '…';
+    return raw;
+  } catch (e) {
+    return '';
+  }
 }

@@ -446,19 +446,25 @@ export function replayInFlight(id) {
  * 对齐这件事由 React 做，一百次都是同一个结果。
  */
 export function renderTurns(turns, opts) {
-  void opts;
   const sid = (typeof window.sessionId !== 'undefined' && window.sessionId) ? window.sessionId : LOG_STATE.sid;
+  /* 【2026-11-27 恢复·空历史 + force 必须真的清屏】
+   * 主人删光消息 / 回退到第一句 / 分支切换时，调用方传的是 `{ force: true }` + 空 turns。
+   * 以前这里 `void opts` 直接无视 force，空数组一律不换屏 → 删光了屏幕上还留着旧气泡。 */
+  const _force = Boolean(opts && opts.force);
   /* 【2026-11-13 修·主人报「检查鱼发消息后以前的历史全消失了」】
    * 上游 408 / 断流收尾那一拍，服务端可能回一份空 turns。这里原来无条件
    * logSetHistory(sid, []) —— 直接把 store 的历史清成空，屏上只剩乐观气泡；
    * 等下一拍全量回来才「恢复」，主人看到的就是「消失 → 中断又恢复」。
    * 跟 finishTurn 那段同款规矩：空数组一律不换屏，宁可用旧屏也不用空屏。
    * 真要清屏的（新建会话）调用方在 20545 已经显式清过一次了，不靠这里。 */
-  if (Array.isArray(turns) && turns.length) logSetHistory(sid, turns);
+  if (Array.isArray(turns) && (turns.length || _force)) logSetHistory(sid, turns);
   renderLog({ force: true });
 }
 
 export async function switchSessionSafe(id, opts) {
+  /* 【2026-11-23 加·附件按会话各存一份】切走前先存，切回来再换回 —— 见 index.html 的
+   * stashAttachments/restoreAttachments。没有那两个函数（老构建）时下面 512 行那段会退回老行为。 */
+  try { if (typeof window.stashAttachments === 'function') window.stashAttachments(); } catch {}
   try {
     return await Promise.race([
       switchSession(id, opts),
@@ -470,6 +476,9 @@ export async function switchSessionSafe(id, opts) {
     console.warn('[switchSessionSafe] 切会话出错:', e && e.message ? e.message : e);
     window.releaseComposer();
     return false;
+  } finally {
+    /* 【2026-11-23 加】切完了把目标会话那份附件换回来（成功失败都换，避免卡在空白状态）。 */
+    try { if (typeof window.restoreAttachments === 'function') window.restoreAttachments(); } catch {}
   }
 }
 

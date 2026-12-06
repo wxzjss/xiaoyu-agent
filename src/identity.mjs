@@ -305,6 +305,30 @@ export function retargetOwnerText(text, me, opt = {}) {
     .join('\n');
 }
 
+/**
+ * ══ 【2026-12-03 加·删会话时清掉这个会话的身份】══
+ *
+ * `bySession` 是「这个会话现在是谁在说话」，以 sessionId 为键、只增不减。
+ * 实测这台机器 **53 键里 29 个是死会话（54.7%）**。
+ *
+ * 为什么这个比其它几张表更该清：`isOwnerIdentity` 就是靠这一格判权限的。
+ * 一旦 id 被复用（恢复会话 / 导入导出 / 主人手工改 json），新会话会直接
+ * 顶着「小鱼」或「小鲸」的身份开口 —— 于是**主人喊安全词她不理**，
+ * 而界面上看起来一切正常，只有一个身份小标签不对。清不掉的时候外面看不出来。
+ *
+ * 注意只删这一格，**不动全局 `current`**：那是「新会话默认继承谁」，
+ * 属于另一条语义，删单个会话不该影响它。
+ */
+export function forgetIdentitySession(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  const st = readState();
+  if (!st.bySession || typeof st.bySession !== 'object') return true;
+  if (!Object.prototype.hasOwnProperty.call(st.bySession, sid)) return true;
+  delete st.bySession[sid];
+  return writeState(st);
+}
+
 /** 切身份。id 不存在就不动，返回 false —— 别静默改成别人。 */
 export function setIdentity(id, sessionId = null) {
   const all = listIdentities();

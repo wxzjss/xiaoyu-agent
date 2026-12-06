@@ -68,6 +68,8 @@ function hoistTurnThinks(rows) {
     for (let j = i + 1; j < rows.length; j++) {
       const n = rows[j];
       if (!n || drop.has(n)) continue;
+      /* 【2026-11-28】日期分隔是硬边界：思考不许跨天并进下一天的柜子。 */
+      if (n.type === 'day') break;
       const nTag = n.type === 'group' ? (n.tag || '') : turnTagOf(n.it);
       if (nTag !== tag) break;                                   // 出了这一轮，收手
       if (n.type !== 'group' || !n.items.some((x) => x && x.kind === 'tool')) continue;
@@ -95,6 +97,8 @@ function hoistTurnThinks(rows) {
     for (let j = i - 1; j >= 0; j--) {
       const n = rows[j];
       if (!n || drop.has(n)) continue;
+      /* 【2026-11-28】往回找也一样：日期分隔之外是另一天，不许并。 */
+      if (n.type === 'day') break;
       if (n.type === 'item') {
         const k = n.it && n.it.kind;
         if (k === 'user' || k === 'mate' || k === 'say') break;   // 换人说话了，收手
@@ -135,10 +139,57 @@ function hoistTurnThinks(rows) {
  * 长任务一柜几百张卡会拖慢渲染，也不好翻；分段之后每柜都是能一眼扫完的一小段。 */
 const HUB_MAX_ITEMS = 100;
 
+/**
+ * 【2026-11-28 加·对话流按天分隔】
+ *
+ * 主人翻旧会话时最常问的一句是「这是哪天说的」—— 现在屏幕上只有每条消息自己的
+ * 时分秒（.msgTime 是「年-月-日 时:分:秒」，可它是 11px 灰字贴在署名旁边，
+ * 一屏几十条，等于没有）。中间跨了几天，看不出断层。
+ *
+ * 只在**跨天**处插一条分隔（同一天连着说不插），所以不会变成每条消息都顶一行日期。
+ *
+ * 时间戳从哪来：只有 user / assistant 条目带 `ts`（items.js 的 `numOrNull(turn.ts)`）。
+ * tool 和 think 条目没有 ts —— 这不是缺陷：它们本来就挂在某一轮里，
+ * 而那一轮的 assistant 就在同一个柜子旁边，分隔线不会漏。
+ *
+ * 为什么放在这里（toRows）而不是 LogView 的渲染里：
+ *   toRows 是「屏幕 = f(items)」的唯一出口，分隔行跟柜子一样是**派生**出来的，
+ *   不落盘、不进 store。这样补齐历史 / 窗口化重算时它会自己跟着重排，
+ *   不需要任何「记住上次插到哪」的状态。
+ */
+function dayKeyOf(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return '';
+  const d = new Date(n);
+  if (isNaN(d.getTime())) return '';
+  return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+}
+
+/** 「今天 · 2026-11-27」/「昨天 · 2026-11-26」/「2026-11-25」 */
+function dayLabelOf(ts) {
+  const d = new Date(Number(ts));
+  if (isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear()
+    && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const now = new Date();
+  /* 昨天用「减 24 小时」算，不走 setDate(-1)：夏令时/月末边界上减天数更稳，
+   * 而国内没有夏令时，减 24h 与日历减一天等价，但代码不用引入时区判断。 */
+  const yest = new Date(now.getTime() - 86400000);
+  const ymd = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  if (sameDay(d, now)) return '今天 · ' + ymd;
+  if (sameDay(d, yest)) return '昨天 · ' + ymd;
+  return ymd;
+}
+
 function toRows(items) {
   const rows = [];
   let run = null;
   let lastAsk = null;
+  /* 上一次见过的「哪一天」。跨天才插分隔 —— 空串表示还没见过任何时间戳。 */
+  let lastDay = '';
+  /* 上一次标过的模型名。换模型那一轮才在署名旁写出来（见下面那段）。 */
+  let lastModel = '';
   for (const it of items) {
     if (it.kind === 'tool' || it.kind === 'think') {
       const tag = turnTagOf(it);
@@ -182,7 +233,31 @@ function toRows(items) {
     if ((it.kind === 'user' || it.kind === 'mate') && !it.isLive) {
       lastAsk = { at: it.rewindId, text: it.text };
     }
-    rows.push({ type: 'item', key: it.key, it, ask: lastAsk });
+    /* 【2026-11-28 加·这一轮用的哪个模型】只在**变过的时候**标一次。
+     *
+     * 为什么数据取 it.model 而不是顶栏那个状态：`it.model` 来自 `turn.usage.model`，
+     * 是这一轮真正发给网关的那个名字（历史落过盘，翻回去也还在）；
+     * 顶栏那个是「现在选中的」，跟过去某一轮用了什么无关 —— 拿它标历史就是撒谎。
+     *
+     * 为什么第一轮也标：会话的起点用哪个模型，主人心里得有个数。
+     * 之后同一模型一路续下去，就一个字都不写，免得每条消息尾巴上都挂个重复标签。
+     *
+     * 老数据没有 usage.model（"记录用量"是后加的功能），it.model 是空串 → 天然不标。 */
+    let modelBadge = '';
+    if (it.kind === 'assistant') {
+      const m = String(it.model || '').trim();
+      if (m && m !== lastModel) modelBadge = m;
+      lastModel = m || lastModel;
+    }
+    /* 跨天就插一条分隔（见 dayKeyOf 上面那段）。
+       只认带 ts 的条目，且**必须连着插在消息前面** —— 要是插在柜子中间，
+       柜子的「一段活」就被劈成两半了。 */
+    const dk = dayKeyOf(it.ts);
+    if (dk && dk !== lastDay) {
+      lastDay = dk;
+      rows.push({ type: 'day', key: 'day-' + dk + '-' + it.key, label: dayLabelOf(it.ts) });
+    }
+    rows.push({ type: 'item', key: it.key, it, ask: lastAsk, modelBadge });
   }
   return hoistTurnThinks(rows);
 }
@@ -198,6 +273,40 @@ export default function LogView() {
   const snap = getSnapshot();
   const merged = useMemo(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
   const rows = useMemo(() => toRows(merged.items), [merged]);
+  /**
+   * 【2026-11-28 加·帧耗时打点（FR-06 / B1-4 前端一半）】
+   *
+   * 为什么加在这儿：整个对话区只有这一个组件在画（`屏幕 = f(turns, liveItems)`），
+   * 所以「一次重画花了多久」在这里量最贴近主人感受到的卡顿 ——
+   * 从 render 开始到 DOM 提交完（useLayoutEffect）之间的毫秒数。
+   *
+   * 只做观测：不改变任何渲染行为，算不出/抛错就静默跳过。
+   * 暴露 window.__xyFrameCost：{ last, avg, max, n, rows, hist[] }，
+   * 供 check-frame-cost 在真机里读；hist 保留最近 240 帧便于看分布。
+   */
+  const __renderT0 = useRef(0);
+  if (typeof performance !== 'undefined' && performance.now) __renderT0.current = performance.now();
+  useLayoutEffect(() => {
+    try {
+      const w = window;
+      const cur = w.__xyFrameCost || (w.__xyFrameCost = {
+        last: 0, avg: 0, max: 0, n: 0, rows: 0, hist: [],
+        reset: function () { this.last = 0; this.avg = 0; this.max = 0; this.n = 0; this.hist = []; },
+      });
+      const dt = performance.now() - __renderT0.current;
+      if (Number.isFinite(dt) && dt >= 0) {
+        const v = Math.round(dt * 100) / 100;
+        cur.last = v;
+        if (v > cur.max) cur.max = v;
+        cur.sum = (cur.sum || 0) + v;
+        cur.n += 1;
+        cur.avg = Math.round((cur.sum / cur.n) * 100) / 100;
+        cur.rows = rows.length;
+        if (cur.hist.length >= 240) cur.hist.shift();
+        cur.hist.push(v);
+      }
+    } catch (e) { /* 打点失败绝不影响渲染 */ }
+  }, [rows]);
 
   const listRef = useRef(null);
   const atBottomRef = useRef(true);
@@ -406,6 +515,21 @@ export default function LogView() {
         if (!t || t === el || !el.contains(t)) return false;
         const box = t.closest && t.closest('.hubBody, .thinkBody, details.tool > pre');
         if (!box) return false;
+        /**
+         * 【2026-11-22 修·主人报「鼠标停在柜子标题上小幅滚轮滚不动上下文」】
+         *
+         * 主人自己找出了根因：「哪怕没展开柜子，鼠标停在标题上滚动时，
+         * 柜子里面的内容也会上下滚动，这就是上下文滚不动的原因」——完全正确。
+         *
+         * 一个收起的 <details> 里，内容虽然不显示，但只要它的 scrollHeight 大于
+         * clientHeight，浏览器仍然会把它当成滚动链上的一站：wheel 落到柜门上
+         * 先滚它，外层 #log 一格都动不了。
+         *
+         * 所以第一道：**盒子所在的那个 details 是关着的，就完全不管它**。
+         * 柜门上的滚轮应该百分之百交给外层聊天区。
+         */
+        const hostDetails = box.closest && box.closest('details');
+        if (hostDetails && !hostDetails.open) return false;
         if (box.scrollHeight <= box.clientHeight + 1) return false;
 
         /**
@@ -668,6 +792,9 @@ export default function LogView() {
  */
 function renderRow(r, running, lastItem, sid) {
   {
+        /* 【2026-11-28 加·按天分隔】纯展示行，不可点、不进 keyed 状态。
+           样式走主题变量（.daySep 见 index.html），暗底亮字/亮底暗字都跟着主题走。 */
+        if (r.type === 'day') return <div className="daySep" role="separator">{r.label}</div>;
         if (r.type === 'group') return <ToolGroup items={r.items} />;
         const it = r.it;
         if (it.kind === 'user') return <UserBubble it={it} />;
@@ -677,7 +804,7 @@ function renderRow(r, running, lastItem, sid) {
         if (it.kind === 'assistant') {
           /* 光标只亮在「这一轮最后那段、而且是直播那份」上 */
           const streaming = Boolean(running && it.isLive && lastItem && lastItem.key === it.key);
-          return <AssistantBubble it={it} ask={r.ask} streaming={streaming} />;
+          return <AssistantBubble it={it} ask={r.ask} streaming={streaming} modelBadge={r.modelBadge} />;
         }
         if (it.kind === 'think') return <ThinkBlock it={it} />;
         /* 【团队模式】跑着的卡带上「停掉」；历史收尾卡没有这个按钮 */

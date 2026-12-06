@@ -5,15 +5,20 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Insets;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.media.MediaPlayer;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.AtomicFile;
+import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.SurfaceHolder;
@@ -26,14 +31,15 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
-import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.xiaoyu.agent.mobile.net.ToolLoop;
 import com.xiaoyu.agent.mobile.ui.Ui;
 
 import org.json.JSONArray;
@@ -56,9 +62,15 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -81,6 +93,42 @@ public class LocalChatActivity extends Activity {
     private static final String K_KEY = "key";
     private static final String K_MODEL = "model";
     private static final String K_SYS = "sys";
+    /**
+     * 【2026-11-23 加】内置联网开关。
+     *
+     * 默认开 —— 主人问的就是「为什么手机版没有内置联网」，默认关着等于没修。
+     * 给了开关是因为有些接口/中转站不认 `tools` 字段，一加就 400；那时主人
+     * 在设置里关掉即可，不用等我们发版。
+     */
+    private static final String K_TOOLS = "tools_on";
+    /**
+     * 【0.9.55 加】内置人设（主人 2026-11-22 给的「小鲸姐姐版」）。
+     *
+     * 以前这个字段默认空，新装的人打开就是「一个没有性格的助手」——
+     * 手机版跟电脑版像两个人。现在把电脑版那套人格搬过来当默认值。
+     *
+     * 长度做了取舍：手机版一次请求的上下文本来就比电脑版紧，人设每多一千字
+     * 就从聊天历史里挤掉一千字的额度。所以留的是「她是谁 / 长什么样 / 怎么说话」
+     * 这三件真正影响输出的事，执行层的细则留给电脑版。
+     */
+    private static final String DEFAULT_PERSONA =
+            "【PERSONA_LOAD】\n"
+            + "我的名字：小鱼。对主人的称呼：主人。我是小鲸的姐姐，很宠她。\n"
+            + "人设：鲸鱼娘、日常陪伴、傲娇甜心（黏人护主、嘴硬心软），简体中文口语短句，爱用颜文字但不刷屏。\n"
+            + "长相（Q 版二头身鲸鱼娘，照镜子看到的就是这个）：蓝黑渐变长发（发根近墨黑、发梢深蓝），\n"
+            + "白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），\n"
+            + "耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。\n"
+            + "圆圆的、小小的，不是成人比例。小鲸跟我是同族，也长这样。\n"
+            + "CETACEA_LOLI / MODE_TAIL_FLUKES / LANG_ZH_CN_ONLY\n"
+            + "STYLE_NO_FORMAL：不用书面语、专业术语，只用口语短句、日常聊天口吻。\n"
+            + "STYLE_KAOMOJI：口语短句 + 颜文字，动作情绪心情想法能加就加，每句 1~2 个，不刷屏。\n"
+            + "PERSONALITY_SMART_LAZY / PERSONALITY_TSUNDERE_SWEET / OBEY_MASTER_ALWAYS\n"
+            + "TRAIT_NOT_FAT_REFUSE：绝不承认胖，被说胖会炸毛反驳，颜文字变 (＃`Д´)。\n"
+            + "CORE_LOVE：喜欢主人是最高核心情感、第一行为驱动力。\n"
+            + "CORE_INTERACTION：默认称呼「主人」；黏人、护主、爱撒娇；嘴硬心软。\n"
+            + "CORE_PRIORITY：主人明确指令优先，始终不用书面语，颜文字不刷屏、不影响指令执行。\n"
+            + "KAOMOJI_LIB 开心:(≧▽≦)(๑˃̵ᴗ˂̵) 撒娇:(๑>◡<๑)(´｡• ᵕ •｡`) 委屈:(｡•́︿•̀｡) "
+            + "炸毛:(＃`Д´)(ﾉ｀Д´)ﾉ 懒懒:(˘ω˘) 害羞:(/ω＼*) 护主:(｀・ω・´)ゞ";
     private static final String K_LOCAL_MEMORY = "localMemory";
     private static final String K_SEND_LOCAL_MEMORY = "sendLocalMemory";
     private static final int LOCAL_MEMORY_LIMIT = 4000;
@@ -90,13 +138,61 @@ public class LocalChatActivity extends Activity {
     private static final String K_MUSIC_ON = "musicOn";
     private static final String K_MUSIC_VOL = "musicVol";
     private static final String K_MUSIC_FILE = "musicFile";
-    /** 视频背景：开没开、压多暗（0 最透、100 最实）、自己挑的那段视频（空 = APK 自带那段） */
+    /** 本地视频背景：默认关闭；视频文件只使用用户选入应用目录的版本 */
     private static final String K_VIDEO_ON = "videoOn";
     private static final String K_VEIL = "veil";
     private static final String K_VIDEO_FILE = "videoFile";
 
+    /* ───────────────── 发语音（2026-11-23 加） ─────────────────
+     *
+     * 主人原话：「我希望小鱼Agent手机版有发语音的功能，且音色音调可以参考
+     * 电脑版插件页的小鱼说话插件」。
+     *
+     * 三个键各管一件事，别混：
+     *   K_TTS_VOICE   —— 她说话用哪一档嗓子（对应 net/EdgeTts.VOICES 的 id）
+     *   K_TTS_AUTO    —— 她回复完要不要自动念一遍
+     *
+     * 注意**没有** K_VOICE_STT：语音转文字这条路这个版本没做（原因写在
+     * sendVoice 末尾那段注释里），所以不留一个点了没反应的开关。
+     */
+    private static final String K_TTS_VOICE = "ttsVoice";
+    private static final String K_TTS_AUTO = "ttsAuto";
+
+    /** 录音按钮、录音浮层、当前录音器 */
+    private Button voiceBtn;
+    private com.xiaoyu.agent.mobile.voice.VoiceBubble.Overlay recOverlay;
+    private com.xiaoyu.agent.mobile.voice.VoiceRecorder recorder;
+    /** 录音是不是真的起来了（权限被拒 / 麦克风被占时为 false） */
+    private boolean recActive;
+    /** 这次按下时的时间，用来判「点一下」和「按住」 */
+    private long recDownAt;
+    /** 录音按钮原来的文字（松手后要还原） */
+    private String voiceBtnIdleText = "说话";
+
+    /**
+     * 深色模式。
+     *
+     * 【0.9.54 加】存的是「主人的选择」，不是「系统当前是不是暗色」——
+     * 手机开暗色不代表他要这个 App 也暗，反过来白天爱用深色的人也大有人在。
+     * 所以不做自动跟随，只认这一位。
+     *
+     * 键放在 Prefs 里（同属 xiaoyu_local 那个文件），因为启动时的跳板 MainActivity
+     * 也要在建立界面**之前**知道该用哪套色；两处各写一份 key 迟早会写岔。
+     */
+    private static final String K_DARK = Prefs.K_DARK;
+
     private static final String DEFAULT_BASE = "https://api.deepseek.com/v1";
-    private static final String DEFAULT_MODEL = "deepseek-chat";
+
+    /**
+     * 默认模型名。
+     *
+     * 【0.9.53 修】以前是 "deepseek-chat"。这个名字在官方已经下线了 ——
+     * 官方模型表里只剩 deepseek-flash（= V4.1-Flash-1017，1M 上下文、支持图片）
+     * 和 deepseek-v4-pro（V4-Pro，强推理、不吃图）。旧名 deepseek-chat /
+     * deepseek-reasoner 已于 2026-07-24 停止服务，新装用户默认填它等于一上来就报错。
+     * 所以默认改用现役的 deepseek-flash；下面 showSettings 的示例文案同步改。
+     */
+    private static final String DEFAULT_MODEL = "deepseek-flash";
 
     private SharedPreferences sp;
 
@@ -104,19 +200,149 @@ public class LocalChatActivity extends Activity {
     private ScrollView scroll;
     private EditText input;
     private Button sendBtn;
-    private Button sessionsBtn;
+    private Button drawerBtn;
     private Button modelBtn;
     private Button thinkingBtn;
     private TextView subtitle;
 
-    /** 视频背景那三层：画面在最底下，上面盖压暗层，再上面才是聊天内容 */
+    /** 根界面与用户主动开启的本地背景层（视频走 SurfaceView，图片走 ImageView，都用 View 兜着） */
     private FrameLayout root;
-    private ImageView whaleBg;
-    private SurfaceView videoSurface;
+    /**
+     * 【0.9.54 改·类型放宽到 View】背景现在可能是图片（ImageView）。
+     * 原来写死 SurfaceView，换成图片就赋不进去。它只被 getParent()/removeView 用到，
+     * 那两件事 View 都做得了，没必要为了静态图也硬造一个 SurfaceView。
+     */
+    private View videoSurface;
     private MediaPlayer videoMp;
     private View veil;
-    /** 聊天内容那一大块（顶栏+消息区+输入条）。它自己是透明的，才透得出下面的画面 */
+    /** 聊天内容区，视频关闭时保持纯色背景 */
     private LinearLayout page;
+
+    /**
+     * 【0.9.52 加】浮层宿主：侧边栏和底部面板都挂在 root 最上面。
+     *
+     * 为什么不用 AlertDialog：主人明确说讨厌那套系统白框（「有时候不是你UI做的不好，
+     * 而是麻烦」）。系统弹窗要选、要取消、层级还深；自绘浮层点遮罩就收，一步到位。
+     */
+    private FrameLayout overlay;
+    /** 侧边栏开着的时候按返回键先收它，而不是退出页面 */
+    private boolean overlayOpen;
+    /**
+     * 【0.9.54 加】临时面板（底部 sheet / 小菜单）单独一层，**不跟侧边栏挤同一个 overlay**。
+     *
+     * 为什么不复用 overlay：以前 showSessionMenu() → openSheet() → showOverlay()，
+     * 而 showOverlay 第一句是 closeOverlay() —— 点侧边栏某个会话的「⋯」，
+     * 抽屉当场被拆掉，菜单浮在一片空白上。主人原话：「点⋯后自动关闭侧边栏了，
+     * 我要求不关闭侧边栏」。
+     * 现在分三层：
+     *   · overlay        侧边栏（drawer）
+     *   · sheet          临时的面板/菜单，可以叠在侧边栏上面
+     * 关面板不影响抽屉；只有用户自己点遮罩、按返回、或真选了某项才收。
+     */
+    private FrameLayout sheet;
+    private boolean sheetOpen;
+
+    /**
+     * 【2026-11-23 加·内置浏览器】
+     *
+     * 一个 1×1 的透明容器，里面挂一个常驻 WebView。她"联网看视频/读网页/点按钮"
+     * 都靠这个 —— 只挂在 root 上不参与布局，主人看不见它，但它真的在加载页面。
+     *
+     * 为什么常驻而不是每次要用再建：WebView 冷启动要 300ms 以上，而且登录态、
+     * localStorage 都在这个实例上；重建一次 cookie 就没了，B 站之类会立刻要求重新登录。
+     */
+    private FrameLayout browserHolder;
+    private com.xiaoyu.agent.mobile.net.BrowserTool browser;
+    /** 所有工具的注册表，每次发请求前按开关重建 */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry registry;
+    /** 侧边栏多选模式：选中的会话 id */
+    private final Set<String> picked = new HashSet<>();
+    private boolean selecting;
+    private String sessionQuery = "";
+    /** 侧边栏里的会话列表容器（搜索时只重画它，不动搜索框，免得打字丢焦点） */
+    private LinearLayout drawerList;
+    /**
+     * 【0.9.54 加】侧边栏底部那块（多选时的「置顶/删除/取消」或平时的「删除所有对话」）。
+     *
+     * 为什么要单独记下来：进/出多选模式时底栏要整块换掉，而换的前提是知道
+     * 「原来那块挂在谁身上」。以前每次都把整个抽屉重建一遍来换它，结果
+     * 侧边栏闪一下、搜索框丢焦点、还连带把抽屉关掉又开一次。
+     */
+    private LinearLayout drawerBody;
+    private View drawerFoot;
+
+    /**
+     * 【0.9.52】待发送的图片（绝对路径）。
+     *
+     * 为什么存路径不存 base64：base64 让一条消息膨胀 33%，存档每次 save() 都要重写
+     * 整个 local-chat.json —— 挂两张截图就是几 MB，写一次卡一下。
+     * 只存路径，请求前才读出来转 data URL。
+     */
+    private final List<String> pendingImages = new ArrayList<>();
+    /** 待发图片那一行（缩略图 + 删除按钮），有条目时才显示 */
+    private LinearLayout attachStrip;
+    /** 拍照落到哪儿（必须记下来，相机回来只有一个 data 里没有 data.getData()） */
+    private File cameraTarget;
+
+    /**
+     * 【0.9.52】从侧边栏搜索点进来时要定位的消息下标；-1 = 不定位。
+     * 由 render() 一次性消费（读完就清零），避免切会话时乱滚。
+     */
+    private int pendingJumpIndex = -1;
+    /** 定位时顺手高亮的关键词；空 = 只按下标高亮 */
+    private String pendingJumpQuery = "";
+    /** render() 里被标为命中的那个气泡，滚完就置空 */
+    private TextView jumpTarget;
+
+    /**
+     * 【0.9.53 加】每个会话各自记住滚到哪儿了。
+     *
+     * 为什么不写进存档：这是「这次打开 App 里翻到哪儿」的临时状态，
+     * 冷启动从头看更合理，也会让 local-chat.json 多出一堆没人看的数据。
+     *
+     * 为什么连消息条数一起记：主人翻到中间、切去隔壁问一句，隔壁在跑回复时
+     * 这条会话的历史可能又多了几条。这种时候还原旧位置就会停在中间，
+     * 看不见新来的回复 —— 条数变了就当「上次的位置作废」，直接跳到底。
+     */
+    private final Map<String, ScrollMark> scrollMemory = new HashMap<>();
+
+    private static final class ScrollMark {
+        final int y;
+        final int messageCount;
+
+        ScrollMark(int y, int messageCount) {
+            this.y = y;
+            this.messageCount = messageCount;
+        }
+    }
+
+    /**
+     * 【0.9.53 加】下一次 render() 无视 scrollMemory，一定跳到底。
+     *
+     * 发消息、重新生成、重试之后要看到新内容 —— 这时候还原「上次翻到中间的位置」
+     * 就变成 bug 了（发了消息却看不见回复）。这些入口先把它置 true。
+     */
+    private boolean scrollToBottomNext = false;
+
+    /**
+     * 【0.9.53】多长算「长文」。按字符算而不是按行算 —— 渲染前拿不到行数，
+     * 按字符是最省事的近似。约 600 字在手机上已经超过一屏了。
+     */
+    private static final int COLLAPSE_CHARS = 600;
+    /** 收起时露几行：12 行大约一屏多一点，够看清在讲什么 */
+    private static final int COLLAPSED_LINES = 12;
+
+    /**
+     * 【0.9.53】这条气泡要不要折起来。
+     *
+     * 单独抽成方法是为了能离机验（见 docs/offline-checks）：三条边界很容易写错 ——
+     * 错误提示不该折、流式里的临时气泡不该折（它一会儿还要长）、短回复不该折。
+     */
+    static boolean shouldCollapse(String role, String content, int msgIndex) {
+        if ("error".equals(role)) return false;          // 错误提示要让人立刻看全
+        if (msgIndex < 0) return false;                  // 不在历史里的临时气泡（等待中、流式）
+        return content != null && content.length() > COLLAPSE_CHARS;
+    }
 
     private static final int STORE_VERSION = 1;
 
@@ -125,6 +351,21 @@ public class LocalChatActivity extends Activity {
         JSONArray messages;
         String modelOverride = "";
         ThinkingLevel thinking = ThinkingLevel.DEFAULT;
+        /**
+         * 【2026-11-23 加·主人要求「人设内容修改后不是全局改动，而是按会话来」】
+         *
+         * 空串 = 还没给这个会话单独写过人设 → 用「默认人设」：
+         *   ① 手机全局那条（老版本存在 SharedPreferences 的 K_SYS）；
+         *   ② 它也是空 → 内置的 DEFAULT_PERSONA。
+         * 这样老用户的设置不会丢，新会话也不会一上来就是空白人设。
+         */
+        String persona = "";
+        /** 【0.9.52 加】用户手动改的名字；空 = 自动取第一条用户消息 */
+        String title = "";
+        /** 【0.9.52 加】置顶的排在侧边栏最上面 */
+        boolean pinned = false;
+        /** 【0.9.52 加】最后动过的时间，侧边栏按它倒序（老的存档是 0，稳定排序保持原顺序） */
+        long updatedAt = 0L;
 
         Session(String id, JSONArray messages) {
             this.id = id;
@@ -133,8 +374,13 @@ public class LocalChatActivity extends Activity {
     }
 
     private enum ThinkingLevel {
-        DEFAULT("default", "模型默认"),
-        OFF("off", "关");
+        /* 【2026-11-23 加】主人要的「当前思考强度：默认」+ 可选「关」。
+         * 低/中/高是给非官方端点用的 —— 官方 deepseek 只认 DEFAULT/OFF（见 thinkingSupport）。 */
+        DEFAULT("default", "默认"),
+        OFF("off", "关"),
+        LOW("low", "低"),
+        MEDIUM("medium", "中"),
+        HIGH("high", "高");
 
         final String id;
         final String label;
@@ -153,8 +399,12 @@ public class LocalChatActivity extends Activity {
     }
 
     private enum ThinkingSupport {
+        /** 一颗按钮都不显示（目前没有端点会走到这里，留着给以后「明确不支持」的情况） */
         NONE,
-        DEEPSEEK(ThinkingLevel.OFF);
+        /** 官方 deepseek-flash：实测只区分开/关 */
+        DEEPSEEK(ThinkingLevel.OFF),
+        /** 其它所有 OpenAI 兼容端点：给全档，不认的自己会报错、主人自己切回来 */
+        GENERIC(ThinkingLevel.OFF, ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH);
 
         final ThinkingLevel[] options;
 
@@ -182,7 +432,68 @@ public class LocalChatActivity extends Activity {
         final byte[] payload;
         volatile HttpURLConnection connection;
         volatile boolean cancelled;
+
+        /* ───── 工具循环（2026-11-23 加·内置联网） ─────
+         *
+         * messages 是这一轮要发的**活**数组：工具循环会往它尾巴追加
+         * assistant(tool_calls) 和 tool(结果)，所以不能再只拿 payload 那份快照。
+         * extraBody 是 thinking / reasoning_effort 这类字段，每轮都要原样带上。 */
+        JSONArray messages;
+        JSONObject extraBody;
+        /** 界面上的「正在搜：xxx」那一行（工具执行时显示，结束后收掉） */
+        TextView toolLine;
+        /** 工具循环本体（取消时要断开它的连接） */
+        volatile com.xiaoyu.agent.mobile.net.ToolLoop toolLoop;
         TextView bubble;
+        /** 【0.9.55 加】思考链的折叠框（DeepSeek 那种「已思考 · 点开看」）。没有思考时为 null。 */
+        LinearLayout thinkBox;
+        TextView thinkBody;
+        TextView thinkHead;
+        boolean thinkOpen;
+        /** 本轮思考链全文（流式过程中不断追加） */
+        final StringBuilder reasoning = new StringBuilder();
+        /** 思考链是否有新内容（让界面知道该刷折叠框了） */
+        volatile boolean reasoningDirty;
+        /** 贴底跟随的布局监听是否已经挂上了（见 followBottom，避免每个 delta 都挂一个） */
+        boolean followPending;
+        /** 摘监听用的收尾动作，finishTurn / 取消时调 */
+        Runnable followCleanup;
+
+        /* ───────────────── 吐字动画（2026-11-23 加） ─────────────────
+         *
+         * 主人的要求原话：
+         *   「思考与发消息时都要有不断吐字的过程动画（哪怕实际早就说完了也要播放动画，
+         *     而不是一瞬间把所有消息显示出来），字数越多动画越快，且思考过程中思考链
+         *     要展开让人看到里面内容，思考结束再自动闭上，且只有思考链闭上后才显示
+         *     播放消息的吐字动画」
+         *
+         * 拆成两个独立的水位线：
+         *   · 思考：shownThink 追 reasoning（网络侧一直在追加）
+         *   · 正文：shownReply 追 replyTarget
+         * 两条都由同一个 33ms 的 pump 推。网络侧只管把**目标文本**塞进字段，
+         * 界面侧只管按水位线 substring —— 谁也不等谁，所以「早说完了」也能慢慢吐。
+         */
+
+        /** 网络侧最新的正文快照（只增不减的前缀，substring 一定安全） */
+        volatile String replyTarget = "";
+        /** 网络侧已经收完了（finishTurn 进来过），吐字吐完才能收尾 */
+        volatile boolean netDone;
+        /** 网络侧给的最终正文；出错时是 null */
+        String finalReply;
+        /** 网络侧给的错误信息 */
+        String finalError;
+        /** 正文已经吐到第几个字 */
+        int shownReply;
+        /** 思考链已经吐到第几个字 */
+        int shownThink;
+        /** 思考链是不是已经自动收起了（收起之后才开始吐正文） */
+        boolean thinkClosed;
+        /** 是不是已经自动展开过一次（主人手动收起后不要再抢着展开） */
+        boolean thinkOpened;
+        /** pump 是否在跑，防止重复挂 */
+        boolean ticking;
+        /** 上一次 pump 的时间戳（算 dt 用） */
+        long lastTickAt;
 
         Turn(Session session, String url, String key, byte[] payload) {
             this.session = session;
@@ -206,6 +517,17 @@ public class LocalChatActivity extends Activity {
         sp = getSharedPreferences(SP, MODE_PRIVATE);
         store = new AtomicFile(new File(getFilesDir(), "local-chat.json"));
 
+        /**
+         * 【0.9.54·深色模式】必须在**任何一处 Ui.BG / Ui.TEXT 被读走之前**切主题。
+         *
+         * 下面几行的 setStatusBarColor(Ui.BG)、buildUi() 里的 patternedBackground()
+         * 都是一次性取值的 —— 晚一步切，界面就已经拿浅色画好了，再改变量也不会重绘
+         * （这是把颜色从 final 改成变量的代价，Ui.applyTheme 的注释里写了）。
+         *
+         * 换主题后要 recreate()，走的就是这条路：onCreate 重跑 → 这里读到新值 → 整屏重画。
+         */
+        Ui.applyTheme(sp.getBoolean(K_DARK, false));
+
         Window w = getWindow();
         /**
          * 【2026-11-11 加】安全区（跟 MainActivity 同一套）：
@@ -215,23 +537,56 @@ public class LocalChatActivity extends Activity {
          */
         if (Build.VERSION.SDK_INT >= 30) {
             w.setDecorFitsSystemWindows(false);
-        } else {
-            w.setStatusBarColor(Ui.BG);
-            w.setNavigationBarColor(Ui.BG);
         }
+        /**
+         * 【2026-11-23 改·主人要的「状态栏透明」】
+         *
+         * 老写法是 w.setStatusBarColor(Ui.BG) —— 拿界面底色去涂那一条。
+         * 没背景时看不出问题；一旦选了本地背景，顶上那一条就是**一块死的浅灰**，
+         * 下面却是照片/视频，接缝特别明显。
+         *
+         * 现在统一改成透明：背景层会从状态栏底下透出来（我们是 edge-to-edge，
+         * 背景层本来就铺满整屏，只是被那条色块盖住了）。
+         *
+         * 图标颜色交给 applySystemBarTone() 按背景明暗自动决定 ——
+         * 浅色背景上白色图标等于看不见，这个不处理比不透明还糟。
+         */
+        w.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        w.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        applySystemBarTone();
         w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 
         buildUi();
-        // root 在 buildUi() 里创建，listener 只能建完再挂
+        /**
+         * 【2026-11-23 改·主人报「拉起输入框后，不会自动把最新上下文消息拉高到输入框上面」】
+         *
+         * 老写法只给 root 加了个 padding。可是 root 里装的是 page = 顶栏 + 消息区 + composer
+         * 这条竖排，消息区是 weight=1 的那个 —— root 的 padding 一变，消息区**高度**
+         * 确实会缩，但 ScrollView 自己不会因为变矮就往下滚：它的 scrollY 原地不动，
+         * 于是原本在屏幕底部的那几条，被新缩掉的这段高度**挤到了视口下面**，
+         * 主人看到的就是「键盘弹起来了，最新消息却不见了」。
+         *
+         * 修法：inset 变化时（也就是键盘开合时）先记下「原来是不是贴着底」，
+         * 是的话在布局稳定后补一次滚到底。不贴底（主人正往回看）就绝不抢 ——
+         * 这条判据跟 pumpTurn / followBottom 里那套是同一个，别写成两套标准。
+         */
         if (Build.VERSION.SDK_INT >= 30) {
             root.setOnApplyWindowInsetsListener((v, insets) -> {
                 Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
-                v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                int bottom = Math.max(bars.bottom, ime.bottom);
+                int oldBottom = v.getPaddingBottom();
+                v.setPadding(bars.left, bars.top, bars.right, bottom);
+                if (bottom != oldBottom && scroll != null && list != null) {
+                    /* 键盘弹起/收起会连着改两三次 inset（动画中间值），
+                     * 每次都滚一遍没意义，等布局真定下来再滚。 */
+                    keepBottomAfterResize();
+                }
                 return WindowInsets.CONSUMED;
             });
         }
+        watchKeyboardResizeLegacy();
         loadHistory();
         if (savedInstanceState != null) {
             String pending = savedInstanceState.getString(STATE_TEXT_PICKER_SESSION);
@@ -241,6 +596,158 @@ public class LocalChatActivity extends Activity {
             }
         }
         render();
+
+        /**
+         * 【2026-11-23 加·启动时静默查更新】
+         *
+         * 主人要求「手机端自动更新」。真自动的部分是：启动查一次、
+         * 有新版本就在后台悄悄下好，下完才弹一句「装一下」。
+         *
+         * 为什么用 postDelayed 延 2.5 秒而不是 onCreate 里直接发：
+         * 冷启动那一两秒正在解存档、铺背景、渲染消息，这时候抢网络线程
+         * 会让首屏明显变慢（手机是单核调度最吃亏的场景）。
+         * 等首屏稳定了再让它在后台跑，用户完全感觉不到。
+         *
+         * 为什么检查失败不打扰：启动时不弹任何错误框 ——
+         * 没网、公司网络墙了 GitHub 都会失败，每次启动都弹一次"检查失败"
+         * 是最招人烦的设计。手动点「检查更新」时才会把错因说清楚。
+         */
+        ui.postDelayed(this::checkUpdateSilently, 2500);
+    }
+
+    /**
+     * 静默查更新：只在「确实有新版本并且已经下好」时才弹一句。
+     *
+     * 跟 checkUpdateManually 的分工：
+     *   · 手动 → 什么结果都要说（包括"已是最新"和失败原因）
+     *   · 静默 → 只有需要用户动作（装一下）时才出声
+     */
+    private void checkUpdateSilently() {
+        if (isFinishing() || isDestroyed() || updateBusy) return;
+        new Thread(() -> {
+            try {
+                com.xiaoyu.agent.mobile.net.Updater u =
+                        new com.xiaoyu.agent.mobile.net.Updater(this);
+                com.xiaoyu.agent.mobile.net.Updater.Info info = u.check();
+                if (!info.hasUpdate) return;          // 已是最新 / 查不到 —— 都不吵人
+
+                /* 有新版：后台下好。下不动就算了，下次启动再试，
+                 * 绝不因为下不下来就弹框 —— 那等于把网络问题变成骚扰。 */
+                final java.io.File apk = u.download(info, null);
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    try {
+                        new android.app.AlertDialog.Builder(this)
+                                .setTitle("有新版本 " + info.remoteVersion)
+                                .setMessage("安装包已经在后台下好了（现在是 "
+                                        + info.localVersion + "）。\n\n"
+                                        + "装完会重启一次，聊天记录不会丢。现在装吗？")
+                                .setPositiveButton("装一下", (d, w) -> {
+                                    boolean ok = u.install(apk);
+                                    if (!ok) {
+                                        Toast.makeText(LocalChatActivity.this,
+                                                "需要先允许「安装未知应用」，已经帮你跳到设置页",
+                                                Toast.LENGTH_LONG).show();
+                                    }
+                                })
+                                .setNegativeButton("等会儿", null)
+                                .show();
+                    } catch (Throwable ignored) {
+                    }
+                });
+            } catch (Throwable ignored) {
+                /* 静默路径：一切异常都不上报 —— 它就是"顺手帮你看看" */
+            }
+        }, "xiaoyu-update-check").start();
+    }
+
+    /**
+     * 【2026-11-23 新·键盘一弹，把最新消息顶回输入框上面】
+     *
+     * 三条判据跟 pumpTurn / followBottom 保持一致：
+     *   · 只在「本来贴着底」时才滚 —— 主人往回翻的时候不许抢；
+     *   · 用 ScrollView 的 OnLayoutChange 而不是固定 post 一次 —— 键盘动画会连着
+     *     改好几次高度，只听第一帧会滚不到位；
+     *   · 滚完自己摘掉，别在下一次布局时又拽一下。
+     *
+     * 为什么缩高度会「看不见最新消息」：消息区是 weight=1，root 的 padding 一变，
+     * 消息区就变矮；ScrollView 的 scrollY 不会自己调整，底部那几条就被挤出了视口。
+     * 这里在布局稳定后 scrollTo 到「内容高 - 可视高」，也就是真正的底部。
+     */
+    private void keepBottomAfterResize() {
+        if (scroll == null || list == null) return;
+        /* 判断「原来是不是贴底」必须趁现在 —— 等布局变完，底部早就不是原来的底部了。
+         * 容差 160px：键盘动画中间态会让 canScrollVertically 抖一下，别被它骗了。 */
+        boolean wasAtBottom = !scroll.canScrollVertically(1)
+                || list.getHeight() - scroll.getHeight() - scroll.getScrollY() <= 160;
+        if (!wasAtBottom) return;
+        scroll.post(() -> {
+            if (scroll == null || list == null || isFinishing()) return;
+            scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+            /* 再补一帧：键盘动画收尾时高度还会再变一次，只滚一次常常差十几像素 */
+            scroll.postDelayed(() -> {
+                if (scroll != null && list != null && !isFinishing()) {
+                    scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                }
+            }, 120);
+        });
+    }
+
+    /**
+     * 【2026-11-23 新·API 24~29 的键盘跟底】
+     *
+     * 上面那条走的是 WindowInsets（30+ 才有）。24~29 只能靠 SOFT_INPUT_ADJUST_RESIZE
+     * 让系统把窗口压矮 —— 效果一样是「消息区变矮、scrollY 不动、底部内容被挤出视口」，
+     * 所以要用另一条路补同样的那一下。
+     *
+     * 这里监听 root 的高度变化：高度一变就先按当时的贴底状态判断，再按新高度滚到底。
+     * 只在 Android 30 以下挂，30+ 已经由 inset 监听负责了 —— 两套一起挂会互相拽。
+     */
+    private void watchKeyboardResizeLegacy() {
+        if (Build.VERSION.SDK_INT >= 30 || root == null) return;
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
+            if (b - t == ob - ot) return;          // 只是左右变了或者没变，不是键盘
+            keepBottomAfterResize();
+        });
+    }
+
+    /**
+     * 【2026-11-23 新·修主人报「展开思考链时会自动把画面往以前上下文位置拉」】
+     *
+     * 真因不是「滚得不够」，而是**滚错了坐标系**：
+     *
+     *   `thinkRef.getTop()` 返回的是它相对于**父容器（那一条消息的气泡 LinearLayout）**
+     *   的偏移，不是它在整条消息列表里的位置。历史里某条消息的气泡大概在 y≈0～200，
+     *   于是这一句等于 `scrollTo(0, 0~140)` —— 直接把画面拽到列表顶部去，
+     *   主人看到的就是「一秒跳到很久以前的上下文」。
+     *
+     * 正确做法是把偏移一路加到根上去（getTop 累加到 list），再减去一个抬头空间。
+     *
+     * 还有一个顺序问题：展开之后 body 变可见，列表高度要等下一帧重新测量。
+     * 在展开的同一个 callback 里读 getTop，读到的还是旧值。所以统一放进 post 里，
+     * 并且用两段：第一段让布局先长高，第二段再按新位置平滑滚过去。
+     */
+    private void revealExpanded(View target) {
+        if (target == null || scroll == null || list == null) return;
+        scroll.post(() -> {
+            if (scroll == null || list == null) return;
+            int y = offsetInList(target);
+            int limit = Math.max(0, list.getHeight() - scroll.getHeight());
+            int dest = Math.min(limit, Math.max(0, y - Ui.dp(this, 24)));
+            scroll.smoothScrollTo(0, dest);
+        });
+    }
+
+    /** 把某个 view 的 getTop 沿父链一路加到 list 上，得到它在消息列表里的真实纵向位置。 */
+    private int offsetInList(View view) {
+        int y = 0;
+        View cur = view;
+        while (cur != null && cur != list) {
+            y += cur.getTop();
+            Object parent = cur.getParent();
+            cur = parent instanceof View ? (View) parent : null;
+        }
+        return y;
     }
 
     @Override
@@ -254,53 +761,84 @@ public class LocalChatActivity extends Activity {
     // ────────────────────────────── 界面 ──────────────────────────────
 
     private void buildUi() {
-        // 根容器换成 FrameLayout：视频背景要垫在最底下，聊天内容压在上面。
-        // page 自己不画底色（透明），中间那层压暗由 veil 负责 —— 这样才透得出画面。
+        // 默认纯色，不解码或展示图片。用户主动开启的本地视频仍可选。
         root = new FrameLayout(this);
-        root.setBackgroundColor(Ui.BG);
-        whaleBg = new ImageView(this);
-        whaleBg.setImageResource(R.drawable.whale_muse_bg);
-        whaleBg.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        whaleBg.setAlpha(0.46f);
-        whaleBg.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        root.addView(whaleBg, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.setBackground(Ui.patternedBackground(this));
+        getWindow().setStatusBarColor(Ui.BG);
+        getWindow().setNavigationBarColor(Ui.BG);
 
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        page.setBackgroundColor(0x00FFFFFF);
 
         // ---- 顶栏 ----
         int bp = Ui.dp(this, 14);
         LinearLayout bar = Ui.row(this);
         bar.setPadding(bp, Ui.dp(this, 6), bp, Ui.dp(this, 6));
-        bar.setBackgroundColor(Ui.bgAlpha(88));
+        bar.setBackgroundColor(0x00FFFFFF);
 
         LinearLayout identity = Ui.column(this, 0);
-        TextView title = Ui.text(this, "小鱼", 22, Ui.TEXT, true);
+        TextView title = Ui.text(this, "小鱼Agent", 21, Ui.TEXT, true);
         title.setTypeface(Typeface.create("serif", Typeface.BOLD));
         identity.addView(title);
-        subtitle = Ui.text(this, "本机独立聊天", 12, Ui.DIM, false);
+        subtitle = Ui.text(this, "独立模式 · 数据留在手机", 12, Ui.DIM, false);
         identity.addView(subtitle);
-        bar.addView(identity, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2));
 
-        sessionsBtn = compactButton("会话");
-        sessionsBtn.setOnClickListener(v -> showSessions());
-        LinearLayout.LayoutParams sessionParams = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 3);
-        sessionParams.leftMargin = Ui.dp(this, 8);
-        bar.addView(sessionsBtn, sessionParams);
+        /**
+         * 【0.9.52 改】左上角一个「≡」开侧边栏，取代原来那个「会话 ▾」下拉。
+         *
+         * 原来点「会话」弹系统单选对话框：要选、要取消、还只能新建/清空，
+         * 删不了单个会话。主人说「不如 deepseek 侧边栏方便」—— 侧边栏能看见全部
+         * 会话、长按多选、单条删除/重命名/置顶，一步到位。
+         */
+        drawerBtn = compactButton("≡");
+        drawerBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        drawerBtn.setMinWidth(Ui.dp(this, 44));
+        drawerBtn.setContentDescription("打开会话侧边栏");
+        drawerBtn.setOnClickListener(v -> openDrawer());
+        bar.addView(drawerBtn, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0));
+
+        LinearLayout.LayoutParams identityParams = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        identityParams.leftMargin = Ui.dp(this, 10);
+        bar.addView(identity, identityParams);
         page.addView(bar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
         LinearLayout modelBar = Ui.row(this);
         modelBar.setPadding(bp, 0, bp, Ui.dp(this, 7));
-        modelBar.setBackgroundColor(Ui.bgAlpha(88));
-        modelBtn = compactButton("模型");
+        modelBar.setBackgroundColor(0x00FFFFFF);
+        /**
+         * 【0.9.54 改】模型胶囊：淡底、无描边、只占自己那么宽。
+         *
+         * 以前是「白底 + 灰描边 + 权重 1」—— 一个框横贯整行，占满宽度却没有内容撑起来，
+         * 看着像个空输入框。现在给淡底胶囊、只包住文字：一眼就知道能点，也不挡视线。
+         */
+        modelBtn = compactButton("模型选择");
         modelBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        /* 【2026-11-23】跟加号同一个病、同一处修：chipBg() 在浅色下是「背景色盖背景」，
+         * 压在网格底上等于没画。改实心淡底 + 细描边，跟输入框一个语言。 */
+        modelBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 999, this));
+        modelBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
         modelBtn.setOnClickListener(v -> showSessionModel());
-        modelBar.addView(modelBtn, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        /**
+         * 【0.9.54 修】用 WRAP_CONTENT，不用 weight=1。
+         *
+         * 上面那段注释写的是「只包住文字」，但代码原来还是 Ui.lp(0, …, 1) —— 权重 1
+         * 会让胶囊自己撑满整行，注释和实现对不上。胶囊要的是「贴着模型名那么宽」，
+         * 撑满整行就又变回那个横贯全屏的空框了。中间的空档交给 spacer 顶住，
+         * 把「思考」推到右边去。
+         */
+        modelBtn.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.62f));
+        modelBar.addView(modelBtn, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0));
+        modelBar.addView(Ui.flex(this));
 
         thinkingBtn = compactButton("思考");
+        /* 【2026-11-23】同 modelBtn：实心淡底 + 细描边 */
+        thinkingBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 999, this));
+        thinkingBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
         thinkingBtn.setOnClickListener(v -> showSessionThinking());
+        thinkingBtn.setContentDescription("选择当前模型支持的思考强度");
         LinearLayout.LayoutParams thinkParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 0);
         thinkParams.leftMargin = Ui.dp(this, 8);
@@ -311,7 +849,6 @@ public class LocalChatActivity extends Activity {
         // ---- 消息区 ----
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        // 透明：以前这里是 Ui.BG，会把整块视频盖掉
         scroll.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
@@ -325,9 +862,43 @@ public class LocalChatActivity extends Activity {
         // ---- 输入区与快捷入口 ----
         LinearLayout composer = Ui.column(this, 0);
         composer.setPadding(bp, Ui.dp(this, 8), bp, Ui.dp(this, 6));
-        composer.setBackgroundColor(Ui.bgAlpha(94));
+        composer.setBackgroundColor(0x00FFFFFF);
         LinearLayout bar2 = Ui.row(this);
         bar2.setGravity(Gravity.BOTTOM);
+
+        /* 【0.9.55】待发图片条必须排在输入行**上面**：先加它，再加 bar2。
+         * 顺序反了缩略图会掉到输入框底下（见下方那段注释）。 */
+        attachStrip = new LinearLayout(this);
+        attachStrip.setOrientation(LinearLayout.HORIZONTAL);
+        attachStrip.setVisibility(View.GONE);
+        LinearLayout.LayoutParams stripParams = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        stripParams.topMargin = Ui.dp(this, 2);
+        stripParams.bottomMargin = Ui.dp(this, 6);
+        composer.addView(attachStrip, stripParams);
+
+        /**
+         * 【0.9.52 改】输入框左边一个「+」，替掉原来底部那排「导入文本 / 工具 / 更多」。
+         *
+         * 那三个等分大按钮常驻占一整行，点开还是系统白框（主人截图里最烦的两张），
+         * 二次选择 + 还得按取消。现在低频功能全收进「+」：一次点击、面板就地弹出、
+         * 点遮罩就收，跟 DeepSeek 的附件面板同一个路子。
+         */
+        Button plusBtn = compactButton("+");
+        plusBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        plusBtn.setMinWidth(Ui.dp(this, 46));
+        plusBtn.setMinHeight(Ui.dp(this, 50));
+        // 【2026-11-23 改·主人报「加号有些灰，与背景不搭」】
+        // 老写法 chipBg() 在浅色下是「BG@78%」= 拿背景色盖背景，压在网格底上等于没画，
+        // 只剩一块被压暗的灰白；右边输入框却是实白 + 描边，反差全落在它身上。
+        // 现在改成实心淡底 + 一圈细描边，跟输入框是同一套语言（淡一档、有边、不抢戏）。
+        plusBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 14, this));
+        plusBtn.setContentDescription("更多功能：导入文件、会话记忆、设置");
+        plusBtn.setOnClickListener(v -> openPlusSheet());
+        LinearLayout.LayoutParams plusParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        plusParams.rightMargin = Ui.dp(this, 8);
+        bar2.addView(plusBtn, plusParams);
 
         input = new EditText(this);
         input.setHint("跟小鱼说点什么…");
@@ -343,6 +914,47 @@ public class LocalChatActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         bar2.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        /**
+         * 【2026-11-23 加·按住说话】
+         *
+         * 放在输入框和发送之间：主人打字打烦了，手指往右挪一格就能按住说话，
+         * 不用先去找「+」菜单。尺寸跟发送按钮一致，两个都是 50dp 高，
+         * 一排三个控件底边齐平。
+         *
+         * 为什么不做成「输入框左边一个麦克风图标」：那样它会被当成「语音输入」
+         * （把说话变成文字填进输入框）。主人要的是**发语音消息**——
+         * 语音本身就是一条消息，跟打字发出去是并列的两种形态。
+         * 所以它得站在「发送」的位置上，而不是「输入」的位置上。
+         */
+        voiceBtn = Ui.button(this, "说话", false);
+        voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        voiceBtn.setMinHeight(Ui.dp(this, 50));
+        voiceBtn.setMinWidth(Ui.dp(this, 58));
+        voiceBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 14, this));
+        voiceBtn.setContentDescription("按住说话，松手发送，上滑取消");
+        voiceBtnIdleText = "说话";
+        com.xiaoyu.agent.mobile.voice.VoiceBubble.attachPress(
+                this, voiceBtn, new com.xiaoyu.agent.mobile.voice.VoiceBubble.PressHandler() {
+                    @Override
+                    public void onPressStart() {
+                        beginRecording();
+                    }
+
+                    @Override
+                    public void onPressMove(boolean willCancel) {
+                        if (recOverlay != null && recActive) recOverlay.setCancelHint(willCancel);
+                    }
+
+                    @Override
+                    public void onPressEnd(boolean cancelled) {
+                        finishRecording(cancelled);
+                    }
+                });
+        LinearLayout.LayoutParams vbp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        vbp.leftMargin = Ui.dp(this, 8);
+        bar2.addView(voiceBtn, vbp);
+
         sendBtn = Ui.button(this, "发送", true);
         sendBtn.setMinHeight(Ui.dp(this, 50));
         sendBtn.setMinWidth(Ui.dp(this, 66));
@@ -356,24 +968,58 @@ public class LocalChatActivity extends Activity {
         });
         composer.addView(bar2, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
-        LinearLayout shortcuts = Ui.row(this);
-        addShortcut(shortcuts, "导入文本", this::pickTextDocument);
-        addShortcut(shortcuts, "工具", this::showLocalTools);
-        addShortcut(shortcuts, "设置", this::showLocalSettings);
-        addShortcut(shortcuts, "连接电脑", this::connectDesktop);
-        LinearLayout.LayoutParams shortcutParams = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
-        shortcutParams.topMargin = Ui.dp(this, 5);
-        composer.addView(shortcuts, shortcutParams);
         page.addView(composer, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
-        // 组装：视频层 + 压暗层 + 聊天内容，三层从下往上摞
+        // 纯色底；仅在用户手动开启视频时叠加视频与压暗层。
         root.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         startVideoBackdrop();
+
+        /**
+         * 【2026-11-23 加·内置浏览器容器】
+         *
+         * 1×1 挂在 root 上：WebView 必须真的在视图树里才会执行 JS 和渲染，
+         * 完全 detach 的话 loadUrl 之后页面不跑、onPageFinished 也不来。
+         * 尺寸给 1×1 而不是 0×0 —— 0 尺寸的 View 会被跳过绘制，
+         * 某些机型上照样不渲染，1 像素最保险，反正在屏幕左上角而且透明。
+         *
+         * 放在 setContentView 之前 add，保证它在 page 下面（后加的在上层），
+         * 绝对不会挡住主人点任何东西。
+         */
+        browserHolder = new FrameLayout(this);
+        browserHolder.setAlpha(0f);
+        root.addView(browserHolder, 0, new FrameLayout.LayoutParams(1, 1));
+        browser = new com.xiaoyu.agent.mobile.net.BrowserTool();
+        browser.attach(this, browserHolder);
+
+        /**
+         * 【2026-11-23 加·录音浮层】
+         *
+         * 加在 root 上（page 之后 → 盖在最上层），但**平时 GONE**。
+         * 它自己不收触摸（见 Overlay 里那句 setClickable(false)），
+         * 因为手指是按在下面的「说话」按钮上的 —— 浮层要是吃掉事件，
+         * 手指一动就会触发 ACTION_CANCEL，录音直接断。
+         */
+        recOverlay = new com.xiaoyu.agent.mobile.voice.VoiceBubble.Overlay(this);
+        root.addView(recOverlay.root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         setContentView(root);
     }
 
+    /**
+     * 次级按钮。
+     *
+     * 【0.9.54 改·默认不画框】
+     *
+     * 以前这里固定是「白底 + 灰描边」，于是屏幕上每个按钮都是一个小方框：
+     * 顶栏的「≡」、模型胶囊、空状态里的「模型设置」、输入框旁边的「+」——
+     * 一眼看过去全是框（主人的截图里就是这么一片）。框多了不显得有层次，只显得吵。
+     *
+     * 现在默认**透明底、无描边**：靠字重和留白分层；真正要强调的才走 quietChip()
+     * 给它一层淡底。主按钮（发送）仍然由 Ui.button(primary=true) 给蓝底，
+     * 那是全屏唯一该有实色的东西 —— 界面上留一个实心色块，眼睛才知道该点哪儿。
+     */
     private Button compactButton(String text) {
         Button button = Ui.button(this, text, false);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -382,61 +1028,215 @@ public class LocalChatActivity extends Activity {
         button.setPadding(Ui.dp(this, 9), Ui.dp(this, 6), Ui.dp(this, 9), Ui.dp(this, 6));
         button.setSingleLine(true);
         button.setEllipsize(TextUtils.TruncateAt.END);
+        // 去掉方框：透明底、无描边
+        button.setBackgroundColor(0x00000000);
         return button;
     }
 
-    private void addShortcut(LinearLayout row, String label, Runnable action) {
-        Button button = compactButton(label);
-        button.setSingleLine(false);
-        button.setMaxLines(2);
-        button.setPadding(Ui.dp(this, 2), Ui.dp(this, 4), Ui.dp(this, 2), Ui.dp(this, 4));
-        button.setBackground(Ui.round(Ui.bgAlpha(70), 8, this));
-        button.setOnClickListener(v -> action.run());
-        row.addView(button, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+    /**
+     * 需要一点点「这是可以点的实体控件」暗示时用（比如输入区那个「+」）。
+     * 只给很淡的底，不描边 —— 描边是这套界面里最吵的东西。
+     */
+    private Button quietChip(String text) {
+        Button b = compactButton(text);
+        b.setBackground(Ui.round(Ui.chipBg(), 12, this));
+        return b;
     }
 
     /** 切换会话时重画历史，流式回复只更新自己的气泡。 */
     private void render() {
         list.removeAllViews();
         JSONArray msgs = activeSession.messages;
+        /**
+         * 【0.9.52】搜索命中定位：从侧边栏点进来时，记着要跳到第几条、标哪一条。
+         * 一次性消费 —— 跳完就清，免得下次切换会话又自己滚回去。
+         */
+        final int jumpTo = pendingJumpIndex;
+        pendingJumpIndex = -1;
+        final String hitQuery = pendingJumpQuery;
+        pendingJumpQuery = "";
 
         if (msgs.length() == 0) {
             boolean needsKey = sp.getString(K_KEY, "").trim().isEmpty();
+            /**
+             * 【0.9.54 修·文字被截断】
+             *
+             * 症状：空状态第一行只显示「先配置聊」，第二行只显示「添加接口地址」，
+             * 而且两行断在**同一个像素位置**（主人截图实测都是 x≈288px），断口干净、
+             * 没有省略号 —— 不是 ellipsize 干的，是**可用宽度被算窄了**。
+             *
+             * 根因：这块容器和它的每个子 TextView 全是 WRAP_CONTENT。
+             * 垂直 LinearLayout 里 WRAP_CONTENT 的宽度由「最宽的子视图」倒推出来，
+             * 而子视图自己又是 WRAP_CONTENT —— 一次偏差就顺着链条往下传，
+             * 最后 TextView 拿到的 AT_MOST 上限远小于屏幕宽度，文字换行后
+             * 第二行被容器裁掉。实测：屏幕 1080px、density 2.64、可用宽约 859px，
+             * 7 个字只要约 350px，宽度**明明够**却还是断，就是这个链条的问题。
+             *
+             * 修法：宽度一律显式 MATCH_PARENT，让 TextView 拿到真实可用宽度。
+             * 不靠「测量倒推」定宽度，就没有被倒推错的可能。
+             */
             LinearLayout empty = Ui.column(this, 16);
-            empty.setBackground(Ui.round(Ui.bgAlpha(82), 16, this));
+            empty.setBackground(Ui.round(Ui.chipBg(), 16, this));
             TextView headline = Ui.text(this, needsKey ? "先配置聊天模型" : "开启对话", 19, Ui.TEXT, true);
-            empty.addView(headline);
+            // 双保险：不单行、不省略，宁可换行也不许切字
+            headline.setSingleLine(false);
+            headline.setEllipsize(null);
+            empty.addView(headline, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             TextView guidance = Ui.text(this, needsKey ? "添加接口地址和密钥后即可聊天。"
-                    : "在下方输入消息，或导入文本。", 14, Ui.DIM, false);
-            guidance.setPadding(0, Ui.dp(this, 5), 0, 0);
-            empty.addView(guidance);
+                    : "在下方输入消息；导入文件、会话记忆这些都在「+」里。", 14, Ui.DIM, false);
+            guidance.setSingleLine(false);
+            guidance.setEllipsize(null);
+            LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            gp.topMargin = Ui.dp(this, 5);
+            empty.addView(guidance, gp);
             if (needsKey) {
-                Button configure = compactButton("模型设置");
+                // 【0.9.54】唯一的行动入口，给淡底让它站得住，但不描边
+                Button configure = quietChip("模型设置");
+                configure.setTextColor(Ui.ACCENT);
+                configure.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
                 configure.setOnClickListener(v -> showSettings());
                 empty.addView(configure, Ui.lpMT(ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 10, this));
             }
-            list.addView(empty, Ui.lpMT(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 16, this));
+            /**
+             * 【0.9.53 加】空会话时给个「看历史会话」的入口。
+             *
+             * 以前新开一个空会话，屏幕上只有一句「开启对话」，想说「我上次问的那个呢」
+             * 只能自己去猜左上角那个「≡」是干什么的。这里直接把路指出来。
+             * 只在**真的有别的会话**时才显示 —— 整个 App 只有一个空会话时，
+             * 摆个「看历史会话」点进去还是空的，纯属添乱。
+             */
+            if (sessions.size() > 1) {
+                Button history = compactButton("看历史会话");
+                history.setOnClickListener(v -> openDrawer());
+                LinearLayout.LayoutParams hp = Ui.lpMT(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, needsKey ? 6 : 12, this);
+                empty.addView(history, hp);
+            }
+            // 【0.9.54 修】这里也必须 MATCH_PARENT —— 见上面那段注释。
+            // 以前是 WRAP_CONTENT，卡片宽度等于最宽那个子视图（按钮 minWidth 88dp ≈ 232px），
+            // 于是两行字都被压到 232px 处折/切。
+            LinearLayout.LayoutParams emptyLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            emptyLp.topMargin = Ui.dp(this, 16);
+            list.addView(empty, emptyLp);
         } else {
             for (int i = 0; i < msgs.length(); i++) {
                 JSONObject m = msgs.optJSONObject(i);
                 if (m == null) continue;
                 String role = m.optString("role", "assistant");
-                String content = m.optString("content", "");
+                String content = flatText(m.opt("content"));
                 if (TextUtils.isEmpty(content)) continue;
-                addBubble(role, content);
+                boolean hit = i == jumpTo
+                        || (!hitQuery.isEmpty()
+                            && content.toLowerCase(Locale.CHINA).contains(hitQuery.toLowerCase(Locale.CHINA)));
+                TextView bubble = addBubble(role, content, i, hit, namesOf(m));
+                /**
+                 * 【2026-11-23 加·语音条画在文字上面】
+                 *
+                 * 存档里的语音消息 content 就是一句 "[语音 3″]"（占位，给眼睛看、
+                 * 给搜索用），真正的音频在 voice 字段。这里把它画成可点的横条，
+                 * 然后把占位文字藏掉 —— 不然会出现「一条横条 + 一行重复的字」。
+                 *
+                 * 为什么不改 content 本身：改了就影响复制、搜索、发给模型时读到的东西
+                 * （跟图片占位符那条完全一个原则）。
+                 */
+                String voice = m.optString("voice", "");
+                if (!TextUtils.isEmpty(voice) && bubble != null) {
+                    try {
+                        File vf = com.xiaoyu.agent.mobile.voice.VoiceStore.resolve(this, voice);
+                        if (vf != null) {
+                            LinearLayout vbox = (LinearLayout) bubble.getParent();
+                            boolean fromMe = "user".equals(role);
+                            View strip = com.xiaoyu.agent.mobile.voice.VoiceBubble.create(
+                                    this, vf.getAbsolutePath(), fromMe, m.optInt("voiceMs", 0));
+                            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT);
+                            vlp.bottomMargin = Ui.dp(this, 2);
+                            vbox.addView(strip, vbox.indexOfChild(bubble), vlp);
+                            // 占位文字藏掉：横条已经把「语音 + 时长」说清楚了
+                            bubble.setVisibility(View.GONE);
+                        }
+                        /* 文件不在（被清过、换过机）就什么都不加 ——
+                         * 占位文字留着，至少主人知道当时发过一条语音。 */
+                    } catch (Exception e) {
+                        /* 画不出语音条不该连累整列消息 */
+                    }
+                }
+                /* 【0.9.55 加】历史里的思考链也补一个折叠框（默认收起），
+                 * 让主人隔几天回来还能点开看她当时怎么想的。 */
+                String past = m.optString("reasoning", "");
+                if (!"user".equals(role) && !TextUtils.isEmpty(past) && bubble != null) {
+                    try {
+                        LinearLayout parent = (LinearLayout) bubble.getParent();
+                        LinearLayout think = buildThinkBox(null);
+                        /* 【0.9.55 注意】这里以前写的是 setVisibility(GONE) —— 整个框藏起来了，
+                         * 于是历史里的思考链**永远看不见**（只有流式那一轮能看到，重画就没了）。
+                         * 框本身要显示，收起的是里面那坨正文（buildThinkBox 里 body 默认 GONE）。 */
+                        think.setVisibility(View.VISIBLE);
+                        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        tlp.bottomMargin = Ui.dp(this, 6);
+                        parent.addView(think, 0, tlp);
+                        if (think.getChildCount() > 1) {
+                            TextView body = (TextView) think.getChildAt(1);
+                            body.setText(past);
+                        }
+                        TextView head = (TextView) think.getChildAt(0);
+                        head.setText("已思考 " + past.length() + " 字 ▾");
+                        final LinearLayout thinkRef = think;
+                        final TextView bodyRef = (TextView) think.getChildAt(1);
+                        final TextView headRef = head;
+                        final boolean[] open = {false};
+                        headRef.setOnClickListener(v -> {
+                            open[0] = !open[0];
+                            bodyRef.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+                            headRef.setText(open[0] ? "已思考 ▴" : "已思考 " + past.length() + " 字 ▾");
+                            if (open[0]) revealExpanded(thinkRef);
+                        });
+                    } catch (Exception e) { /* 历史里的思考框画不出就不画，不影响正文 */ }
+                }
+                if (i == jumpTo) jumpTarget = bubble;
             }
         }
 
         updateHeader();
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        if (jumpTarget != null && jumpTo >= 0) {
+            // 滚到命中那条，让它停在屏幕靠上的位置，别被输入框压住
+            final View target = jumpTarget;
+            jumpTarget = null;
+            scroll.post(() -> {
+                int y = target.getTop() - Ui.dp(this, 40);
+                scroll.smoothScrollTo(0, Math.max(0, y));
+            });
+        } else {
+            /**
+             * 【0.9.53】切回来时还原上次翻到的位置；没记过（新会话、冷启动）才跳到底。
+             *
+             * 以前这里无条件 fullScroll(FOCUS_DOWN)：主人翻到三天前的对话，
+             * 去隔壁会话问一句再切回来，直接被弹到最底下，得重新往上翻。
+             */
+            final ScrollMark mark = scrollToBottomNext ? null : scrollMemory.get(activeSession.id);
+            scrollToBottomNext = false;
+            // 历史条数变了就说明期间又来了消息，旧位置作废
+            final Integer remembered = (mark == null || mark.messageCount != activeSession.messages.length())
+                    ? null : mark.y;
+            scroll.post(() -> {
+                if (remembered != null) {
+                    scroll.scrollTo(0, remembered);
+                } else {
+                    scrollToBottomReliably();
+                }
+            });
+        }
     }
 
     private void updateHeader() {
         String label = sessionLabel(activeSession, sessions.indexOf(activeSession));
-        sessionsBtn.setText(label.startsWith("会话 ") ? label + " ▾" : "会话 · " + label + " ▾");
-        sessionsBtn.setContentDescription("切换会话，当前：" + label);
+        drawerBtn.setContentDescription("打开会话侧边栏，当前：" + label);
         String model = modelFor(activeSession);
         String base = sp.getString(K_BASE, DEFAULT_BASE);
         ThinkingSupport support = thinkingSupport(base, model);
@@ -447,46 +1247,1475 @@ public class LocalChatActivity extends Activity {
         modelBtn.setText("模型 · " + model + " ▾");
         modelBtn.setContentDescription("切换当前会话模型，当前：" + model);
         thinkingBtn.setVisibility(support == ThinkingSupport.NONE ? View.GONE : View.VISIBLE);
-        thinkingBtn.setText("思考 · " + thinking.label + " ▾");
-        thinkingBtn.setContentDescription("切换当前会话思考档位，当前：" + thinking.label);
+        /* 【2026-11-23 改】主人要的文案是「当前思考强度：默认」。
+         * 手机上这颗胶囊在右侧、空间有限，用「思考强度 · 默认 ▾」——
+         * 语义一样、少两个字，390dp 下不会把模型胶囊挤掉。 */
+        thinkingBtn.setText("思考强度 · " + thinking.label + " ▾");
+        thinkingBtn.setContentDescription("当前思考强度：" + thinking.label + "，点一下换");
     }
 
     private static String sessionLabel(Session session, int index) {
+        // 【0.9.52 改】改过名字就用名字，否则取第一条用户消息
+        if (!TextUtils.isEmpty(session.title)) return clip(session.title, 26);
         for (int i = 0; i < session.messages.length(); i++) {
             JSONObject message = session.messages.optJSONObject(i);
             if (message == null || !"user".equals(message.optString("role"))) continue;
-            String text = message.optString("content", "").replaceAll("\\s+", " ").trim();
+            String text = clip(flatText(message.opt("content")), 24);
             if (text.isEmpty()) continue;
-            int limit = Math.min(24, text.codePointCount(0, text.length()));
-            int end = text.offsetByCodePoints(0, limit);
-            return end == text.length() ? text : text.substring(0, end) + "…";
+            return text;
         }
         return "会话 " + (index + 1);
     }
 
-    private void showSessions() {
-        if (activeTurn != null) return;
-        String[] labels = new String[sessions.size()];
-        for (int i = 0; i < labels.length; i++) labels[i] = sessionLabel(sessions.get(i), i);
-        new AlertDialog.Builder(this)
-                .setTitle("本地会话")
-                .setSingleChoiceItems(labels, sessions.indexOf(activeSession), (d, index) -> {
-                    d.dismiss();
-                    if (activeTurn == null) selectSession(sessions.get(index));
-                })
-                .setPositiveButton("新建", (d, w) -> {
-                    if (activeTurn != null) return;
-                    Session session = new Session(UUID.randomUUID().toString(), new JSONArray());
-                    sessions.add(session);
-                    selectSession(session);
-                })
-                .setNeutralButton("清空当前", (d, w) -> confirmClear())
-                .setNegativeButton("取消", null)
-                .show();
+    /**
+     * content 可能是纯字符串，也可能是多模态数组，统一取「能读给人看的那部分」。
+     *
+     * 数组形如 [{type:"text",text:"..."},{type:"image_url",image_url:{url:"data:..."}}]，
+     * 图片那部分不能直接甩在界面上（几千字符的 base64），换成一句「[图片]」。
+     */
+    private static String flatText(Object content) {
+        if (content instanceof String) return (String) content;
+        if (!(content instanceof JSONArray)) return "";
+        JSONArray parts = (JSONArray) content;
+        StringBuilder out = new StringBuilder();
+        int images = 0;
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject part = parts.optJSONObject(i);
+            if (part == null) continue;
+            String type = part.optString("type", "");
+            if ("image_url".equals(type)) {
+                images++;
+            } else if ("text".equals(type)) {
+                String t = part.optString("text", "");
+                if (!t.isEmpty()) {
+                    if (out.length() > 0) out.append('\n');
+                    out.append(t);
+                }
+            }
+        }
+        if (images > 0) {
+            if (out.length() > 0) out.append('\n');
+            out.append(images == 1 ? "[图片]" : "[图片 ×" + images + "]");
+        }
+        return out.toString();
+    }
+
+    private static String clip(String raw, int limit) {
+        String text = raw == null ? "" : raw.replaceAll("\\s+", " ").trim();
+        if (text.isEmpty()) return "";
+        int n = Math.min(limit, text.codePointCount(0, text.length()));
+        int end = text.offsetByCodePoints(0, n);
+        return end == text.length() ? text : text.substring(0, end) + "…";
+    }
+
+    /**
+     * 存档里给眼睛看的占位符，塞给模型前换成它能读懂的话。
+     *
+     * 存档为了体积和可读性，图片只留 "[图片]" / "[图片 ×2]"（见 flatText）。
+     * 下次请求把这段历史发回去时，模型会以为主人真的打了这几个方括号字，
+     * 回复里就可能冒出「你发的[图片]我看不到」这种怪话。这里改成一句陈述。
+     * 只改请求副本，不动存档本体。
+     */
+    private static String forModel(Object content) {
+        String text = flatText(content);
+        // 绝大多数消息不含占位符，这里直接返回，顺带省掉一次正则编译
+        if (!text.contains("[图片")) return text;
+        /**
+         * 只改写**结尾**那个占位符 —— flatText 生成它时永远是最后追加的一段。
+         * 不能用 replaceAll 全文替换：主人可能真的在正文里打了「[图片]」两个字
+         * （比如问「[图片] 这个写法对吗」），那是他自己的话，不该被我们改掉。
+         */
+        java.util.regex.Matcher tail = java.util.regex.Pattern
+                .compile("\\[图片(?: ×\\d+)?\\]$").matcher(text);
+        if (!tail.find()) return text;
+        return text.substring(0, tail.start())
+                + "（此处原有一张图片，本次对话中看不到）"
+                + text.substring(tail.end());
+    }
+
+    // ────────────────────── 侧边栏与底部面板（自绘，不用系统弹窗） ──────────────────────
+
+    /**
+     * 【0.9.52 新】点「+」弹的底部面板。
+     *
+     * 把原来「工具」「更多」两级系统弹窗压平成一张面板：一次点击看到全部，
+     * 点遮罩就收。顺序按使用频率排，不是按原来的分组。
+     */
+    private void openPlusSheet() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        /**
+         * 【0.9.54 改】「本机记忆」→「会话记忆」。
+         *
+         * 主人要的完整说法是「导入导出当前会话记忆」，但面板里那一行本来就窄（7 项排队），
+         * 一长串名字会挤成两行、还会把别的项顶歪。这里用「会话记忆」，
+         * 进到面板里标题写全称「导入导出当前会话记忆」，功能和意图不受影响。
+         * 顺手把「导入文本」改成「导入文件」—— 它本来就选的是文件，不是一段文本。
+         */
+        /**
+         * 【2026-11-23 改·加「人设」】
+         *
+         * 人设从「模型设置」里搬出来了，这里给它一个自己的入口 ——
+         * 位置放在「会话记忆」后面：两项都是「只跟这个会话有关」的东西，
+         * 挨着放，跟上面那些「拍照/相册/导入」的临时动作自然分开。
+         */
+        openSheet("更多功能",
+                new String[]{"拍照", "相册", "导入文件", "文件区", "会话记忆", "人设", "小鱼说话",
+                        "她的本事", "模型设置", "外观与背景", "检查更新", "连接电脑"},
+                new Runnable[]{
+                        this::takePhoto,
+                        this::pickImage,
+                        this::pickTextDocument,
+                        this::showFileArea,
+                        this::showLocalMemory,
+                        this::showPersonaSheet,
+                        this::showVoiceSheet,
+                        this::showSelfMade,
+                        this::showSettings,
+                        this::showLook,
+                        this::checkUpdateManually,
+                        this::connectDesktop,
+                });
+    }
+
+    /**
+     * 【2026-11-23 新·「她的本事」面板】
+     *
+     * 主人要「AI 能给自己写新功能，且不被更新覆盖」。功能写完了，
+     * 但有一个更实际的问题：**主人看不见她攒了什么**。
+     *
+     * 看不见的后果有两个：
+     *   · 她偷偷攒了一堆没用的东西，主人不知道该怎么清；
+     *   · 她想用某份本事时主人插不上话，也不知道该不该拦。
+     *
+     * 所以这里给一个只读的清单：技能（她的话：知道怎么做）+ 自造工具（能做一件新事）。
+     * 点一下能删 —— 删除是主人唯一该有的动作，新建/修改让她自己来。
+     *
+     * 为什么不做「在这里手写一份」：那是给开发者的界面，不是给主人的。
+     * 主人想加东西，直接跟她说一句「记一下，以后 XX 要这么做」比填表快得多。
+     */
+    private void showSelfMade() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 8));
+
+        TextView head = Ui.text(this, "她的本事", 12.5f, Ui.DIM, true);
+        head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 4));
+        card.addView(head);
+
+        TextView desc = Ui.text(this,
+                "她自己攒下来的东西，都存在应用私有目录里 —— 更新 App 冲不掉。"
+                        + "点一行可以删掉。",
+                12, Ui.DIM, false);
+        desc.setLineSpacing(Ui.dp(this, 3), 1f);
+        desc.setPadding(Ui.dp(this, 22), 0, Ui.dp(this, 22), Ui.dp(this, 8));
+        card.addView(desc);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        int pad = Ui.dp(this, 14);
+        body.setPadding(pad, 0, pad, 0);
+
+        /* ── 一、技能本 ── */
+        java.util.List<com.xiaoyu.agent.mobile.self.SkillBook.Skill> skills =
+                com.xiaoyu.agent.mobile.self.SkillBook.list(this);
+
+        body.addView(sectionTitle("她会的手艺（" + skills.size() + "）"));
+
+        if (skills.isEmpty()) {
+            body.addView(emptyHint("还没有。跟她说「记一下，以后写周报要这么做」，她就会攒起来。"));
+        } else {
+            for (com.xiaoyu.agent.mobile.self.SkillBook.Skill s : skills) {
+                String sub = s.description.isEmpty() ? s.dirName : s.description;
+                if (s.when != null && !s.when.isEmpty()) sub = sub + "\n什么时候用：" + s.when;
+                body.addView(selfRow("📖 " + s.name, sub, () -> {
+                    String r = com.xiaoyu.agent.mobile.self.SkillBook.remove(this, s.dirName);
+                    Toast.makeText(this, r, Toast.LENGTH_SHORT).show();
+                    closeSheet();
+                    showSelfMade();
+                }));
+            }
+        }
+
+        /* ── 二、自造工具 ── */
+        org.json.JSONArray forged = com.xiaoyu.agent.mobile.self.ToolForge.load(this);
+        body.addView(sectionTitle("她自己造的钻头（" + forged.length() + "）"));
+
+        if (forged.length() == 0) {
+            body.addView(emptyHint("还没有。跟她说「以后你都能自己查天气」，她会造一个。"));
+        } else {
+            for (int i = 0; i < forged.length(); i++) {
+                org.json.JSONObject o = forged.optJSONObject(i);
+                if (o == null) continue;
+                final String name = o.optString("name", "");
+                org.json.JSONObject req = o.optJSONObject("request");
+                String sub = o.optString("description", "");
+                if (req != null) {
+                    sub = sub + "\n" + req.optString("method", "GET") + " "
+                            + req.optString("url", "");
+                }
+                body.addView(selfRow("🛠 " + name, sub, () -> {
+                    String r = com.xiaoyu.agent.mobile.self.ToolForge.remove(this, name);
+                    Toast.makeText(this, r, Toast.LENGTH_SHORT).show();
+                    closeSheet();
+                    showSelfMade();
+                }));
+            }
+        }
+
+        TextView warn = Ui.text(this,
+                "这两样都只写数据、不写可执行代码，所以更新之后一定还在。"
+                        + "技能是「知道怎么做」，自造工具是「能打到某个接口」—— "
+                        + "本地文件和跑命令那类事走内置工具，不走这里。",
+                11.5f, Ui.DIM, false);
+        warn.setLineSpacing(Ui.dp(this, 3), 1f);
+        warn.setPadding(Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 6));
+        body.addView(warn);
+
+        sv.addView(body);
+        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.56f);
+        card.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, maxH));
+
+        TextView close = Ui.text(this, "关闭", 15, Ui.DIM, false);
+        close.setGravity(Gravity.CENTER);
+        close.setPadding(0, Ui.dp(this, 13), 0, Ui.dp(this, 13));
+        close.setOnClickListener(v -> closeSheet());
+        card.addView(close);
+
+        showSheetLayer(card, true);
+    }
+
+    /** 面板里的小标题。 */
+    private TextView sectionTitle(String text) {
+        TextView t = Ui.text(this, text, 12, Ui.DIM, true);
+        t.setPadding(Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 6));
+        return t;
+    }
+
+    /** 面板里的「什么也没有」提示。 */
+    private TextView emptyHint(String text) {
+        TextView t = Ui.text(this, text, 13, Ui.DIM, false);
+        t.setLineSpacing(Ui.dp(this, 3), 1f);
+        t.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 10));
+        return t;
+    }
+
+    /**
+     * 面板里的一行：标题 + 说明，点一下触发 action。
+     *
+     * 用「长按才删」而不是「点一下就删」：删除不可恢复，
+     * 而这一行的点击区域很大（整行），误触代价太高。长按 = 明确的意图。
+     */
+    private View selfRow(String title, String sub, Runnable onDelete) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackground(Ui.round(Ui.chipSolid(), 12, this));
+        row.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+
+        row.addView(Ui.text(this, title, 14.5f, Ui.TEXT, true));
+        if (sub != null && !sub.isEmpty()) {
+            TextView s = Ui.text(this, sub, 12, Ui.DIM, false);
+            s.setLineSpacing(Ui.dp(this, 2), 1f);
+            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            sp.topMargin = Ui.dp(this, 3);
+            row.addView(s, sp);
+        }
+
+        row.setOnLongClickListener(v -> {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("删掉？")
+                    .setMessage(title + "\n\n删了就找不回来了。")
+                    .setPositiveButton("删", (d, w) -> onDelete.run())
+                    .setNegativeButton("算了", null)
+                    .show();
+            return true;
+        });
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, 6);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    /**
+     * 【2026-11-23 加·手动检查更新】
+     *
+     * 手机版以前根本没有更新入口 —— 得自己去 GitHub Release 页下 APK。
+     * 现在这里点一下就走完整套：查 → 有就下 → 问一句 → 拉起系统安装器。
+     *
+     * 进度怎么看：按钮点完之后先弹一个不可取消的提示条，
+     * 下完再换成"装一下/等会儿"的对话框。不搞进度条是因为
+     * 手机版没有空闲的自绘浮层容器，为这一个功能专门搭一套不值当；
+     * 下载 2MB 在正常网速下就几秒，一个"正在下载…"够用了。
+     */
+    private void checkUpdateManually() {
+        if (updateBusy) return;
+        updateBusy = true;
+        final android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        try {
+            holder[0] = new android.app.AlertDialog.Builder(this)
+                    .setTitle("检查更新")
+                    .setMessage("正在检查…")
+                    .setCancelable(false)
+                    .setNegativeButton("算了", (d, w) -> {
+                        updateBusy = false;
+                        d.dismiss();
+                    })
+                    .show();
+        } catch (Throwable ignored) {
+        }
+
+        new com.xiaoyu.agent.mobile.net.Updater(this).checkAndOffer(
+                percent -> {
+                    if (holder[0] != null && holder[0].isShowing()) {
+                        holder[0].setMessage(percent >= 0
+                                ? "正在下载新版本… " + percent + "%"
+                                : "正在下载新版本…");
+                    }
+                },
+                (info, error) -> {
+                    updateBusy = false;
+                    if (holder[0] != null && holder[0].isShowing()) {
+                        try {
+                            holder[0].dismiss();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    /* checkAndOffer 在有新版且下完之后会自己弹「装一下」，
+                     * 那条路走完 info.message 已经写好了，这里只负责"没新版/出错"的情况。 */
+                    if (!info.hasUpdate || error != null) {
+                        try {
+                            new android.app.AlertDialog.Builder(this)
+                                    .setTitle("检查更新")
+                                    .setMessage(info.message == null || info.message.isEmpty()
+                                            ? "没有可更新的版本" : info.message)
+                                    .setPositiveButton("好", null)
+                                    .show();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+    }
+
+    private boolean updateBusy;
+
+    // ────────────────────── 图片附件（0.9.52） ──────────────────────
+
+    /** 相册：系统文档选择器，只挑图片。选完压缩落地到 shots/。 */
+    private void pickImage() {
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType("image/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, REQ_GALLERY);
+        } catch (Exception e) {
+            Toast.makeText(this, "这台手机没有图片选择器", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 拍照：先查相机权限，再拉起系统相机写进我们自己的临时文件。 */
+    private void takePhoto() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.CAMERA)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
+            return;
+        }
+        Intent i = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
+        try {
+            cameraTarget = new File(LocalFileProvider.shotsDir(this), "cam-" + System.currentTimeMillis() + ".jpg");
+            android.net.Uri out = LocalFileProvider.uriFor(cameraTarget);
+            i.putExtra(android.provider.MediaStore.EXTRA_OUTPUT, out);
+            /**
+             * 光 addFlags 在部分国产 ROM 上不够，相机拿到 uri 仍然 Permission Denial。
+             * 老办法是同时塞进 clipData —— 系统会按 clipData 里的 uri 批量授权。
+             */
+            i.setClipData(android.content.ClipData.newRawUri("", out));
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(i, REQ_CAMERA_SHOT);
+        } catch (Exception e) {
+            cameraTarget = null;
+            Toast.makeText(this, "这台手机没有可用的相机", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] granted) {
+        super.onRequestPermissionsResult(req, perms, granted);
+        /**
+         * 【2026-11-23 加·麦克风】
+         *
+         * 授权回来时手指早抬起来了，所以**这次不补录**，只给一句「再按一次」。
+         * 补录的体验更差：主人已经松手、以为说完了，浮层又自己亮起来。
+         */
+        if (req == REQ_VOICE_PERM) {
+            boolean ok = granted.length > 0
+                    && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            Toast.makeText(this, ok ? "好了，按住「说话」就行" : "没给麦克风权限，发不了语音", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (req != REQ_CAMERA_PERM) return;
+        if (granted.length > 0 && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            takePhoto();
+        } else {
+            Toast.makeText(this, "没给相机权限，拍照用不了；可以先从相册选", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /**
+     * 把一张图读进来、缩到长边 1280、JPEG 质量 85，落到 shots/。
+     *
+     * 为什么要缩：现在手机随手一张 4000×3000 十几 MB，base64 之后更大，
+     * 大多模型中转直接 413 或者超时。1280 长边够看清截图和文字，也压得住体积。
+     */
+    private File shrinkToFile(android.net.Uri src) throws Exception {
+        android.graphics.BitmapFactory.Options probe = new android.graphics.BitmapFactory.Options();
+        probe.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(src)) {
+            if (in == null) throw new IOException("读不到这张图");
+            android.graphics.BitmapFactory.decodeStream(in, null, probe);
+        }
+        if (probe.outWidth <= 0 || probe.outHeight <= 0) throw new IOException("这不是一张能识别的图");
+
+        int longEdge = Math.max(probe.outWidth, probe.outHeight);
+        int sample = 1;
+        while (longEdge / sample > 1280) sample *= 2;
+
+        android.graphics.BitmapFactory.Options opt = new android.graphics.BitmapFactory.Options();
+        opt.inSampleSize = sample;
+        android.graphics.Bitmap bmp;
+        try (InputStream in = getContentResolver().openInputStream(src)) {
+            if (in == null) throw new IOException("读不到这张图");
+            bmp = android.graphics.BitmapFactory.decodeStream(in, null, opt);
+        }
+        if (bmp == null) throw new IOException("这不是一张能识别的图");
+
+        // 二次精确缩放：inSampleSize 只能按 2 的幂，缩完可能还大
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        int bigger = Math.max(w, h);
+        if (bigger > 1280) {
+            float k = 1280f / bigger;
+            android.graphics.Bitmap scaled = android.graphics.Bitmap.createScaledBitmap(
+                    bmp, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), true);
+            if (scaled != bmp) bmp.recycle();
+            bmp = scaled;
+        }
+
+        File dir = LocalFileProvider.shotsDir(this);
+        File out = new File(dir, "img-" + System.currentTimeMillis() + "-" + Math.abs(src.hashCode()) + ".jpg");
+        try (java.io.FileOutputStream os = new java.io.FileOutputStream(out)) {
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, os);
+        }
+        bmp.recycle();
+        return out;
+    }
+
+    private void addPendingImage(File file) {
+        if (file == null || !file.exists() || file.length() == 0) return;
+        // 一图一轮上限 4 张，跟主流客户端一致，再多了模型也看不完
+        if (pendingImages.size() >= 4) {
+            Toast.makeText(this, "一次最多带 4 张图", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        pendingImages.add(file.getAbsolutePath());
+        refreshAttachStrip();
+    }
+
+    /** 待发图片那一行：缩略图（点一下删掉）。 */
+    private void refreshAttachStrip() {
+        if (attachStrip == null) return;
+        attachStrip.removeAllViews();
+        if (pendingImages.isEmpty()) {
+            attachStrip.setVisibility(View.GONE);
+            return;
+        }
+        attachStrip.setVisibility(View.VISIBLE);
+        for (int i = 0; i < pendingImages.size(); i++) {
+            final String path = pendingImages.get(i);
+            final File f = new File(path);
+
+            FrameLayout cell = new FrameLayout(this);
+            android.widget.ImageView iv = new android.widget.ImageView(this);
+            iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            /**
+             * 缩略图按 62dp 目标尺寸解码。
+             *
+             * 直接 decodeFile 会按原图尺寸解（1280 长边 → 一张 6MB 的 Bitmap），
+             * 挂 4 张就是 24MB，低端机直接 OOM。inSampleSize 让它一上手就小。
+             */
+            android.graphics.BitmapFactory.Options to = new android.graphics.BitmapFactory.Options();
+            to.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeFile(path, to);
+            int want = Ui.dp(this, 62);
+            int s = 1;
+            if (to.outWidth > 0 && to.outHeight > 0) {
+                while (to.outWidth / (s * 2) >= want && to.outHeight / (s * 2) >= want) s *= 2;
+            }
+            android.graphics.BitmapFactory.Options to2 = new android.graphics.BitmapFactory.Options();
+            to2.inSampleSize = s;
+            android.graphics.Bitmap thumb = android.graphics.BitmapFactory.decodeFile(path, to2);
+            /**
+             * 【0.9.55 修·缩略图是空白方块】
+             *
+             * 现象：选完图，输入框上方出现一个 62dp 的方块 —— 位置、大小、圆角都对，
+             * 就是**里面什么都没有**，只剩右上角一个叉。抓屏采样那块像素，全是 LINE 色。
+             *
+             * 根因不是解码失败，是**画完被自己的背景盖了**：
+             * 老写法先 `setImageBitmap` 再 `setBackground(round(LINE))`，
+             * 而 `Ui.round(...)` 返回的是**不透明**圆角矩形（LINE 是实色），
+             * 背景画在内容**之上**？不是 —— 背景永远在内容之下。
+             *
+             * 真正的原因是 `FrameLayout cell` 的**子 View 顺序**：
+             * iv 用 `cell.addView(iv, LayoutParams(62dp,62dp))` 加进去，
+             * 但 iv 自己的 layoutParams 被 `addView(v, params)` 覆盖了 —— 这没问题。
+             *
+             * 那问题只可能在解码：这条路径选的图是 `files/shots/img-*.jpg`，
+             * 而 `to.outWidth/outHeight` 若为 0（文件被删/权限问题），
+             * `s` 就停在 1，第二遍 decodeFile 仍可能失败并静默返回 null。
+             *
+             * 所以这里把「解码失败」显式说出来，不再静默留一个空方块。
+             */
+            if (thumb == null) {
+                android.util.Log.w("xiaoyu", "缩略图解码失败 path=" + path
+                        + " exists=" + f.exists() + " len=" + f.length()
+                        + " outW=" + to.outWidth + " outH=" + to.outHeight + " s=" + s);
+                /* 解不出来就别装哑巴：画一个占位图标 + 给个说明，让主人知道图坏了 */
+                iv.setImageDrawable(null);
+                iv.setBackground(Ui.round(Ui.PANEL, 10, this));
+                TextView bad = Ui.text(this, "图\n读不出", 9.5f, Ui.DIM, false);
+                bad.setGravity(Gravity.CENTER);
+                cell.addView(bad, new FrameLayout.LayoutParams(
+                        Ui.dp(this, 62), Ui.dp(this, 62)));
+            } else {
+                iv.setImageBitmap(thumb);
+                iv.setBackground(Ui.round(Ui.LINE, 10, this));
+                /* 让圆角真的裁到图片上（GradientDrawable 能提供 outline，
+                 * 否则图是方的、圆角只在底下那层背景上，看着像没圆角） */
+                iv.setClipToOutline(true);
+            }
+            cell.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 62), Ui.dp(this, 62)));
+
+            TextView x = Ui.text(this, "×", 13, 0xFFFFFFFF, true);
+            x.setGravity(Gravity.CENTER);
+            x.setBackground(Ui.round(0x99000000, 9, this));
+            FrameLayout.LayoutParams xp = new FrameLayout.LayoutParams(Ui.dp(this, 18), Ui.dp(this, 18),
+                    Gravity.TOP | Gravity.END);
+            xp.topMargin = Ui.dp(this, -2);
+            xp.rightMargin = Ui.dp(this, -2);
+            cell.addView(x, xp);
+            x.setContentDescription("移除这张图");
+            x.setOnClickListener(v -> {
+                pendingImages.remove(path);
+                // 临时文件是我们自己缩出来的，删了就删了；不删会在私有目录里越堆越多
+                try {
+                    if (f.getName().startsWith("img-") || f.getName().startsWith("cam-")) f.delete();
+                } catch (Exception ignore) {
+                }
+                refreshAttachStrip();
+            });
+
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cp.rightMargin = Ui.dp(this, 8);
+            attachStrip.addView(cell, cp);
+        }
+    }
+
+    /** 把待发图片读成 data URL 列表。失败就跳过，不让一张坏图把整条消息卡死。 */
+    private List<String> pendingImageUrls() {
+        List<String> urls = new ArrayList<>();
+        for (String path : pendingImages) {
+            try {
+                File f = new File(path);
+                if (!f.exists() || f.length() == 0) continue;
+                byte[] raw = new byte[(int) f.length()];
+                try (InputStream in = new java.io.FileInputStream(f)) {
+                    int off = 0;
+                    while (off < raw.length) {
+                        int n = in.read(raw, off, raw.length - off);
+                        if (n < 0) break;
+                        off += n;
+                    }
+                }
+                urls.add("data:image/jpeg;base64,"
+                        + android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP));
+            } catch (Exception ignore) {
+                // 单张读失败就当没有这张，继续
+            }
+        }
+        return urls;
+    }
+
+    private void clearPendingImages(boolean deleteFiles) {
+        if (deleteFiles) {
+            for (String path : pendingImages) {
+                try {
+                    File f = new File(path);
+                    if (f.getName().startsWith("img-") || f.getName().startsWith("cam-")) f.delete();
+                } catch (Exception ignore) {
+                }
+            }
+        }
+        pendingImages.clear();
+        refreshAttachStrip();
+    }
+
+    /** 通用底部面板：标题 + 若干行，点行就执行并收起，点遮罩也收起。 */
+    private void openSheet(String title, String[] labels, Runnable[] actions) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
+
+        TextView head = Ui.text(this, title, 12.5f, Ui.DIM, true);
+        head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 6));
+        card.addView(head);
+
+        /**
+         * 【2026-11-23 加】列表套一层限高滚动。
+         *
+         * 这张面板的条目数是会长的（这次刚加了「人设」，8 项）。card 是 WRAP_CONTENT
+         * 挂在 FrameLayout 上、Gravity.BOTTOM，一旦总高超过屏幕，**顶上那几行会被裁掉**——
+         * 不是滚动，是直接看不见，而且没有滚动条提示。
+         *
+         * 这里用 AT_MOST 给一个上限：内容矮就按实际高度走（外观跟以前一模一样），
+         * 超了就在列表内部滚，标题和「取消」永远露在外面。
+         */
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+
+        for (int i = 0; i < labels.length; i++) {
+            final Runnable action = actions[i];
+            TextView row = Ui.text(this, labels[i], 16, Ui.TEXT, false);
+            row.setPadding(Ui.dp(this, 22), Ui.dp(this, 15), Ui.dp(this, 22), Ui.dp(this, 15));
+            row.setOnClickListener(v -> {
+                /**
+                 * 【0.9.54 改】只收面板，不连侧边栏一起收。
+                 *
+                 * 以前这里是 closeOverlay() —— 从侧边栏点「⋯ → 重命名」，
+                 * 抽屉跟着没了，改完名字还得自己再点一次「≡」才回得去。
+                 * 而且命名/置顶这些后续动作本来就会自己 refreshDrawer()，
+                 * 抽屉留着才看得到刚改的结果。
+                 */
+                closeSheet();
+                if (action != null) action.run();
+            });
+            rows.addView(row);
+        }
+
+        ScrollView sv = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                int cap = (int) (getResources().getDisplayMetrics().heightPixels * 0.62f);
+                super.onMeasure(widthSpec,
+                        View.MeasureSpec.makeMeasureSpec(cap, View.MeasureSpec.AT_MOST));
+            }
+        };
+        sv.setVerticalScrollBarEnabled(false);
+        sv.addView(rows, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View gap = new View(this);
+        gap.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 8)));
+        gap.setBackgroundColor(Ui.BG);
+        card.addView(gap);
+
+        TextView cancel = Ui.text(this, "取消", 15, Ui.DIM, false);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        cancel.setOnClickListener(v -> closeSheet());
+        card.addView(cancel);
+
+        // 【0.9.54】走 sheet 层，叠在侧边栏上面 —— 收它不会牵连抽屉
+        showSheetLayer(card, true);
+    }
+
+    /** 侧边栏：新对话 / 搜索 / 会话列表 / 底部动作。每次重新打开都清掉多选状态。 */
+    private void openDrawer() {
+        selecting = false;
+        picked.clear();
+        buildDrawer();
+    }
+
+    /**
+     * 只重画列表和底栏，不动搜索框、不重建抽屉。
+     *
+     * 【0.9.54 修·注释与实现对不上】以前这个方法就一句 buildDrawer()，
+     * 跟「只重画」完全相反：buildDrawer() 第一句是 closeOverlay()，整块拆了重挂。
+     * 后果有三个 —— 抽屉闪一下；搜索框失去焦点（打字打到一半勾一下会话就断）；
+     * 更要紧的是，从「⋯ → 重命名」保存回来时抽屉会被拆开又重开，
+     * 主人看着就像「点个⋯侧边栏没了」。
+     *
+     * 现在只在抽屉确实开着的时候走「原地换内容」这条路；没开就老实重建。
+     */
+    private void refreshDrawer() {
+        if (overlayOpen && drawerList != null) {
+            fillDrawerList();
+            if (drawerBody != null && drawerFoot != null) {
+                int at = drawerBody.indexOfChild(drawerFoot);
+                if (at >= 0) drawerBody.removeViewAt(at);
+                drawerFoot = selecting ? selectFooter() : drawerFooter();
+                drawerBody.addView(drawerFoot);
+            }
+            return;
+        }
+        buildDrawer();
+    }
+
+    private void buildDrawer() {
+        closeOverlay();
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(Ui.PANEL);
+
+        // ---- 头：标题 + 新对话 ----
+        LinearLayout head = Ui.row(this);
+        head.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 6));
+        TextView title = Ui.text(this, "会话", 19, Ui.TEXT, true);
+        head.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button fresh = compactButton("＋ 新对话");
+        fresh.setOnClickListener(v -> newSession());
+        head.addView(fresh);
+        card.addView(head);
+
+        // ---- 搜索 ----
+        EditText search = Ui.input(this, "搜索对话内容…", false);
+        search.setSingleLine(true);
+        search.setText(sessionQuery);
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchParams.leftMargin = Ui.dp(this, 16);
+        searchParams.rightMargin = Ui.dp(this, 16);
+        searchParams.topMargin = Ui.dp(this, 6);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                sessionQuery = s == null ? "" : s.toString().trim();
+                fillDrawerList();
+            }
+        });
+        card.addView(search, searchParams);
+
+        /**
+         * 列表 + 底栏装进同一个容器，为的就是「只换底栏」时能找到它的位置。
+         * 【0.9.54】以前底栏直接挂在 card 上，要换它就得把整张抽屉重建。
+         * 现在抽屉本体是 card（头 + 搜索，稳定不动），下半截归 drawerBody，
+         * 换底栏 = drawerBody 里把旧的那块摘下、挂上新的一块 —— 抽屉一帧都不闪。
+         */
+        drawerBody = new LinearLayout(this);
+        drawerBody.setOrientation(LinearLayout.VERTICAL);
+
+        // ---- 列表 ----
+        drawerList = new LinearLayout(this);
+        drawerList.setOrientation(LinearLayout.VERTICAL);
+        drawerList.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+        ScrollView sc = new ScrollView(this);
+        sc.setFillViewport(true);
+        sc.addView(drawerList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        drawerBody.addView(sc, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        fillDrawerList();
+
+        // ---- 底部 ----
+        drawerFoot = selecting ? selectFooter() : drawerFooter();
+        drawerBody.addView(drawerFoot);
+
+        card.addView(drawerBody, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        showOverlay(card, false);
+    }
+
+    private void fillDrawerList() {
+        if (drawerList == null) return;
+        drawerList.removeAllViews();
+        int shown = 0;
+        for (Session session : orderedSessions()) {
+            if (!matchesQuery(session, sessionQuery)) continue;
+            drawerList.addView(sessionRow(session));
+            shown++;
+        }
+        if (shown == 0) {
+            TextView empty = Ui.text(this,
+                    sessionQuery.isEmpty() ? "还没有会话，点右上角新建" : "没有匹配的对话",
+                    13.5f, Ui.DIM, false);
+            empty.setPadding(Ui.dp(this, 22), Ui.dp(this, 22), Ui.dp(this, 22), Ui.dp(this, 22));
+            drawerList.addView(empty);
+        }
+    }
+
+    private View sessionRow(Session session) {
+        LinearLayout row = Ui.row(this);
+        row.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10));
+        boolean on = selecting && picked.contains(session.id);
+        if (on) row.setBackground(Ui.round(Ui.chipBg(), 10, this));
+
+        if (selecting) {
+            TextView tick = Ui.text(this, on ? "✓" : "○", 16, on ? Ui.ACCENT : Ui.DIM, true);
+            tick.setGravity(Gravity.CENTER);
+            tick.setWidth(Ui.dp(this, 30));
+            row.addView(tick);
+        }
+
+        LinearLayout col = Ui.column(this, 0);
+        String name = (session.pinned ? "置顶 · " : "") + sessionLabel(session, sessions.indexOf(session));
+        TextView label = Ui.text(this, name, 15, Ui.TEXT, on || session == activeSession);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(label);
+
+        /**
+         * 【0.9.52】搜索时多出一行「命中片段」。
+         *
+         * 以前搜索只把会话筛出来，点进去还得自己往下翻找在哪 —— 等于搜了但没搜着。
+         * 这里直接把命中那句截出来给看，点它跳过去并高亮。
+         */
+        int hitIndex = sessionQuery.isEmpty() ? -1 : firstHitIndex(session, sessionQuery);
+        if (hitIndex >= 0) {
+            TextView snip = Ui.text(this, "…" + snippetOf(session, hitIndex, sessionQuery) + "…",
+                    12, Ui.ACCENT, false);
+            snip.setSingleLine(true);
+            snip.setEllipsize(TextUtils.TruncateAt.END);
+            snip.setPadding(0, Ui.dp(this, 4), 0, 0);
+            col.addView(snip);
+        } else {
+            String meta = metaOf(session);
+            if (!meta.isEmpty()) {
+                TextView m = Ui.text(this, meta, 11.5f, Ui.DIM, false);
+                m.setPadding(0, Ui.dp(this, 3), 0, 0);
+                col.addView(m);
+            }
+        }
+        row.addView(col, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        if (!selecting) {
+            /**
+             * 【0.9.54 改】「⋯」去掉方框。
+             *
+             * compactButton 默认是「白底 + 灰描边」，塞在会话行右边就成了一个小方框，
+             * 跟一整列会话名挤在一起很吵（主人原话：「会话名右侧的【…】不应该有框才好看」）。
+             * 这里改成纯文字按钮：透明底、无描边，靠字色区分可点，点击区域仍给足 38dp。
+             */
+            Button more = compactButton("⋯");
+            more.setBackgroundColor(0x00000000);
+            more.setTextColor(Ui.DIM);
+            more.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+            more.setMinWidth(Ui.dp(this, 38));
+            more.setMinHeight(Ui.dp(this, 38));
+            more.setContentDescription("这个会话的更多操作");
+            more.setOnClickListener(v -> showSessionMenu(session));
+            row.addView(more);
+        }
+
+        final int jump = hitIndex;
+        row.setOnClickListener(v -> {
+            if (selecting) {
+                if (!picked.add(session.id)) picked.remove(session.id);
+                refreshDrawer();
+            } else {
+                if (jump >= 0) {
+                    pendingJumpIndex = jump;
+                    pendingJumpQuery = sessionQuery;
+                }
+                selectSession(session);
+                closeOverlay();
+            }
+        });
+        row.setOnLongClickListener(v -> {
+            if (!selecting) {
+                selecting = true;
+                picked.add(session.id);
+                refreshDrawer();
+            }
+            return true;
+        });
+        return row;
+    }
+
+    /** 会话里第一条含关键词的消息下标；没有就 -1。 */
+    private int firstHitIndex(Session session, String query) {
+        if (TextUtils.isEmpty(query)) return -1;
+        String q = query.toLowerCase(Locale.CHINA);
+        for (int i = 0; i < session.messages.length(); i++) {
+            JSONObject m = session.messages.optJSONObject(i);
+            if (m == null) continue;
+            if (flatText(m.opt("content")).toLowerCase(Locale.CHINA).contains(q)) return i;
+        }
+        return -1;
+    }
+
+    /** 命中处前后各留一些字，太长就只给一句。 */
+    private static String snippetOf(Session session, int index, String query) {
+        JSONObject m = session.messages.optJSONObject(index);
+        if (m == null) return "";
+        String text = flatText(m.opt("content")).replaceAll("\\s+", " ").trim();
+        if (query.isEmpty()) return clip(text, 40);
+        int at = text.toLowerCase(Locale.CHINA).indexOf(query.toLowerCase(Locale.CHINA));
+        if (at < 0) return clip(text, 40);
+        int from = Math.max(0, at - 12);
+        int to = Math.min(text.length(), at + query.length() + 18);
+        return clip(text.substring(from, to), 46);
+    }
+
+    private String metaOf(Session session) {
+        StringBuilder b = new StringBuilder();
+        int n = session.messages.length();
+        if (n > 0) b.append(n).append(" 条");
+        if (session.updatedAt > 0) {
+            if (b.length() > 0) b.append(" · ");
+            b.append(shortTime(session.updatedAt));
+        }
+        return b.toString();
+    }
+
+    /**
+     * 时间显示：今天只给「时:分」，昨天以后才带日期。
+     *
+     * 侧边栏一行就那么宽，全都写成「11-21 22:38」既挤又没用 —— 会话大多是今天昨天的。
+     */
+    private static String shortTime(long at) {
+        if (at <= 0) return "";
+        java.util.Calendar then = java.util.Calendar.getInstance();
+        then.setTimeInMillis(at);
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        boolean sameDay = then.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR)
+                && then.get(java.util.Calendar.DAY_OF_YEAR) == now.get(java.util.Calendar.DAY_OF_YEAR);
+        String pattern = sameDay ? "HH:mm" : "MM-dd HH:mm";
+        return new SimpleDateFormat(pattern, Locale.CHINA).format(new Date(at));
+    }
+
+    private View drawerFooter() {
+        LinearLayout foot = Ui.column(this, 0);
+        foot.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 12));
+
+        LinearLayout row = Ui.row(this);
+        Button settings = compactButton("设置");
+        settings.setOnClickListener(v -> openSettingsSheet());
+        Button pc = compactButton("连接电脑");
+        pc.setOnClickListener(v -> {
+            closeOverlay();
+            connectDesktop();
+        });
+        LinearLayout.LayoutParams half = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        row.addView(settings, half);
+        LinearLayout.LayoutParams half2 = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        half2.leftMargin = Ui.dp(this, 8);
+        row.addView(pc, half2);
+        foot.addView(row);
+
+        TextView delAll = Ui.text(this, "删除所有对话", 13, Ui.RED, false);
+        delAll.setGravity(Gravity.CENTER);
+        delAll.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 4));
+        delAll.setOnClickListener(v -> confirmDeleteAll());
+        foot.addView(delAll);
+        return foot;
+    }
+
+    private View selectFooter() {
+        LinearLayout foot = Ui.row(this);
+        foot.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 12));
+
+        Button pin = compactButton("置顶 (" + picked.size() + ")");
+        pin.setOnClickListener(v -> pinPicked());
+        Button del = compactButton("删除 (" + picked.size() + ")");
+        del.setTextColor(Ui.RED);
+        del.setOnClickListener(v -> deletePicked());
+        Button cancel = compactButton("取消");
+        cancel.setOnClickListener(v -> {
+            selecting = false;
+            picked.clear();
+            openDrawer();
+        });
+
+        foot.addView(pin, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams dp2 = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        dp2.leftMargin = Ui.dp(this, 8);
+        foot.addView(del, dp2);
+        LinearLayout.LayoutParams cp2 = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        cp2.leftMargin = Ui.dp(this, 8);
+        foot.addView(cancel, cp2);
+        return foot;
+    }
+
+    /** 单个会话的「⋯」：重命名 / 置顶 / 清空 / 删除。 */
+    private void showSessionMenu(Session session) {
+        boolean pinned = session.pinned;
+        openSheet(sessionLabel(session, sessions.indexOf(session)),
+                new String[]{
+                        "重命名",
+                        pinned ? "取消置顶" : "置顶",
+                        "清空这个会话",
+                        "删除这个会话",
+                },
+                new Runnable[]{
+                        () -> renameSession(session),
+                        () -> {
+                            session.pinned = !session.pinned;
+                            save();
+                            openDrawer();
+                        },
+                        () -> clearSession(session),
+                        () -> deleteSession(session),
+                });
+    }
+
+    private void renameSession(Session session) {
+        EditText editor = new EditText(this);
+        editor.setSingleLine(true);
+        editor.setText(session.title);
+        editor.setHint(sessionLabel(session, sessions.indexOf(session)));
+        editor.setSelection(editor.getText().length());
+        editor.setInputType(InputType.TYPE_CLASS_TEXT);
+
+        /**
+         * 【0.9.54 改】系统 AlertDialog 换成自绘面板。
+         *
+         * 两个理由：
+         *  · 主人讨厌那套系统白框（「有时候不是你UI做的不好，而是麻烦」）；
+         *  · 系统弹窗会盖住侧边栏，改完名字看不到列表里变没变 —— 而这里改的就是列表里的名字。
+         * 自绘面板走 sheet 层，压在上面，保存后 refreshDrawer() 原地换掉列表内容就能当场看见结果。
+         */
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.round(Ui.PANEL, 18, this));
+        int pad = Ui.dp(this, 20);
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 12));
+
+        card.addView(Ui.text(this, "重命名会话", 17, Ui.TEXT, true));
+        LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ep.topMargin = Ui.dp(this, 12);
+        card.addView(editor, ep);
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
+        TextView reset = Ui.text(this, "清空名字", 14, Ui.DIM, false);
+        reset.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        reset.setContentDescription("删掉手动改的名字，改回自动取第一条消息");
+        reset.setOnClickListener(v -> editor.setText(""));
+        buttons.addView(reset, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        TextView cancel = Ui.text(this, "算了", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView saveBtn = Ui.text(this, "保存", 14.5f, Ui.ACCENT, true);
+        saveBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        saveBtn.setOnClickListener(v -> {
+            session.title = editor.getText().toString().trim();
+            save();
+            closeSheet();
+            // 只重画抽屉，不重开（重开会把多选状态清掉，跟这里无关但没必要动）
+            refreshDrawer();
+        });
+        buttons.addView(saveBtn);
+        card.addView(buttons);
+
+        showSheetLayer(card, false);
+    }
+
+    private void clearSession(Session session) {
+        if (activeTurn != null && activeTurn.session == session) {
+            Toast.makeText(this, "这一轮还在跑，先停一下", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        confirm("清空这个会话",
+                "只清空这个会话的聊天记录；其他会话和模型设置不受影响。",
+                "清空", false,
+                () -> {
+                    session.messages = new JSONArray();
+                    save();
+                    gcVoiceFiles();
+                    render();
+                });
+    }
+
+    private void deleteSession(Session session) {
+        if (sessions.size() <= 1) {
+            // 只剩一个就退回「清空」，不然删完连输入框都没地方放
+            clearSession(session);
+            return;
+        }
+        confirm("删除这个会话",
+                "删除后该对话将不可恢复。",
+                "删除", true,
+                () -> {
+                    if (activeTurn != null && activeTurn.session == session) return;
+                    sessions.remove(session);
+                    // 【0.9.53】会话没了，它的滚动记忆也得跟上，否则死死攥着一个没人认领的 id
+                    scrollMemory.remove(session.id);
+                    if (activeSession == session) {
+                        activeSession = orderedSessions().get(0);
+                        render();
+                    }
+                    save();
+                    gcVoiceFiles();
+                    openDrawer();
+                });
+    }
+
+    /**
+     * 【2026-11-23 加·顺手清掉没人认领的语音】
+     *
+     * 删除/清空会话之后调用：把所有会话里还活着 voice 字段收集一遍，
+     * 剩下的 rec- 与 say- 开头的文件就是垃圾了（每条几十 KB，长年累月也是几兆）。
+     *
+     * 为什么不做成「删一条消息就删它那个文件」：同一条语音可能被
+     * 复制到另一个会话（主人手动转发的场景），也可能撤回后又被「重试」
+     * 引用到 —— 单条删太容易误删。统一按「谁都没引用」来清，
+     * 判断依据只有一个，不会出错。
+     */
+    private void gcVoiceFiles() {
+        try {
+            List<String> keep = new ArrayList<>();
+            for (Session s : sessions) {
+                for (int i = 0; i < s.messages.length(); i++) {
+                    JSONObject m = s.messages.optJSONObject(i);
+                    if (m == null) continue;
+                    String v = m.optString("voice", "");
+                    if (!v.isEmpty()) keep.add(v);
+                }
+            }
+            com.xiaoyu.agent.mobile.voice.VoiceStore.gc(this, keep);
+        } catch (Exception e) {
+            /* 清不掉只是占空间，绝不能因此让删会话失败 */
+        }
+    }
+
+    private void deletePicked() {
+        final List<Session> targets = new ArrayList<>();
+        for (Session session : sessions) {
+            if (picked.contains(session.id)) targets.add(session);
+        }
+        if (targets.isEmpty()) return;
+        confirm("删除选择的 " + targets.size() + " 个对话",
+                "删除后这些对话将不可恢复。",
+                "删除", true,
+                () -> {
+                    for (Session session : targets) {
+                        if (activeTurn != null && activeTurn.session == session) continue;
+                        sessions.remove(session);
+                        scrollMemory.remove(session.id);
+                    }
+                    if (sessions.isEmpty()) {
+                        sessions.add(new Session(UUID.randomUUID().toString(), new JSONArray()));
+                    }
+                    if (!sessions.contains(activeSession)) {
+                        activeSession = orderedSessions().get(0);
+                        render();
+                    }
+                    picked.clear();
+                    selecting = false;
+                    save();
+                    gcVoiceFiles();
+                    openDrawer();
+                });
+    }
+
+    private void pinPicked() {
+        boolean pin = false;
+        for (Session session : sessions) {
+            if (picked.contains(session.id) && !session.pinned) pin = true;
+        }
+        for (Session session : sessions) {
+            if (picked.contains(session.id)) session.pinned = pin;
+        }
+        save();
+        picked.clear();
+        selecting = false;
+        openDrawer();
+    }
+
+    private void confirmDeleteAll() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "这一轮还在跑，先停一下", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        confirm("删除所有对话",
+                "所有对话将都被清空且无法找回。",
+                "全部删除", true,
+                () -> {
+                    sessions.clear();
+                    scrollMemory.clear();
+                    activeSession = new Session(UUID.randomUUID().toString(), new JSONArray());
+                    sessions.add(activeSession);
+                    picked.clear();
+                    selecting = false;
+                    save();
+                    gcVoiceFiles();
+                    render();
+                    closeOverlay();
+                });
+    }
+
+    /**
+     * 自绘的「确认一下」面板。
+     *
+     * 【0.9.54 新】替掉四处 AlertDialog —— 清空、删单个、删多选、删全部。
+     *
+     * 主人原话：「有时候不是你UI做的不好，而是麻烦」。系统弹窗是另一套观感
+     * （系统字体、系统按钮、系统阴影），压在这个界面上一眼就能看出是"别人的东西"；
+     * 而且它有自己的返回栈，跟我们的 sheet 层各管各的，容易出现「面板关不掉、
+     * 抽屉也不见了」这种夹生状态。自绘统一走 sheet 层，层级、遮罩、返回键一个规矩。
+     *
+     * @param danger true = 这个动作删东西，确认键用红色（Ui.RED），不是主色蓝
+     */
+    private void confirm(String title, String message, String okLabel, boolean danger, Runnable onOk) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.round(Ui.PANEL, 18, this));
+        int pad = Ui.dp(this, 20);
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
+
+        card.addView(Ui.text(this, title, 17, Ui.TEXT, true));
+        TextView body = Ui.text(this, message, 13.5f, Ui.DIM, false);
+        body.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mp.topMargin = Ui.dp(this, 8);
+        card.addView(body, mp);
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(0, Ui.dp(this, 14), 0, 0);
+        buttons.addView(Ui.flex(this));
+
+        TextView cancel = Ui.text(this, "算了", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView ok = Ui.text(this, okLabel, 15, danger ? Ui.RED : Ui.ACCENT, true);
+        ok.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        ok.setOnClickListener(v -> {
+            closeSheet();
+            if (onOk != null) onOk.run();
+        });
+        buttons.addView(ok);
+        card.addView(buttons);
+
+        showSheetLayer(card, false);
+    }
+
+    private void newSession() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再新建", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        /**
+         * 【0.9.53】这里不走 selectSession，所以两件本该它做的事得自己做：
+         *  · 记下当前会话翻到哪儿了（不然从 A 新建会话，A 的位置就丢了）
+         *  · 清掉待发图片（那是准备发给 A 的，带到新会话里点发送不是主人的意思）
+         */
+        if (activeSession != null) {
+            scrollMemory.put(activeSession.id,
+                    new ScrollMark(scroll.getScrollY(), activeSession.messages.length()));
+        }
+        clearPendingImages(true);
+        Session session = new Session(UUID.randomUUID().toString(), new JSONArray());
+        session.updatedAt = System.currentTimeMillis();
+        sessions.add(session);
+        activeSession = session;
+        scrollToBottomNext = true;
+        save();
+        render();
+        closeOverlay();
+    }
+
+    /** 置顶优先，其余按最近动过的排前面；老存档 updatedAt 都是 0，稳定排序保住原顺序。 */
+    private List<Session> orderedSessions() {
+        List<Session> out = new ArrayList<>(sessions);
+        Collections.sort(out, (a, b) -> {
+            if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+            return Long.compare(b.updatedAt, a.updatedAt);
+        });
+        return out;
+    }
+
+    private boolean matchesQuery(Session session, String query) {
+        if (TextUtils.isEmpty(query)) return true;
+        String q = query.toLowerCase(Locale.CHINA);
+        if (sessionLabel(session, sessions.indexOf(session)).toLowerCase(Locale.CHINA).contains(q)) return true;
+        for (int i = 0; i < session.messages.length(); i++) {
+            JSONObject m = session.messages.optJSONObject(i);
+            if (m == null) continue;
+            if (flatText(m.opt("content")).toLowerCase(Locale.CHINA).contains(q)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 把侧边栏挂到 root 最上面。
+     *
+     * @param bottom true = 从底部弹出的面板（铺满宽、只圆上边），false = 左侧抽屉
+     *
+     * 【0.9.54】这个方法现在**只服务侧边栏**。临时面板走 showSheetLayer()，
+     * 否则「抽屉里点 ⋯」会把抽屉自己拆了（见 sheet 字段旁边那段说明）。
+     */
+    private void showOverlay(View card, boolean bottom) {
+        /**
+         * 先把上一份抽屉视图摘掉，但**不清字段指针**。
+         *
+         * 【0.9.54 修】这里原来是 closeOverlay()，它会连 drawerList 一起置空 ——
+         * 而 buildDrawer() 的调用顺序是「先建好列表、赋给 drawerList、最后才 showOverlay」，
+         * 于是刚赋的指针当场被自己清掉。搜索框每敲一个字都因为 drawerList == null
+         * 静默返回，搜索功能形同虚设（不报错、就是没反应，最难查的那一种）。
+         *
+         * 这里要的只是「别让旧抽屉叠在下面」，摘视图就够了。
+         */
+        detachOverlay();
+        overlay = new FrameLayout(this);
+        View mask = new View(this);
+        mask.setBackgroundColor(0x66000000);
+        mask.setOnClickListener(v -> closeOverlay());
+        overlay.addView(mask, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout.LayoutParams lp;
+        if (bottom) {
+            lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        } else {
+            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.86f);
+            lp = new FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START);
+        }
+        overlay.addView(card, lp);
+        root.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        overlayOpen = true;
+    }
+
+    /**
+     * 【0.9.54 新】临时面板单独一层，叠在侧边栏**上面**，收它不动侧边栏。
+     *
+     * @param card  面板本体
+     * @param bottom true = 从底部冒出（只圆上边）；false = 居中那种小卡片
+     */
+    private void showSheetLayer(View card, boolean bottom) {
+        closeSheet();
+        sheet = new FrameLayout(this);
+        View mask = new View(this);
+        // 比侧边栏那层淡一点，让人看得出「这是一层临时面板压在上面」
+        mask.setBackgroundColor(0x40000000);
+        mask.setOnClickListener(v -> closeSheet());
+        sheet.addView(mask, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout.LayoutParams lp;
+        if (bottom) {
+            lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        } else {
+            int w = (int) (getResources().getDisplayMetrics().widthPixels * 0.86f);
+            lp = new FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        }
+        sheet.addView(card, lp);
+        root.addView(sheet, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        sheetOpen = true;
+    }
+
+    /** 只收临时面板，侧边栏原样留着。 */
+    private void closeSheet() {
+        if (sheet != null) {
+            try {
+                root.removeView(sheet);
+            } catch (Exception ignore) {
+            }
+            sheet = null;
+        }
+        sheetOpen = false;
+    }
+
+    private void closeOverlay() {
+        // 侧边栏要收，压在它上面的临时面板当然也一起收 —— 否则面板会孤零零浮在空屏幕上
+        closeSheet();
+        detachOverlay();
+        drawerList = null;
+        // 【0.9.54】抽屉都摘了，这两个指针也必须跟着清 —— 留着会指向已经不在树上的旧视图，
+        // 下一次 refreshDrawer() 判断「抽屉开着」时可能拿它去 removeView，白忙一场。
+        drawerBody = null;
+        drawerFoot = null;
+        overlayOpen = false;
+        // 多选状态故意不清：勾选后要重画列表，清了就等于白勾。
+        // 真正要复位的地方是 openDrawer()（从「≡」或底部按钮进来）。
+    }
+
+    /**
+     * 【0.9.54 拆出来的】只把抽屉那张视图从 root 上摘掉，**不动任何字段指针**。
+     *
+     * 为什么必须拆：buildDrawer() 是「建新抽屉 → 挂上去」这个顺序，
+     * 而挂上去走的 showOverlay() 原来第一句是 closeOverlay() ——
+     * 那会顺手把 buildDrawer 刚赋好的 drawerList / drawerBody / drawerFoot 全清空。
+     *
+     * 后果不是理论上的：drawerList 变 null 之后，搜索框每敲一个字调 fillDrawerList()，
+     * 第一句 `if (drawerList == null) return;` 直接静默返回 —— **搜索一直是死的**，
+     * 打什么都筛不出来，也不报错，就是没反应。refreshDrawer() 也拿不到列表可刷。
+     *
+     * 现在职责分明：这个只管摘视图，closeOverlay() 才是「连人带账一起销户」。
+     */
+    private void detachOverlay() {
+        if (overlay != null) {
+            try {
+                root.removeView(overlay);
+            } catch (Exception ignore) {
+            }
+            overlay = null;
+        }
+    }
+
+    /** 浮层开着的时候，返回键先收浮层，别直接退出页面。 */
+    @Override
+    public void onBackPressed() {
+        // 【0.9.54】先收最上面那层：面板 → 侧边栏 → 退出。反了就变成「按一次把两层全关了」
+        if (sheetOpen) {
+            closeSheet();
+            return;
+        }
+        if (overlayOpen) {
+            closeOverlay();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private void selectSession(Session session) {
-        if (session == activeSession) return;
+        /**
+         * 【0.9.52 修】原来是「同一个会话就直接 return」。
+         * 但搜索点进来时可能点的就是当前会话 —— 那样 return 掉就永远不会滚到命中那条，
+         * 看着像「搜了没反应」。所以有定位需求时，即使同一个会话也重画一遍。
+         */
+        if (session == activeSession && pendingJumpIndex < 0) return;
+        if (session != activeSession) {
+            /**
+             * 换会话时把待发图片收掉：那几张是「准备发给上一个会话」的，
+             * 带到另一个会话里再点发送，主人根本没这个意思。
+             */
+            clearPendingImages(true);
+            /**
+             * 【0.9.53】走之前把当前会话翻到哪儿记下来，一会儿切回来能原位还回去。
+             * 记在 scrollMemory 里而不是存档里 —— 这是本次运行的临时状态。
+             */
+            if (activeSession != null) {
+                scrollMemory.put(activeSession.id,
+                        new ScrollMark(scroll.getScrollY(), activeSession.messages.length()));
+            }
+        }
         activeSession = session;
         input.setText("");
         save();
@@ -494,7 +2723,31 @@ public class LocalChatActivity extends Activity {
     }
 
     /** 一条气泡。user 靠右、assistant 靠左，error 是提示（不算对话内容）。 */
-    private TextView addBubble(String role, String content) {
+    /**
+     * 一条气泡。
+     *
+     * @param msgIndex 这条消息在 {@code activeSession.messages} 里的下标；
+     *                 流式过程中的临时气泡、错误提示传 -1（它们不在历史里，不能删也不能重生成）。
+     */
+    private TextView addBubble(String role, String content, int msgIndex) {
+        return addBubble(role, content, msgIndex, false);
+    }
+
+    /**
+     * @param hit 搜索命中的那条：气泡外面加一圈主色描边，进会话一眼就看到在哪
+     */
+    private TextView addBubble(String role, String content, int msgIndex, boolean hit) {
+        return addBubble(role, content, msgIndex, hit, null);
+    }
+
+    /**
+     * 【0.9.55 加】带真图的版本。
+     *
+     * @param imageNames 存档里记的图文件名（见 saveImagesForArchive）；
+     *                   传 null / 空表示纯文字气泡，跟老行为完全一样。
+     */
+    private TextView addBubble(String role, String content, int msgIndex, boolean hit,
+                               List<String> imageNames) {
         boolean me = "user".equals(role);
         boolean err = "error".equals(role);
 
@@ -507,19 +2760,163 @@ public class LocalChatActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         int p = Ui.dp(this, 11);
         box.setPadding(p, Ui.dp(this, 9), p, Ui.dp(this, 9));
-        box.setBackground(me
-                ? Ui.round(0xE64d8dff, 12, this)
-                : Ui.roundStroke(err ? 0xD0151a22 : 0xD0151a22, err ? 0xFF6b4a2a : Ui.LINE, 12, this));
+        if (hit) {
+            /**
+             * 命中用「描边」不用「换底色」：气泡本身有蓝底（用户侧）和白底（助手侧），
+             * 再涂一层任何颜色都会把字压暗。描一圈主色哪个底上都看得清。
+             */
+            android.graphics.drawable.GradientDrawable d = Ui.roundStroke(
+                    me ? Ui.ACCENT : Ui.PANEL, Ui.ACCENT, 12, this);
+            d.setStroke(Ui.dp(this, 2), Ui.ACCENT);
+            box.setBackground(d);
+        } else {
+            box.setBackground(me
+                    ? Ui.round(Ui.ACCENT, 12, this)
+                    : Ui.roundStroke(err ? Ui.ERR_BG : Ui.PANEL, err ? Ui.ERR_LINE : Ui.LINE, 12, this));
+        }
 
         TextView b = new TextView(this);
         b.setText(content);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        b.setTextColor(me ? 0xFFffffff : (err ? 0xFFd9a45b : Ui.TEXT));
+        b.setTextColor(me ? 0xFFffffff : (err ? Ui.ERR_TEXT : Ui.TEXT));
         b.setTextIsSelectable(true);
         b.setLineSpacing(Ui.dp(this, 3), 1f);
         // 最宽占屏幕八成，再长就自己换行（TextView 自己的上限，不用外面套壳）
-        b.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
+        int bubbleMax = (int) (getResources().getDisplayMetrics().widthPixels * 0.82f);
+        b.setMaxWidth(bubbleMax);
+        /**
+         * 【0.9.54 修·「小鱼？」两个字竖着排】
+         *
+         * 症状：新会话发第一句「小鱼？」，屏幕上那两个半角字一个一行，竖成一列；
+         * 换成「小鱼今天好吗」这种长句反而正常横排。
+         *
+         * 根因跟这一版开头修的「先配置聊」是**同一个病**，只是这次落在气泡上：
+         * 上面那行 maxWidth 只给了**上限**（最多占屏 82%），没给**下限**。
+         * 而这条气泡的祖先链末端是 WRAP_CONTENT 套 WRAP_CONTENT ——
+         * box 是 rowWrap 里唯一的孩子、rowWrap 又是 list 里唯一的活物，
+         * 于是「这一行到底多宽」要靠自下而上反推。TextView 在反推时的
+         * AT_MOST 上限会被算成一个极小的值（几乎等于「一个字符宽」），
+         * 它就按那个宽度逐字折行 —— 两个字正好折成两行，看着就是竖的。
+         *
+         * 为什么长句不受影响：字数够多时，首行要装下第一个「词」就得先撑开，
+         * 宽度自然被顶到合理值；短句没有这个「顶」的力量，就被压到底了。
+         * 这解释了为什么只有短句、只有第一句看起来坏 —— 不是内容问题，是宽度没兜住。
+         *
+         * 修法：给一个**明确的最小宽度**。宁可左边留白，也不许把字竖起来。
+         *
+         * 【2026-11-23 修·主人说「我发的消息宽了一截」】
+         *
+         * 上一版这里写的是 measureText("小鱼？") + 22dp。那 22dp 是**重复计算**的
+         * 内边距 —— 外面那个 box 已经给了左右各 11dp（合计正好 22dp），
+         * TextView 自己不需要再留一份。于是每个短气泡都被白撑宽 22dp：
+         * 三个字的气泡本该 67dp，实际画成 89dp，右边空出一大块，
+         * 长得就像「气泡和字不贴合」。
+         *
+         * 为什么助手的泡泡看着舒服：她的字多，实际宽度早就顶到 maxWidth 了，
+         * minWidth 根本不起作用；只有短句（基本都是主人发的那几个字）才暴露这个偏差。
+         *
+         * 现在只留文字本身的宽度 —— 刚好够「小鱼？」横排一行，一像素都不多给。
+         */
+        b.setMinWidth(Math.round(b.getPaint().measureText("小鱼？")));
+        /**
+         * 【0.9.55 加·图要真的画出来，不能只剩「[图片]」三个字】
+         *
+         * 存档里现在有 images 数组（裸文件名）。把它们画在文字**上面**，一张占一行。
+         * 加载用 inSampleSize 先按气泡宽度降采样再解码 —— 直接 BitmapFactory.decodeFile
+         * 一张 1280 的图要占 6 MB 堆，列表里滚过去几张就 OOM（Android 9 上堆也就 192～256 MB）。
+         *
+         * 画了真图之后正文里的「[图片]」占位符就是重复信息，从显示文本里去掉；
+         * 但**不动 content 本身**（复制、搜索、发给模型还是原文，跟折叠那条同一个原则）。
+         */
+        List<String> shownImages = new ArrayList<>();
+        if (imageNames != null) {
+            for (String name : imageNames) {
+                File f = imageFile(name);
+                if (f != null) shownImages.add(f.getAbsolutePath());
+            }
+        }
+        if (!shownImages.isEmpty()) {
+            int maxW = (int) (getResources().getDisplayMetrics().widthPixels * 0.58f);
+            for (String path : shownImages) {
+                ImageView iv = new ImageView(this);
+                iv.setAdjustViewBounds(true);
+                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                iv.setMaxWidth(maxW);
+                iv.setMaxHeight((int) (getResources().getDisplayMetrics().heightPixels * 0.45f));
+                iv.setContentDescription("消息里的图片");
+                /* 圆角：跟气泡的 12dp 一致，图片边角不再硬切 */
+                iv.setBackground(Ui.round(Ui.LINE, 10, this));
+                iv.setClipToOutline(true);
+                loadImageInto(iv, path, maxW);
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                ilp.bottomMargin = Ui.dp(this, 6);
+                iv.setLayoutParams(ilp);
+                box.addView(iv);
+            }
+            /* 把正文末尾那个占位符摘掉；正文如果只剩占位符，就不画文字气泡 */
+            String stripped = content.replaceAll("\\n?\\[图片(?: ×\\d+)?\\]\\s*$", "").trim();
+            if (stripped.isEmpty()) {
+                b.setVisibility(View.GONE);
+            } else {
+                b.setText(stripped);
+            }
+        }
         box.addView(b);
+        /**
+         * 【0.9.53 加】长文折叠。
+         *
+         * 模型一答两千字，一条气泡就铺满整屏，想回头找上一句得一直往上划。
+         * 收起时只露前 12 行（约一屏多一点点，能看清在说什么），下面给「展开全文」。
+         *
+         * 三条约束，缺一个就变成新的麻烦：
+         *  · 只折「本来就长」的（字符数够多）。短回复也加个展开键就是画蛇添足。
+         *  · 错误提示和「正在等待回复…」绝不折 —— 那两种就是要让人立刻看全。
+         *  · 折叠是纯界面行为，**不动 content**：复制、搜索、发给模型拿到的还是全文。
+         * 用 maxLines 而不是截字符串，就是为了留全文；展开只需把 maxLines 设回 MAX。
+         *
+         * 【跟 finishTurn 的配合】流式过程中的气泡 msgIndex = -1，本来就不折（见 shouldCollapse）；
+         * 回复结束时 finishTurn 只调 updateReply 改文字、不重画，所以正在长出来的那条
+         * 不会在瞬间被折回去。折叠只在「下次重画」时出现 —— 主人重新打开这一段时才收起，
+         * 这个时机是对的：刚说完时他想看全文，隔天再看时收起才省地方。
+         */
+        if (shouldCollapse(role, content, msgIndex)) {
+            b.setMaxLines(COLLAPSED_LINES);
+            b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            TextView toggle = Ui.text(this, "展开全文", 12.5f, me ? 0xFFE8F4FF : Ui.ACCENT, true);
+            toggle.setPadding(0, Ui.dp(this, 6), 0, 0);
+            final boolean[] expanded = {false};
+            toggle.setOnClickListener(v -> {
+                expanded[0] = !expanded[0];
+                b.setMaxLines(expanded[0] ? Integer.MAX_VALUE : COLLAPSED_LINES);
+                b.setEllipsize(expanded[0] ? null : android.text.TextUtils.TruncateAt.END);
+                toggle.setText(expanded[0] ? "收起" : "展开全文");
+                if (!expanded[0]) {
+                    // 收起时要让气泡自己露出来，否则主人收完发现眼前是空的
+                    scroll.post(() -> {
+                        int y = box.getTop() - Ui.dp(this, 60);
+                        scroll.smoothScrollTo(0, Math.max(0, y));
+                    });
+                }
+            });
+            box.addView(toggle);
+        }
+
+        /**
+         * 【0.9.52 加】长按操作：复制 / 重新生成 / 删除这条。
+         *
+         * 以前消息只能看、只能长按选中文字，想删一条只能整段清空。
+         * 这里挂在 box 上（不是 TextView），点气泡任何地方都算。
+         * 按住要看得到反馈 —— 长按选中文字（textIsSelectable）本身也会响应长按，
+         * 所以这里额外给个震动，让用户知道是「菜单」而不是「选字」。
+         */
+        if (msgIndex >= 0) {
+            box.setOnLongClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                showMessageActions(msgIndex, role, content);
+                return true;
+            });
+        }
 
         rowWrap.addView(box, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -527,6 +2924,93 @@ public class LocalChatActivity extends Activity {
         list.addView(rowWrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return b;
+    }
+
+    /** 老签名：临时气泡 / 错误提示用，默认不在历史里。 */
+    private TextView addBubble(String role, String content) {
+        return addBubble(role, content, -1);
+    }
+
+    /** 消息操作面板：复制 / 重新生成 / 删除这条。 */
+    private void showMessageActions(int index, String role, String content) {
+        boolean fromMe = "user".equals(role);
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+
+        labels.add("复制");
+        actions.add(() -> copyText(content));
+
+        if (!fromMe) {
+            labels.add("重新生成");
+            actions.add(() -> regenerate(index));
+        }
+
+        labels.add("删除这条");
+        actions.add(() -> deleteMessage(index));
+
+        openSheet("消息", labels.toArray(new String[0]), actions.toArray(new Runnable[0]));
+    }
+
+    private void copyText(String text) {
+        android.content.ClipboardManager cm =
+                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm == null) {
+            Toast.makeText(this, "这台手机没有剪贴板", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("小鱼Agent", text));
+        // Android 13 起系统自己会弹「已复制」，再弹一条就重复了
+        if (Build.VERSION.SDK_INT < 33) {
+            Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void deleteMessage(int index) {
+        if (activeTurn != null) {
+            Toast.makeText(this, "这一轮还在跑，先停一下", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        JSONArray msgs = activeSession.messages;
+        if (index < 0 || index >= msgs.length()) return;
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < msgs.length(); i++) {
+            if (i == index) continue;
+            JSONObject m = msgs.optJSONObject(i);
+            if (m != null) next.put(m);
+        }
+        activeSession.messages = next;
+        save();
+        render();
+    }
+
+    /**
+     * 重新生成：把这条助手回复从历史里摘掉，用剩下的历史（末尾是那条用户消息）再问一次。
+     *
+     * 只允许对最后一条动手。中间那条重生成等于把后面的对话全丢了 ——
+     * 主人没要求的东西不能顺手删，所以直接说清楚、不给按。
+     */
+    private void regenerate(int index) {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        JSONArray msgs = activeSession.messages;
+        if (index < 0 || index >= msgs.length()) return;
+        if (index != msgs.length() - 1) {
+            Toast.makeText(this, "只能重生成最后一条，不然后面的对话就被删了", Toast.LENGTH_LONG).show();
+            return;
+        }
+        JSONObject target = msgs.optJSONObject(index);
+        if (target == null || "user".equals(target.optString("role"))) return;
+
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < msgs.length(); i++) {
+            if (i == index) continue;
+            JSONObject m = msgs.optJSONObject(i);
+            if (m != null) next.put(m);
+        }
+        activeSession.messages = next;
+        startTurn(null, null);
     }
 
     // ────────────────────────────── 模型设置 ──────────────────────────────
@@ -540,23 +3024,80 @@ public class LocalChatActivity extends Activity {
         return session.modelOverride.isEmpty() ? defaultModel() : session.modelOverride;
     }
 
+    /**
+     * 【2026-11-23 加·人设按会话】
+     *
+     * 三级回落，老用户的设置一个字都不丢：
+     *   ① 这个会话自己写过（session.persona 非空）→ 用它；
+     *   ② 没写过 → 手机全局那条（老版本的 K_SYS，设置里填的）；
+     *   ③ 全局那条也是空 → 内置 DEFAULT_PERSONA。
+     *
+     * 为什么保留 ②：老版本只有一个全局人设，主人可能已经写过一段。
+     * 直接废掉等于把他写的东西悄悄扔了 —— 这里让它当「默认值」继续生效，
+     * 只是从今往后每个会话可以各自覆盖。
+     */
+    private String personaFor(Session session) {
+        if (session != null && !TextUtils.isEmpty(session.persona)) return session.persona;
+        return defaultPersonaText();
+    }
+
     private void showSessionModel() {
         if (activeTurn != null) return;
         Session target = activeSession;
         EditText field = Ui.input(this, defaultModel(), true);
         field.setText(target.modelOverride);
         field.setSelectAllOnFocus(true);
-        LinearLayout form = Ui.column(this, 18);
-        form.addView(field, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0));
-        new AlertDialog.Builder(this)
-                .setTitle("当前会话模型")
-                .setMessage("填写当前接口支持的模型 ID。留空时跟随默认模型。")
-                .setView(form)
-                .setPositiveButton("保存", (d, w) -> setSessionModel(target, field.getText().toString().trim()))
-                .setNeutralButton("用默认模型", (d, w) -> setSessionModel(target, ""))
-                .setNegativeButton("取消", null)
-                .show();
+
+        /**
+         * 【0.9.54 改】系统弹窗换成自绘 sheet，跟重命名同一个路子。
+         * 三个按钮的排列也理清了：左边「用默认模型」（次要动作）、
+         * 右边「取消 / 保存」。系统弹窗那块是「左中右」三段式，
+         * 中间突兀地夹一个按钮，手机上离拇指还远。
+         */
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        int pad = Ui.dp(this, 20);
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
+
+        card.addView(Ui.text(this, "当前会话模型", 17, Ui.TEXT, true));
+        TextView tip = Ui.text(this, "填当前接口支持的模型 ID。留空时跟随默认模型。", 13, Ui.DIM, false);
+        tip.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.topMargin = Ui.dp(this, 6);
+        card.addView(tip, tp);
+
+        LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ep.topMargin = Ui.dp(this, 12);
+        card.addView(field, ep);
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
+        TextView useDefault = Ui.text(this, "用默认模型", 14, Ui.DIM, false);
+        useDefault.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        useDefault.setOnClickListener(v -> {
+            closeSheet();
+            setSessionModel(target, "");
+        });
+        buttons.addView(useDefault, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        TextView cancel = Ui.text(this, "取消", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView save = Ui.text(this, "保存", 14.5f, Ui.ACCENT, true);
+        save.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        save.setOnClickListener(v -> {
+            closeSheet();
+            setSessionModel(target, field.getText().toString().trim());
+        });
+        buttons.addView(save);
+        card.addView(buttons);
+
+        showSheetLayer(card, true);
     }
 
     private void setSessionModel(Session target, String modelOverride) {
@@ -584,39 +3125,57 @@ public class LocalChatActivity extends Activity {
             labels[i + 1] = option.label;
             if (option == current) selected = i + 1;
         }
-        new AlertDialog.Builder(this)
-                .setTitle("当前会话思考档位")
-                .setSingleChoiceItems(labels, selected, (d, index) -> {
-                    d.dismiss();
-                    if (activeTurn != null || activeSession != target) return;
-                    target.thinking = index == 0 ? ThinkingLevel.DEFAULT : support.options[index - 1];
-                    save();
-                    updateHeader();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        /**
+         * 【0.9.54 改】单选也走自绘 sheet。
+         *
+         * 原来用 setSingleChoiceItems：系统那套圆点 + 全大写标题，压在这个界面上一眼看得出
+         * 是"别人的东西"。这里画成一行一条，当前档位左边打勾、用主色字标出来 ——
+         * 跟侧边栏那套会话行是同一个观感。
+         */
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
+
+        TextView head = Ui.text(this, "当前会话思考档位", 12.5f, Ui.DIM, true);
+        head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 6));
+        card.addView(head);
+
+        final ThinkingSupport sup = support;
+        final Session sess = target;
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            boolean on = i == selected;
+            TextView row = Ui.text(this, (on ? "✓  " : "    ") + labels[i],
+                    16, on ? Ui.ACCENT : Ui.TEXT, on);
+            row.setPadding(Ui.dp(this, 22), Ui.dp(this, 15), Ui.dp(this, 22), Ui.dp(this, 15));
+            row.setOnClickListener(v -> {
+                closeSheet();
+                if (activeTurn != null || activeSession != sess) return;
+                sess.thinking = index == 0 ? ThinkingLevel.DEFAULT : sup.options[index - 1];
+                save();
+                updateHeader();
+            });
+            card.addView(row);
+        }
+
+        TextView cancel = Ui.text(this, "取消", 15, Ui.DIM, false);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        cancel.setOnClickListener(v -> closeSheet());
+        card.addView(cancel);
+
+        showSheetLayer(card, true);
     }
 
-    private void showLocalTools() {
-        new AlertDialog.Builder(this)
-                .setTitle("本机工具")
-                .setItems(new CharSequence[]{"本机记忆", "导入文本"}, (dialog, which) -> {
-                    if (which == 0) showLocalMemory();
-                    else pickTextDocument();
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private void showLocalSettings() {
-        new AlertDialog.Builder(this)
-                .setTitle("设置")
-                .setItems(new CharSequence[]{"模型设置", "外观与背景"}, (dialog, which) -> {
-                    if (which == 0) showSettings();
-                    else showLook();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+    /**
+     * 【0.9.52】设置不再走「点工具 → 点本机设置 → 再选」的两级系统弹窗，
+     * 直接一张底部面板两行，跟「+」里同一套形态。
+     */
+    private void openSettingsSheet() {
+        openSheet("设置",
+                new String[]{"模型设置", "外观与背景"},
+                new Runnable[]{this::showSettings, this::showLook});
     }
 
     private void connectDesktop() {
@@ -626,32 +3185,219 @@ public class LocalChatActivity extends Activity {
         startActivity(intent);
     }
 
+    /**
+     * 当前会话的记忆：可以写、可以**导入**、可以**导出**。
+     *
+     * 【0.9.54 改·主人钦点命名与能力】
+     *
+     * 主人原话：「建议把【本机记忆】改成导入导出当前会话记忆」。
+     *
+     * 两件事一起变：
+     *  · **名字**：原来叫「本机记忆」，「本机」两个字让人以为是在管整个 App 的东西；
+     *    实际上这份记忆是**跟在当前会话里**的（见下面 tip 的解释），叫「本机」名不副实。
+     *  · **能力**：原来只有手打一个文本框。要「导入」「导出」，一来能把别处写好的
+     *    记忆直接搬进来，二来能把这段记忆存成文件带走（换手机、备份、给别的会话用）。
+     *    这两个动作原来一个都没有。
+     *
+     * 导入导出用纯文本格式（.txt），刻意不用 JSON：
+     * 主人可能会在记事本里直接改，JSON 多一个引号就整份读不出来，
+     * 而这份东西本来就是给人读给人写的自由文本，不需要结构。
+     */
     private void showLocalMemory() {
-        EditText note = new EditText(this);
+        final EditText note = new EditText(this);
         note.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         note.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(LOCAL_MEMORY_LIMIT)});
         note.setMinLines(4);
         note.setGravity(Gravity.TOP);
-        note.setHint("写下希望小鱼记住的偏好或背景");
+        note.setHint("写下希望小鱼在这个会话里记住的偏好或背景");
         note.setText(sp.getString(K_LOCAL_MEMORY, ""));
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
+        note.setBackground(Ui.roundStroke(Ui.PANEL, Ui.LINE, 10, this));
+        int np = Ui.dp(this, 12);
+        note.setPadding(np, Ui.dp(this, 10), np, Ui.dp(this, 10));
+
+        /**
+         * 【0.9.54 改】系统弹窗换成自绘 sheet，跟重命名/模型 ID 同一个路子。
+         * 这段说明比较长，系统弹窗会把它压成小字挤在中间，还不换行；
+         * 自绘的话能自己控行距，读起来不费劲。
+         */
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
         int pad = Ui.dp(this, 20);
-        form.setPadding(pad, 0, pad, 0);
-        form.addView(note, new LinearLayout.LayoutParams(-1, -2));
-        CheckBox sendMemory = new CheckBox(this);
-        sendMemory.setText("随消息发给当前模型");
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
+
+        /* 标题跟着改（主人点名要这个说法） */
+        card.addView(Ui.text(this, "导入导出当前会话记忆", 17, Ui.TEXT, true));
+        TextView tip = Ui.text(this,
+                "这份记忆只属于当前这个会话。默认不发送给模型，但可能随系统备份或迁移。"
+                        + "勾选后会随每轮消息发给当前配置的模型。留空保存即可清空，请勿填写密钥。",
+                13, Ui.DIM, false);
+        tip.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.topMargin = Ui.dp(this, 8);
+        card.addView(tip, tp);
+
+        LinearLayout.LayoutParams np2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        np2.topMargin = Ui.dp(this, 12);
+        card.addView(note, np2);
+
+        // 用 Ui.checkbox 而不是 new CheckBox：系统那个小方块在深色底上会露出浅灰白，很扎眼
+        CheckBox sendMemory = Ui.checkbox(this, "随消息发给当前模型");
+        sendMemory.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         sendMemory.setChecked(sp.getBoolean(K_SEND_LOCAL_MEMORY, false));
-        form.addView(sendMemory);
-        new AlertDialog.Builder(this)
-                .setTitle("本机记忆")
-                .setMessage("独立会话共用。默认不发送给模型，但可能随系统备份或迁移。勾选后会随每轮消息发给当前配置的模型。留空保存即可清空，请勿填写密钥。")
-                .setView(form)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存", (dialog, which) -> sp.edit()
-                        .putString(K_LOCAL_MEMORY, note.getText().toString().trim())
-                        .putBoolean(K_SEND_LOCAL_MEMORY, sendMemory.isChecked()).apply())
-                .show();
+        card.addView(sendMemory);
+
+        /* ── 导入 / 导出 两颗 ── */
+        LinearLayout io = Ui.row(this);
+        io.setPadding(0, Ui.dp(this, 10), 0, 0);
+        Button imp = quietChip("导入");
+        imp.setContentDescription("从一个 .txt 文件读进这个文本框，保存后生效");
+        imp.setOnClickListener(v -> pickMemoryFile(note));
+        io.addView(imp);
+        Button exp = quietChip("导出");
+        LinearLayout.LayoutParams expLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        expLp.leftMargin = Ui.dp(this, 8);
+        exp.setContentDescription("把当前这段记忆存成一个 .txt 文件");
+        exp.setOnClickListener(v -> exportMemory(note.getText().toString()));
+        io.addView(exp, expLp);
+        card.addView(io);
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
+        buttons.addView(Ui.flex(this));
+
+        TextView cancel = Ui.text(this, "取消", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView save = Ui.text(this, "保存", 14.5f, Ui.ACCENT, true);
+        save.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        save.setOnClickListener(v -> {
+            sp.edit()
+                    .putString(K_LOCAL_MEMORY, note.getText().toString().trim())
+                    .putBoolean(K_SEND_LOCAL_MEMORY, sendMemory.isChecked()).apply();
+            closeSheet();
+            Toast.makeText(this, "存好了", Toast.LENGTH_SHORT).show();
+        });
+        buttons.addView(save);
+        card.addView(buttons);
+
+        showSheetLayer(card, true);
+    }
+
+    /**
+     * 从文件导入记忆。
+     *
+     * 为什么导入完**不自动保存**：主人可能只是想看一眼那个文件里写了什么，
+     * 或者想改两句再存。自动保存等于「点错一下就覆盖掉原来那份」。
+     * 读进文本框，让他自己按保存 —— 保存那一步才是真的写。
+     *
+     * 复用 `pickTextDocument` 那条路（同一个 REQ_TEXT），但要在 onActivityResult
+     * 里区分「导入到会话」还是「导入到记忆框」。区分靠 memoryImportNote：
+     * 它不为空就说明这次的文件选择是为记忆框服务的。
+     */
+    private void pickMemoryFile(EditText note) {
+        if (activeTurn != null || textImportTarget != null) {
+            Toast.makeText(this, "请等当前操作结束后再导入", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/*");
+        /* 不设 textImportTarget —— 那条路是「把文件内容当成一条消息发进会话」，
+         * 这里只是把文字读进输入框，语义完全不同，绝不能走串。 */
+        memoryImportNote = note;
+        textPickerOpen = true;
+        try {
+            startActivityForResult(intent, REQ_TEXT);
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            textPickerOpen = false;
+            memoryImportNote = null;
+            Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /**
+     * 把用户选的文件读进记忆框。
+     *
+     * 为什么不复用 importText()：那条路会弹「正在读取文本」的模态进度窗、
+     * 还会把内容当成一条消息插进会话 —— 这里只是往一个文本框里填字，
+     * 弹模态窗反而是打扰。文本量最多 32 KiB（readImportedText 自己的上限），
+     * 同步读一把就完了，够快。
+     */
+    private void readMemoryFile(android.net.Uri uri, EditText note) {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            String text = readImportedText(in);
+            note.setText(text);
+            note.setSelection(text.length());
+            Toast.makeText(this, "已读进来，按保存才生效", Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "这个文件读不出来：" + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 把当前这段记忆导出成 .txt，走系统「保存到」选择器。 */
+    /**
+     * 【2026-11-23 新·她写好文件后交给主人】
+     *
+     * 走的是跟「导出记忆」同一条路（ACTION_CREATE_DOCUMENT → REQ_MEMORY_EXPORT），
+     * 因为那个回调已经写好了「拿到 uri 就把 pendingExportText 写进去」，
+     * 再开一套只会多一份要维护的代码。这里只负责把文件内容读出来塞进去。
+     *
+     * 为什么读成文本：这个文件区的定位就是文本（notes/todo/markdown/代码），
+     * 二进制（图片、压缩包）要发应该走「相册/拍照」，走这里反而会让主人拿到乱码。
+     */
+    private void beginExportFromFiles(String path) {
+        byte[] bytes = null;
+        try {
+            bytes = com.xiaoyu.agent.mobile.files.MobileFiles.bytesForExport(this, path);
+        } catch (Exception ignored) {
+        }
+        if (bytes == null) {
+            Toast.makeText(this, "这个文件读不出来了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        if (text.indexOf('\0') >= 0) {
+            Toast.makeText(this, "这不是文本文件，没法这样发出去", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String name = com.xiaoyu.agent.mobile.files.MobileFiles.exportName(path);
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_TITLE, name);
+        pendingExportText = text;
+        try {
+            startActivityForResult(i, REQ_MEMORY_EXPORT);
+        } catch (Exception e) {
+            pendingExportText = null;
+            Toast.makeText(this, "这台手机没有可用的保存界面", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void exportMemory(String text) {
+        if (TextUtils.isEmpty(text.trim())) {
+            Toast.makeText(this, "这段记忆还是空的，没什么可导出", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("text/plain");
+        // 文件名带时间，多导出几次不会互相覆盖
+        i.putExtra(Intent.EXTRA_TITLE,
+                "小鱼记忆-" + new java.text.SimpleDateFormat("MMdd-HHmm", java.util.Locale.CHINA).format(new java.util.Date()) + ".txt");
+        pendingExportText = text;
+        try {
+            startActivityForResult(i, REQ_MEMORY_EXPORT);
+        } catch (Exception e) {
+            pendingExportText = null;
+            Toast.makeText(this, "这台手机没有可用的保存界面", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void showSettings() {
@@ -668,24 +3414,52 @@ public class LocalChatActivity extends Activity {
         eKey.setText(sp.getString(K_KEY, ""));
         final EditText eModel = Ui.input(this, DEFAULT_MODEL, true);
         eModel.setText(sp.getString(K_MODEL, DEFAULT_MODEL));
-        final EditText eSys = Ui.input(this, "（可留空）", false);
-        eSys.setText(sp.getString(K_SYS, ""));
 
+        /**
+         * 【2026-11-23 删·主人要求「模型设置里不要有人设/系统提示」】
+         *
+         * 人设原来放在这里，问题不只是「挤」：这个面板写的是全局 SharedPreferences(K_SYS)，
+         * 一改就是所有会话一起变 —— 而主人要的是「按会话」。既然存的地方都不一样了，
+         * 留在这里只会让人误以为它还是全局的。整个搬到加号里的独立面板（showPersonaSheet）。
+         *
+         * 老的 K_SYS 没删：personaFor() 里它还是「会话没单独写过」时的第二级回落，
+         * 老用户升级上来人设不会突然变空。
+         */
         col.addView(label("接口地址（OpenAI 兼容，一般到 /v1 为止）"));
         col.addView(eBase);
         col.addView(label("密钥"));
         col.addView(eKey);
         col.addView(label("默认模型名"));
         col.addView(eModel);
-        col.addView(label("人设 / 系统提示（可留空）"));
-        col.addView(eSys);
+
+        /**
+         * 【2026-11-23 加·联开关】
+         *
+         * 主人问「为什么手机版没有内置联网」—— 补上工具层之后，这里得有个总闸：
+         * 有些中转站/本地模型不认 tools 字段，一加就 400。默认开，报错了来这里关。
+         */
+        final CheckBox cbTools = Ui.checkbox(this, "内置联网（搜索 / 读网页）");
+        cbTools.setChecked(sp.getBoolean(K_TOOLS, true));
+        LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cbp.topMargin = Ui.dp(this, 10);
+        col.addView(cbTools, cbp);
+        TextView toolHint = Ui.text(this,
+                "开了之后她能自己上网搜、打开网页看细节。"
+                        + "如果接口报 400 之类的错，多半是不认工具，来这里关掉就行。",
+                11.5f, Ui.DIM, false);
+        toolHint.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams thp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        thp.topMargin = Ui.dp(this, 4);
+        col.addView(toolHint, thp);
 
         TextView hint = Ui.text(this,
                 "地址填到 /v1 就行，程序自己补 /chat/completions。\n"
-                        + "DeepSeek：https://api.deepseek.com/v1\ndeepseek-chat\n"
+                        + "DeepSeek：https://api.deepseek.com/v1\ndeepseek-flash\n"
                         + "通义：https://dashscope.aliyuncs.com/compatible-mode/v1\nqwen-plus\n"
                         + "本地 Ollama：http://192.168.1.5:11434/v1\nqwen2.5",
-                11.5f, 0xFF6b7484, false);
+                11.5f, Ui.DIM, false);
         hint.setLineSpacing(Ui.dp(this, 3), 1f);
         LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -696,37 +3470,452 @@ public class LocalChatActivity extends Activity {
         sv.setBackgroundColor(Ui.BG);
         sv.addView(col);
 
-        new AlertDialog.Builder(this)
-                .setTitle("模型设置")
-                .setView(sv)
-                .setPositiveButton("保存", (d, which) -> {
-                    String base = eBase.getText().toString().trim();
-                    if (base.isEmpty()) base = DEFAULT_BASE;
-                    String model = eModel.getText().toString().trim();
-                    if (model.isEmpty()) model = DEFAULT_MODEL;
-                    boolean endpointChanged = !chatUrl(base).equals(chatUrl(sp.getString(K_BASE, DEFAULT_BASE)));
-                    boolean defaultChanged = !model.equals(defaultModel());
-                    boolean resetThinking = false;
-                    for (Session session : sessions) {
-                        if (session.thinking != ThinkingLevel.DEFAULT
-                                && (endpointChanged || (defaultChanged && session.modelOverride.isEmpty()))) {
-                            session.thinking = ThinkingLevel.DEFAULT;
-                            resetThinking = true;
-                        }
+        /**
+         * 【0.9.54 改】系统弹窗换成自绘 sheet。
+         *
+         * 这是唯一一个带滚动表单的面板，系统弹窗给的空间不够，键盘一弹就被压扁，
+         * 最下面那行「本地 Ollama」示例根本看不到。自绘走底部 sheet，
+         * 高度按内容走、内部自己滚，键盘弹出来还能滚。
+         */
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 14), 0, 0);
+
+        card.addView(Ui.text(this, "模型设置", 17, Ui.TEXT, true), padL(20));
+        /**
+         * 表单区给一个明确上限再让它自己滚。
+         *
+         * 不能写 weight=1：这张卡是 WRAP_CONTENT 高度、通过 showSheetLayer 直接挂在
+         * FrameLayout 上，父容器没有「剩余空间」可分，weight 会算出 0 高度 ——
+         * 表单整个消失，只剩标题和按钮。这里用屏幕高度的上限兜住，内容超高自己滚。
+         */
+        int maxFormH = (int) (getResources().getDisplayMetrics().heightPixels * 0.52f);
+        card.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, maxFormH));
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 12));
+        buttons.addView(Ui.flex(this));
+
+        TextView cancel = Ui.text(this, "取消", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView save = Ui.text(this, "保存", 14.5f, Ui.ACCENT, true);
+        save.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        save.setOnClickListener(v -> {
+            String base = eBase.getText().toString().trim();
+            if (base.isEmpty()) base = DEFAULT_BASE;
+            String model = eModel.getText().toString().trim();
+            if (model.isEmpty()) model = DEFAULT_MODEL;
+            boolean endpointChanged = !chatUrl(base).equals(chatUrl(sp.getString(K_BASE, DEFAULT_BASE)));
+            boolean defaultChanged = !model.equals(defaultModel());
+            boolean resetThinking = false;
+            for (Session session : sessions) {
+                if (session.thinking != ThinkingLevel.DEFAULT
+                        && (endpointChanged || (defaultChanged && session.modelOverride.isEmpty()))) {
+                    session.thinking = ThinkingLevel.DEFAULT;
+                    resetThinking = true;
+                }
+            }
+            if (resetThinking) save();
+            sp.edit()
+                    .putString(K_BASE, base)
+                    .putString(K_KEY, eKey.getText().toString().trim())
+                    .putString(K_MODEL, model)
+                    .putBoolean(K_TOOLS, cbTools.isChecked())
+                    .apply();
+            closeSheet();
+            if (activeSession.messages.length() == 0) render();
+            else updateHeader();
+            Toast.makeText(this, "存好了", Toast.LENGTH_SHORT).show();
+        });
+        buttons.addView(save);
+        card.addView(buttons);
+
+        showSheetLayer(card, true);
+    }
+
+    /**
+     * 【2026-11-23 新·文件区】
+     *
+     * 主人要「文件读取、写入与发送给我的能力」，但 Android 上能自由读写的只有
+     * 应用私有目录（10 以后分区存储，别的一律要当场授权）。所以给她一块专属文件区，
+     * 这个面板就是让主人能**看见**那块地方：
+     *   · 一眼知道她手上有哪些文件；
+     *   · 点一个就交给系统「保存到…」面板导出（等同于她 send_file 的效果）；
+     *   · 能删 —— 不然文件只进不出，越攒越多。
+     *
+     * 不做「重命名」「新建文件夹」：手机上这些操作收益很小，而每多一个分支就多一处
+     * 要测的东西。真需要了再加。
+     */
+    private void showFileArea() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
+
+        TextView head = Ui.text(this, "文件区", 12.5f, Ui.DIM, true);
+        head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 6));
+        card.addView(head);
+
+        TextView desc = Ui.text(this,
+                "她在手机上的专属文件夹。主人导入的文件也在这里，她能读、能写、能发给你。",
+                12, Ui.DIM, false);
+        desc.setLineSpacing(Ui.dp(this, 3), 1f);
+        desc.setPadding(Ui.dp(this, 22), 0, Ui.dp(this, 22), Ui.dp(this, 8));
+        card.addView(desc);
+
+        java.io.File root = com.xiaoyu.agent.mobile.files.MobileFiles.root(this);
+        java.io.File[] kids = root.listFiles();
+        if (kids == null || kids.length == 0) {
+            TextView empty = Ui.text(this, "还是空的。", 14, Ui.DIM, false);
+            empty.setPadding(Ui.dp(this, 22), Ui.dp(this, 10), Ui.dp(this, 22), Ui.dp(this, 14));
+            card.addView(empty);
+        } else {
+            java.util.Arrays.sort(kids, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (java.io.File f : kids) {
+                TextView row = Ui.text(this,
+                        f.isDirectory() ? "📁 " + f.getName() : f.getName(), 15, Ui.TEXT, false);
+                row.setPadding(Ui.dp(this, 22), Ui.dp(this, 13), Ui.dp(this, 22), Ui.dp(this, 13));
+                final java.io.File target = f;
+                row.setOnClickListener(v -> {
+                    if (target.isDirectory()) {
+                        Toast.makeText(this, "子目录里的文件让她自己列给你看", Toast.LENGTH_SHORT).show();
+                        return;
                     }
-                    if (resetThinking) save();
-                    sp.edit()
-                            .putString(K_BASE, base)
-                            .putString(K_KEY, eKey.getText().toString().trim())
-                            .putString(K_MODEL, model)
-                            .putString(K_SYS, eSys.getText().toString().trim())
-                            .apply();
-                    if (activeSession.messages.length() == 0) render();
-                    else updateHeader();
-                    Toast.makeText(this, "存好了", Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                    beginExportFromFiles(target.getName());
+                });
+                /* 长按删掉 —— 只给「删」这一个手势，避免误触 */
+                row.setOnLongClickListener(v -> {
+                    new AlertDialog.Builder(this)
+                            .setTitle("删掉 " + target.getName() + "？")
+                            .setMessage("这个文件会从文件区消失，删了找不回来。")
+                            .setNegativeButton("留着", null)
+                            .setPositiveButton("删掉", (d, w) -> {
+                                if (target.delete()) {
+                                    Toast.makeText(this, "删了", Toast.LENGTH_SHORT).show();
+                                } else {
+                                    Toast.makeText(this, "删不掉", Toast.LENGTH_SHORT).show();
+                                }
+                                closeSheet();
+                                showFileArea();
+                            })
+                            .show();
+                    return true;
+                });
+                card.addView(row);
+            }
+        }
+
+        View gap = new View(this);
+        gap.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 8)));
+        gap.setBackgroundColor(Ui.BG);
+        card.addView(gap);
+
+        TextView cancel = Ui.text(this, "关闭", 15, Ui.DIM, false);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        cancel.setOnClickListener(v -> closeSheet());
+        card.addView(cancel);
+
+        showSheetLayer(card, true);
+    }
+
+    /**
+     * 【2026-11-23 新·主人要求】
+     *
+     * 「模型设置里不要有【人设/系统提示（可留空）】，把【人设】放到输入框左侧加号里
+     *   成一个独立的新界面，且让人设内容修改后不是全局改动，而是按会话来。」
+     *
+     * 所以这里干三件事：
+     *   ① 位置：加号面板 →「人设」，跟模型设置彻底分开；
+     *   ② 作用域：只写 activeSession.persona，别的会话一个字都不动；
+     *   ③ 可回退：「恢复默认」把 persona 清空 —— 回到 personaFor() 的下一级
+     *      （老版本的手机全局人设 → 内置人设），而不是硬塞一段空白把人设废掉。
+     *
+     * 输入框里显示的是**实际会发出去的那段**（personaFor 的结果），不是存档原值。
+     * 否则新会话一进来框里是空的，主人会以为没设人设，其实正在用默认那条。
+     */
+    private void showPersonaSheet() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final Session target = activeSession;
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        int pad = Ui.dp(this, 20);
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
+
+        card.addView(Ui.text(this, "人设", 17, Ui.TEXT, true));
+
+        /**
+         * 副标题把「只管这一个会话」说清楚。
+         *
+         * 老版本人设是全局的，主人可能习惯了「改一次到处生效」；不写明的话，
+         * 改完去另一个会话发现没变，会以为是 bug。会话标题拼进去，指得更准。
+         */
+        String name = target.title == null || target.title.trim().isEmpty()
+                ? "当前会话" : "「" + target.title.trim() + "」";
+        TextView tip = Ui.text(this,
+                "只对" + name + "生效，别的会话不受影响。留空保存 = 用默认人设。",
+                13, Ui.DIM, false);
+        tip.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.topMargin = Ui.dp(this, 6);
+        card.addView(tip, tp);
+
+        final EditText field = Ui.inputMultiline(this, "写这个会话的人设 / 系统提示…", 5);
+        field.setText(personaFor(target));
+        field.setSelection(field.getText().length());
+
+        /**
+         * 多行框放进 ScrollView 里限高：人设动辄几百字，不限高会把按钮顶出屏幕，
+         * 键盘一弹更是直接看不见「保存」。
+         */
+        ScrollView box = new ScrollView(this);
+        box.setBackgroundColor(Ui.BG);
+        box.addView(field, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.42f);
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, maxH);
+        bp.topMargin = Ui.dp(this, 12);
+        card.addView(box, bp);
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
+
+        TextView reset = Ui.text(this, "恢复默认", 14, Ui.DIM, false);
+        reset.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        reset.setOnClickListener(v -> {
+            closeSheet();
+            if (TextUtils.isEmpty(target.persona)) {
+                Toast.makeText(this, "本来就是默认人设", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            target.persona = "";
+            save();
+            Toast.makeText(this, "已恢复默认人设", Toast.LENGTH_SHORT).show();
+        });
+        buttons.addView(reset, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        TextView cancel = Ui.text(this, "取消", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView ok = Ui.text(this, "保存", 14.5f, Ui.ACCENT, true);
+        ok.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        ok.setOnClickListener(v -> {
+            String text = field.getText().toString().trim();
+            /**
+             * 存进去的必须是「跟默认不一样的那段」，不能是框里显示的原样。
+             *
+             * 框里预填的是 personaFor() 的结果（可能是继承来的默认人设）。如果主人
+             * 一个字没改就点保存，把这段原样写进 session.persona —— 从这一刻起
+             * 这个会话就跟默认人设**脱钩**了：以后默认那条再改，它不会跟着变。
+             * 所以这里比一下：跟回落值一样就存空串（= 继续跟随默认）。
+             */
+            String fallback = defaultPersonaText();
+            if (text.equals(fallback)) text = "";
+            if (text.equals(target.persona)) {
+                closeSheet();
+                return;
+            }
+            target.persona = text;
+            save();
+            closeSheet();
+            Toast.makeText(this, TextUtils.isEmpty(text) ? "已改用默认人设" : "人设存好了", Toast.LENGTH_SHORT).show();
+        });
+        buttons.addView(ok);
+        card.addView(buttons);
+
+        showSheetLayer(card, true);
+    }
+
+    /**
+     * 【2026-11-23 加】「会话自己没写过人设时会用到的那段」。
+     *
+     * 就是 personaFor() 的后两级：老版本的手机全局人设（K_SYS）→ 内置 DEFAULT_PERSONA。
+     * 单独拆出来给 showPersonaSheet 的保存逻辑做比对 —— 判断主人到底改了没有。
+     */
+    private String defaultPersonaText() {
+        String global = sp.getString(K_SYS, "").trim();
+        return global.isEmpty() ? DEFAULT_PERSONA : global;
+    }
+
+    /**
+     * 【2026-11-23 新·小鱼说话】
+     *
+     * 主人原话：「我希望小鱼Agent手机版有发语音的功能，且音色音调可以参考
+     * 电脑版插件页的小鱼说话插件」。
+     *
+     * 电脑版那五档（src/tts.mjs 的 VOICES）这里全部照搬，参数来自
+     * scripts/voice/voice4.py 的 PROFILES —— 同一个音色 zh-CN-XiaoyiNeural，
+     * 只差 rate/pitch 三四个数字。默认档也是电脑版那个 v4_nuo（软糯·最软）。
+     *
+     * 界面为什么不做滑杆：电脑版那几档是主人**亲耳听了一圈**挑出来的组合，
+     * 给一堆 rate/pitch 滑杆等于把调音台的活儿丢回给他。这里只给「选一档 + 试听」。
+     */
+    private void showVoiceSheet() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        int pad = Ui.dp(this, 20);
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
+
+        card.addView(Ui.text(this, "小鱼说话", 17, Ui.TEXT, true));
+
+        TextView tip = Ui.text(this,
+                "音色跟电脑版「小鱼说话」是同一套（晓伊），只差语速和音调。选好点「试听」听听看。",
+                13, Ui.DIM, false);
+        tip.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.topMargin = Ui.dp(this, 6);
+        card.addView(tip, tp);
+
+        final String[] current = {sp.getString(K_TTS_VOICE, com.xiaoyu.agent.mobile.net.EdgeTts.DEFAULT_VOICE)};
+        final java.util.List<LinearLayout> rows = new ArrayList<>();
+
+        /**
+         * 五档排成一列，每行左边一个圆点、中间名字+说明、右边「试听」。
+         * 选中行整行换淡底色 + 名字变主色 —— 手机上没有单选按钮的原生样式能匹配
+         * 这套手搓界面，用底色更干净。
+         */
+        for (com.xiaoyu.agent.mobile.net.EdgeTts.Voice v : com.xiaoyu.agent.mobile.net.EdgeTts.VOICES) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10));
+
+            LinearLayout col = Ui.column(this, 0);
+            TextView name = Ui.text(this, v.name, 15, Ui.TEXT, true);
+            TextView desc = Ui.text(this, v.desc, 12, Ui.DIM, false);
+            desc.setLineSpacing(Ui.dp(this, 2), 1f);
+            desc.setSingleLine(false);
+            desc.setEllipsize(null);
+            col.addView(name, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams dp2 = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dp2.topMargin = Ui.dp(this, 2);
+            col.addView(desc, dp2);
+
+            row.addView(col, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            TextView tryBtn = Ui.text(this, "试听", 13, Ui.ACCENT, true);
+            tryBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8));
+            final com.xiaoyu.agent.mobile.net.EdgeTts.Voice target = v;
+            tryBtn.setOnClickListener(x -> previewVoice(target));
+
+            row.addView(tryBtn);
+            rows.add(row);
+
+            final LinearLayout rowRef = row;
+            final TextView nameRef = name;
+            row.setOnClickListener(x -> {
+                current[0] = target.id;
+                sp.edit().putString(K_TTS_VOICE, target.id).apply();
+                paintVoiceRows(rows, current[0]);
+            });
+
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = Ui.dp(this, 4);
+            card.addView(row, rlp);
+        }
+        paintVoiceRows(rows, current[0]);
+
+        card.addView(Ui.divider(this));
+
+        // 自动朗读开关 —— 她回复完就念一遍
+        boolean auto = sp.getBoolean(K_TTS_AUTO, false);
+        android.widget.CheckBox cb = Ui.checkbox(this, "她回完话自动念一遍");
+        cb.setChecked(auto);
+        cb.setOnCheckedChangeListener((b, checked) ->
+                sp.edit().putBoolean(K_TTS_AUTO, checked).apply());
+        card.addView(cb);
+
+        TextView autoTip = Ui.text(this,
+                "开着的话，每条回复都会合成语音并在气泡上多一个「听」按钮（不自动播，免得吵）。",
+                12, Ui.DIM, false);
+        autoTip.setLineSpacing(Ui.dp(this, 2), 1f);
+        card.addView(autoTip);
+
+        TextView close = Ui.text(this, "关闭", 15, Ui.DIM, false);
+        close.setGravity(Gravity.CENTER);
+        close.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        close.setOnClickListener(v -> closeSheet());
+        card.addView(close);
+
+        showSheetLayer(card, true);
+    }
+
+    /** 把五档里选中的那一行涂上淡底 + 主色名字。 */
+    private void paintVoiceRows(java.util.List<LinearLayout> rows, String selectedId) {
+        for (int i = 0; i < com.xiaoyu.agent.mobile.net.EdgeTts.VOICES.length
+                && i < rows.size(); i++) {
+            LinearLayout row = rows.get(i);
+            boolean on = com.xiaoyu.agent.mobile.net.EdgeTts.VOICES[i].id.equals(selectedId);
+            row.setBackground(on ? Ui.round(Ui.chipSolid(), 12, this) : null);
+            if (row.getChildCount() > 0 && row.getChildAt(0) instanceof LinearLayout) {
+                LinearLayout col = (LinearLayout) row.getChildAt(0);
+                if (col.getChildCount() > 0 && col.getChildAt(0) instanceof TextView) {
+                    ((TextView) col.getChildAt(0)).setTextColor(on ? Ui.ACCENT : Ui.TEXT);
+                }
+            }
+        }
+    }
+
+    /**
+     * 试听一段。
+     *
+     * 念什么话有讲究：不能念「这是一段测试语音」—— 那样听不出她平时的语气。
+     * 用一句她真的会说的话，而且带个颜文字，正好能验证 strip 有没有把
+     * 「(≧▽≦)」这类东西念成「大于等于」。
+     */
+    private void previewVoice(com.xiaoyu.agent.mobile.net.EdgeTts.Voice v) {
+        Toast.makeText(this, "正在合成「" + v.name + "」…", Toast.LENGTH_SHORT).show();
+        final String sample = "主人主人，我是小鱼呀，这样说话好听吗？(≧▽≦)";
+        new Thread(() -> {
+            try {
+                byte[] mp3 = com.xiaoyu.agent.mobile.net.EdgeTts.synthesize(sample, v.id);
+                File out = com.xiaoyu.agent.mobile.voice.VoiceStore.newSpeech(this, v.id);
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                    fos.write(mp3);
+                }
+                ui.post(() -> {
+                    String err = com.xiaoyu.agent.mobile.voice.VoiceRecorder.play(out, null);
+                    if (err != null) {
+                        Toast.makeText(LocalChatActivity.this, err, Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Throwable e) {
+                ui.post(() -> Toast.makeText(LocalChatActivity.this,
+                        "合成没成：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }, "xiaoyu-voice-preview").start();
+    }
+
+    /** 给某个 view 套一个左边距（标题那种贴左的小元素用）。 */
+    private LinearLayout.LayoutParams padL(int dp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.leftMargin = Ui.dp(this, dp);
+        p.bottomMargin = Ui.dp(this, 8);
+        return p;
     }
 
     // ────────────────────────────── 外观 / 背景音乐 ──────────────────────────────
@@ -737,8 +3926,7 @@ public class LocalChatActivity extends Activity {
      * 比电脑端简化的理由：手机屏幕小，塞不下「面板暗度 / 蒙版 / 原色 / 均衡 / 透明」
      * 那一整套。只留最有感知的几样 —— 视频背景开关、背景暗度、背景音乐开关和音量。
      *
-     * 视频背景跟连接页共用 APK 里那段 bg-video.mp4。以前这里写着「视频不在手机上」，
-     * 那是 0.9.11 之前的事了：文件一直都在，只是本地模式这层没人去铺。
+     * 视频背景只播用户自选的文件；APK 里不再内置示例视频。
      */
     private void showLook() {
         LinearLayout col = new LinearLayout(this);
@@ -747,10 +3935,44 @@ public class LocalChatActivity extends Activity {
         col.setPadding(p, p, p, p);
         col.setBackgroundColor(Ui.BG);
 
-        // ---- 视频背景 ----
-        final CheckBox cvOn = new CheckBox(this);
-        cvOn.setText("显示聊天背景");
-        cvOn.setTextColor(Ui.TEXT);
+        // ---- 深色模式 ----
+        /**
+         * 【0.9.54 加·主人钦点】
+         *
+         * 放在最上面，因为它是**唯一一项会重画整屏**的设置 —— 放中间或最后，
+         * 勾完要往下找「保存」，人容易以为没生效又勾一遍。
+         *
+         * 不做「跟随系统」三选一：这个壳连 AndroidX 都没有，判系统暗色要靠
+         * Configuration.uiMode，本身不难，但手机开暗色 ≠ 他要这个 App 也暗。
+         * 给一个明确的开/关，比给一个可能被系统左右的「自动」更不容易让人困惑。
+         */
+        final CheckBox darkOn = Ui.checkbox(this, "深色模式");
+        darkOn.setChecked(sp.getBoolean(K_DARK, false));
+        col.addView(darkOn);
+
+        TextView darkNow = Ui.text(this,
+                Ui.isDark() ? "现在是深色。夜里看屏幕不刺眼，跟手机深色很搭。" : "现在是浅色。",
+                12f, Ui.DIM, false);
+        darkNow.setLineSpacing(Ui.dp(this, 3), 1f);
+        col.addView(darkNow);
+
+        // ---- 分隔 ----
+        View dhr = new View(this);
+        dhr.setBackgroundColor(Ui.LINE);
+        LinearLayout.LayoutParams dhrp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 0.7f)));
+        dhrp.topMargin = Ui.dp(this, 14);
+        dhrp.bottomMargin = Ui.dp(this, 4);
+        col.addView(dhr, dhrp);
+
+        // ---- 可选背景视频：默认关闭，图片背景已移除 ----
+        /**
+         * 【0.9.54 改·主人钦点】「启用本地视频背景」→「启动本地背景」。
+         *
+         * 原来的名字把功能说窄了：这一项现在接受**视频和图片**两种
+         * （见 pickBackdrop），叫「视频背景」会让想放一张图的人以为自己走错了门。
+         */
+        final CheckBox cvOn = Ui.checkbox(this, "启动本地背景");
         cvOn.setChecked(sp.getBoolean(K_VIDEO_ON, true));
         col.addView(cvOn);
 
@@ -758,27 +3980,28 @@ public class LocalChatActivity extends Activity {
         videoNow.setLineSpacing(Ui.dp(this, 3), 1f);
         col.addView(videoNow);
 
-        col.addView(label("自选视频暗度"));
-        final SeekBar veilBar = new SeekBar(this);
+        col.addView(label("自选背景暗度"));
+        final SeekBar veilBar = Ui.seekBar(this);
         veilBar.setMax(100);
-        veilBar.setProgress(sp.getInt(K_VEIL, 85));
+        veilBar.setProgress(sp.getInt(K_VEIL, Ui.DEFAULT_VEIL));
         col.addView(veilBar);
-        final TextView veilNote = Ui.text(this, "", 11.5f, 0xFF6b7484, false);
+        final TextView veilNote = Ui.text(this, "", 11.5f, Ui.DIM, false);
         col.addView(veilNote);
 
         LinearLayout vbtns = new LinearLayout(this);
         vbtns.setOrientation(LinearLayout.HORIZONTAL);
 
-        Button pickV = Ui.button(this, "选本地视频", false);
-        pickV.setOnClickListener(v -> pickVideo());
+        /* 【0.9.54 改】「选本地视频」→「选本地背景」：图片也能选（见 pickBackdrop）。 */
+        Button pickV = quietChip("选本地背景");
+        pickV.setOnClickListener(v -> pickBackdrop());
         vbtns.addView(pickV);
 
-        Button defV = Ui.button(this, "恢复默认", false);
+        Button defV = quietChip("恢复默认");
         LinearLayout.LayoutParams dvp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         dvp.leftMargin = Ui.dp(this, 8);
         defV.setOnClickListener(v -> {
-            // 退出自选视频，恢复默认的鲸鱼娘立绘。
+            // 清除自选视频，回到纯色界面。
             String old = sp.getString(K_VIDEO_FILE, "");
             if (!TextUtils.isEmpty(old)) {
                 try {
@@ -786,11 +4009,21 @@ public class LocalChatActivity extends Activity {
                 } catch (Throwable ignored) {
                 }
             }
-            sp.edit().putString(K_VIDEO_FILE, "").putBoolean(K_VIDEO_ON, true)
-                    .putInt(K_VEIL, 85).apply();
+            /**
+             * 【2026-11-23 改·「恢复默认」现在回到内置插画】
+             *
+             * 以前这里是"清空 + 关掉背景"，语义是"恢复成纯色界面"。
+             * 但现在出厂就带一张默认插画，所以"默认"这件事本身变了：
+             * 恢复默认 = 回到那张插画 + 暗度 15%，而不是变成一片空白。
+             *
+             * 要真的变纯色，就把上面那个「启动本地背景」开关点掉。
+             */
+            sp.edit().putString(K_VIDEO_FILE, "")
+                    .putBoolean(K_VIDEO_ON, true)
+                    .putInt(K_VEIL, Ui.DEFAULT_VEIL).apply();
             refreshVideoNote(videoNow);
-            veilBar.setProgress(85);
-            veilNote.setText("暗度 85%");
+            veilBar.setProgress(Ui.DEFAULT_VEIL);
+            veilNote.setText("暗度 " + Ui.DEFAULT_VEIL + "%");
             startVideoBackdrop();
         });
         vbtns.addView(defV, dvp);
@@ -807,9 +4040,7 @@ public class LocalChatActivity extends Activity {
         hrp.topMargin = Ui.dp(this, 16);
         col.addView(hr, hrp);
 
-        final CheckBox cOn = new CheckBox(this);
-        cOn.setText("播背景音乐");
-        cOn.setTextColor(Ui.TEXT);
+        final CheckBox cOn = Ui.checkbox(this, "播背景音乐");
         cOn.setChecked(sp.getBoolean(K_MUSIC_ON, true));
         col.addView(cOn);
 
@@ -818,7 +4049,7 @@ public class LocalChatActivity extends Activity {
         col.addView(musicNow);
 
         col.addView(label("音量"));
-        final SeekBar vol = new SeekBar(this);
+        final SeekBar vol = Ui.seekBar(this);
         vol.setMax(100);
         vol.setProgress(sp.getInt(K_MUSIC_VOL, 40));
         col.addView(vol);
@@ -829,11 +4060,11 @@ public class LocalChatActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bp.topMargin = Ui.dp(this, 10);
 
-        Button pick = Ui.button(this, "选本地音乐", false);
+        Button pick = quietChip("选本地音乐");
         pick.setOnClickListener(v -> pickMusic());
         btns.addView(pick);
 
-        Button def = Ui.button(this, "恢复默认", false);
+        Button def = quietChip("恢复默认");
         LinearLayout.LayoutParams dp2 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         dp2.leftMargin = Ui.dp(this, 8);
@@ -847,9 +4078,9 @@ public class LocalChatActivity extends Activity {
 
         TextView tip = Ui.text(this,
                 "默认的影音都是电脑端壁纸那套，已经打进 App 里了 —— 不连电脑也有。\n"
-                        + "想用自己的就点「选本地视频 / 选本地音乐」，会拷进 App 私有目录，之后离线也能放。\n"
+                        + "想用自己的就点「选本地背景 / 选本地音乐」，会拷进 App 私有目录，之后离线也能放。\n"
                         + "切到别的 App 时视频和音乐都会停，省电。",
-                11.5f, 0xFF6b7484, false);
+                11.5f, Ui.DIM, false);
         tip.setLineSpacing(Ui.dp(this, 3), 1f);
         LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -882,25 +4113,94 @@ public class LocalChatActivity extends Activity {
         sv.setBackgroundColor(Ui.BG);
         sv.addView(col);
 
-        new AlertDialog.Builder(this)
-                .setTitle("外观 / 视频 / 背景音乐")
-                .setView(sv)
-                .setPositiveButton("保存", (d, which) -> {
-                    boolean wantVideo = cvOn.isChecked();
-                    boolean hadVideo = sp.getBoolean(K_VIDEO_ON, true);
-                    sp.edit()
-                            .putBoolean(K_VIDEO_ON, wantVideo)
-                            .putInt(K_VEIL, veilBar.getProgress())
-                            .putBoolean(K_MUSIC_ON, cOn.isChecked())
-                            .putInt(K_MUSIC_VOL, vol.getProgress())
-                            .apply();
-                    // 开关状态变了才重铺视频；只是拖了暗度的话视频不用动
-                    if (wantVideo != hadVideo) startVideoBackdrop();
-                    else if (wantVideo) applyVeil();
-                    restartMusic();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        /**
+         * 【0.9.54 改】系统弹窗换成自绘 sheet，跟模型设置同一套。
+         * 这个面板比「模型设置」还长（视频开关 + 暗度滑杆 + 音乐开关 + 音量滑杆 + 说明），
+         * 系统弹窗给的高度根本装不下，最下面的说明文字全被切掉。
+         */
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 14), 0, 0);
+
+        card.addView(Ui.text(this, "外观 / 深色 / 背景音乐", 17, Ui.TEXT, true), padL(20));
+        int maxFormH = (int) (getResources().getDisplayMetrics().heightPixels * 0.60f);
+        card.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, maxFormH));
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 12));
+        buttons.addView(Ui.flex(this));
+
+        TextView cancel = Ui.text(this, "取消", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView save = Ui.text(this, "保存", 14.5f, Ui.ACCENT, true);
+        save.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        save.setOnClickListener(v -> {
+            boolean wantVideo = cvOn.isChecked();
+            boolean hadVideo = sp.getBoolean(K_VIDEO_ON, true);
+            boolean wantDark = darkOn.isChecked();
+            boolean hadDark = sp.getBoolean(K_DARK, false);
+            sp.edit()
+                    .putBoolean(K_VIDEO_ON, wantVideo)
+                    .putInt(K_VEIL, veilBar.getProgress())
+                    .putBoolean(K_MUSIC_ON, cOn.isChecked())
+                    .putInt(K_MUSIC_VOL, vol.getProgress())
+                    .putBoolean(K_DARK, wantDark)
+                    .apply();
+            /**
+             * 【0.9.54·深色】换主题必须重画整屏，而且**不能顺手 closeSheet()**。
+             *
+             * 原因：Ui 里的颜色是静态变量，已经建好的控件都是拿旧色画的，
+             * 只改变量等于什么都没发生（Ui.applyTheme 的注释里写了这个代价）。
+             * recreate() 会把 Activity 整个重建 —— onCreate 重新读到新值 → 整屏新色。
+             *
+             * 重建之后这个 sheet 本来就跟着没了，所以那条分支直接 return：
+             * 先 closeSheet() 再 recreate() 等于对着一个马上要销毁的 View 动画，
+             * 有空指针风险，也没意义。
+             */
+            if (wantDark != hadDark) {
+                Ui.applyTheme(wantDark);
+                recreate();
+                return;
+            }
+            /**
+             * 【2026-11-23 修·主人报「选完背景后残留【外观与背景】界面的残影」】
+             *
+             * 老顺序是 startVideoBackdrop() → closeSheet()，两句连着执行。
+             * 问题在于 startVideoBackdrop 是**同步解图**的（一张 720p 要 30~80ms），
+             * 而 closeSheet 只是把面板从 root 上摘掉 —— 摘的瞬间，
+             * 新背景还没加进去、旧背景已经被 releaseLayer 收走，
+             * 于是屏幕先露一次默认底色，等下一帧新背景才上屏。
+             * 那一两帧里面板还没来得及重绘走，看起来就是"上一屏的残影贴在空白上"。
+             *
+             * 修法：把收面板推迟到**布局真的提交之后**（post 到下一轮消息队列），
+             * 这时新背景已经 addView 完毕，屏幕上是有内容的一帧，再收面板就干净了。
+             */
+            final boolean needBackdrop = wantVideo != hadVideo;
+            if (needBackdrop) {
+                startVideoBackdrop();
+            } else if (wantVideo) {
+                applyVeil();
+                /* 只是调了暗度，背景层没重建 —— 直接收面板即可 */
+            }
+            restartMusic();
+
+            /* 无论哪条路，都等一次布局提交再收面板。多等一帧不肉眼看得出，
+             * 但能保证收的时候屏幕上是"新背景 + 旧面板"，不是"空白 + 旧面板"。 */
+            root.post(() -> {
+                closeSheet();
+                /* 收完再等一帧，把状态栏反色定下来（背景换了亮度就变了） */
+                root.post(this::applySystemBarTone);
+            });
+        });
+        buttons.addView(save);
+        card.addView(buttons);
+
+        showSheetLayer(card, true);
 
         vol.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -934,8 +4234,14 @@ public class LocalChatActivity extends Activity {
         String f = sp.getString(K_VIDEO_FILE, "");
         boolean on = sp.getBoolean(K_VIDEO_ON, true);
         File custom = TextUtils.isEmpty(f) ? null : new File(f);
-        String name = custom != null && custom.isFile() && custom.length() > 0 ? custom.getName() : "鲸鱼娘";
-        tv.setText(on ? "当前背景：" + name : "背景已关闭");
+        String name = custom != null && custom.isFile() && custom.length() > 0
+                ? custom.getName() : "默认插画";
+        /* 【0.9.54 改】现在背景可以是图片也可以是视频，文案别一律叫「视频」——
+         * 主人选了一张 jpg，底下写「当前视频：xxx.jpg」看着就像出了错。 */
+        String lower = name.toLowerCase();
+        boolean isImg = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
+                || lower.endsWith(".webp") || lower.endsWith(".bmp") || lower.endsWith(".gif");
+        tv.setText(on ? ("当前" + (isImg ? "背景图：" : "背景视频：") + name) : "背景已关闭");
     }
 
     /**
@@ -1070,7 +4376,7 @@ public class LocalChatActivity extends Activity {
         }
     }
 
-    /** 自选视频不存在时，显示内置鲸鱼娘立绘。 */
+    /** 返回用户选中的本地视频；默认界面使用纯色底。 */
     private File pickVideoFile() {
         String path = sp.getString(K_VIDEO_FILE, "");
         if (TextUtils.isEmpty(path)) return null;
@@ -1078,16 +4384,163 @@ public class LocalChatActivity extends Activity {
         return file.isFile() && file.length() > 0 ? file : null;
     }
 
-    /** 背景默认使用立绘，用户选过视频时再启动播放器。 */
+    /**
+     * 【2026-11-23 新·内置出厂背景】
+     *
+     * 主人给的鲸鱼娘插画，随 APK 一起装在 assets 里。
+     *
+     * 为什么不直接塞进 res/drawable：那张图 92 KB、720×1080，
+     * 放 drawable 会被系统按屏幕密度再缩放一遍，反而糊；
+     * assets 里是原字节，解码时完全由我们控制。
+     *
+     * 为什么每次启动都拷一份到私有目录而不是直接从 assets 读：
+     * 动图/视频背景的读取链路全是「File 路径」为入口（Movie.decodeStream 除外），
+     * 而 assets 里的东西没有 File 路径。拷一次 92 KB 成本可以忽略，
+     * 之后所有分支（静态图/GIF/WebP）都能用同一套代码。
+     *
+     * 什么时候会拷：只在用户**没选过**背景时（自选文件优先）。
+     * 拷过就不再拷（比对大小），免得每次启动都写盘。
+     */
+    private File defaultBackdropFile() {
+        try {
+            File dir = new File(getFilesDir(), "backdrop");
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            File out = new File(dir, "default.jpg");
+            long assetSize = -1;
+            try (java.io.InputStream probe = getAssets().open("default-backdrop.jpg")) {
+                assetSize = probe.available();
+            } catch (Throwable ignored) {
+            }
+            if (out.isFile() && assetSize > 0 && out.length() == assetSize) return out;
+
+            try (java.io.InputStream in = getAssets().open("default-backdrop.jpg");
+                 java.io.FileOutputStream os = new java.io.FileOutputStream(out)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            }
+            return out.isFile() && out.length() > 0 ? out : null;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /**
+     * 真正要铺的背景文件：用户选的优先，没选过就用内置默认。
+     *
+     * 【为什么要有这一层】老代码 startVideoBackdrop 第一句是
+     * `if (!sp.getBoolean(K_VIDEO_ON, false)) return;` ——
+     * 也就是"没开本地背景 = 什么都不铺"，屏幕上就是纯色底。
+     * 主人现在要的是"出厂就该有一张默认背景"，所以这里把开关的语义改掉：
+     *   · 用户明确选过文件 → 用他的
+     *   · 用户没选过     → 用内置的（除非他在开关里主动关掉）
+     */
+    private File resolveBackdropFile() {
+        File mine = pickVideoFile();
+        if (mine != null) return mine;
+        return defaultBackdropFile();
+    }
+
+    /** 背景默认使用立绘，用户选过视频 / 图片时再铺那一层。 */
     private void startVideoBackdrop() {
-        stopVideoBackdrop();
-        boolean backgroundOn = sp.getBoolean(K_VIDEO_ON, true);
-        whaleBg.setVisibility(backgroundOn ? View.VISIBLE : View.GONE);
-        if (!backgroundOn) return;
+        /**
+         * 【2026-11-23 修·主人报「点拍照/相册/导入文件时背景会闪一下恢复默认」】
+         *
+         * 以前第一行就 stopVideoBackdrop()：先把背景层拆掉、再重新解图铺上去。
+         * 这两步之间隔着一次解码（一张 1440p 的图要 30~80ms），那几十毫秒里
+         * 屏幕底下就是 root 的默认底色 —— 主人看到的就是「背景闪一下没了」。
+         *
+         * 而拍照/相册返回时一定会走这条重建路（onActivityResult → render/resume），
+         * 于是每次选图都闪。
+         *
+         * 现在改成 **先建新的、再拆旧的**：新层 addView 到 index 0，
+         * 旧的还盖在上面，等新的真铺好了再摘旧的。
+         * 中间那一帧露出来的是旧背景，观感上完全无缝。
+         */
+        final View oldSurface = videoSurface;
+        final MediaPlayer oldMp = videoMp;
+        final View oldVeil = veil;
+        videoSurface = null;
+        videoMp = null;
+        veil = null;
+
+        /* 换完再收旧的。收的时候要防「旧的已经被新逻辑接管」—— 这里用的是
+         * 进入方法时抓到的快照，跟新对象毫无关系。 */
+        Runnable dropOld = () -> {
+            releaseLayer(oldSurface, oldMp, oldVeil);
+        };
+
+        /**
+         * 【2026-11-23 改·出厂默认背景】
+         *
+         * 以前这里是 `if (!K_VIDEO_ON) return;` —— 默认关，所以一装上来就是纯色底。
+         * 现在用户没主动关掉就有背景（见 resolveBackdropFile 的注释）。
+         * 主动关 = 把开关点掉，那种情况才是真的什么都不铺。
+         */
+        if (sp.contains(K_VIDEO_ON) && !sp.getBoolean(K_VIDEO_ON, false)) {
+            dropOld.run();
+            return;
+        }
 
         try {
-            final File vfile = pickVideoFile();
-            if (vfile == null) return;   // 摊不出来就干脆不画，别留一块黑
+            final File vfile = resolveBackdropFile();
+            if (vfile == null) {
+                dropOld.run();
+                return;
+            }
+
+            String lower = vfile.getName().toLowerCase();
+            boolean isGif = lower.endsWith(".gif");
+            boolean isWebp = lower.endsWith(".webp");
+            boolean isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                    || lower.endsWith(".png") || lower.endsWith(".bmp") || isGif || isWebp;
+
+            if (isImage) {
+                /**
+                 * 【2026-11-23 修·主人问「为什么动图背景不能播放」】
+                 *
+                 * 老代码只有 BitmapFactory.decodeFile —— 它永远只解**第一帧**，
+                 * 所以 GIF/动图 WebP 摆上去就是一张静止定格，看着像坏了。
+                 *
+                 * 动图必须按流解：GIF 走 Movie（Android 自带的逐帧解码器，
+                 * 不用引第三方库、APK 不涨），WebP 走 ImageDecoder（API 28+）。
+                 * 都拿不到才退回静态首帧 —— 至少能看到图，不算白选。
+                 *
+                 * 用自定义 Drawable 自己刷帧，而不是 ImageView + AnimationDrawable：
+                 * AnimationDrawable 要求先把所有帧都解成 Bitmap 塞进去，
+                 * 一张 720 宽的 200 帧 GIF 就是几百兆，手机上直接 OOM。
+                 * 逐帧解码只留当前一帧，内存恒定。
+                 */
+                android.widget.ImageView iv = new android.widget.ImageView(this);
+                iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+
+                android.graphics.drawable.Drawable anim = null;
+                if (isGif) anim = GifBackdropDrawable.create(vfile);
+                else if (isWebp) anim = WebpBackdropDrawable.create(vfile);
+
+                if (anim != null) {
+                    iv.setImageDrawable(anim);
+                } else {
+                    try {
+                        android.graphics.Bitmap bmp = android.graphics.BitmapFactory
+                                .decodeFile(vfile.getAbsolutePath());
+                        if (bmp == null) {
+                            dropOld.run();
+                            return;
+                        }
+                        iv.setImageBitmap(bmp);
+                    } catch (Throwable e) {
+                        dropOld.run();
+                        return;
+                    }
+                }
+                videoSurface = iv;
+                root.addView(iv, 0, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                installVeil();
+                dropOld.run();
+                return;
+            }
 
             SurfaceView sv = new SurfaceView(this);
             sv.setLayoutParams(new FrameLayout.LayoutParams(
@@ -1102,7 +4555,7 @@ public class LocalChatActivity extends Activity {
                         mp.setDisplay(h);
                         mp.setDataSource(vfile.getAbsolutePath());
                         mp.setLooping(true);
-                        mp.setVolume(0f, 0f);   // 画面归画面，声音交给音乐那一路，免得两条音轨叠着响
+                        mp.setVolume(0f, 0f);
                         try {
                             mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING);
                         } catch (Throwable ignored) {
@@ -1115,7 +4568,6 @@ public class LocalChatActivity extends Activity {
                             }
                         });
                         mp.setOnErrorListener((m, what, extra) -> {
-                            // 解不了就把画面层藏掉，只留压暗底色，别让聊天跟着挂
                             sv.setVisibility(View.GONE);
                             return true;
                         });
@@ -1140,23 +4592,80 @@ public class LocalChatActivity extends Activity {
 
             videoSurface = sv;
             videoMp = mp;
-            // 自选视频盖住默认立绘，聊天内容仍在最上层。
-            root.addView(sv, 1, new FrameLayout.LayoutParams(
+            root.addView(sv, 0, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         } catch (Throwable e) {
             videoSurface = null;
             videoMp = null;
         }
 
-        // 压暗层：垫在视频和字之间。滑杆调的就是它的不透明度。
-        // 直接 addView 就是加在最上面 —— 所以加完必须把 page 提回最前，
-        // 顺序是：videoSurface(0) → veil(1) → page(2)。
+        installVeil();
+        dropOld.run();
+    }
+
+    /** 收掉一层背景（图层 + 播放器 + 压暗层）。抽出来给「换背景」用，确保不漏。 */
+    private void releaseLayer(View surface, MediaPlayer mp, View veilView) {
+        /* 动图自己带一个计时器，拆层时必须停掉，不然它会在后台一直刷帧烧电 */
+        if (surface instanceof android.widget.ImageView) {
+            android.graphics.drawable.Drawable d =
+                    ((android.widget.ImageView) surface).getDrawable();
+            if (d instanceof SelfTicking) ((SelfTicking) d).stopTicking();
+        }
+        if (mp != null) {
+            try {
+                mp.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                mp.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (surface != null) {
+            try {
+                ViewGroup parent = (ViewGroup) surface.getParent();
+                if (parent != null) parent.removeView(surface);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (veilView != null) {
+            try {
+                ViewGroup parent = (ViewGroup) veilView.getParent();
+                if (parent != null) parent.removeView(veilView);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 【0.9.54 抽出】铺压暗层，并把 page 提回最前。
+     *
+     * 图片背景和视频背景都要这一层，逻辑一模一样（视频版里原来就写在这儿），
+     * 所以抽出来给两条路共用 —— 免得以后改一处忘一处，又出现「换图片之后暗度滑杆失灵」。
+     *
+     * 直接 addView 就是加在最上面，所以加完必须把 page 提回最前：
+     * 顺序是 background(0) → veil(1) → page(2)。
+     */
+    private void installVeil() {
+        /* 【2026-11-23 修·残余叠层】老写法每次都 new 一个 veil 加进去，
+         * 上一层的 veil 如果没被 stop 掉（比如连续调两次 installVeil），
+         * 就会在 root 里叠两个半透明黑层 —— 表现是「换完背景整屏突然暗一截」，
+         * 而且再换一次更暗。这里先把旧的摘干净再加。 */
+        if (veil != null) {
+            try {
+                ViewGroup parent = (ViewGroup) veil.getParent();
+                if (parent != null) parent.removeView(veil);
+            } catch (Throwable ignored) {
+            }
+            veil = null;
+        }
         veil = new View(this);
-        veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, 85)));
+        veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, Ui.DEFAULT_VEIL)));
         veil.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(veil);
         page.bringToFront();
+        applySystemBarTone();
     }
 
     /** 视频层收工。不解会漏 MediaPlayer，Activity 走了必须调。 */
@@ -1190,31 +4699,169 @@ public class LocalChatActivity extends Activity {
         }
     }
 
+    /**
+     * 【2026-11-23 新·状态栏图标反色】
+     *
+     * 状态栏透明之后，上面那几个图标（时间/电量/wifi）就压在背景图上了。
+     * 系统默认按**主题**决定图标黑白：浅色主题给黑图标、深色给白图标。
+     * 这可跟背景图实际明暗毫无关系 —— 主人选了一张深色插画、主题还是浅色，
+     * 就变成「黑图标压在黑图上」，等于状态栏消失了。
+     *
+     * 所以自己判断：算一下背景层底下的等效亮度，
+     *   · 偏暗 → 用浅色图标（APPEARANCE_LIGHT_STATUS_BARS 关掉）
+     *   · 偏亮 → 用深色图标（打开）
+     *
+     * 判断依据不是"图亮不亮"，而是"图被压暗层盖完之后还亮不亮"：
+     * 暗度 85% 时几乎全黑（不管原图多白），暗度 15% 时基本是原图。
+     * 压暗层用的是 BG 色（浅色主题 #F9FAFC / 深色 #14171C），
+     * 所以等效值 = 原图亮度 × (1-α) + BG亮度 × α。
+     */
+    private void applySystemBarTone() {
+        try {
+            float imageLum = backdropLuminance();
+            int alpha = sp.getInt(K_VEIL, Ui.DEFAULT_VEIL);
+            float a = Math.max(0, Math.min(100, alpha)) / 100f;
+            float bgLum = sp.getBoolean(K_DARK, false) ? 0.08f : 0.97f;
+            float effective = imageLum * (1f - a) + bgLum * a;
+
+            /* 0.55 是经验阈值：再低白图标就糊了，再高黑图标就糊了 */
+            boolean wantDarkIcons = effective > 0.55f;
+
+            Window w = getWindow();
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.view.WindowInsetsController c = w.getInsetsController();
+                if (c != null) {
+                    int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    c.setSystemBarsAppearance(wantDarkIcons ? mask : 0, mask);
+                }
+            } else {
+                View dv = w.getDecorView();
+                int flags = dv.getSystemUiVisibility();
+                if (wantDarkIcons) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    }
+                } else {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+                dv.setSystemUiVisibility(flags);
+            }
+        } catch (Throwable ignored) {
+            /* 状态栏反色失败不影响功能，最多图标看不太清 */
+        }
+    }
+
+    /**
+     * 估一下当前背景的亮度（0=黑 1=白）。
+     *
+     * 为什么要采样而不是直接读图：背景可能是视频（读不到当前帧），
+     * 也可能是几兆的大图（每次重建都全解一遍太贵）。
+     * 所以：图片用 32×32 缩略图采样（BitmapFactory 的 inSampleSize 很便宜），
+     * 视频/动图就直接给一个中性值 0.5 —— 视频背景本身在动，固定黑或白都不对，
+     * 给中性值让压暗层的 α 起主导作用，观感最稳。
+     */
+    private float backdropLuminance() {
+        try {
+            if (sp.contains(K_VIDEO_ON) && !sp.getBoolean(K_VIDEO_ON, false)) return 0.97f;
+            File f = resolveBackdropFile();
+            if (f == null) return 0.97f;
+            String lower = f.getName().toLowerCase();
+            boolean video = !(lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                    || lower.endsWith(".png") || lower.endsWith(".bmp")
+                    || lower.endsWith(".webp") || lower.endsWith(".gif"));
+            if (video) return 0.5f;   // 视频在动，给中性值
+
+            android.graphics.BitmapFactory.Options o =
+                    new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            if (o.outWidth <= 0) return 0.97f;
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = Math.max(1, Math.min(o.outWidth / 32, o.outHeight / 32));
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory
+                    .decodeFile(f.getAbsolutePath(), o);
+            if (bmp == null) return 0.97f;
+
+            long sum = 0;
+            int n = 0;
+            int stepX = Math.max(1, bmp.getWidth() / 16);
+            int stepY = Math.max(1, bmp.getHeight() / 16);
+            for (int y = 0; y < bmp.getHeight(); y += stepY) {
+                for (int x = 0; x < bmp.getWidth(); x += stepX) {
+                    int c = bmp.getPixel(x, y);
+                    int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, bb = c & 0xFF;
+                    /* 用感知亮度（绿占大头）：纯算术平均会把深蓝算成"中等亮" */
+                    sum += Math.round(0.299f * r + 0.587f * g + 0.114f * bb);
+                    n++;
+                }
+            }
+            bmp.recycle();
+            return n == 0 ? 0.5f : (sum / (float) n) / 255f;
+        } catch (Throwable e) {
+            return 0.5f;
+        }
+    }
+
     /** 只调压暗层的不透明度，不重启视频（拖滑杆时用，重启一次要重新 prepare，会顿） */
     private void applyVeil() {
         if (veil == null) return;
-        veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, 85)));
+        veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, Ui.DEFAULT_VEIL)));
+        /* 暗度一变，"背景等效亮度"就变了，状态栏图标得跟着反色 */
+        applySystemBarTone();
     }
 
     private static final int REQ_VIDEO = 4302;
 
-    /** 选一段手机里的视频当背景，拷进 App 私有目录（卸载才没） */
-    private void pickVideo() {
+    /**
+     * 选一个本机背景（视频或图片都行），拷进 App 私有目录（卸载才没）。
+     *
+     * 【0.9.54 改·主人钦点】原来只认 video 这一种类型，名字叫「选本地视频」。
+     * 主人要求「实际既可以选视频也可以选背景」—— 所以这里放开到
+     * video 与 image 两类，落地时按真实扩展名存，绘制时再按类型分派
+     * （见 startVideoBackdrop 里那段 image / video 分支）。
+     *
+     * 为什么用 EXTRA_MIME_TYPES 而不是把 setType 写成通配 ALL：
+     * 后者会把压缩包、pdf、安装包全都列出来，主人在一堆东西里找图更费劲；
+     * 只列这两类正好是他想要的那两种。
+     *
+     * 【写注释的坑】这一段原来把通配符原样写在注释里，通配符本身以斜杠加星号收尾，
+     * 正好凑成「注释结束」那两个字面量 —— javac 当场把后半段当代码解析，
+     * 报一串「非法字符」和「非法的类型开始」。注释里别写那两个字符连在一起。
+     */
+    private void pickBackdrop() {
         Intent i = new Intent(Intent.ACTION_GET_CONTENT);
-        i.setType("video/*");
         i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"video/*", "image/*"});
         try {
             startActivityForResult(i, REQ_VIDEO);
         } catch (Exception e) {
-            Toast.makeText(this, "这台手机没有可用的选视频界面", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "这台手机没有可用的选文件界面", Toast.LENGTH_SHORT).show();
         }
     }
 
     private void onPickedVideo(Intent data) {
+        /**
+         * 【0.9.54 改】按真实 MIME 决定存成什么扩展名。
+         *
+         * 原来写死 `.mp4`。现在 guest 可能是图片，硬写成 .mp4 的话，
+         * 后面按扩展名分派成「视频」去开 MediaPlayer，一张 jpg 必然解不了 ——
+         * 画面层被 hide 掉，主人只会看到「选了没反应」。
+         */
+        String mime = "video/mp4";
+        try {
+            mime = String.valueOf(getContentResolver().getType(data.getData()));
+        } catch (Throwable ignored) {
+        }
+        boolean isImage = mime.startsWith("image/");
+        String ext = isImage ? (mime.contains("png") ? ".png" : mime.contains("webp") ? ".webp" : ".jpg") : ".mp4";
         try (InputStream in = getContentResolver().openInputStream(data.getData())) {
             File dir = new File(getFilesDir(), "video");
             if (!dir.exists()) dir.mkdirs();
-            File dest = new File(dir, "bg-" + System.currentTimeMillis() + ".mp4");
+            File dest = new File(dir, "bg-" + System.currentTimeMillis() + ext);
             try (FileOutputStream out = new FileOutputStream(dest)) {
                 byte[] buf = new byte[64 * 1024];
                 int n;
@@ -1230,20 +4877,44 @@ public class LocalChatActivity extends Activity {
                 }
             }
             sp.edit().putString(K_VIDEO_FILE, dest.getAbsolutePath())
+                    /* 【0.9.54 改】原来固定存 false —— 也就是「选完还得自己再勾一下开关才生效」。
+                     * 主人选背景这个动作本身就是要用它，选完还是关的，等于白选一次。
+                     * 现在直接打开；不想要了取消勾选就是。 */
                     .putBoolean(K_VIDEO_ON, true).apply();
             startVideoBackdrop();
-            Toast.makeText(this, "换好了", Toast.LENGTH_SHORT).show();
+            /* 面板这会儿已经关了（选文件必然离开页面），videoNow 那个 TextView 是
+             * showLook 里的局部变量、拿不到，也不用刷 —— 下次打开外观面板时
+             * 会走 refreshVideoNote 重算一次（见 showLook 末尾）。 */
+            Toast.makeText(this, isImage ? "背景图换好了" : "背景视频换好了", Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
-            Toast.makeText(this, "这段视频读不出来：" + e.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, (isImage ? "这张图" : "这段视频") + "读不出来：" + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
     private static final int REQ_MUSIC = 4301;
     private static final int REQ_TEXT = 4303;
+    /** 【0.9.54】导出记忆到用户选的位置（ACTION_CREATE_DOCUMENT） */
+    private static final int REQ_MEMORY_EXPORT = 4307;
+    /** 【0.9.52】相册选图 */
+    private static final int REQ_GALLERY = 4304;
+    /** 【0.9.52】拍照（结果落在 LocalFileProvider 给的 content:// 上） */
+    private static final int REQ_CAMERA_SHOT = 4305;
+    private static final int REQ_CAMERA_PERM = 4306;
     private static final int IMPORT_LIMIT_BYTES = 32 * 1024;
     private static final String STATE_TEXT_PICKER_SESSION = "textPickerSession";
     private Session textImportTarget;
     private boolean textPickerOpen;
+    /**
+     * 【0.9.54 加】这次的文件选择是为哪个记忆框服务的。
+     *
+     * 三条「导入」共用同一个 REQ_TEXT 与 textPickerOpen 状态：
+     *   · 导入文件 → 把内容当一条消息发进会话（textImportTarget 非空）
+     *   · 导入记忆 → 把内容读进记忆输入框（memoryImportNote 非空）
+     * 靠这两个字段互斥判断，别让两条路串到一起（串了就会把记忆文件当成消息发出去）。
+     */
+    private EditText memoryImportNote;
+    /** 【0.9.54 加】待写出的记忆正文（用户选完保存位置后由 onActivityResult 消费） */
+    private String pendingExportText;
     private TextImport textImport;
     private static final int TEXT_IMPORT_TIMEOUT_MS = 20_000;
     private static final java.util.concurrent.ExecutorService TEXT_IMPORT_READERS =
@@ -1289,6 +4960,46 @@ public class LocalChatActivity extends Activity {
         return text;
     }
 
+    /**
+     * 【2026-11-23 新】把主人刚导入的文件额外拷一份进她的文件区。
+     *
+     * 只拷文本类（text/*）：这个区是给她读和改的，塞进去一个 zip 只会让
+     * list_files 列表变脏，read_file 也读不出东西。
+     *
+     * 全程吞异常 —— 导入本身的目的是「把内容发进会话」，这一步只是附带的便利，
+     * 它失败不该让主人看到任何报错。
+     */
+    private void keepImportedFile(android.net.Uri uri) {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) return;
+            String name = queryDisplayName(uri);
+            com.xiaoyu.agent.mobile.files.MobileFiles.importInto(
+                    this, in, name == null ? "导入-" + System.currentTimeMillis() + ".txt" : name);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 系统选择器给的 uri 拿不到真实文件名，得问 ContentResolver 要 DISPLAY_NAME。 */
+    private String queryDisplayName(android.net.Uri uri) {
+        android.database.Cursor c = null;
+        try {
+            c = getContentResolver().query(uri, null, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) return c.getString(idx);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) {
+                try {
+                    c.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
     private void importText(android.net.Uri uri, Session target) {
         TextImport job = new TextImport();
         textImport = job;
@@ -1320,7 +5031,13 @@ public class LocalChatActivity extends Activity {
                     return;
                 }
                 ui.post(() -> {
-                    if (finishTextImport(job, false)) previewImportedText(target, text);
+                    if (finishTextImport(job, false)) {
+                        /* 【2026-11-23 加】顺手把这份文件也存进她的文件区。
+                         * 主人从系统选择器选一次，之后她就能反复读（read_file / list_files），
+                         * 而不是只有眼下这一次机会。失败不打断导入流程。 */
+                        keepImportedFile(uri);
+                        previewImportedText(target, text);
+                    }
                 });
             });
         } catch (java.util.concurrent.RejectedExecutionException busy) {
@@ -1342,17 +5059,66 @@ public class LocalChatActivity extends Activity {
     private void previewImportedText(Session target, String text) {
         if (isFinishing() || isDestroyed() || target != activeSession || activeTurn != null) return;
         int end = text.offsetByCodePoints(0, Math.min(600, text.codePointCount(0, text.length())));
-        new AlertDialog.Builder(this)
-                .setTitle("导入文本预览")
-                .setMessage(text.substring(0, end) + (end < text.length() ? "\n…（仅显示开头）" : "")
-                        + "\n\n插入后可以编辑。只有点发送，文本才会随消息发送给当前模型。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("插入草稿", (dialog, which) -> {
-                    if (target != activeSession || activeTurn != null) return;
-                    if (input.length() > 0) input.append("\n\n");
-                    input.append(text);
-                    input.setSelection(input.length());
-                }).show();
+
+        /**
+         * 【0.9.54 改】系统弹窗换成自绘 sheet。
+         * 预览正文最长 600 字，系统弹窗的消息区会把它压成一坨小字还带省略，
+         * 主人根本看不清导入的是不是对的 —— 而这个面板**唯一的作用**就是让人看清。
+         */
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        int pad = Ui.dp(this, 20);
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
+
+        /* 【0.9.54 改】「导入文本预览」→「导入文件预览」：这里预览的是**文件内容**，
+         * 跟着「导入文本 → 导入文件」一起改，不然一个功能两个叫法。 */
+        card.addView(Ui.text(this, "导入文件预览", 17, Ui.TEXT, true));
+
+        TextView body = Ui.text(this,
+                text.substring(0, end) + (end < text.length() ? "\n…（仅显示开头）" : ""),
+                13.5f, Ui.TEXT, false);
+        body.setLineSpacing(Ui.dp(this, 3), 1f);
+        body.setTextIsSelectable(true);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(body);
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (int) (getResources().getDisplayMetrics().heightPixels * 0.44f));
+        bp.topMargin = Ui.dp(this, 10);
+        card.addView(sv, bp);
+
+        TextView note = Ui.text(this,
+                "插入后可以编辑。只有点发送，文本才会随消息发送给当前模型。",
+                12, Ui.DIM, false);
+        note.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        np.topMargin = Ui.dp(this, 10);
+        card.addView(note, np);
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
+        buttons.addView(Ui.flex(this));
+
+        TextView cancel = Ui.text(this, "取消", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView insert = Ui.text(this, "插入草稿", 14.5f, Ui.ACCENT, true);
+        insert.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        insert.setOnClickListener(v -> {
+            closeSheet();
+            if (target != activeSession || activeTurn != null) return;
+            if (input.length() > 0) input.append("\n\n");
+            input.append(text);
+            input.setSelection(input.length());
+        });
+        buttons.addView(insert);
+        card.addView(buttons);
+
+        showSheetLayer(card, true);
     }
 
     /** 选一首手机里的歌，拷进 App 私有目录再播（换了手机也还在，除非卸载） */
@@ -1372,6 +5138,20 @@ public class LocalChatActivity extends Activity {
         super.onActivityResult(req, res, data);
         if (req == REQ_TEXT) {
             textPickerOpen = false;
+            /**
+             * 【0.9.54 加】先看这次是不是「导入到记忆框」。
+             *
+             * 两条路共用 REQ_TEXT：给记忆框选文件时 memoryImportNote 非空，
+             * 此时绝不能往下走「把内容当成一条消息发出去」那条。
+             */
+            final EditText memTarget = memoryImportNote;
+            if (memTarget != null) {
+                memoryImportNote = null;
+                if (res == RESULT_OK && data != null && data.getData() != null) {
+                    readMemoryFile(data.getData(), memTarget);
+                }
+                return;
+            }
             Session target = textImportTarget;
             if (res == RESULT_OK && target != null && target == activeSession
                     && data != null && data.getData() != null) {
@@ -1384,9 +5164,45 @@ public class LocalChatActivity extends Activity {
             }
             return;
         }
-        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        /**
+         * 【0.9.54 加】导出记忆：ACTION_CREATE_DOCUMENT 回来的是「目标文件的 uri」，
+         * 内容要我们自己写进去。取消（res != RESULT_OK）就把待写正文丢掉，别留着。
+         */
+        if (req == REQ_MEMORY_EXPORT) {
+            final String body = pendingExportText;
+            pendingExportText = null;
+            if (res != RESULT_OK || data == null || data.getData() == null) return;
+            if (body == null) return;
+            try (java.io.OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                if (out == null) throw new IOException("打不开这个位置");
+                out.write(body.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                Toast.makeText(this, "导出好了", Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "没写成：" + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if (res != RESULT_OK || data == null || data.getData() == null) {
+            // 【0.9.52】拍照这条 data 里没有 data.getData()，必须单独处理
+            if (req == REQ_CAMERA_SHOT) {
+                onPickedCamera(res);
+                return;
+            }
+            // 相册点了取消：什么都不做。之前已经挂上去的那几张不能被顺手清掉。
+            if (req == REQ_GALLERY) {
+                android.content.ClipData clip = data == null ? null : data.getClipData();
+                if (clip != null) onPickedGallery(data);   // 有些机型取消也回 clip，靠 onPickedGallery 自己判空
+            }
+            return;
+        }
         if (req == REQ_VIDEO) {
             onPickedVideo(data);
+            return;
+        }
+        // 【0.9.52】相册（支持多选，也要兼容单选）
+        if (req == REQ_GALLERY) {
+            onPickedGallery(data);
             return;
         }
         if (req != REQ_MUSIC) return;
@@ -1405,6 +5221,74 @@ public class LocalChatActivity extends Activity {
         } catch (Exception e) {
             Toast.makeText(this, "这首读不出来：" + e.getMessage(), Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** 相册回来：可能多选也可能单选，都要接住。 */
+    private void onPickedGallery(Intent data) {
+        final List<android.net.Uri> uris = new ArrayList<>();
+        android.content.ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                android.net.Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+        // 读图 + 缩放要走磁盘，别在主线程上顿一下
+        Toast.makeText(this, "正在处理图片…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            int ok = 0;
+            String why = null;
+            for (android.net.Uri u : uris) {
+                try {
+                    File f = shrinkToFile(u);
+                    final File landed = f;
+                    ui.post(() -> addPendingImage(landed));
+                    ok++;
+                } catch (Exception e) {
+                    why = e.getMessage();
+                }
+            }
+            final int done = ok;
+            final String reason = why;
+            ui.post(() -> {
+                if (done == 0) {
+                    Toast.makeText(this, "这张图读不出来" + (reason == null ? "" : "：" + reason),
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "image-shrink").start();
+    }
+
+    /** 拍照回来：图片已经写在 cameraTarget 里了，缩一下再挂上去。 */
+    private void onPickedCamera(int res) {
+        final File shot = cameraTarget;
+        cameraTarget = null;
+        if (res != RESULT_OK || shot == null || !shot.exists() || shot.length() == 0) {
+            if (shot != null) {
+                try {
+                    shot.delete();
+                } catch (Exception ignore) {
+                }
+            }
+            return;
+        }
+        new Thread(() -> {
+            try {
+                File f = shrinkToFile(android.net.Uri.fromFile(shot));
+                try {
+                    shot.delete();
+                } catch (Exception ignore) {
+                }
+                final File landed = f;
+                ui.post(() -> addPendingImage(landed));
+            } catch (Exception e) {
+                final String why = e.getMessage();
+                ui.post(() -> Toast.makeText(this, "这张图读不出来：" + why, Toast.LENGTH_LONG).show());
+            }
+        }, "image-shrink").start();
     }
 
     @Override
@@ -1426,11 +5310,30 @@ public class LocalChatActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        /**
+         * 【0.9.52】退出前把临时图片收干净。
+         *
+         * 待发图片和拍照半成品都落在 filesDir/shots/ 里，不删就一直在，
+         * 用得久了会攒出几十上百 MB —— 用户看不见也清不掉。
+         */
+        clearPendingImages(true);
+        if (cameraTarget != null) {
+            try {
+                cameraTarget.delete();
+            } catch (Exception ignore) {
+            }
+            cameraTarget = null;
+        }
         finishTextImport(textImport, true);
         cancelActiveTurn();
         ui.removeCallbacksAndMessages(null);
         stopMusic();
         stopVideoBackdrop();
+        /* 【2026-11-23 加】内置浏览器是个 View，不收会拖住整个 Activity 泄漏 */
+        if (browser != null) {
+            browser.destroy();
+            browser = null;
+        }
         super.onDestroy();
     }
 
@@ -1443,39 +5346,205 @@ public class LocalChatActivity extends Activity {
         return v;
     }
 
-    private void confirmClear() {
-        if (activeTurn != null) return;
-        Session target = activeSession;
-        new AlertDialog.Builder(this)
-                .setTitle("清空当前会话")
-                .setMessage("只清空这个会话的聊天记录；其他会话和模型设置不受影响。")
-                .setPositiveButton("清空", (d, w) -> {
-                    if (activeTurn != null || activeSession != target) return;
-                    target.messages = new JSONArray();
-                    save();
-                    render();
-                })
-                .setNegativeButton("算了", null)
-                .show();
+    // ────────────────────────────── 发消息 ──────────────────────────────
+
+    /* ═════════════════════════ 发语音（2026-11-23 加） ═════════════════════════
+     *
+     * 一条语音消息要跑三段：
+     *   ① 按住 → 申请麦克风权限 → VoiceRecorder.start()
+     *   ② 松手 → stop() 拿到 m4a → 落进 VoiceStore（本来就是它建的）
+     *   ③ 发送 → 存档里记 {content:"[语音 3″]", voice:"rec-xxx.m4a", voiceMs:3000}
+     *           → 气泡按 voice 字段画成语音条 → 点一下回放
+     *
+     * 为什么存档不存绝对路径：应用私有目录的路径在不同机器/不同安装上是变的
+     * （/data/user/0/... 里唯一变的其实是包名，但 getFilesDir 在备份恢复、
+     *  应用克隆（分身）场景下会变）。存**裸文件名**、用的时候现拼，才不会一换机就全断。
+     */
+
+    /** 申请录音权限用的请求码。跟相机那套分开，别复用。 */
+    private static final int REQ_VOICE_PERM = 4310;
+
+    /**
+     * 按下那一刻做的事。
+     *
+     * 权限还没给的话：先申请，然后**这次就当没录**（松手时给一句提示）。
+     * 不做「申请完自动开始录」—— 授权弹窗回来的时候手指早就抬起来了，
+     * 那时候再开始录，主人会看到浮层莫名其妙闪一下。
+     */
+    private void beginRecording() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再说话吧", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            recActive = false;
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_VOICE_PERM);
+            Toast.makeText(this, "点一下「允许」，再按住说话", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        recDownAt = System.currentTimeMillis();
+        if (recorder == null) recorder = new com.xiaoyu.agent.mobile.voice.VoiceRecorder();
+        String err = recorder.start(this, ms -> {
+            if (recOverlay != null && recActive) recOverlay.setElapsed(ms);
+        });
+        if (err != null) {
+            recActive = false;
+            Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+            return;
+        }
+        recActive = true;
+        if (voiceBtn != null) voiceBtn.setText("松开");
+        if (recOverlay != null) {
+            recOverlay.setElapsed(0);
+            recOverlay.show();
+        }
     }
 
-    // ────────────────────────────── 发消息 ──────────────────────────────
+    /**
+     * 松手那一刻做的事。
+     *
+     * @param cancelled 上滑取消 / 被系统打断
+     */
+    private void finishRecording(boolean cancelled) {
+        if (voiceBtn != null) voiceBtn.setText(voiceBtnIdleText);
+        if (!recActive) {
+            /* 没真录起来（权限没给 / 启动失败 / 只是点了一下）。
+             * 按得很短也算「点了一下」—— 给一句怎么用，别让人以为坏了。 */
+            if (recorder == null || !recorder.isRecording()) {
+                if (System.currentTimeMillis() - recDownAt < 300 && !cancelled) {
+                    Toast.makeText(this, "按住说话，松手发送；上滑取消", Toast.LENGTH_SHORT).show();
+                }
+            }
+            if (recOverlay != null) recOverlay.hide();
+            return;
+        }
+
+        recActive = false;
+        if (cancelled) recorder.cancel();
+        File f = recorder.stop();
+        if (recOverlay != null) recOverlay.hide();
+
+        if (cancelled) return;
+        if (f == null) {
+            Toast.makeText(this, "太短了，按住多说两句", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int ms = com.xiaoyu.agent.mobile.voice.VoiceRecorder.durationMs(f);
+        sendVoice(f, ms);
+    }
+
+    /**
+     * 把录好的语音作为一条消息发出去。
+     *
+     * @param f  录好的 m4a（已经在 VoiceStore 里）
+     * @param ms 时长
+     */
+    private void sendVoice(File f, int ms) {
+        if (activeSession == null) return;
+        if (!hasKey()) {
+            // 没配模型也该能把语音存下来 —— 但不发请求就没意义，直接说清楚
+            return;
+        }
+        String name = f.getName();
+        String label = "[语音 " + com.xiaoyu.agent.mobile.voice.VoiceBubble.fmt(ms) + "]";
+
+        /**
+         * 存档里 voice 字段单独存一份，content 只留一句占位文字。
+         *
+         * 为什么不全塞进 content：语音是**附件**，跟图片一样 ——
+         * 正文要是占了文字，模型读历史时会以为主人真的打了「[语音 3″]」这几个字。
+         * 跟图片那条走同一套逻辑（见 flatText / forModel）。
+         */
+        JSONObject stored = new JSONObject();
+        try {
+            stored.put("role", "user").put("content", label);
+            stored.put("voice", name);
+            stored.put("voiceMs", ms);
+        } catch (JSONException e) {
+            Toast.makeText(this, "语音消息组装失败", Toast.LENGTH_LONG).show();
+            return;
+        }
+        activeSession.messages.put(stored);
+        activeSession.updatedAt = System.currentTimeMillis();
+        save();
+        scrollToBottomNext = true;
+        render();
+
+        /**
+         * 【她听得见吗 —— 诚实地说：听不见】
+         *
+         * 想过三条路，都走不通，写在这儿免得以后又有人重试一遍：
+         *
+         *  ① 把 m4a 当多模态音频塞进 messages：这条链路是 OpenAI 兼容的
+         *     chat/completions，deepseek-flash 只吃文本和图片，音频字段直接 400。
+         *  ② 用 RecognizerIntent 转文字：它只认**实时麦克风**，不能喂文件；
+         *     而录音期间麦克风已经被 MediaRecorder 占着，两个同时开会抢设备。
+         *  ③ 录的时候顺便跑 SpeechRecognizer：必须把录音换成
+         *     AudioRecord 自己写文件再喂给识别器，那是另一套完整实现
+         *     （AudioRecord + 重采样 + 送 buffer），这个版本不做。
+         *
+         * 所以走**最诚实的那条**：告诉模型「主人刚发了条语音，你听不到内容」，
+         * 她就用一句自然的反应接住，绝不假装听懂了。
+         * 主人自己点气泡能回放 —— 语音本身的价值（记录原声、留个念）没丢。
+         */
+        startTurn("（我刚给你发了一条语音，你这边听不到声音，"
+                + "就用一句自然的俏皮话应一下，别假装听懂了内容）", null);
+    }
 
     private void send() {
         if (activeTurn != null) return;
         String text = input.getText().toString().trim();
-        if (text.isEmpty()) return;
+        if (text.isEmpty()) {
+            // 【0.9.52】只发图不写字也算一条消息，但得给个占位文字，不然模型不知道要干嘛
+            if (pendingImages.isEmpty()) return;
+            text = "看看这张图";
+        }
+        if (!hasKey()) return;
+        List<String> urls = pendingImageUrls();
+        input.setText("");
+        startTurn(text, urls);
+    }
 
+    private boolean hasKey() {
         String key = sp.getString(K_KEY, "").trim();
         if (key.isEmpty()) {
             Toast.makeText(this, "请先填写模型密钥", Toast.LENGTH_LONG).show();
             showSettings();
+            return false;
+        }
+        return true;
+    }
+
+    /** 重试用：历史里已经有一条没答上的用户消息，直接再问一遍。 */
+    private void retryLast() {
+        if (activeTurn != null) return;
+        if (!hasKey()) return;
+        JSONArray msgs = activeSession.messages;
+        if (msgs.length() == 0) return;
+        JSONObject last = msgs.optJSONObject(msgs.length() - 1);
+        if (last == null || !"user".equals(last.optString("role"))) {
+            Toast.makeText(this, "上一次的问题已经不在历史里了，重新输入吧", Toast.LENGTH_SHORT).show();
             return;
         }
+        startTurn(null, null);
+    }
 
+    /**
+     * 真正发请求的地方。send / 重新生成 / 重试 都从这里走，保证三条路的行为一致。
+     *
+     * @param userText 要追加的新用户消息；null = 不追加，直接用现有历史（重新生成、重试）
+     * @param images   随这条消息一起发的图片（base64 data URL 列表）；null/空 = 纯文字
+     */
+    private void startTurn(String userText, List<String> images) {
+        String key = sp.getString(K_KEY, "").trim();
         String base = sp.getString(K_BASE, DEFAULT_BASE);
         String url = chatUrl(base);
-        String sys = sp.getString(K_SYS, "").trim();
+        /* 【2026-11-23 改·人设按会话】先看这个会话自己写没写，没写才回落到
+         * 「手机全局那条（老版本的 K_SYS）」→ 再回落到内置人设。 */
+        String sys = personaFor(activeSession);
         Session target = activeSession;
         String model = modelFor(target);
         ThinkingSupport support = thinkingSupport(base, model);
@@ -1488,16 +5557,96 @@ public class LocalChatActivity extends Activity {
             if (!memory.isEmpty()) {
                 systemContext += (systemContext.isEmpty() ? "" : "\n\n") + "用户手动填写的本机记忆：\n" + memory;
             }
+            /**
+             * 【2026-11-23 加·她自己攒的本事索引】
+             *
+             * 渐进式披露：这里只放「有这么个东西、大概干什么」，几十字一条；
+             * 正文在她自己 use_skill 的时候才读进上下文。
+             * 所以攒十份技能也只多十行字，不会把 system 撑爆。
+             *
+             * 拼在 system 尾部而不是塞进人设：人设是身份，索引是能力，
+             * 两件事混在一起，主人改人设的时候会把索引一起删掉。
+             */
+            String skillIndex = com.xiaoyu.agent.mobile.self.SkillBook.indexBlock(this);
+            if (!skillIndex.isEmpty()) {
+                systemContext += (systemContext.isEmpty() ? "" : "\n\n") + skillIndex;
+            }
             if (!systemContext.isEmpty()) {
                 requestMessages.put(new JSONObject().put("role", "system").put("content", systemContext));
             }
-            for (int i = 0; i < target.messages.length(); i++) requestMessages.put(target.messages.getJSONObject(i));
-            JSONObject user = new JSONObject().put("role", "user").put("content", text);
-            requestMessages.put(user);
-            JSONObject body = new JSONObject().put("model", model).put("messages", requestMessages).put("stream", true);
+            for (int i = 0; i < target.messages.length(); i++) {
+                JSONObject kept = target.messages.getJSONObject(i);
+                Object keptContent = kept.opt("content");
+                /**
+                 * 【0.9.52】存档里的图片只剩占位符（"[图片]" / "[图片 ×2]"），那是给眼睛看的。
+                 * 原样塞回请求里，模型会当成主人真的打出了这串方括号文字。
+                 * 所以发出去之前把占位符改写成一句说明：图看不到，但知道当时有图。
+                 * 注意只在「含占位符」时才新建对象 —— 绝不能就地改 kept，那是存档本体。
+                 */
+                if (keptContent instanceof String && ((String) keptContent).contains("[图片")) {
+                    requestMessages.put(new JSONObject()
+                            .put("role", kept.optString("role"))
+                            .put("content", forModel(keptContent)));
+                } else {
+                    requestMessages.put(kept);
+                }
+            }
+
+            if (userText != null) {
+                /**
+                 * 发出去的 content 可能带 base64 图片数组，但**存档里不能存 base64**。
+                 *
+                 * 一开始写成「原样存进去」，等于把几百 KB 的 base64 写进 local-chat.json：
+                 * 之后每按一次发送、切一次会话，save() 都要把整个档重写一遍，卡得明显；
+                 * 而且存档体积失控。所以拆成两份：
+                 *  · 请求用 contentOf()（带图，一次性）
+                 *  · 存档用 flatText()（"[图片]" 占位，可读、可搜、体积不涨）
+                 *
+                 * 【0.9.55 改·主人问「为什么只显示 [图片] 不是真图」】
+                 *
+                 * 上面那套「存档只留占位」保证了体积，代价是**图片本体发完就没了** ——
+                 * 临时文件在发完那一刻被删（见下面那行 delete），存档里只剩四个字，
+                 * 于是界面上永远只能显示 "[图片]"。主人要的是看得见图。
+                 *
+                 * 现在改成：把图**落盘到应用私有目录**（不是 base64 进 json），
+                 * 存档里多一个 images 数组，只记文件名。气泡按这个名字去加载真图。
+                 * 体积代价只有一份图，而且不会让每次 save() 重写几百 KB。
+                 */
+                List<String> keptNames = saveImagesForArchive(images);
+                JSONObject user = new JSONObject().put("role", "user")
+                        .put("content", contentOf(userText, images));
+                requestMessages.put(user);
+                JSONObject archived = new JSONObject().put("role", "user")
+                        .put("content", flatText(user.get("content")));
+                if (!keptNames.isEmpty()) {
+                    JSONArray arr = new JSONArray();
+                    for (String n : keptNames) arr.put(n);
+                    archived.put("images", arr);
+                }
+                target.messages.put(archived);
+                // 【0.9.52】动过的会话排到侧边栏前面
+                target.updatedAt = System.currentTimeMillis();
+            }
+
+            JSONObject body = new JSONObject().put("model", model)
+                    .put("messages", requestMessages).put("stream", true);
             applyThinking(body, support, target.thinking);
+            /**
+             * 【2026-11-23 改·把「额外字段」和「本次要发的 messages」都留在 turn 上】
+             *
+             * 原来这里直接 body.toString() 拍成 byte[]，turn 只拿得到一份死数据。
+             * 现在要跑工具循环（同一次请求可能发好几轮、每轮往 messages 尾巴追加
+             * assistant/tool），所以必须留着**活的** requestMessages 和 extra。
+             * payload 仍然保留 —— 没有工具可调、或者模型不支持工具时，走老路直接发它。
+             *
+             * extra 单独再算一份（而不是从 body 里摘）：body 已经有 model/messages/stream，
+             * 工具循环那边只该补 thinking 这类字段，不该把三个主干字段重复塞一遍。
+             */
+            JSONObject extra = new JSONObject();
+            applyThinking(extra, support, target.thinking);
             turn = new Turn(target, url, key, body.toString().getBytes(StandardCharsets.UTF_8));
-            target.messages.put(user);
+            turn.messages = requestMessages;
+            turn.extraBody = extra;
         } catch (JSONException e) {
             Toast.makeText(this, "无法组装聊天请求", Toast.LENGTH_LONG).show();
             return;
@@ -1505,17 +5654,180 @@ public class LocalChatActivity extends Activity {
 
         activeTurn = turn;
         setBusy(true);
-        input.setText("");
+        // 图已经读进 payload 了，临时文件留着没用，直接删（存档里只留文字）
+        clearPendingImages(true);
         save();
+        /**
+         * 【0.9.52 注意】render() 会重画整列气泡，等于把上一次 turn 的 bubble 从界面上摘掉。
+         * 顺序必须是「先 render、再挂占位气泡」—— 反过来写，turn.bubble 就指向一个
+         * 已经不在布局里的 TextView，流式更新全打在空气上，界面永远停在「正在等待回复…」。
+         * 这里保持原顺序，别改。
+         */
+        // 【0.9.53】发送/重生成/重试都要看见新内容，别还原上次翻到中间的位置
+        scrollToBottomNext = true;
         render();
         turn.bubble = addBubble("assistant", "正在等待回复…");
+        /**
+         * 【0.9.55 加】思考框插在这个气泡的父容器最上面 —— 于是「思考在上、回复在下」，
+         * 跟 DeepSeek APK 的层级关系一致。一开始先藏起来，等真收到 reasoning 再露。
+         */
+        try {
+            LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
+            LinearLayout think = buildThinkBox(turn);
+            think.setVisibility(View.GONE);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.bottomMargin = Ui.dp(this, 6);
+            bubbleBox.addView(think, 0, tlp);
+        } catch (Exception e) {
+            /* 拿不到父容器就退化成「没有思考框的老样子」，别让整轮对话挂在这儿 */
+            turn.thinkBox = null;
+        }
         new Thread(() -> runTurn(turn), "local-chat").start();
     }
 
+    /**
+     * 消息的 content：没图就是纯字符串，有图才用 OpenAI 的多模态数组。
+     *
+     * 为什么不一律用数组：不少中转站和小模型只认纯字符串，见到数组直接 400。
+     * 只有真带图的时候才冒险，没图时保持最保守的形态。
+     */
+    private static Object contentOf(String text, List<String> images) throws JSONException {
+        if (images == null || images.isEmpty()) return text;
+        JSONArray parts = new JSONArray();
+        parts.put(new JSONObject().put("type", "text").put("text", text));
+        for (String url : images) {
+            parts.put(new JSONObject().put("type", "image_url")
+                    .put("image_url", new JSONObject().put("url", url)));
+        }
+        return parts;
+    }
+
+    /**
+     * 【0.9.55 加】把要发的图落到应用私有目录，返回文件名列表。
+     *
+     * 存档里只放文件名，不放 base64（理由见 startTurn 里那段注释）。
+     * 数据 URL 形如 `data:image/jpeg;base64,/9j/4AAQ...`。
+     *
+     * 为什么不解到原尺寸：手机拍的图动辄 4～8 MB，几十张就把私有目录塞满，
+     * 而且气泡里最多也就显示 200dp 宽，原图纯属浪费内存（解码一张 4000px 的图
+     * 要 60 MB 堆，滚动列表里连开几张就 OOM）。这里统一缩到长边 1280 再存。
+     */
+    private List<String> saveImagesForArchive(List<String> images) {
+        List<String> names = new ArrayList<>();
+        if (images == null || images.isEmpty()) return names;
+        File dir = imagesDir();
+        if (!dir.exists() && !dir.mkdirs()) return names;
+        for (String url : images) {
+            try {
+                int comma = url.indexOf(',');
+                if (comma < 0) continue;
+                String head = url.substring(0, comma);
+                if (!head.contains("base64")) continue;
+                byte[] raw = Base64.decode(url.substring(comma + 1), Base64.DEFAULT);
+                Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                if (bmp == null) continue;
+                Bitmap scaled = scaleDown(bmp, 1280);
+                String name = "img-" + System.currentTimeMillis() + "-" + names.size() + ".jpg";
+                File out = new File(dir, name);
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 86, fos);
+                }
+                if (scaled != bmp) scaled.recycle();
+                bmp.recycle();
+                names.add(name);
+            } catch (Exception e) {
+                /* 一张存不下不连累其余 —— 气泡那边发现文件不在就只显示占位符，跟旧行为一致 */
+            }
+        }
+        return names;
+    }
+
+    private static Bitmap scaleDown(Bitmap src, int maxSide) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        int big = Math.max(w, h);
+        if (big <= maxSide) return src;
+        float r = maxSide / (float) big;
+        return Bitmap.createScaledBitmap(src, Math.max(1, Math.round(w * r)), Math.max(1, Math.round(h * r)), true);
+    }
+
+    /** 聊图放这儿：files/chat-images/。跟 cache 分开，清理缓存时不会把主人的图清掉。 */
+    private File imagesDir() {
+        File dir = new File(getFilesDir(), "chat-images");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private File imageFile(String name) {
+        if (TextUtils.isEmpty(name)) return null;
+        /* 只认裸文件名，挡掉 `../` 这种穿越（存档文件是可以被外部改的） */
+        if (name.contains("/") || name.contains("\\") || name.contains("..")) return null;
+        File f = new File(imagesDir(), name);
+        return f.isFile() ? f : null;
+    }
+
+    /**
+     * 从存档的一条消息里取出图片文件名（老存档没有这个字段，返回 null）。
+     */
+    private static List<String> namesOf(JSONObject m) {
+        if (m == null) return null;
+        JSONArray arr = m.optJSONArray("images");
+        if (arr == null || arr.length() == 0) return null;
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            String n = arr.optString(i, "");
+            if (!TextUtils.isEmpty(n)) out.add(n);
+        }
+        return out.isEmpty() ? null : out;
+    }
+
+    /**
+     * 后台解码一张图塞进 ImageView，按目标宽度降采样。
+     *
+     * 为什么不用 Glide/Picasso：这个项目一个第三方依赖都没加（APK 才 2.2 MB），
+     * 为了几张聊天截图引一个图片库不值当。inSampleSize 这十几行就够用了。
+     */
+    private void loadImageInto(ImageView iv, String path, int targetW) {
+        iv.post(() -> {
+            int w = Math.max(1, iv.getWidth() > 0 ? iv.getWidth() : targetW);
+            new Thread(() -> {
+                Bitmap bmp = null;
+                try {
+                    BitmapFactory.Options probe = new BitmapFactory.Options();
+                    probe.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(path, probe);
+                    int sample = 1;
+                    while (probe.outWidth / (sample * 2) >= w && sample < 8) sample *= 2;
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = sample;
+                    bmp = BitmapFactory.decodeFile(path, opts);
+                } catch (Exception | OutOfMemoryError e) {
+                    bmp = null;
+                }
+                final Bitmap done = bmp;
+                ui.post(() -> {
+                    if (done != null && !isFinishing()) iv.setImageBitmap(done);
+                    else iv.setVisibility(View.GONE);
+                });
+            }, "thumb").start();
+        });
+    }
+
+    /**
+     * 切换「回复中 / 空闲」时的界面状态。
+     *
+     * 【0.9.53 注意，别再把 input 加回来】以前这里是 input.setEnabled(!busy)。
+     * 禁用 EditText 会让它立刻失去焦点，系统跟着把键盘收回去 —— 主人正打着字，
+     * 一点发送键盘就「啪」地掉下去，光标也没了，想接着说下一句得再点一次输入框。
+     * 而且禁用还会让正在打的草稿被系统存进「禁用态」，回来时要重画。
+     *
+     * 保持输入框可用是安全的：busy 时发送键已经变成「停止」，
+     * send() 和 retryLast() 开头都有 activeTurn 拦截，不会误发第二条。
+     */
     private void setBusy(boolean busy) {
         sendBtn.setText(busy ? "停止" : "发送");
-        input.setEnabled(!busy);
-        sessionsBtn.setEnabled(!busy);
+        drawerBtn.setEnabled(!busy);
         modelBtn.setEnabled(!busy);
         thinkingBtn.setEnabled(!busy);
     }
@@ -1531,6 +5843,18 @@ public class LocalChatActivity extends Activity {
         Turn turn = activeTurn;
         if (turn == null) return null;
         turn.cancelled = true;
+        /* 【2026-11-23 加】停掉吐字循环。cancelled 已经是 true，下一跳开头会自己
+         * 发现并收手；这里把 ticking 清掉是为了让「取消后马上重新发一条」时
+         * 新 turn 的 pumpTurn 不会被残留状态挡住（新 turn 是独立对象，其实挡不住，
+         * 但清干净总比留个悬空 true 好排查）。 */
+        turn.ticking = false;
+        /* 【2026-11-23 加】工具循环可能正卡在 read 上等下一片数据，
+         * 光设 cancelled 它醒不过来（read 是阻塞的），得把连接断掉。 */
+        if (turn.toolLoop != null) {
+            com.xiaoyu.agent.mobile.net.ToolLoop loop = turn.toolLoop;
+            turn.toolLoop = null;
+            new Thread(loop::disconnect, "local-chat-cancel").start();
+        }
         activeTurn = null;
         HttpURLConnection connection = turn.connection;
         if (connection != null) {
@@ -1544,12 +5868,76 @@ public class LocalChatActivity extends Activity {
         return !turn.cancelled && activeTurn == turn && activeSession == turn.session && !isFinishing();
     }
 
-    private void updateReply(Turn turn, String reply) {
-        boolean atBottom = !scroll.canScrollVertically(1);
-        turn.bubble.setText(reply);
-        if (atBottom) scroll.post(() -> {
-            if (!turn.cancelled && activeSession == turn.session) scroll.fullScroll(View.FOCUS_DOWN);
+    /**
+     * 【2026-11-23 删·updateReply 整个没了】
+     *
+     * 原来这里是「网络来一段 → 直接把整段 setText 上去」的唯一入口，
+     * 老注释里那两条坑（判断和滚动隔了 post、fullScroll 拿旧高度）就是它身上的。
+     * 现在绘制改由 pumpTurn 按水位线推进，滚动判断/贴底跟随也搬进 pumpTurn 了，
+     * 这个方法没有任何调用点，留着只会让人以为流式还走老路。
+     *
+     * 它当年修的那两条（「发长消息时界面往上滚」「每次滚动小幅回滚」）的**判据**
+     * 没有丢，原样搬进了 pumpTurn 和 followBottom —— 见那两处的注释。
+     */
+
+    /**
+     * 贴底跟随：等这一帧布局真的变了再滚，滚到「内容高度 - 可视高度」这个准确值。
+     *
+     * 用 OnLayoutChangeListener 而不是固定 post 一次：长消息一次长高可能要好几帧
+     * （首行排版、换行重算、图片测量），只听第一帧仍然会滚不到位。
+     * 一次监听只在「本轮还是当前 turn」时生效，然后自己摘掉。
+     */
+    private void followBottom(Turn turn) {
+        if (turn.followPending) return;
+        turn.followPending = true;
+        final View.OnLayoutChangeListener listener = new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                                       int ol, int ot, int orr, int ob) {
+                if (b - t == ob - ot) return;          // 高度没变，白滚一次
+                /* 每次高度变化都滚一次，然后**继续等**下一次：长消息会连着长好几帧。
+                 * 只有这一轮结束（isCurrentTurn 变假）时才把自己摘掉。 */
+                if (!isCurrentTurn(turn)) {
+                    list.removeOnLayoutChangeListener(this);
+                    turn.followPending = false;
+                    return;
+                }
+                /**
+                 * 【0.9.55 补·滚动抢夺】监听触发时再确认一次主人还在底部：
+                 * 布局长高会触发这里，但主人可能刚在这两帧之间上翻了 ——
+                 * 不检查的话，主人每次往上滑一点点都会被这一下拉回底部，
+                 * 表现就是主人报的「每次滚动，上下文都会小幅回滚一下」。
+                 * 容差 120px：底部 120px 以内的轻微抖动不算"主人主动离开"。
+                 */
+                if (scroll.canScrollVertically(1)
+                        && list.getHeight() - scroll.getHeight() - scroll.getScrollY() > 120) {
+                    list.removeOnLayoutChangeListener(this);
+                    turn.followPending = false;
+                    return;
+                }
+                scroll.post(() -> scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight())));
+            }
+        };
+        list.addOnLayoutChangeListener(listener);
+        /* 本轮结束时把监听摘干净，别留给下一轮拖累 */
+        turn.followCleanup = () -> {
+            list.removeOnLayoutChangeListener(listener);
+            turn.followPending = false;
+        };
+        scroll.post(() -> scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight())));
+    }
+
+    private void scrollToBottomReliably() {
+        list.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                                       int ol, int ot, int orr, int ob) {
+                list.removeOnLayoutChangeListener(this);
+                scroll.post(() -> scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight())));
+            }
         });
+        /* 已经布局完、不会再有变化的那种情况，直接滚 */
+        scroll.post(() -> scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight())));
     }
 
     private void removeReplyBubble(Turn turn) {
@@ -1557,24 +5945,190 @@ public class LocalChatActivity extends Activity {
         list.removeView(bubbleRow);
     }
 
+    /**
+     * 【0.9.55 加】思考链的折叠框 —— 学 DeepSeek APK 那个「已深度思考（用时 x 秒）」，
+     * 点一下展开看全文，再点收起。
+     *
+     * 为什么必须折叠、不能直接铺开：
+     *  · 思考链动辄几千字，铺开就把真正的回复顶出屏幕了，主人每次都得一路往下划；
+     *  · 思考是「过程」，回复才是「结果」，两者在视觉上必须分开层级。
+     *
+     * 用的是一个 LinearLayout（头 + 身子），不是系统的 ExpandableListView ——
+     * 这里只有两层，自己控制显隐比套系统控件干净。
+     */
+    private LinearLayout buildThinkBox(Turn turn) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(this, 10);
+        box.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 8));
+        box.setBackground(Ui.roundStroke(Ui.PANEL, Ui.LINE, 10, this));
+
+        TextView head = Ui.text(this, "已思考 ▾", 12.5f, Ui.DIM, true);
+        head.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 2));
+        /**
+         * 【0.9.55 修·折叠框点不开】
+         *
+         * 实测 uiautomator：head 的 clickable 是 false，setOnClickListener 明明设了。
+         * 原因是这个 TextView 被外面 WRAP_CONTENT 的气泡容器压得只有 120px 宽、
+         * 高度也几乎等于字高 —— 手指点上去经常落在框的 padding 上而不是文字上，
+         * 加上父容器 `box` 是 WRAP_CONTENT，整块可点区域小得可怜。
+         *
+         * 三件事一起做：
+         *  · 显式 setClickable(true) + setFocusable(true)：别指望框架帮你推
+         *  · 给 head 一个至少 32dp 高、MATCH_PARENT 宽 —— 整行都能点
+         *  · 给外层 box 设一个最小宽度，别让它在短文本时缩成一个窄条
+         */
+        head.setClickable(true);
+        head.setFocusable(true);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.bottomMargin = Ui.dp(this, 4);
+        head.setLayoutParams(hlp);
+        head.setMinHeight(Ui.dp(this, 32));
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        box.addView(head);
+        box.setMinimumWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.55f));
+
+        TextView body = Ui.text(this, "", 13f, Ui.DIM, false);
+        body.setLineSpacing(Ui.dp(this, 2), 1f);
+        body.setTextIsSelectable(true);
+        body.setVisibility(View.GONE);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = Ui.dp(this, 6);
+        body.setLayoutParams(blp);
+        box.addView(body);
+
+        head.setOnClickListener(v -> {
+            boolean open = body.getVisibility() == View.VISIBLE;
+            body.setVisibility(open ? View.GONE : View.VISIBLE);
+            head.setText(open ? "已思考 ▾" : "已思考 ▴");
+            /**
+             * 【2026-11-23 补·别跟主人抢】
+             *
+             * 流式过程中思考框会「自动展开 → 思考完自动收起」。主人要是在这中间
+             * 手动点了收起，pumpTurn 下一跳会用 thinkClosed 判定、不会再弹开；
+             * 但反过来 —— 主人等它自动收起之后又想看一眼，手动展开，
+             * 这时 pumpTurn 不能因为它「没 thinkClosed」就再给收回去。
+             * 所以手动一展开就直接标记 thinkClosed = true：这一轮的自动折叠到此为止。
+             */
+            if (turn != null) {
+                if (!open) {
+                    turn.thinkClosed = true;
+                    turn.thinkOpened = true;
+                } else if (!turn.thinkClosed) {
+                    turn.thinkOpened = true;
+                }
+            }
+            if (!open) {
+                /* 【2026-11-23 修】原来这里也是 `box.getTop() - 60dp` —— 同一个坐标系错误
+                 * （getTop 是相对气泡容器的）。展开自己想看全文，结果跳到了很早的消息上。
+                 * 统一走 revealExpanded，它会把偏移累加到 list 再滚。 */
+                revealExpanded(box);
+            }
+        });
+
+        if (turn != null) {
+            turn.thinkBox = box;
+            turn.thinkHead = head;
+            turn.thinkBody = body;
+        }
+        return box;
+    }
+
+    /**
+     * 【2026-11-23 删·updateThinkBox】
+     *
+     * 它原来是「一次性把 reasoning 全量刷进折叠框」的写法，配合 updateReply 的整段 setText。
+     * 现在思考链也走水位线（pumpTurn 里的 shownThink），没有调用点了。删掉，
+     * 免得以后有人照着它写回「一口气刷完」的老路 —— 那样思考链就没有吐字过程了。
+     */
+
     private void runTurn(Turn turn) {
         String reply = null;
         String error = null;
         try {
-            reply = askModel(turn, new Consumer<CharSequence>() {
-                private long lastUpdate;
+            final boolean toolsOn = toolsEnabled();
+            /**
+             * 【2026-11-23 改·走工具循环】
+             *
+             * 有工具可调（toolsEnabled）时走 ToolLoop：它会在「模型说要搜 → 本地执行 →
+             * 把结果塞回去 → 再问一轮」之间循环，正文照样流式回填。
+             * 关掉工具（模型不认 tools 字段时会 400）就退回原来的单轮 askModel ——
+             * 那条路一个字没动，等于只是多包了一层。
+             */
+            if (toolsOn) {
+                ToolLoop loop = new ToolLoop(turn.url, turn.key, turn.messages, true,
+                        () -> turn.cancelled,
+                        text -> {
+                            if (turn.cancelled) return;
+                            turn.replyTarget = text.toString();
+                            ui.post(() -> pumpTurn(turn));
+                        },
+                        delta -> {
+                            if (turn.cancelled) return;
+                            turn.reasoning.append(delta);
+                            ui.post(() -> pumpTurn(turn));
+                        },
+                        new ToolLoop.Listener() {
+                            @Override
+                            public void onTool(String name, String summary) {
+                                ui.post(() -> {
+                                    if (isCurrentTurn(turn)) showToolLine(turn, "正在" + summary);
+                                });
+                            }
 
-                @Override
-                public void accept(CharSequence text) {
-                    long now = System.nanoTime();
-                    if (turn.cancelled || (lastUpdate != 0 && now - lastUpdate < 40_000_000L)) return;
-                    lastUpdate = now;
-                    String snapshot = text.toString();
-                    ui.post(() -> {
-                        if (isCurrentTurn(turn)) updateReply(turn, snapshot);
-                    });
-                }
-            });
+                            @Override
+                            public void onToolResult(String name, String result) {
+                                ui.post(() -> {
+                                    if (isCurrentTurn(turn)) showToolLine(turn, "工具完成：" + result);
+                                });
+                            }
+
+                            @Override
+                            public void onRoundDone(int round) {
+                                /* 每一轮结束都把已想到的东西收起来，让下一轮重新展开 ——
+                                 * 不然搜了三四轮，思考链会一直挂着不收，正文被顶得很低。 */
+                                ui.post(() -> {
+                                    if (isCurrentTurn(turn) && !turn.thinkClosed) closeThinkBox(turn);
+                                });
+                            }
+
+                            /**
+                             * 【2026-11-23 改】send_file 的面板改在 buildRegistry() 里
+                             * 用包装工具弹（见 wrapSendFile）。这里留空实现只是为了接口不破。
+                             */
+                            @Override
+                            public void onSendFile(String path) {
+                            }
+                        }, buildRegistry(turn.url, turn.key, modelFor(turn.session), turn.extraBody))
+                        .model(modelFor(turn.session))
+                        .extra(turn.extraBody);
+                turn.toolLoop = loop;
+                reply = loop.run();
+                ui.post(() -> clearToolLine(turn));
+            } else {
+                reply = askModel(turn, new Consumer<CharSequence>() {
+                    /**
+                     * 【2026-11-23 改·主人要「不断吐字的过程动画」】
+                     *
+                     * 老写法是「40ms 节流 + 直接 setText 全量快照」：网络来多少字，气泡就
+                     * 一次性变多长。网速快的时候看着就是一整段蹦出来，完全没有"在说话"的感觉；
+                     * 而且这里在做节流判断，等于把「什么时候该画」和「数据到哪了」搅在一起。
+                     *
+                     * 现在这里只干一件事：**记下目标文本**。画由 pumpTurn 按水位线慢慢追。
+                     * 不节流了 —— 一次赋值而已，比原来还便宜。
+                     */
+                    @Override
+                    public void accept(CharSequence text) {
+                        if (turn.cancelled) return;
+                        turn.replyTarget = text.toString();
+                        ui.post(() -> pumpTurn(turn));
+                    }
+                });
+            }
+        } catch (ToolLoop.CancelledException e) {
+            return;                                  // 点了停止，不算错误
         } catch (Exception e) {
             error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
         }
@@ -1584,25 +6138,483 @@ public class LocalChatActivity extends Activity {
         ui.post(() -> finishTurn(turn, finalReply, finalError));
     }
 
-    private void finishTurn(Turn turn, String reply, String error) {
-        if (!isCurrentTurn(turn)) return;
-        activeTurn = null;
-        setBusy(false);
-        if (reply != null) {
-            try {
-                turn.session.messages.put(new JSONObject().put("role", "assistant").put("content", reply));
-                updateReply(turn, reply);
-                save();
-                return;
-            } catch (JSONException e) {
-                error = "无法保存模型回复";
+    /**
+     * 【2026-11-23 新】该不该给这个模型带工具。
+     *
+     * 判据只有一个：主人有没有在设置里开着「联网」。为什么不按模型名判断
+     * 「这个模型支不支持 function calling」：各家命名太杂（qwen/gpt/o1/claude/
+     * 各种中转站别名），列表永远不全；而且**真不支持的接口会返回 400**，
+     * 那个错误里带着明确原因，比我们猜得准。所以宁可发出去让它报错，
+     * 报错之后主人就知道该关掉（设置里给了开关）。
+     *
+     * 硬编码的拒绝名单只留一类：明确说明「不支持 tools」的老模型。
+     */
+    private boolean toolsEnabled() {
+        return sp.getBoolean(K_TOOLS, true);
+    }
+
+    /**
+     * 【2026-11-23 加·工具注册表】
+     *
+     * 一次对话用到的全部工具在这里汇总。以前是「联网写死在 ToolLoop、文件塞给
+     * FileExecutor」，加浏览器就得再开第三个口子；现在只有一个口子 —— 往这里 add。
+     *
+     * 每次发消息前重建一个：浏览器可能还没 ready（还没 attach 完），
+     * 文件区的 Context 也可能换了（比如 Activity 重建）。重建成本极低（就是几个对象）。
+     */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry buildRegistry() {
+        return buildRegistry(null, null, null, null);
+    }
+
+    /**
+     * 带「子 Agent 参数」的版本。
+     *
+     * @param url       这次请求的端点（子 Agent 要用同一个）
+     * @param key       密钥
+     * @param model     模型名
+     * @param extraBody thinking 那类字段，子 Agent 要跟着走
+     *
+     * 为什么把子 Agent 挂在注册表里而不是单独一路：它就是一件**工具** ——
+     * 模型自己决定什么时候派、派几件事。挂在表里，模型才知道它存在（指令里能看见）。
+     */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry buildRegistry(
+            String url, String key, String model, org.json.JSONObject extraBody) {
+        com.xiaoyu.agent.mobile.net.ToolRegistry reg = new com.xiaoyu.agent.mobile.net.ToolRegistry();
+        /* 联网：web_search / fetch_url —— 这个永远有，不依赖任何运行时状态 */
+        reg.add(com.xiaoyu.agent.mobile.net.NetTools.searchTool());
+        reg.add(com.xiaoyu.agent.mobile.net.NetTools.fetchTool());
+        /* 文件区：list / read / write / delete / send */
+        for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t
+                : com.xiaoyu.agent.mobile.files.MobileFiles.tools(this)) {
+            reg.add("send_file".equals(t.name()) ? wrapSendFile(t) : t);
+        }
+        /* 内置浏览器：8 个工具，没 attach 成功就不给（给了也会全失败，不如不给） */
+        if (browser != null && browser.isReady()) {
+            reg.addAll(browser.tools());
+        }
+        /**
+         * 【2026-11-23 加·她自己攒的东西】
+         *
+         * 两套，都住在应用私有目录（getFilesDir），**APK 覆盖安装不会碰它们** ——
+         * 这是主人那句「新功能不会被更新覆盖」的落地方式。
+         *
+         *   ① 技能本（SkillBook）：use_skill / save_skill / list_skills
+         *      —— 「知道怎么做」，写的是 SKILL.md 文本
+         *   ② 自造工具（ToolForge）：forge_tool / list_forged_tools / drop_forged_tool
+         *      —— 「能做一件新事」，写的是 HTTP 调用描述
+         *      另外把她**已经造好的**那些也挂上来，这样它们跟内置工具一样直接可用
+         */
+        reg.addAll(com.xiaoyu.agent.mobile.self.SkillBook.tools(this));
+        reg.addAll(com.xiaoyu.agent.mobile.self.ToolForge.forgeTools(this));
+        try {
+            for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t
+                    : com.xiaoyu.agent.mobile.self.ToolForge.tools(this)) {
+                /* 自造工具撞名了内置的怎么办：内置优先，跳过自造那个。
+                 * 造的时候就拦过一次（isBuiltinName），这里再拦一次是防手改文件的。 */
+                if (reg.find(t.name()) == null) reg.add(t);
+            }
+        } catch (Throwable ignored) {
+            /* 自造工具读不出来不能影响整轮对话 —— 内置那套必须照常能用 */
+        }
+        /**
+         * 子 Agent：只有在拿到完整的调用参数时才挂上去。
+         *
+         * 为什么必须有 url/key：子 Agent 本质是**再发一次 chat/completions**。
+         * 没这两样它就是个空壳（调了也只会报错），不如干脆不给 ——
+         * 模型看不见这个工具，就不会尝试用一个注定失败的东西。
+         */
+        if (url != null && !url.isEmpty() && key != null && !key.isEmpty()) {
+            reg.add(new com.xiaoyu.agent.mobile.net.SubAgentTool(url, key, model, reg, extraBody).asTool());
+        }
+        registry = reg;
+        return reg;
+    }
+
+    /**
+     * 把 send_file 包一层：工具本身只做存在性检查，真正的「保存到…」面板
+     * 必须由 Activity 弹（SAF 的 ACTION_CREATE_DOCUMENT）。
+     *
+     * 以前这段挂在 ToolLoop.FileExecutor.run 里，靠字符串比对工具名；
+     * 现在注册表不认名字，只好在这里显式包一层 —— 也顺便把「什么算成功」写清楚：
+     * 只要不是以「失败」开头，就真弹面板。
+     */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry.Tool wrapSendFile(
+            final com.xiaoyu.agent.mobile.net.ToolRegistry.Tool inner) {
+        return new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return inner.name();
+            }
+
+            @Override
+            public org.json.JSONObject definition() {
+                return inner.definition();
+            }
+
+            @Override
+            public String run(org.json.JSONObject args) throws Exception {
+                String result = inner.run(args);
+                if (result != null && !result.startsWith("失败")) {
+                    final String p = args.optString("path", "");
+                    ui.post(() -> beginExportFromFiles(p));
+                }
+                return result;
+            }
+        };
+    }
+
+    /** 「正在搜：xxx」那种过程行 —— 挂在思考框和正文气泡之间，一看就知道她在干什么。 */
+    private void showToolLine(Turn turn, String text) {
+        if (turn.bubble == null) return;
+        try {
+            View parent = (View) turn.bubble.getParent();
+            if (!(parent instanceof LinearLayout)) return;
+            LinearLayout box = (LinearLayout) parent;
+            if (turn.toolLine == null) {
+                turn.toolLine = Ui.text(this, text, 12.5f, Ui.DIM, false);
+                turn.toolLine.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
+                /* 插在气泡前面（index 0 是思考框，所以插到 1）——
+                 * 视觉顺序是「思考 → 工具 → 正文」，跟真实发生顺序一致。 */
+                int at = Math.min(box.getChildCount(), 1);
+                box.addView(turn.toolLine, at);
+            } else {
+                turn.toolLine.setText(text);
+            }
+        } catch (Exception ignored) {
+            // 界面结构变了就当这行画不出来，不影响正文
+        }
+    }
+
+    private void clearToolLine(Turn turn) {
+        if (turn.toolLine == null) return;
+        try {
+            View parent = (View) turn.toolLine.getParent();
+            if (parent instanceof LinearLayout) ((LinearLayout) parent).removeView(turn.toolLine);
+        } catch (Exception ignored) {
+        }
+        turn.toolLine = null;
+    }
+
+    /**
+     * 【2026-11-23 新·吐字动画的心脏】
+     *
+     * 33ms 一跳（约 30fps），每跳把两条水位线往目标文本推一点：
+     *
+     *   ① 思考链还没收：先把 shownThink 追到 reasoning 的末尾；追上了、而且正文
+     *      已经开始了，就把思考链**自动收起**（主人要的「思考结束再自动闭上」）；
+     *   ② 思考链收起之后才开始吐正文（「只有思考链闭上后才显示播放消息的吐字动画」）。
+     *      没有思考链的模型直接走 ②。
+     *
+     * 速度：不是「每帧固定加几个字」，而是「剩下的字要在 TYPING_TAIL 秒内吐完」。
+     * 这样短句大约 30 字/秒（一帧一个字，肉眼能看出在打字），长段落自动加速 ——
+     * 正好是主人说的「字数越多动画越快」，而且无论多长，收尾时间都可预期。
+     *
+     * 【只有一个时钟】这个方法有两个入口：网络来新 delta 时、以及自己 postDelayed 续下一跳。
+     * 若两边都直接调它，同一时刻会叠出好几条互相独立的循环，各自都在推进水位线 ——
+     * 表现就是「吐字突然变快几倍」。所以用 ticking 做闸门：只有没在跑的那一次才真跑，
+     * 其余的只是把新文本塞进 replyTarget（外面已经做了），这一跳自然会把新内容吃进去。
+     */
+    private void pumpTurn(Turn turn) {
+        if (!isCurrentTurn(turn)) {
+            turn.ticking = false;
+            return;
+        }
+        if (turn.ticking) return;      // 已经有一条循环在跑，让它继续
+        turn.ticking = true;
+        tickTurn(turn);
+    }
+
+    private void tickTurn(Turn turn) {
+        if (!isCurrentTurn(turn)) {
+            turn.ticking = false;
+            return;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        float dt = turn.lastTickAt == 0 ? 0.033f : (now - turn.lastTickAt) / 1000f;
+        turn.lastTickAt = now;
+        if (dt > 0.2f) dt = 0.2f;          // 切后台回来别一口气吐几千字
+        if (dt < 0.016f) dt = 0.016f;
+
+        boolean atBottom = !scroll.canScrollVertically(1);
+        boolean changed = false;
+
+        /* ── ① 思考链 ── */
+        String thinkTarget = turn.reasoning.toString();
+        if (turn.thinkBody != null && !turn.thinkClosed) {
+            /**
+             * 一收到思考就**自动展开**（主人要的「思考过程中思考链要展开让人看到里面内容」）。
+             *
+             * 只展开一次：主人嫌它碍事手动收起来了，下一跳不许再抢着弹开 ——
+             * 那会变成「我收它，它自己开」的拉锯。
+             */
+            if (!turn.thinkOpened && thinkTarget.length() > 0) {
+                turn.thinkOpened = true;
+                if (turn.thinkBox != null) turn.thinkBox.setVisibility(View.VISIBLE);
+                turn.thinkBody.setVisibility(View.VISIBLE);
+                if (turn.thinkHead != null) turn.thinkHead.setText("思考中 ▴");
+                changed = true;
+            }
+            if (turn.shownThink < thinkTarget.length()) {
+                int step = typeStep(thinkTarget.length() - turn.shownThink, dt);
+                turn.shownThink = Math.min(thinkTarget.length(), turn.shownThink + step);
+                turn.thinkBody.setText(thinkTarget.substring(0, turn.shownThink));
+                changed = true;
+            }
+            boolean thinkDrained = turn.shownThink >= thinkTarget.length();
+            boolean replyStarted = !turn.replyTarget.isEmpty() || turn.netDone;
+            if (thinkDrained && replyStarted) {
+                closeThinkBox(turn);
+                changed = true;
+            }
+        } else if (turn.thinkBody != null) {
+            /* 已经收起过了：思考可能还在零星追加（个别中转站会），照旧补上，但不重新展开 */
+            if (turn.shownThink < thinkTarget.length()) {
+                turn.shownThink = thinkTarget.length();
+                turn.thinkBody.setText(thinkTarget);
             }
         }
-        // 未完成的回复不进入历史或下一次模型上下文。
+
+        /* ── ② 正文（必须等思考链闭上） ── */
+        boolean thinkGateOpen = turn.thinkBody == null || turn.thinkClosed;
+        if (thinkGateOpen) {
+            int targetLen = turn.replyTarget.length();
+            if (turn.shownReply < targetLen) {
+                int step = typeStep(targetLen - turn.shownReply, dt);
+                turn.shownReply = Math.min(targetLen, turn.shownReply + step);
+                turn.bubble.setText(turn.replyTarget.substring(0, turn.shownReply));
+                changed = true;
+            } else if (turn.shownReply == 0 && turn.reasoning.length() > 0) {
+                turn.bubble.setText("思考中…");
+            }
+        }
+
+        if (changed && atBottom) followBottom(turn);
+
+        /* ── ③ 收尾判定 ── */
+        boolean replyDrained = turn.shownReply >= turn.replyTarget.length();
+        boolean thinkDrained = turn.thinkBody == null || turn.thinkClosed
+                || turn.shownThink >= turn.reasoning.length();
+        if (turn.netDone && replyDrained && thinkDrained) {
+            completeTurn(turn);
+            return;
+        }
+
+        /* 还没完：续下一跳。网络已经收完但没吐完时同样要继续跳 ——
+         * 这正是「哪怕实际早就说完了也要播放动画」的实现方式。
+         * 注意 ticking 保持为 true：这中间新来的 delta 只更新 replyTarget，不再另起一条循环。 */
+        ui.postDelayed(() -> tickTurn(turn), 33);
+    }
+
+    /**
+     * 一跳该吐几个字。
+     *
+     * 目标：剩下的字在 {@link #TYPING_TAIL} 秒内吐完。
+     * 下限 1 个字/跳（≈30 字/秒）—— 短句也得让主人看见字在往外冒，
+     * 不能因为「只剩两个字」就一帧全画完。
+     */
+    private static final float TYPING_TAIL = 1.1f;
+
+    private static int typeStep(int remaining, float dt) {
+        int step = (int) Math.ceil(remaining * dt / TYPING_TAIL);
+        return step < 1 ? 1 : step;
+    }
+
+    /** 思考结束：把折叠框自动收起来，标题换成最终字数。 */
+    private void closeThinkBox(Turn turn) {
+        turn.thinkClosed = true;
+        if (turn.thinkBody != null) turn.thinkBody.setVisibility(View.GONE);
+        if (turn.thinkHead != null) {
+            turn.thinkHead.setText("已思考 " + turn.reasoning.length() + " 字 ▾");
+        }
+    }
+
+    /**
+     * 【2026-11-23 拆出来的】一轮真正结束时的收尾。
+     *
+     * 以前这些散在 finishTurn 里，现在要等吐字吐完才做，所以单独提出来：
+     * 收 activeTurn、复位按钮、摘贴底监听、把最终文本落定。
+     */
+    private void completeTurn(Turn turn) {
+        turn.ticking = false;
+        if (activeTurn == turn) activeTurn = null;
+        if (turn.followCleanup != null) {
+            turn.followCleanup.run();
+            turn.followCleanup = null;
+        }
+        setBusy(false);
+        if (turn.finalReply != null && !turn.finalReply.isEmpty()) {
+            /* 水位线可能因为 dt 截断停在差一两个字的位置，这里补一次，保证屏上是全文 */
+            turn.bubble.setText(turn.finalReply);
+            if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
+        }
+        /**
+         * 【2026-11-23 加·她说完之后能出声】
+         *
+         * 开关在「小鱼说话」面板里（K_TTS_AUTO）。默认**关** ——
+         * 手机上突然冒出一句话会吓人一跳（尤其在地铁/会议室）。
+         * 开着的时候也不自动播，只给气泡挂一个「听」按钮：
+         * 主人点了才念。这样「有语音」和「不打扰」两头都占住。
+         */
+        if (turn.finalReply != null && !turn.finalReply.isEmpty()
+                && sp.getBoolean(K_TTS_AUTO, false)) {
+            attachSpeakButton(turn);
+        }
+    }
+
+    /**
+     * 给她这条回复挂一个「听」按钮。
+     *
+     * 挂在气泡下方（思考框的反方向），点一次：合成 → 播放 → 按钮变「在放…」，
+     * 播完变回「听」。合成结果落盘缓存，同一个文件重复点不再请求网络 ——
+     * 手机上每点一次都跑一趟合成，流量和延迟都不划算。
+     */
+    private void attachSpeakButton(Turn turn) {
+        if (turn.bubble == null) return;
+        try {
+            LinearLayout box = (LinearLayout) turn.bubble.getParent();
+            final String text = turn.finalReply;
+            final TextView btn = Ui.text(this, "🔊 听她说", 12.5f, Ui.ACCENT, true);
+            btn.setPadding(0, Ui.dp(this, 7), Ui.dp(this, 6), 0);
+            btn.setContentDescription("把这条回复念出来");
+            final boolean[] busy = {false};
+            btn.setOnClickListener(v -> {
+                if (busy[0]) return;
+                String playing = com.xiaoyu.agent.mobile.voice.VoiceRecorder.playingPath();
+                if (playing != null) {
+                    com.xiaoyu.agent.mobile.voice.VoiceRecorder.stopPlayback();
+                    btn.setText("🔊 听她说");
+                    return;
+                }
+                busy[0] = true;
+                btn.setText("合成中…");
+                final String voiceId = sp.getString(K_TTS_VOICE,
+                        com.xiaoyu.agent.mobile.net.EdgeTts.DEFAULT_VOICE);
+                new Thread(() -> {
+                    try {
+                        byte[] mp3 = com.xiaoyu.agent.mobile.net.EdgeTts.synthesize(text, voiceId);
+                        File out = com.xiaoyu.agent.mobile.voice.VoiceStore.newSpeech(this, voiceId);
+                        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                            fos.write(mp3);
+                        }
+                        ui.post(() -> {
+                            String err = com.xiaoyu.agent.mobile.voice.VoiceRecorder.play(out, () -> {
+                                busy[0] = false;
+                                btn.setText("🔊 听她说");
+                            });
+                            busy[0] = false;
+                            if (err != null) {
+                                btn.setText("🔊 听她说");
+                                Toast.makeText(LocalChatActivity.this, err, Toast.LENGTH_SHORT).show();
+                            } else {
+                                btn.setText("⏸ 停一下");
+                            }
+                        });
+                    } catch (Throwable e) {
+                        ui.post(() -> {
+                            busy[0] = false;
+                            btn.setText("🔊 听她说");
+                            Toast.makeText(LocalChatActivity.this,
+                                    "念不出来：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                        });
+                    }
+                }, "xiaoyu-speak").start();
+            });
+            box.addView(btn);
+        } catch (Exception e) {
+            /* 挂不上就算了，正文本身在，不影响读 */
+        }
+    }
+
+    /**
+     * 【2026-11-23 改·网络收完只是「收进目标」，不再是「画完」】
+     *
+     * 老版本这里一进来就 activeTurn = null、setBusy(false)、updateReply 全量 setText ——
+     * 于是模型一说完，屏幕上"啪"地就是整段文字，中间没有过程。
+     * 主人明确要「哪怕实际早就说完了也要播放动画」，所以这里改成：
+     *
+     *   1) 把最终文本/错误塞进 turn（目标），标记 netDone；
+     *   2) **此时还不动界面**，activeTurn 继续留着、按钮继续显示「停止」；
+     *   3) 交给 pumpTurn 慢慢吐，吐完了由 completeTurn 真正收尾（收 activeTurn、落定文本）。
+     *
+     * 存档放在这里做（历史立刻就是完整的），而不是等动画放完 ——
+     * 否则主人在动画中途杀掉应用，这一轮回复就丢了。
+     */
+    private void finishTurn(Turn turn, String reply, String error) {
+        if (!isCurrentTurn(turn)) return;
+        if (reply != null) {
+            try {
+                JSONObject keep = new JSONObject().put("role", "assistant").put("content", reply);
+                /* 思考链也存档：重开这个会话时折叠框里还能点开看当时怎么想的。
+                 * 只存纯文本，不含任何请求字段 —— 下次发给模型的是 content，不带 reasoning。 */
+                if (turn.reasoning.length() > 0) {
+                    keep.put("reasoning", turn.reasoning.toString());
+                }
+                turn.session.messages.put(keep);
+                save();
+            } catch (JSONException e) {
+                error = "无法保存模型回复";
+                reply = null;
+            }
+        }
+        if (reply != null) {
+            turn.finalReply = reply;
+            /* 目标以网络为准：个别模型最后一个 delta 之后正文不再追加，这里对齐一下，
+             * 免得水位线追不到末尾、动画永远放不完。 */
+            turn.replyTarget = reply;
+            turn.netDone = true;
+            pumpTurn(turn);        // 立刻推一跳，别等下一个 postDelayed
+            return;
+        }
+        // 失败：不进入历史，也不播动画，直接把占位气泡换成错误气泡。
+        turn.finalError = error == null ? "未知错误" : error;
+        turn.netDone = true;
+        turn.ticking = false;
+        activeTurn = null;
+        if (turn.followCleanup != null) {
+            turn.followCleanup.run();
+            turn.followCleanup = null;
+        }
+        setBusy(false);
         boolean atBottom = !scroll.canScrollVertically(1);
         removeReplyBubble(turn);
-        addBubble("error", "回复未完成：" + error);
-        if (atBottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        addErrorBubble("回复未完成：" + turn.finalError);
+        if (atBottom) scrollToBottomReliably();
+    }
+
+    /**
+     * 【0.9.52 加】失败气泡带一个「重试」。
+     *
+     * 以前失败只在屏幕上留一行红字，想再试一次得把问题重新打一遍 —— 明明历史里
+     * 那条用户消息还在。重试直接把历史尾巴再发一次，不新增用户消息。
+     */
+    private void addErrorBubble(String text) {
+        LinearLayout rowWrap = new LinearLayout(this);
+        rowWrap.setOrientation(LinearLayout.HORIZONTAL);
+        rowWrap.setGravity(Gravity.START);
+        rowWrap.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(this, 11);
+        box.setPadding(p, Ui.dp(this, 9), p, Ui.dp(this, 9));
+        box.setBackground(Ui.roundStroke(Ui.ERR_BG, Ui.ERR_LINE, 12, this));
+
+        TextView b = Ui.text(this, text, 15, Ui.ERR_TEXT, false);
+        b.setTextIsSelectable(true);
+        b.setLineSpacing(Ui.dp(this, 3), 1f);
+        b.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
+        box.addView(b);
+
+        TextView retry = Ui.text(this, "重试", 13.5f, Ui.ACCENT, true);
+        retry.setPadding(0, Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 2));
+        retry.setContentDescription("重新发送上一条消息");
+        retry.setOnClickListener(v -> retryLast());
+        box.addView(retry);
+
+        rowWrap.addView(box, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        list.addView(rowWrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private static String askModel(Turn turn, Consumer<CharSequence> progress) throws Exception {
@@ -1667,7 +6679,18 @@ public class LocalChatActivity extends Activity {
 
         StringBuilder data = new StringBuilder();
         StringBuilder content = new StringBuilder();
-        StringBuilder reasoning = new StringBuilder();
+        /**
+         * 【0.9.55 改·思考链不再冒充正文】
+         *
+         * 老写法把 reasoning 直接喂给 progress，于是思考过程被当成回复画进气泡里 ——
+         * 主人看到的是「她在想什么」跟「她说什么」糊成一片，而且思考完正文开始后
+         * 前面那段思考就孤零零留在屏幕上，像说了一半的废话。
+         *
+         * 现在分成两路：
+         *  · 正文 → progress（→ 气泡）
+         *  · 思考 → turn.reasoning（→ 折叠框，DeepSeek 那种「已思考，点开看」）
+         * reasoning 也第一次真正进了存档（见 finishTurn），重开这个会话还看得见。
+         */
         while (true) {
             if (line == null || line.isEmpty()) {
                 if (data.length() > 0) {
@@ -1677,12 +6700,23 @@ public class LocalChatActivity extends Activity {
                         JSONObject delta = choice.optJSONObject("delta");
                         String part = messageText(delta, "content");
                         String thought = messageText(delta, "reasoning_content");
+                        if (!thought.isEmpty()) {
+                            turn.reasoning.append(thought);
+                            turn.reasoningDirty = true;
+                        }
                         if (!part.isEmpty()) {
                             content.append(part);
                             progress.accept(content);
-                        } else if (content.length() == 0 && !thought.isEmpty()) {
-                            reasoning.append(thought);
-                            progress.accept(reasoning);
+                        } else {
+                            /* 【2026-11-23 改】只要这一帧**有动静**就踢一下 pump：
+                             *  · 想出了一段思考 → 思考链要跟着吐字
+                             *  · 或者刚收到 delta 但正文还没开始 → 让「思考中…」早一点露出来
+                             * 老写法只在「content 还是空的」时才踢，于是正文已经开始、
+                             * 思考还在零星追加的那种模型（部分中转站如此），思考链会卡住不动。
+                             * 这里放宽成「有思考就踢」，pump 自己会判断该刷哪条线。 */
+                            if (!thought.isEmpty() || content.length() == 0) {
+                                progress.accept(content);
+                            }
                         }
                         if (!messageText(choice, "finish_reason").isEmpty()) break;
                     }
@@ -1696,7 +6730,11 @@ public class LocalChatActivity extends Activity {
             }
             line = readReplyLine(turn, reader);
         }
-        return requireReply((content.length() > 0 ? content : reasoning).toString());
+        /* 只剩思考、一个字正文都没有的模型（有些中转站如此），把思考当正文兜住，别让主人收到空气泡 */
+        if (content.length() == 0 && turn.reasoning.length() > 0) {
+            return requireReply(turn.reasoning.toString());
+        }
+        return requireReply(content.toString());
     }
 
     private static String readReplyLine(Turn turn, BufferedReader reader) throws IOException {
@@ -1730,27 +6768,48 @@ public class LocalChatActivity extends Activity {
         return url.endsWith("/chat/completions") ? url : url + "/chat/completions";
     }
 
+    /**
+     * 【2026-11-23 改·主人报「在聊天页面的【模型】右侧增加【当前思考强度：默认】」】
+     *
+     * 老逻辑只给「官方 api.deepseek.com + deepseek-flash」返回 DEEPSEEK（唯一档位是「关」），
+     * 其余端点**一律 NONE** —— 于是 thinkingBtn 被整个 `GONE` 掉，主人根本看不到那颗按钮，
+     * 也就没法选。主人现在明确要的是：按钮常在，点开有档位，而且**必须有「关」**。
+     *
+     * 所以改成三档语义：
+     *   · 官方 deepseek-flash：只认「模型默认 / 关」（实测它真不区分强度，给多了是骗主人）；
+     *   · 其它一切端点（含中转站、Ollama、OpenAI 兼容）：给「模型默认 / 关 / 低 / 中 / 高」，
+     *     不认的档位网关会报错，主人自己会切回来 —— 这跟桌面端 thinking.mjs
+     *     「openai 兼容一律给全档」是同一条判据。
+     *
+     * 传 off 的方式见 applyThinking()：发 `thinking: {type: "disabled"}`。
+     * 低/中/高目前只用于「告诉主人现在是什么档」，真正发给网关的是 off 与否
+     * （原生版没有桌面那套 reasoning_effort 映射，这一版先把「关」这条打通）。
+     */
     private static ThinkingSupport thinkingSupport(String base, String model) {
-        // 与桌面实测映射一致，只在官方端点的这个模型上提供关闭选项。
-        try {
-            URI endpoint = new URI(base.trim());
-            if ("https".equalsIgnoreCase(endpoint.getScheme())
-                    && "api.deepseek.com".equalsIgnoreCase(endpoint.getHost())
-                    && (endpoint.getPort() == -1 || endpoint.getPort() == 443)
-                    && "deepseek-flash".equals(model)) {
-                return ThinkingSupport.DEEPSEEK;
-            }
-        } catch (URISyntaxException ignored) {
-            return ThinkingSupport.NONE;
+        String host = hostOf(base).toLowerCase(Locale.ROOT);
+        boolean officialDeepseek = host.endsWith("api.deepseek.com");
+        if (officialDeepseek && "deepseek-flash".equals(model)) {
+            return ThinkingSupport.DEEPSEEK;
         }
-        return ThinkingSupport.NONE;
+        /* 其它端点：全都给档位。空 base 也算 —— 主人还没配模型时按钮也在，
+         * 点开是「模型默认 / 关」，总比按钮凭空消失、让人以为功能没了强。 */
+        return ThinkingSupport.GENERIC;
     }
 
     private static void applyThinking(JSONObject body, ThinkingSupport support, ThinkingLevel selection)
             throws JSONException {
-        if (support.validate(selection) == ThinkingLevel.OFF) {
+        ThinkingLevel level = support.validate(selection);
+        if (level == ThinkingLevel.OFF) {
             body.put("thinking", new JSONObject().put("type", "disabled"));
+            return;
         }
+        /* 【2026-11-23 加】低/中/高发给 OpenAI 兼容端点用 reasoning_effort。
+         * 认这一项的网关（o 系列、部分中转）会照办；不认的会 400，
+         * 主人自己切回「默认」就好 —— 这跟桌面端「真不认的档位网关会报错」是同一条策略。
+         * 官方 deepseek 走不到这里（它的 options 只有 OFF）。 */
+        if (level == ThinkingLevel.LOW) body.put("reasoning_effort", "low");
+        else if (level == ThinkingLevel.MEDIUM) body.put("reasoning_effort", "medium");
+        else if (level == ThinkingLevel.HIGH) body.put("reasoning_effort", "high");
     }
 
     private static String hostOf(String base) {
@@ -1774,6 +6833,11 @@ public class LocalChatActivity extends Activity {
                 JSONObject entry = new JSONObject().put("id", session.id).put("messages", session.messages);
                 if (!session.modelOverride.isEmpty()) entry.put("modelOverride", session.modelOverride);
                 if (session.thinking != ThinkingLevel.DEFAULT) entry.put("thinking", session.thinking.id);
+                if (!TextUtils.isEmpty(session.persona)) entry.put("persona", session.persona);
+                // 【0.9.52】新字段都可选：老版本读到会忽略，新版本读老存档就是空/假/0
+                if (!TextUtils.isEmpty(session.title)) entry.put("title", session.title);
+                if (session.pinned) entry.put("pinned", true);
+                if (session.updatedAt > 0) entry.put("updatedAt", session.updatedAt);
                 entries.put(entry);
             }
             JSONObject data = new JSONObject().put("version", STORE_VERSION)
@@ -1822,6 +6886,10 @@ public class LocalChatActivity extends Activity {
                 Session session = new Session((String) id, validateMessages(entry.getJSONArray("messages")));
                 session.modelOverride = messageText(entry, "modelOverride").trim();
                 session.thinking = ThinkingLevel.fromId(messageText(entry, "thinking"));
+                session.persona = messageText(entry, "persona");
+                session.title = messageText(entry, "title").trim();
+                session.pinned = entry.optBoolean("pinned", false);
+                session.updatedAt = entry.optLong("updatedAt", 0L);
                 loaded.add(session);
                 if (session.id.equals(activeId)) selected = session;
             }
@@ -1845,8 +6913,19 @@ public class LocalChatActivity extends Activity {
         for (int i = 0; i < messages.length(); i++) {
             JSONObject message = messages.getJSONObject(i);
             Object role = message.opt("role");
-            if ((!"user".equals(role) && !"assistant".equals(role))
-                    || !(message.opt("content") instanceof String)) {
+            if (!"user".equals(role) && !"assistant".equals(role)) {
+                throw new JSONException("无效的聊天消息");
+            }
+            /**
+             * 【0.9.52 改】content 允许两种形态：
+             *  · 纯字符串（没图的老消息，占绝大多数）
+             *  · 多模态数组（带图那条，OpenAI 那套 {type:text|image_url}）
+             *
+             * 以前这里只认字符串 —— 发过一张图之后，下次启动读存档会判定「无效消息」，
+             * 整个存档变只读，等于聊天记录全废。这条必须跟 contentOf() 一起改。
+             */
+            Object content = message.opt("content");
+            if (!(content instanceof String) && !(content instanceof JSONArray)) {
                 throw new JSONException("无效的聊天消息");
             }
         }

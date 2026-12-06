@@ -191,6 +191,37 @@ export function setWhaleOn(sessionId, on) {
 }
 
 /**
+ * 会话删了，把它那一格开关一起抹掉。
+ *
+ * 【为什么必须清】这张表比 fish-on 还能积：4831 个键里 **4784 个是死会话**（99.0%）。
+ * 全库同样没有任何位置会在删会话时清它 —— 两个文件是一个病。
+ *
+ * 【为什么删掉是安全的】`whaleOn()` 对没设过的会话默认「不在」（不叫上她），
+ * 抹掉一格就是回到默认，绝不会让一个没被邀请的小鲸自己冒出来。
+ *
+ * @param {string} sessionId 要清哪个
+ * @returns {boolean} 真删掉了一格才 true
+ */
+export function forgetWhaleSession(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  try {
+    const cur = readTable().map;
+    if (!Object.prototype.hasOwnProperty.call(cur, sid)) return false;
+    const map = { ...cur };
+    delete map[sid];
+    const f = file();
+    const tmp = f + '.tmp';
+    writeFileSync(tmp, JSON.stringify({ schemaVersion: 2, on: map, at: Date.now() }, null, 2), 'utf8');
+    renameSync(tmp, f);
+    __whaleTableCache = { mtimeMs: -1, size: -1, data: null };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 她动手的记录。
  *
  * 【为什么要这个】

@@ -1,4 +1,7 @@
 /** harness 系列检查共用的小断言器。下划线开头，run-all-checks 不会单独枚举它。 */
+/* 【2026-11-27 加·隔离引导】必须在任何 src 模块被 import 之前把数据目录指到临时目录 ——
+ * 否则继承来的 MINI_AGENT_DATA（本会话里就是主人的真实目录）会让门禁以为在隔离、其实在写真数据。 */
+import './_isolate-env.mjs';
 export function makeChecker(title) {
   let bad = 0;
   let n = 0;

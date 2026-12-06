@@ -357,13 +357,41 @@ function hitTitleDanger(text) {
 const PASSWORD_ROLE_HINT = /password|passwd|pwd|secure|密码|口令|密钥/i;
 
 // ---------------------------------------------------------------------------
-// 观察快照（单例，跟 dsh-computer-use 的 lib/snapshot.js 一个模型）
+// 观察快照（**按会话各存一份**）
 // ---------------------------------------------------------------------------
+/**
+ * 【2026-11-30 修·快照还是模块级单例，两个会话会抢】
+ *
+ * 原来是 `let snapshot = null;` —— 全进程一份。单会话下天经地义
+ * （参考实现 dsh-computer-use 的 lib/snapshot.js 也是单例）。
+ *
+ * **可 `desktopHands` 是机器级开关，两个会话都能用。** 于是：
+ *   A 会话先 ui_observe（编号表里 [3] = 记事本的「保存」）
+ *   → B 会话在另一个窗口 ui_observe（整张表被换掉、编号从头重排）
+ *   → A 这时说「点 [3]」→ 取出来的是 **B 那个窗口的第 3 号控件**
+ * 点到了另一个程序里的另一个按钮，`checkGuard` 还会拿 B 的窗口白名单去判，
+ * 一路畅通。主人看到的是「她点错了地方」，**全程无报错、无日志**。
+ *
+ * 跟同一天修的「三个本轮计数器是模块级」是同一个形状：
+ * **单会话完全正确、两会话同时在跑就静默失效。**
+ *
+ * 改法：按 sessionId 分桶。`setSnapshot` / `resolveElement` / `resolveWindow` /
+ * `clearSnapshot` / `isFresh` / `snapshotAge` 都收一个可选的 sessionId；
+ * 不传就落到默认桶（向后兼容：单会话的调用一个字都不用改）。
+ * 门禁 `check-ui-snapshot-isolation` 守着。
+ */
+const SNAPSHOT_BOOK = new Map();
+/** 桶太多会肥。超了按插入序淘汰最老的 —— 安全，它下次 observe 会重建。 */
+const SNAPSHOT_MAX = 16;
 
-let snapshot = null;
+const snapKey = (sessionId) => String(sessionId || '');
 
-export function setSnapshot(s) {
-  snapshot = {
+function snapOf(sessionId) {
+  return SNAPSHOT_BOOK.get(snapKey(sessionId)) || null;
+}
+
+export function setSnapshot(s, sessionId) {
+  const snap = {
     at: Date.now(),
     ttlMs: Number(s.ttlMs) || 30000,
     id: String(s.id || ''),
@@ -375,24 +403,32 @@ export function setSnapshot(s) {
     png: String(s.png || ''),
     elements: Array.isArray(s.elements) ? s.elements : [],
   };
-  return snapshot.id;
+  const k = snapKey(sessionId);
+  if (!SNAPSHOT_BOOK.has(k) && SNAPSHOT_BOOK.size >= SNAPSHOT_MAX) {
+    const oldest = SNAPSHOT_BOOK.keys().next();
+    if (!oldest.done) SNAPSHOT_BOOK.delete(oldest.value);
+  }
+  SNAPSHOT_BOOK.set(k, snap);
+  return snap.id;
 }
 
-export function getSnapshot() {
-  return snapshot;
+export function getSnapshot(sessionId) {
+  return snapOf(sessionId);
 }
 
-export function clearSnapshot() {
-  snapshot = null;
+export function clearSnapshot(sessionId) {
+  SNAPSHOT_BOOK.delete(snapKey(sessionId));
 }
 
-export function snapshotAge() {
-  return snapshot ? Date.now() - snapshot.at : -1;
+export function snapshotAge(sessionId) {
+  const s = snapOf(sessionId);
+  return s ? Date.now() - s.at : -1;
 }
 
-export function isFresh(ttlMs) {
-  if (!snapshot) return false;
-  return Date.now() - snapshot.at <= (Number(ttlMs) || snapshot.ttlMs);
+export function isFresh(ttlMs, sessionId) {
+  const s = snapOf(sessionId);
+  if (!s) return false;
+  return Date.now() - s.at <= (Number(ttlMs) || s.ttlMs);
 }
 
 /**
@@ -401,36 +437,38 @@ export function isFresh(ttlMs) {
  * 三道检查跟 dsh-computer-use 一模一样，报错话也尽量说人话：
  * 没观察过 → 叫她先观察；过期了 → 叫她重新观察；编号不在 → 叫她看最新编号。
  */
-export function resolveElement(index, ttlMs) {
-  if (!snapshot) {
+export function resolveElement(index, ttlMs, sessionId) {
+  const snap = snapOf(sessionId);
+  if (!snap) {
     throw new Error('还没观察过界面：先用 ui_observe 看一眼，再按编号动手。');
   }
-  const ttl = Number(ttlMs) || snapshot.ttlMs;
-  if (!isFresh(ttl)) {
-    const sec = Math.round((Date.now() - snapshot.at) / 1000);
-    clearSnapshot();
+  const ttl = Number(ttlMs) || snap.ttlMs;
+  if (!isFresh(ttl, sessionId)) {
+    const sec = Math.round((Date.now() - snap.at) / 1000);
+    clearSnapshot(sessionId);
     throw new Error(`上一次观察已经过了 ${sec} 秒（超过 ${Math.round(ttl / 1000)} 秒算过期）：界面可能变了，重新 ui_observe 再点。`);
   }
   const want = Number(index);
   if (!Number.isFinite(want)) throw new Error('要给元素编号（ui_observe 结果里方括号里那个数）。');
-  const hit = snapshot.elements.find((e) => Number(e.i) === want && e.act !== false);
+  const hit = snap.elements.find((e) => Number(e.i) === want && e.act !== false);
   if (!hit) {
-    const nums = snapshot.elements.filter((e) => e.act !== false).map((e) => e.i);
+    const nums = snap.elements.filter((e) => e.act !== false).map((e) => e.i);
     const hint = nums.length ? `现在能点的是 ${nums.slice(0, 24).join('、')}${nums.length > 24 ? ' …' : ''}` : '这个窗口现在没有可点元素';
     throw new Error(`编号 [${want}] 不在这次观察里。${hint}。`);
   }
-  return { el: hit, snap: snapshot };
+  return { el: hit, snap };
 }
 
 /** 只取窗口（不指定元素时用：键盘、滚轮这类作用于整窗的动作）。 */
-export function resolveWindow(ttlMs) {
-  if (!snapshot) throw new Error('还没观察过界面：先用 ui_observe 看一眼。');
-  const ttl = Number(ttlMs) || snapshot.ttlMs;
-  if (!isFresh(ttl)) {
-    clearSnapshot();
+export function resolveWindow(ttlMs, sessionId) {
+  const snap = snapOf(sessionId);
+  if (!snap) throw new Error('还没观察过界面：先用 ui_observe 看一眼。');
+  const ttl = Number(ttlMs) || snap.ttlMs;
+  if (!isFresh(ttl, sessionId)) {
+    clearSnapshot(sessionId);
     throw new Error('上一次观察已经过期了：重新 ui_observe 再动手。');
   }
-  return snapshot;
+  return snap;
 }
 
 // ---------------------------------------------------------------------------

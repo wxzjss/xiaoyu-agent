@@ -3,7 +3,9 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('desktop', {
   info: () => ipcRenderer.invoke('app:info'),
-  openWorkspace: () => ipcRenderer.invoke('app:openWorkspace'),
+  /* 【2026-11-25 改】传一个会话 id 就打开**那个会话自己的目录**，
+   * 不传就打开共享根（老行为）。回 { ok, path, perSession }。 */
+  openWorkspace: (sessionId) => ipcRenderer.invoke('app:openWorkspace', sessionId || ''),
 
   /* 【2026-11-13 合并·mac 侧】系统通知（AI 回复完成时用）。
    * 调用方一律写 window.desktop?.notify?.(…) —— 浏览器里直接开页面时这个字段不存在。 */

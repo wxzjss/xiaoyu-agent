@@ -177,3 +177,37 @@ export function setFishOn(sessionId, on) {
   } catch {}
   return next;
 }
+
+/**
+ * 会话删了，把它那一格开关一起抹掉。
+ *
+ * 【为什么必须清，2026-11-30 量出来的】
+ * 这张表是「只增不减」的：3969 个键里 **3926 个指向早就删掉的会话**（98.9%）。
+ * 没人清的原因很朴素 —— 全库就没有「删会话时顺手清 fish-on」这行字。
+ * 表本身不大（107KB），但它每次 /api/sessions 都可能被读，
+ * 而且它记的是**已经不存在的会话**，留着只会让下一次排查时误判。
+ *
+ * 【为什么删掉是安全的】`fishOn()` 对没设过的会话默认「在」，
+ * 所以抹掉一格 = 回到默认，不会把一个活着的小鱼静音。
+ *
+ * @param {string} sessionId 要清哪个
+ * @returns {boolean} 真删掉了一格才 true
+ */
+export function forgetFishSession(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  try {
+    const cur = readTable().map;
+    if (!Object.prototype.hasOwnProperty.call(cur, sid)) return false;
+    const map = { ...cur };
+    delete map[sid];
+    const f = file();
+    const tmp = f + '.tmp';
+    writeFileSync(tmp, JSON.stringify({ schemaVersion: 2, on: map, at: Date.now() }, null, 2), 'utf8');
+    renameSync(tmp, f);
+    __fishTableCache = { mtimeMs: -1, size: -1, data: null };
+    return true;
+  } catch {
+    return false;
+  }
+}

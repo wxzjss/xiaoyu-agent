@@ -268,6 +268,47 @@ export function activeEndpoint() {
  * @param {string} id 模型 id（就是右上角列表里那个 id）
  * @returns {object|null} 找不到就 null
  */
+/**
+ * 【2026-12-06 加·「模型没开就自动拉起」的配方查找】
+ *
+ * 主人 11-25 原话：「启动小鱼Agent时或者在模型页点【拉一下】与【测连通】时
+ * 如果没开就自动开，我要的是该改动是通用的而不是仅这一个模型有效」。
+ *
+ * 那件事的**执行侧**（`src/local-launch.mjs`：探端口 / 按配方 spawn / 等就绪）
+ * 早就写好了，但全库**一个调用方都没有** —— 等于功能只有一个壳。
+ * 这里补的是**它缺的那一半**：按「当前这条模型」把配方找出来交给它。
+ *
+ * 为什么不在 server.mjs 里自己读 models.json：`readRaw()` 是模块内部的，
+ * 而且「按 id 找 / 按地址归一化找」这套规矩（去尾斜杠、去尾部 /v1、小写）
+ * 已经在本文件里写过一遍（`keyForBaseURL`）—— 再抄一份就是第二份实现，
+ * 将来改一处漏一处。所以收在这里，只留一个入口。
+ *
+ * @param {{id?:string, baseURL?:string}} q
+ * @returns {{id:string,name:string,model:string,baseURL:string,launch:object}|null}
+ *   没配方（或根本没这条模型）一律返回 null，调用方据此静默跳过。
+ */
+export function launchEntryFor(q = {}) {
+  const { models } = readRaw();
+  const id = String(q.id ?? '').trim();
+  const base = String(q.baseURL ?? '').trim();
+  const norm = (u) => String(u ?? '').trim().replace(/\/+$/, '').replace(/\/v1$/i, '').toLowerCase();
+  const usable = (m) => {
+    if (!m || !m.launch) return false;
+    if (typeof m.launch === 'string') return m.launch.trim().length > 0;
+    return String(m.launch.command ?? '').trim().length > 0;
+  };
+  let hit = id && id !== ENV_ID ? models.find((m) => m && m.id === id && usable(m)) : null;
+  if (!hit && base) hit = models.find((m) => m && usable(m) && norm(m.baseURL) === norm(base));
+  if (!hit) return null;
+  return {
+    id: hit.id,
+    name: hit.name || hit.model,
+    model: hit.model,
+    baseURL: trimSlash(hit.baseURL),
+    launch: hit.launch,
+  };
+}
+
 export function endpointFor(id) {
   if (!id) return null;
   const { models } = readRaw();

@@ -26,15 +26,21 @@ const FILE = join(DIR, 'cards.json');
 const SCHEMA_VERSION = 1;
 
 /**
- * 内置默认知识卡：重头做小鱼Agent 会绕大弯路的坑，鲸鱼娘一条条实测过。
+ * 内置默认知识卡：重头做小鱼Agent 会绕大弯路的坑，一条条实测过。
  * 只在 cards.json 还不存在时写入一次；写进去之后它们就是普通卡，
  * 主人改了删了都随他，代码不会再「恢复出厂」（知识库不是设置页）。
+ *
+ * 【2026-11-27 改·署名不再用第三位角色的名字】
+ * 原来 8 张卡的 `author` 都写死成那个角色的名字。主人要求发布物里不许出现
+ * 关于她的任何内容，而这些卡会在新机器第一次启动时写进 cards.json，
+ * `digestForAgent()` 还会把「作者：xxx」拼进给模型看的目录 —— 等于每台新机器
+ * 第一次翻知识库就看见那个名字。现在统一署成产品名。
  */
 const DEFAULT_CARDS = [
   {
     id: 'kb-seed-001',
     title: '小鱼Agent 架构速览（新会话先读这张）',
-    author: '鲸鱼娘',
+    author: '小鱼Agent',
     tags: ['架构', '必读'],
     content: [
       '小鱼Agent 是 Electron 桌面应用：electron/main.cjs 是主进程（窗口/托盘/重启），src/server.mjs 是内嵌服务（8788 端口，路由+轮次+直播），src/agent.mjs 是智能体循环（取信箱→调模型→执行工具），src/tools.mjs 是工具注册表，src-ui/ 是 React 前端（构建产物 public/ui/log.bundle.js），旧 DOM 路径在 public/index.html 内联脚本里（两套并存）。',
@@ -47,7 +53,7 @@ const DEFAULT_CARDS = [
   {
     id: 'kb-seed-002',
     title: '排查问题的标准套路（先看 diag.log 时间线）',
-    author: '鲸鱼娘',
+    author: '小鱼Agent',
     tags: ['排查', '必读'],
     content: [
       '查任何「她停了/没回/渲染怪/改不了删不了」的问题，第一步先翻 .state/diag.log 的完整时间线——502、自动接回、重启、插话（interject-steered）、额度（retry-budget-reset / stuck-retry-give-up）这些关键事件全在里面，按时间定位到出事那一刻再去看代码。',
@@ -60,7 +66,7 @@ const DEFAULT_CARDS = [
   {
     id: 'kb-seed-003',
     title: '直播缓存账规矩（必须走 appendLiveCache 一套）',
-    author: '鲸鱼娘',
+    author: '小鱼Agent',
     tags: ['架构', '踩坑'],
     content: [
       'server.mjs 里凡是「往 live 缓存写事件」的路径必须走同一个函数 appendLiveCache（合并/seq+rev 游标/items 清单/封顶 notice/压薄全在里面）。主轮、排队轮（startQueuedTurn）、续跑轮（resumeInterruptedTurn）三处 send 都用它。',
@@ -73,7 +79,7 @@ const DEFAULT_CARDS = [
   {
     id: 'kb-seed-004',
     title: '并行会话协作规矩（提交前必核对）',
-    author: '鲸鱼娘',
+    author: '小鱼Agent',
     tags: ['协作', '踩坑'],
     content: [
       '小鱼主会话和小鲸鱼会话可能同时在改同一个仓库。规矩：',
@@ -87,7 +93,7 @@ const DEFAULT_CARDS = [
   {
     id: 'kb-seed-005',
     title: '上下文压缩与消息定位（时间戳不会漂）',
-    author: '鲸鱼娘',
+    author: '小鱼Agent',
     tags: ['架构', '踩坑'],
     content: [
       '上下文压缩折叠会把会话 messages 数组折短，**数组下标会漂、时间戳（at/_at）不会**。改/删消息一律按 msgAt 定位（locateByMsgAt：at+_at ±2ms 容差，同毫秒取离提示下标近的），带 msgAt 对不上直接报「收进摘要」，绝不退回旧下标——旧下标指向的早就是别的消息，改了就是改错人。',
@@ -98,7 +104,7 @@ const DEFAULT_CARDS = [
   {
     id: 'kb-seed-006',
     title: '续跑机制（resume.json 的账怎么记怎么清）',
-    author: '鲸鱼娘',
+    author: '小鱼Agent',
     tags: ['架构', '机制'],
     content: [
       'resume.json（v2 结构，items 数组）记录「断在半路的轮」。记账点：每条轮路径**开局**就 markInterrupted（autoResume:true，taskLine=主人原话）；清账点：正常跑完/主人点停止（ac.abort reason=stop）→ dropInterrupted；quit/handoff 不清（退出路径会覆盖记更全的账）——硬杀/崩溃残留的账就是开机要自动续的那轮。',
@@ -111,7 +117,7 @@ const DEFAULT_CARDS = [
   {
     id: 'kb-seed-007',
     title: '插话/发送缓冲/信箱递话三套通道',
-    author: '鲸鱼娘',
+    author: '小鱼Agent',
     tags: ['机制'],
     content: [
       '主人的消息三条通道：①她没在跑→/api/chat 开新轮；②她在跑→/api/interject→steer 进 inbox steps 槽，agent 循环下一步取走织入（不打断手头的活）；③发送缓冲（功能页 sendBuffer 卡）→ 前端缓冲窗攒一批，到点 extraMessages 一次性发（窗内不算插话），到点她还在跑就整包合成一条走插话。',
@@ -124,7 +130,7 @@ const DEFAULT_CARDS = [
   {
     id: 'kb-seed-008',
     title: 'Windows 打包/重启的坑（explorer 委托启动）',
-    author: '鲸鱼娘',
+    author: '小鱼Agent',
     tags: ['运维', '踩坑'],
     content: [
       '①直接 Start-Process 启动 小鱼Agent.exe 会闪退（ExitCode=0），要用 explorer.exe 委托启动（模拟双击）。',

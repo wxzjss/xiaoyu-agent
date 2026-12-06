@@ -19,3 +19,9 @@ export * from './context-budget.mjs';
 export * from './telemetry.mjs';
 export * from './exec-shell.mjs';
 export * from './turn-watchdog.mjs';
+/* 【2026-11-27 恢复】重复调用检测（只建议不否决）—— agent 主循环要调它。 */
+export * from './repeat-guard.mjs';
+/* 【2026-11-27 恢复】前缀稳定性审计 + schema 开销粗估（P2-1/P2-2）。 */
+export * from './prefix-audit.mjs';
+/* 【2026-11-27 恢复】工具失败三类码（TIMEOUT/ABORTED/FAILED）—— agent 超时分支要用。 */
+export * from './tool-error.mjs';

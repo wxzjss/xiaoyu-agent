@@ -61,17 +61,51 @@ function uniqueOutPath(p) {
 }
 
 /**
- * 把一批文件打包成一个 .jsonl.gz（每行 {name, text}），然后删掉原文件。
+ * 把一批文件打包成一个 .jsonl.gz（每行 {name, path, text|b64}），然后删掉原文件。
  * 打包成功才删 —— 打包失败一个都不动。
+ *
+ * 【2026-11-30 修·二进制按 utf8 读会被静默毁掉】
+ *
+ * mem-gc.mjs 的 packToGz 在 2026-11-30 已经修过这个（会话目录里会混进
+ * PNG/PDF，按 utf8 读会把非法字节换成 U+FFFD，包里已非原件，
+ * 而 packed 照样加一、原文件照样 unlink，一个字都不报）。
+ * **但那是同一个函数名的另一份实现** —— 这个文件的 packToGz 一份没动，
+ * 仍然是 `readFileSync(f.path, encoding)`。
+ *
+ * 看它管的两个目录：
+ *   · rotateArchive → `memory-archive/` 全是 .md，加个 `!endsWith('.gz')` 就挡住了；
+ *   · compactTrash  → `memory/.trash` / `sessions/.trash`，而 sessions 目录下
+ *     实际躺着 66 个 .json + 一堆 `.bak-*` + 1 个 .txt + 1 个 .md ——
+ *     **这条路上真会经过非纯文本**。今天没炸只是因为阈值 30 天还没到。
+ *
+ * 判据跟 mem-gc 保持一致：**认字节能不能原样往返，不认扩展名**。
+ * 能 → 还是 `text` 字段（包格式跟以前完全一样，老包可读）；
+ * 不能 → `b64` 字段。两类行混在一个包里没问题，读的时候按字段名认。
  */
-function packToGz(files, outPath, { encoding = 'utf8' } = {}) {
+function packToGz(files, outPath) {
   if (!files.length) return { packed: 0, bytes: 0 };
   const lines = [];
+  /**
+   * ══ 【2026-12-03 修·读不出来的文件被「打包成功」顺手删掉了】══
+   *
+   * 同 mem-gc / maintenance 那两份的老毛病：读失败只是 `catch {}` 跳过，
+   * 但下面删除循环遍历的是 `files`（全部）—— 读不出来 → 没进包 → 原件照样 unlink。
+   *
+   * 这份管的目录是 `memory/.trash` / `sessions/.trash`，
+   * 也就是「主人手滑删了还能捞回来」的最后一道。
+   * 已经把「真正进了包」的单独记一份，删除只遍历这一份。
+   */
+  const packedFiles = [];
   for (const f of files) {
     try {
-      const text = fs.readFileSync(f.path, encoding);
-      lines.push(JSON.stringify({ name: f.name, path: f.path.replace(stateDir(), ''), text }));
-    } catch {}
+      const buf = fs.readFileSync(f.path);
+      const asText = buf.toString('utf8');
+      const rec = { name: f.name, path: f.path.replace(stateDir(), '') };
+      if (buf.equals(Buffer.from(asText, 'utf8'))) rec.text = asText;
+      else rec.b64 = buf.toString('base64');
+      lines.push(JSON.stringify(rec));
+      packedFiles.push(f);
+    } catch { /* 读不出来 → 不进包，也不许删（见上） */ }
   }
   if (!lines.length) return { packed: 0, bytes: 0 };
   const raw = lines.join('\n');
@@ -83,10 +117,10 @@ function packToGz(files, outPath, { encoding = 'utf8' } = {}) {
   fs.renameSync(tmp, outPath);
   // 打包成功才删原件
   let packed = 0;
-  for (const f of files) {
+  for (const f of packedFiles) {
     try { fs.unlinkSync(f.path); packed++; } catch {}
   }
-  return { packed, bytes: gz.length };
+  return { packed, bytes: gz.length, unreadable: files.length - packedFiles.length };
 }
 
 /** 归档轮转：memory-archive 里超过 days 天的合并压缩。 */

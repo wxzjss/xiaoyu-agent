@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
@@ -179,6 +179,23 @@
       color: #1a0f06; background: #f0b06a; border-color: #f0b06a; font-weight: 600;
     }
     header button#taskBtn.on:hover { background: #f6c489; border-color: #f6c489; color: #1a0f06; }
+    /* 【2026-11-28 加·对话流按天分隔】
+       一行居中的小灰字，跨天处才出现（见 src-ui/LogView.jsx 的 dayKeyOf）。
+       左右两条短横用伪元素画，不占额外 DOM：
+       它跟 #log 的 flex 列同一个节奏，用 align-self 居中而不是 margin:auto ——
+       后者在 flex 容器里会把宽撑满，横线就顶到边上了。
+       role="separator" 是给读屏的：它念「分隔」，不会把这行日期当成一句话读。 */
+    .daySep {
+      align-self: center;
+      display: flex; align-items: center; gap: 10px;
+      margin: 6px 0 2px; padding: 0 2px;
+      font-size: 11.5px; color: var(--dim); opacity: .7;
+      user-select: none;
+    }
+    .daySep::before, .daySep::after {
+      content: ""; height: 1px; width: 26px;
+      background: var(--border);
+    }
     #log {
       flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
       /* 【2026-11-11 修·横向可滚 32px】.rewindBtn 平时停在 .msg 右边界外侧
@@ -383,6 +400,25 @@
       font-weight: 600;
       letter-spacing: 0.02em;
     }
+    /* 【2026-11-28 加·署名右边的模型徽标】只在「这一轮换过模型」时才出现。
+       用 mono + 半透明底，跟正文分得开又不抢戏；颜色全走主题变量，
+       亮底主题下也不会糊在背景里。（暗夜候选稿里那种写死 #7aa8e8 的写法不用。） */
+    .role .modelTag {
+      display: inline-block;
+      margin-left: 7px;
+      padding: 0 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 400;
+      letter-spacing: 0;
+      line-height: 1.5;
+      color: var(--dim);
+      background: color-mix(in srgb, var(--text) 7%, transparent);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      vertical-align: 1px;
+      user-select: none;
+    }
     /* 小鲸的名字：冷色，跟她的气泡竖线一个调子（下面 .whale .role 有更细的设定，这里只兜底） */
     .whale .role {
       color: #7aa8e8;
@@ -402,6 +438,11 @@
        * 空行（\n\n）本来就在，行距一松，段落的分界就看得出来了。 */
       line-height: 1.86; letter-spacing: .012em;
     }
+    .assistant .bubble.reasoningToggle { cursor: pointer; }
+    .assistant .bubble.reasoningShown {
+      color: var(--dim); white-space: pre-wrap; max-height: 420px; overflow: auto;
+      border-left: 2px solid var(--accent); padding-left: 10px;
+    }
     /* 【2026-11-17 根治·短旁白可见】过程旁白不再一个字都不画，用淡灰小字低调显示，
        保证主人能看见我说的每一句，又不至于跟正式答复抢眼。 */
     .assistant.aside .bubble {
@@ -410,6 +451,35 @@
     .assistant.aside .avatar, .assistant.aside .role { opacity: .7; }
     /* 【2026-11-01】她一段一个气泡之后，相邻气泡之间要有一点缝，不然像一大段 */
     .msg .bubble + .bubble { margin-top: 6px; }
+    /**
+     * 【2026-11-26 加·「同一轮续接段」之间的空隙】
+     *
+     * 一轮里「说一句 → 跑工具 → 再说一句」的**紧挨着的两段正文**（中间没工具），
+     * 以前是合并进同一条 .msg 里的两个 .bubble（间距 6px）。
+     * 现在为了让工具卡留在各自位置，它们拆成了两条独立 .msg ——
+     * 而 .msg 自带 padding-bottom: 26px（给左下角编辑/回退/分支那排按钮让的高度）。
+     * 续接段不挂那排按钮，这 26px 就变成一段一个的大坑，比原来更散。
+     *
+     * 所以：只把「紧邻的续接段」之间的空隙压回 6px，其余不动。
+     * 只认 .contNext（items.js 打的标记：下一条也是同轮续接），
+     * 中间隔着工具柜时不加这个类，柜子照旧有自己的间距。
+     */
+    .msg.assistant.contNext { padding-bottom: 6px; }
+    /* 续接段默认不挂按钮，26px 在这儿是纯空隙 —— 压回 6px。
+     * 【2026-12-06 补】"默认"两个字要有牙：链尾是例外（它挂着整轮的按钮和用量行，
+     * 见下面 .cont.actionOwner 那条）。渲染层的判据也早就不是 `if (it.cont) return`，
+     * 而是 `it.cont && !it.actionOwner`（另加链头的 actionMoved）。 */
+    .msg.assistant.cont { padding-bottom: 6px; }
+    /**
+     * 【2026-12-06 加·链尾那条仍然是续接段，但它挂着按钮和用量行】
+     *
+     * items.js 的收尾 pass 把整轮级的按钮/用量字段挪到续接链尾巴，并打 actionOwner。
+     * 上面 `.cont { padding-bottom: 6px }` 是按"续接段不挂按钮"写的，
+     * 链尾现在挂 —— 所以它得把那 26px 要回来，否则按钮和用量行又会叠一起
+     * （实测过：6px 的 padding 里塞按钮 22px + 用量行，重叠 19px）。
+     * 这一条必须放在 .cont 之后，同特异性靠源码顺序取胜。
+     */
+    .msg.assistant.cont.actionOwner { padding-bottom: 26px; }
 
 /**
  * 小鲸的气泡。
@@ -516,7 +586,24 @@
       border: 1px solid var(--border);
       border-radius: 8px;
       background: transparent;   /* 【主人要求】工具条不要底色，透明 */
+      /**
+       * 【2026-11-22 修·主人报「鼠标停在柜子标题上，小幅滚轮滚不动上下文」】
+       *
+       * 病根：这里原来写的是 `overflow: hidden`，本意只是裁圆角。
+       * 但 overflow:hidden 的元素**仍然是一个滚动容器**（只是不画滚动条）——
+       * 而柜子里面那层 .hubBody 是 340px 封顶、内容真的超出，
+       * 于是「柜子本体」的 scrollHeight > clientHeight，它就成了一个可滚的盒子。
+       *
+       * 结果：鼠标落在柜门（summary）上滚轮时，滚动链先找到这个盒子，
+       * 滚的是柜子内部（主人看到的「没展开，柜子里面的内容也在上下滚」），
+       * 外层聊天区一步都动不了 —— 因为 wheel 监听是 passive 的，拦不住。
+       *
+       * 正解：`overflow: clip`。它同样裁掉圆角外的东西，但**不创建滚动容器**，
+       * 也不会成为滚动链上的一站。四个圆角各有 clip 版本，现代 Chromium 都支持；
+       * 老内核不认就退回 hidden（Electron 内部版本是够新的）。
+       */
       overflow: hidden;
+      overflow: clip;
       box-sizing: border-box;
     }
     details.toolhub > summary {
@@ -591,6 +678,23 @@
        * 只有「A 真的已经到头、滚轮还在往那个方向推」时才让上下文接管，
        * 中途滚动仍然全归 A，不会出现「滚柜子把对话带跑」那个老毛病。 */
       overscroll-behavior: auto;
+    }
+
+    /**
+     * 【2026-11-22 加·柜子收起时，里面那层绝对不许滚】
+     *
+     * 主人实测：「哪怕没展开柜子，鼠标停在标题上滚动时，柜子里面的内容也会上下滚动」。
+     * 收起态 <details> 会把非 summary 的内容整个藏起来，
+     * 但它依然算在滚动链上（hubBody 有 max-height + overflow-y:auto，
+     * scrollHeight > clientHeight 就一直是个滚动容器），
+     * 于是柜门上的滚轮被它接管，外层聊天区一点不动。
+     *
+     * 所以收起时直接把 hubBody 的滚动能力关掉，只有 open 时才放开。
+     * 这样「柜门上的滚轮」无论浏览器怎么算，都只能落到外层聊天区。
+     */
+    details.toolhub:not([open]) > .hubBody {
+      overflow: hidden;
+      max-height: none;
     }
 
     /* 【2026-11-14 修·B 框滚到头要带 A 框滚】
@@ -691,9 +795,32 @@
     }
     details.tool[open] > summary::before { transform: rotate(90deg); }
     details.tool > summary .name { color: var(--accent); }
-    details.tool > summary .status.ok { color: var(--ok); }
-    details.tool > summary .status.err { color: var(--err); }
-    details.tool > summary .status.warn { color: #d9a45b; }
+    /* 【2026-11-28 加·状态胶囊】原来是纯文字改色，柜子里一列工具横着扫，
+       绿字红字挨在一起还得逐个读字才分得清。给状态套个圆角小底：
+       色走的还是 --ok/--err/--warn，没有新增色号，换主题照样跟着走。
+       padding 只加在水平方向 + 1px 垂直，不撑高行；
+       柜门的 .status 和子Agent卡的 .status 不动（它们各自有换行/截断规则，
+       动 padding 会牵到 check-toolpeek-gap 量的那把尺子）。 */
+    details.tool > summary .status {
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--dim) 16%, transparent);
+    }
+    /* 底色一律 color-mix 自语义色：14 套主题里 --ok/--err 不是同一个绿/红，
+       写死 rgba(63,185,80,.14) 只在石墨下对，换到陶土/炭红就偏。
+       （这条是 §4.2 的规矩，别为了省事抄候选稿的硬编码。） */
+    details.tool > summary .status.ok {
+      color: var(--ok);
+      background: color-mix(in srgb, var(--ok) 16%, transparent);
+    }
+    details.tool > summary .status.err {
+      color: var(--err);
+      background: color-mix(in srgb, var(--err) 16%, transparent);
+    }
+    details.tool > summary .status.warn {
+      color: #d9a45b;
+      background: color-mix(in srgb, #d9a45b 16%, transparent);
+    }
 
     /* 【只调一次工具时不套柜子】这时抽屉一个人直挂 #log，得自己有卡的样子 */
     #log > details.tool {
@@ -1821,6 +1948,26 @@
       margin-left: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       vertical-align: bottom; color: var(--dim); font-size: 12px; opacity: .85;
     }
+    /* 【2026-11-30 修·.toolpeek 这条规则一直不存在，那就是「柜里 8px vs 柜门 18px」的真病根】
+     *
+     * ToolCard.jsx:101 一直写着 `<GrayPeek className="toolpeek">`，
+     * 可 CSS 里**从来没有 .toolpeek 这个选择器**。于是：
+     *   · 工具行灰字：只有父容器 1 个 gap（8px）
+     *   · 柜门灰字  ：.hubpeek 的 margin-left:10px + 1 个 gap = 18px
+     * 差的那 10px 不是「要素顺序」问题（11-26 那轮已经改过顺序了），
+     * 就是这条 margin 从来没落在这类元素上。
+     *
+     * 11-24 的注释说「给 .toolpeek 补 margin-left:10px 把数字凑成 18px」——
+     * 那句话描述的是**意图**，规则本身没写进去，所以从来没生效过。
+     *
+     * 现在把 .toolpeek 写成和 .hubpeek 完全一样的几何，
+     * 柜内工具行与柜门就共用同一把尺子（都是 1 gap + 10px）。
+     * 改完必须重跑 check-toolpeek-gap（它是屏幕上真量的），不能只凭 CSS 推。 */
+    .toolpeek {
+      display: inline-block; flex: 0 1 auto; min-width: 0; max-width: none;
+      margin-left: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      vertical-align: bottom; color: var(--dim); font-size: 12px; opacity: .85;
+    }
     /* 【2026-11-08】柜门「运行中」用工具卡那个金色，跟里面那张卡对上 */
     /* 【2026-11-08 主人】柜门上的状态色要钉住，别跟着 hover 变蓝。
        hover 那条（上面 details.toolhub > summary:hover）会把整行字染成 accent，
@@ -1873,6 +2020,15 @@
        柜门原来拆成 标题/运行中/·/秒数 四段、金蓝混杂。现在结构照抄：
        标题就是 .hubname（蓝），跑着的整串状态是 .hubStatus（琥珀，同卡色）。 */
     details.toolhub > summary .hubStatus { color: #d9a45b; }
+    /* 【2026-11-28 加·柜门右端「N 个完成 · N 个失败」】
+       只在柜子收起、且确实跑完过工具的时候出现（跑着时右端让给 hubStatus）。
+       比灰字再淡一档：它是统计，不该跟「她正在干什么」抢眼睛。
+       不收缩、不换行 —— 柜门本来就靠 hubpeek 一个元素让路（见 1910 那段注释），
+       这里再冒一个会伸缩的元素，压力就分到两个身上，hubpeek 的省略号会先失效。 */
+    details.toolhub > summary .hubSub {
+      flex: 0 0 auto; white-space: nowrap;
+      font-size: 12px; color: var(--dim); opacity: .72;
+    }
     .hubpeek:empty { display: none; }
     /* 【2026-11-07 主人要的金色「运行中」】
        工具在跑的时候柜门右边写「运行中」，用工具卡标题那个金色（#f0b954），
@@ -2027,8 +2183,41 @@
      */
     /* 【2026-11-11 修·900px 思考值变 0】无下限的 min-width 让文字能一直缩到看不见
        （900px 时「当前思考强度」值可视只剩 4px）。96px 够放「▾」+2~3 字，
-       窄窗时该让位的是右侧按钮组，不是这里。 */
+       窄窗时该让位的是右侧按钮组，不是这里。
+       【2026-12-06 补·这条 min-width 是"下限"，可父容器没有对应下限，于是漏了】
+        `.topCfg` 是 `flex: 0 1 auto`，能被压到 85px；而这里两个按钮各要 96px 起 ——
+       子项撑不下去就溢出父盒，正好糊在后面那颗【会话】按钮上。真实 DOM 逐像素扫
+       出来的重叠区间是 **740~860px**：
+         vw=860 .topCfg=195 溢出5   无重叠（只差一点点，视觉已蹭到）
+         vw=840 .topCfg=175 溢出25  topThink ↔ #openSessions
+         vw=750 .topCfg=85  溢出115 topThink ↔ #openSessions
+       截图里【当前思考强度】整颗被【会话】压住、只露出「自动」两个字，点击命中
+       也全是 #openSessions —— 那颗按钮在这段宽度里**根本点不动**。
+
+       ## 第一版修法是错的，记在这里免得再犯
+
+       第一版只给 `.topCfg` 补 min-width（96+96+8=200）。重叠是没了，
+       但 header 的总需求从 740 涨到 **849px** —— 740~840px 窗口装不下，
+       右侧【设置】【模型】被顶出视口。**等于把「思考强度点不到」换成了
+       「设置/模型点不到」，没变好。**（基线对照也量过，同样的宽度下基线没有这个溢出）
+
+       真因不是"谁该有下限"，而是**这一排在 740~860 就装不下**：标题 + 2 个配置钮
+       + 9 颗按钮，基线是靠"子项漏出来叠在别的按钮上"把这件事藏住了。
+       所以解法是让整排在窄窗一起变紧凑（下一条 @media），而不是单给某一方加下限。
+       桌面（>900px）完全不受影响。 */
     .topCfg .cfgBox { min-width: 96px; overflow: hidden; }
+    /* 宽度 721~900（720 以下另有 header 折行的手机规则接手）：
+       整排一起收一档 —— 间隙、按钮内距、配置钮下限同步收紧，
+       实测 849px 的总需求降到 700 出头，740 起的窗口都装得下。
+       按钮内距/字号抄的是已有的 720px 那套（第 4398 行），不新增设计语言。 */
+    @media (max-width: 900px) and (min-width: 721px) {
+      header { gap: 8px; }
+      header button { padding: 4px 7px; font-size: 12px; }
+      .topCfg { gap: 6px; }
+      .topCfg .cfgBox { min-width: 72px; padding: 4px 7px; }
+      /* 父盒下限跟着子项走：72+72+6=150 */
+      header .topCfg { min-width: calc(72px + 72px + 6px); }
+    }
     /* 【同条·窄窗时前缀让位，只留值本身】760px 那种「中间地带」宽度下，
        96px 装不下前缀+值，前缀会把值挤成 0 —— 前缀直接藏掉。 */
     @media (max-width: 1000px) { .topCfg .cfgThink .thinkPrefix { display: none; } }
@@ -2039,9 +2228,37 @@
       padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px;
       background: #0f1319; color: var(--text); font: inherit; font-size: 12.5px;
       cursor: pointer; white-space: nowrap; max-width: 260px;
-      transition: border-color .15s, color .15s;
+      transition: border-color .12s ease, color .12s ease, background .12s ease;
     }
-    .cfgBox:hover { border-color: var(--accent); color: var(--accent); }
+    /* 【2026-12-06 定稿·形状回滚原版，hover 特效跟顶栏那排完全同款】
+     *
+     * 主人这一串要求按时间排：
+     *   ① 「把界面左上角的模型切换按钮以及当前思考强度按钮的外观样式
+     *       回滚回原来的方形那款」        → 圆角 8px、底色 #0f1319（0948580^ 原文）
+     *   ② 「不仅是形状要回滚，还有 hover 渐变也要回滚回原来的」→ 当时理解成「不许有底渐变」，
+     *       于是把 background 钉成 #0f1319
+     *   ③ 「你可以看界面上的【会话】【清单】【定时】那些按钮，鼠标悬浮到上面会有什么特效，
+     *       给左上角模型切换以及当前强度按钮也搞一样的」← **最后一条，以它为准**
+     *
+     * ② 和 ③ 是相反的要求（顶栏 hover 恰恰**有**一层 accent 10% 底），按「后一条覆盖前一条」，
+     * 形状留 ②（原版方形），hover 特效听 ③（照抄顶栏）。顶栏原文见第 167-176 行：
+     *     header button      { transition: border-color .12s ease, color .12s ease, background .12s ease; }
+     *     header button:hover{ color: var(--accent); border-color: var(--accent);
+     *                          background: color-mix(in srgb, var(--accent) 10%, transparent); }
+     * 三个变化（字色 / 边框色 / 淡 accent 底）+ 同一条 transition，一样不多一样不少。
+     *
+     * 特异性提醒（踩过）：`header button:hover` 是 (0,0,2)，靠元素选择器堆的；
+     * `.cfgBox:hover` 是 (0,1,1)，一个类就压过它，所以这里写什么就是什么，不用 !important。
+     * 反过来，**静止态**那条 `header button` 也压不住 `.cfgBox`（类 > 元素），
+     * 所以 #0f1319 和 8px 能稳稳留着。
+     *
+     * 别把 background 写成 `inherit` —— 那取的是父元素（header）的透明底，
+     * 实测 hover 变成 rgba(0,0,0,0)，整块凹下去。
+     */
+    .cfgBox:hover {
+      background: color-mix(in srgb, var(--accent) 10%, transparent);
+      border-color: var(--accent); color: var(--accent);
+    }
     .cfgBox.open { border-color: var(--accent); color: var(--accent); }
     .cfgBox .caret { font-size: 10px; color: var(--dim); flex: 0 0 auto; }
     .cfgBox:hover .caret, .cfgBox.open .caret { color: var(--accent); }
@@ -2237,6 +2454,19 @@
     body.skin dialog::backdrop { background: rgba(0, 0, 0, .62); backdrop-filter: blur(3px); }
     dialog .dlgHead b { letter-spacing: 1.5px; }
     /* 会话列表项：死灰底换成微填充 + 轻上浮 */
+    /* 【2026-11-28 加·按天分组标题】
+       分组只在「全部」这一档出现（见 public/ui/sessions.js 的 wantGroups）。
+       .sessList 是纵向 flex，标题跟行同宽；sticky 顶住 ——
+       列表本身 max-height:52vh 会滚，标题跟着滚上去就没用了。 */
+    .sessGroupHead {
+      position: sticky; top: 0; z-index: 1;
+      padding: 6px 4px 4px;
+      font-size: 11px; letter-spacing: .5px;
+      color: var(--dim); opacity: .8;
+      background: var(--panel);
+      display: flex; align-items: center; gap: 8px;
+    }
+    .sessGroupHead::after { content: ""; flex: 1; height: 1px; background: var(--border); }
     .sessRow { transition: background .12s ease, border-color .12s ease, transform .12s ease, box-shadow .12s ease; }
     .sessRow:hover {
       background: rgba(255, 255, 255, .05); border-color: rgba(255, 255, 255, .16);
@@ -2609,6 +2839,11 @@
     background: transparent; color: var(--dim); font-size: 10px;
     cursor: pointer; padding: 0;
   }
+  /* 【2026-11-23 改】方块用 CSS 画，不再用 ⏹ 字符（会被 emoji 字体染成蓝白） */
+  .sessStop::before {
+    content: ''; width: 7px; height: 7px; border-radius: 1.5px;
+    background: currentColor;
+  }
   .sessStop:hover { color: var(--err); border-color: var(--err); }
 /* 会话名旁边的小标签：这个会话是哪张智能体卡在说话（没绑就不显示） */
 .sessAgent {
@@ -2977,6 +3212,20 @@
       padding: 12px;
       display: grid; grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
       gap: 9px; align-content: start;
+    }
+    /* 【2026-11-28 加·插件列表的分组标题】
+       .featList 是 auto-fill 网格，标题必须跨满全部列 —— 不然它只占一格，
+       缩在左边缘，看着像某张卡片的附属文字。
+       上下留白比 gap 大一点，让「换组」这件事在视觉上真成为一道分界。 */
+    .featGroupHead {
+      grid-column: 1 / -1;
+      margin: 6px 0 -2px;
+      font-size: 11.5px; letter-spacing: .5px;
+      color: var(--dim); opacity: .8;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .featGroupHead::after {
+      content: ""; flex: 1; height: 1px; background: var(--border);
     }
   .naLab { display: block; margin: 8px 0; font-size: 13px; }
   .naLab input, .naLab textarea { display: block; width: 100%; margin-top: 4px; }
@@ -4115,18 +4364,16 @@
 
 /* 【2026-11-05 加】超长正文先折起来，别让一条回复占满整屏 */
 .bubble.folded {
-  max-height: 900px; overflow: hidden; position: relative;
+  /* 【2026-11-22 主人要「长消息折叠成框、只在框内滚动看全文，不许截掉」】
+   * 原来 overflow:hidden = 把半截藏起来只露按钮，等于看不见；
+   * 改成 overflow-y:auto：内容全在，框内自己滚，滚到哪看哪，一个字不丢。
+   * 高度收到 440px：几百上千字就折成一小块，不再一条占满整屏。 */
+  max-height: 440px; overflow-y: auto; position: relative;
 }
-.bubble.folded::after {
-  /* 【2026-11-05 主人截了图问「这段话上面会有一层阴影」】
-   * 原来这层是 88px 高、几乎不透明的黑（.96），压在 460px 框的底部 ——
-   * 一条 1264 字的回复被折起来之后，那 88px 正好盖住五六行正文，
-   * 字直接变灰黑，看着就像"上面有一层阴影"。字不是装饰，不许被盖住。
-   * 现在：只在最底下留 18px 的极淡渐隐（.45），够暗示"下面还有"，压不黑任何字。 */
-  content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 18px;
-  background: linear-gradient(to bottom, rgba(15, 17, 21, 0), rgba(15, 17, 21, .45));
-  pointer-events: none;
-}
+/* 【2026-11-22 主人报·折叠框末端有黑影、滚轮一动黑影跟着滚】
+ * 原来这层 ::after 渐变贴在滚动内容的 bottom 上 —— 在 overflow 滚动容器里
+ * 绝对定位是跟着内容走的，滚到哪它跟到哪，永远横在可视区末端盖住文字。
+ * 现在框内滚动已经能自然看到全文，这层"暗示下面还有"的渐变没用了，整个删掉。 */
 .foldToggle {
   display: block; margin: 6px 0 0; padding: 3px 12px; border-radius: 6px; cursor: pointer;
   border: 1px solid var(--border); background: rgba(127, 127, 127, .1);
@@ -4811,6 +5058,35 @@
     #fishPersonaDlg #personaOpeningHint { font-size: 11.5px; color: var(--dim); min-height: 14px; }
     /* 【2026-11-14】工具卡「中断」态：被重启/掐断的命令，灰字，不再冒充运行中 */
     details.tool > summary .status.stopped { color: var(--muted); }
+
+    /**
+     * 【2026-11-28 加·系统级「少动点」开关】
+     *
+     * 一直缺这一条：Windows「设置 → 辅助功能 → 视觉效果 → 动画效果」关掉之后，
+     * 系统会给浏览器回一个 prefers-reduced-motion: reduce，而我们从没读过它。
+     * 结果是对动效敏感的人（前庭功能敏感、偏头痛、部分自闭谱系）一打开就被
+     * 打字机吐字、柜门三角旋转、hover 渐变、弹窗 pop 一起招呼。
+     *
+     * 只关「会动」的东西，不关「看得见」：
+     *   · transition/animation 压到 1ms —— 不是 `none`，因为有些地方靠 transitionend
+     *     收尾（`.sheet` 那种淡出后 display:none）；直接 none 会让元素永远不消失。
+     *   · 打字机吐字不受影响 —— 那是 JS 逐字 setState，不归 CSS 管，得单独看（见下面注）。
+     *   · scroll-behavior 压成 auto —— 平滑滚动是最容易被抱怨的一类动效。
+     *
+     * 刻意**不**用 `*{animation:none!important}` 那种一把梭：会把「进度条一直在走」
+     * 这类有信息量的动效也停掉，主人反而看不懂「它到底还在跑吗」。
+     */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 1ms !important;
+        transition-delay: 0ms !important;
+        animation-duration: 1ms !important;
+        animation-delay: 0ms !important;
+      }
+      html, body, #log, .hubBody, .thinkBody, .dlgBody {
+        scroll-behavior: auto !important;
+      }
+    }
 </style>
 </head>
 <body>
@@ -5149,35 +5425,6 @@
           </div>
         </fieldset>
 
-
-        <!-- 【2026-11-13 主人钦点删】【花费与用量】整块删除 -->
-
-        <fieldset>
-          <legend>手机连接</legend>
-          <div class="field" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-            <button type="button" class="switch" id="mobToggle">…</button>
-            <span class="hint" id="mobState">…</span>
-          </div>
-          <div id="mobBody" hidden>
-            <div class="field">
-              <label>手机装上小鱼手机端（APK 在桌面／发布页的「小鱼Agent-手机端.apk」），打开后扫下面任意一张码；扫不出来也能手填地址和配对码。手机端不是另一套界面——它就是把电脑这份网页装进壳里，所以电脑改了界面，手机刷新即得。</label>
-              <div id="mobQr" class="mobQrWrap"></div>
-              <div class="mobLine"><span class="hint">配对码</span><code id="mobToken">—</code>
-                <button type="button" class="ghost" id="mobCopy">复制</button>
-              </div>
-            </div>
-            <div class="field" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-              <button type="button" class="ghost" id="mobRotate">换一个配对码</button>
-            </div>
-            <div class="field">
-              <label>连过的手机</label>
-              <div class="hint" style="margin:-2px 0 6px">配对码存在手机本地，下次打开自动连；「换一个配对码」会让连过的手机立刻失效，得重新扫。</div>
-              <div id="mobDevices"><span class="hint">还没有手机连进来</span></div>
-            </div>
-          </div>
-        </fieldset>
-
-
         <fieldset>
           <legend>数据备份</legend>
           <div class="field">
@@ -5203,7 +5450,6 @@
           </div>
         </fieldset>
 
-
         <fieldset>
           <legend>更新</legend>
           <div class="field">
@@ -5216,10 +5462,51 @@
             <button type="button" class="primary" id="updRestart" hidden>重启让它生效</button>
           </div>
         </fieldset>
+
+        <!-- 【2026-11-13 合并·mac 侧】系统通知（主人原话：「ai 回复的时候提醒下，
+             还有 qq 回复的设置提醒下，做两个开关项」）
+             点一下当场存盘（不用按底部那个「保存」），跟 QQ 面板那几个开关一个手感。 -->
+        <fieldset>
+          <legend>系统通知</legend>
+          <div class="field ntRow">
+            <span class="ntText"><b>她回完一句，提醒我</b></span>
+            <button type="button" class="ntSwitch" id="ntChat" data-on="1">开</button>
+          </div>
+          <div class="field ntRow">
+            <span class="ntText"><b>QQ 上有人找她，提醒我</b></span>
+            <button type="button" class="ntSwitch" id="ntQq" data-on="1">开</button>
+          </div>
+
+        </fieldset>
+
+        <!-- 【2026-11-13 主人钦点删】【花费与用量】整块删除 -->
+
+        <fieldset>
+          <legend>手机连接</legend>
+          <div class="field" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="switch" id="mobToggle">…</button>
+            <span class="hint" id="mobState">…</span>
+          </div>
+          <div id="mobBody" hidden>
+            <div class="field">
+              <label>手机装上小鱼手机端（APK 在桌面／发布页的「小鱼Agent-手机端.apk」），打开后把下面地址和配对码填进去就能连。手机端不是另一套界面——它就是把电脑这份网页装进壳里，所以电脑改了界面，手机刷新即得。</label>
+              <div id="mobQr" class="mobQrWrap"></div>
+              <div class="mobLine"><span class="hint">配对码</span><code id="mobToken">—</code>
+                <button type="button" class="ghost" id="mobCopy">复制</button>
+              </div>
+            </div>
+            <div class="field" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+              <button type="button" class="ghost" id="mobRotate">换一个配对码</button>
+            </div>
+            <div class="field">
+              <label>连过的手机</label>
+              <div class="hint" style="margin:-2px 0 6px">配对码存在手机本地，下次打开自动连；「换一个配对码」会让连过的手机立刻失效，得重新扫。</div>
+              <div id="mobDevices"><span class="hint">还没有手机连进来</span></div>
+            </div>
+          </div>
+        </fieldset>
         </div>
         <div class="setCol">
-
-
         <fieldset>
           <legend>底线</legend>
           <div class="field">
@@ -5233,8 +5520,6 @@
             <span class="hint" id="bottomLinesHint"></span>
           </div>
         </fieldset>
-
-
 
         <!-- 【2026-11-13 主人钦点删】【记账用什么钱】整块删除（币种走配置默认，不再上界面） -->
         <!-- 【2026-11-01 主人】「把设置里的【外观】分区删了，因为切换没用」
@@ -5263,7 +5548,6 @@
           </div>
         </fieldset>
 
-
         <fieldset>
           <legend>语音引擎</legend>
           <div class="field">
@@ -5280,7 +5564,6 @@
             <span class="hint" id="vrBarText"></span>
           </div>
         </fieldset>
-
 
         <fieldset>
           <legend>背景音乐</legend>
@@ -5301,21 +5584,32 @@
           </div>
         </fieldset>
 
-
-        <!-- 【2026-11-13 合并·mac 侧】系统通知（主人原话：「ai 回复的时候提醒下，
-             还有 qq 回复的设置提醒下，做两个开关项」）
-             点一下当场存盘（不用按底部那个「保存」），跟 QQ 面板那几个开关一个手感。 -->
-        <fieldset>
-          <legend>系统通知</legend>
-          <div class="field ntRow">
-            <span class="ntText"><b>她回完一句，提醒我</b></span>
-            <button type="button" class="ntSwitch" id="ntChat" data-on="1">开</button>
+        <fieldset id="archiveWorkPanel" hidden>
+          <legend>本地文本归档</legend>
+          <p class="hint">归档保存在这台电脑，暂不包含在下方的数据备份中。</p>
+          <div class="field">
+            <label for="archiveWorkTitle">标题</label>
+            <input type="text" id="archiveWorkTitle" maxlength="200" autocomplete="off">
           </div>
-          <div class="field ntRow">
-            <span class="ntText"><b>QQ 上有人找她，提醒我</b></span>
-            <button type="button" class="ntSwitch" id="ntQq" data-on="1">开</button>
+          <div class="field">
+            <label for="archiveWorkText">正文</label>
+            <textarea id="archiveWorkText" rows="4"></textarea>
           </div>
-
+          <div class="field">
+            <label><input type="checkbox" id="archiveWorkDeliver"> 同时投递到本机收件箱</label>
+          </div>
+          <div class="field" style="display:flex;gap:10px;flex-wrap:wrap">
+            <button type="button" class="primary" id="archiveWorkSave">保存归档</button>
+            <button type="button" class="ghost" id="archiveWorkRefresh">刷新列表</button>
+          </div>
+          <p class="hint" id="archiveWorkStatus" role="status"></p>
+          <ul id="archiveWorkList"></ul>
+          <div id="archiveWorkDetail" hidden>
+            <p id="archiveWorkReceipt"></p>
+            <code id="archiveWorkDigest" style="overflow-wrap:anywhere"></code>
+            <pre id="archiveWorkContent" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto"></pre>
+            <button type="button" class="ghost" id="archiveWorkSend">投递此归档到本机收件箱</button>
+          </div>
         </fieldset>
         </div>
       </div>
@@ -5353,44 +5647,11 @@
         <div class="mdlForm hidden" id="mdlForm">
         <div class="mdlFormTitle field"><label id="mdlFormTitle">添加模型</label></div>
         <div class="row">
-          <div class="field">
-            <label>给它起个名（随便，方便你认）</label>
-            <input type="text" id="mdlName" spellcheck="false" placeholder="不填就跟着模型名走" />
-          </div>
-          <div class="field">
-            <label>这条拿来干嘛</label>
-            <div class="mdlKindRow">
-              <label class="mdlKind"><input type="radio" name="mdlKind" value="chat" id="mdlKindChat" checked /><span>说话 / 干活</span></label>
-              <label class="mdlKind"><input type="radio" name="mdlKind" value="image" id="mdlKindImage" /><span>出图</span></label>
-            </div>
-          </div>
-          <div class="field">
-            <label>这一条怎么算钱</label>
-            <div class="priceBox">
-              <div class="priceHead">
-                <span class="priceTitle">这一条自己填价（每百万 token）</span>
-                <span class="priceGrow"></span>
-                <span class="priceCur">
-                  <label><input type="radio" name="mdlPriceCur" value="cny" id="mdlPriceCny" checked /><span>￥</span></label>
-                  <label><input type="radio" name="mdlPriceCur" value="usd" id="mdlPriceUsd" /><span>$</span></label>
-                </span>
-              </div>
-              <div class="priceGrid">
-                <label class="priceCell"><span>输入 · 未命中缓存</span>
-                  <input type="number" id="mdlPriceIn" step="any" min="0" placeholder="留空" spellcheck="false" /></label>
-                <label class="priceCell"><span>输入 · 命中缓存（读缓存）</span>
-                  <input type="number" id="mdlPriceInHit" step="any" min="0" placeholder="留空" spellcheck="false" /></label>
-                <label class="priceCell"><span>输出</span>
-                  <input type="number" id="mdlPriceOut" step="any" min="0" placeholder="留空" spellcheck="false" /></label>
-                <label class="priceCell"><span>缓存写入（有才算）</span>
-                  <input type="number" id="mdlPriceCW" step="any" min="0" placeholder="留空" spellcheck="false" /></label>
-              </div>
-              <!-- 【2026-11-01 主人：倍率这栏删了】
-                   它跟价格四格打架：四格填的是最终价、倍率又乘一次，
-                   同一笔账两条口子，算出来的数谁都说不清。
-                   现在只认四格，填多少就是多少。 -->
-            </div>
-          </div>
+          <!-- 【2026-11-22 主人】顺序改成「模型名 → 起个名 → 拿来干嘛」：
+               模型名是这张表单唯一必填的核心项，放最左边第一眼就看到。
+               原来它在右边第三格，主人每次都要横着扫过去才找得到。
+               同时把「这一条怎么算钱」整栏删了（主人：「把这栏删了」）——
+               价格四格 + 币种那套在模型面板里已经有一份，这里重复一遍纯属碍事。 -->
           <div class="field">
             <label>模型名（API 里的 model）</label>
             <div class="pickRow">
@@ -5402,6 +5663,17 @@
               <datalist id="mdlModelList"></datalist>
             </div>
             <span class="hint" id="mdlModelHint"></span>
+          </div>
+          <div class="field">
+            <label>给它起个名（随便，方便你认）</label>
+            <input type="text" id="mdlName" spellcheck="false" placeholder="不填就跟着模型名走" />
+          </div>
+          <div class="field">
+            <label>这条拿来干嘛</label>
+            <div class="mdlKindRow">
+              <label class="mdlKind"><input type="radio" name="mdlKind" value="chat" id="mdlKindChat" checked /><span>说话 / 干活</span></label>
+              <label class="mdlKind"><input type="radio" name="mdlKind" value="image" id="mdlKindImage" /><span>出图</span></label>
+            </div>
           </div>
         </div>
         <div class="field">
@@ -6007,6 +6279,11 @@
             <span class="ico">🖼️</span><span>手机相册</span><span class="sub">上传</span>
           </button>
           <input type="file" id="phonePhotoInput" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" hidden>
+          <!-- 【2026-11-28 加·主动拍一张】跟「最近看过」不是一回事：那个是回看她
+               以前看过的帧，这个是主人让她现在看一眼，拍完直接挂成附件。 -->
+          <button type="button" role="menuitem" id="pickScreen" title="让她看一眼你现在的屏幕，拍下来的图会挂到这条消息上">
+            <span class="ico">📷</span><span>拍一张屏幕</span><span class="sub">给她看</span>
+          </button>
           <button type="button" role="menuitem" id="logDownload" class="logItem" title="把这个会话的原始记录和附件打成一个压缩包下载">
             <span class="ico">📦</span><span>下载日志</span><span class="sub">.zip</span>
           </button>
@@ -6072,6 +6349,7 @@
   <script type="module" src="/ui/hub.js"></script>
   <script type="module" src="/ui/sessions.js"></script>
   <script type="module" src="/ui/chat.js"></script>
+  <script type="module" src="/ui/archive-work.js"></script>
   <!-- 【2026-11-13 合并·外观中心】主题 / 壁纸 / 插件（可插拔的 js 插件）。
        自己带 init()，不依赖别的模块；接口挂在 window.xyAppearance 上方便调。
        放在主脚本前面：顶栏按钮的点击 handler 它自己接。 -->
@@ -6388,6 +6666,58 @@ function toBottomEl() {
 }
 
 /** 跳底按钮的可见性与未读数：只在计数变化的那一刻算一次，没有监听器。 */
+/**
+ * 【2026-11-28 加·主线程冻结看门狗】
+ *
+ * 为什么要有它：长会话里点「再往前看」偶发冻结 15~23 秒（已复现 3 次，隔离复现率约 1/3）。
+ * 已经查清是**布局**（Script 38ms / Layout 17045ms），但**开着 Tracing 就不复现**（12 次 0 次），
+ * 所以常规抓法抓不到现场。主人真机上再犯时，如果什么都没有留下，就只能再等下一次。
+ *
+ * 这里做一个极轻的「事后记录」：每 250ms 心跳一次，两拍之间隔得异常久（>2s）就说明主线程被卡住过，
+ * 立刻记一条现场：卡了多久、当时 DOM 有多少节点、#log 多高、滚动位置、这段时间里 #log 发生了几次变更。
+ * 这些数足够判断「是不是插入了大批历史」「是不是某块内容变高」。
+ *
+ * 只在真的卡住时才写（平时只跑一个 setInterval 和一次时间差），不产生任何界面元素；
+ * 读法：window.__xyFreeze.list（最近 20 条）/ .count；关掉：window.__xyFreeze.off = true。
+ */
+window.__xyFreeze = window.__xyFreeze || { list: [], count: 0, limit: 20, off: false, installed: false };
+(function installFreezeWatchdog() {
+  const W = window.__xyFreeze;
+  if (W.installed) return;
+  W.installed = true;
+  let last = performance.now();
+  let mut = 0;
+  try {
+    const logEl = document.getElementById('log');
+    if (logEl && typeof MutationObserver === 'function') {
+      const mo = new MutationObserver((list) => { mut += list.length; });
+      mo.observe(logEl, { childList: true, subtree: true, characterData: true });
+    }
+  } catch (e) { /* 观察失败不影响主流程 */ }
+  setInterval(() => {
+    const now = performance.now();
+    const gap = now - last;
+    last = now;
+    if (W.off) { mut = 0; return; }
+    if (gap < 2000) { mut = 0; return; }
+    const logEl = document.getElementById('log');
+    const rec = {
+      at: Date.now(),
+      gap: Math.round(gap),
+      nodes: document.getElementsByTagName('*').length,
+      logNodes: logEl ? logEl.getElementsByTagName('*').length : 0,
+      logScrollH: logEl ? logEl.scrollHeight : 0,
+      logScrollTop: logEl ? Math.round(logEl.scrollTop) : 0,
+      mutations: mut,
+    };
+    mut = 0;
+    W.count += 1;
+    W.list.push(rec);
+    if (W.list.length > W.limit) W.list.shift();
+    try { console.warn('[freeze] 主线程被卡住 ' + rec.gap + 'ms', rec); } catch (e) { /* 忽略 */ }
+  }, 250);
+})();
+
 function paintToBottom() {
   const btn = toBottomEl();
   if (!btn) return;
@@ -6532,6 +6862,68 @@ const dropDesc = document.getElementById("dropDesc");
 
 /** 这轮要带上的附件：{path,name,kind,size,dataUrl?} */
 let attachments = [];
+/**
+ * 【2026-11-23 加·附件按会话各存一份】
+ *
+ * 病根：附件一直是全局一个数组，切会话就整组清掉（防串味）。
+ * 可主人切出去看一眼别的会话再切回来，挑好的文件全没了，得一个一个重选。
+ *
+ * 现在跟草稿一个规矩：按会话各存一份 —— 切走前把当前这份存到旧会话名下，
+ * 切进来后把目标会话那份换回来。内存 Map + localStorage（`xy.atts.<sid>`）；
+ * 只在切会话那一拍写一次（附件里有 dataUrl，几十 KB，不能每敲一个字都写）。
+ * 写不进盘（配额/私密模式）也不影响主流程 —— 内存那份照样能用。
+ */
+window.attachments = attachments;   // chat.js 清附件那段读的是 window.attachments
+const _attachBySid = new Map();
+/** 把现在这组附件存到「当前会话」名下（切走时调） */
+window.stashAttachments = function () {
+  try {
+    const sid = sessionId || 'default';
+    const copy = attachments.map((a) => ({
+      path: a.path, name: a.name, kind: a.kind, size: a.size, dataUrl: a.dataUrl,
+    }));
+    _attachBySid.set(sid, copy);
+    if (copy.length) {
+      try { localStorage.setItem('xy.atts.' + sid, JSON.stringify(copy)); } catch {}
+    } else {
+      try { localStorage.removeItem('xy.atts.' + sid); } catch {}
+    }
+  } catch {}
+};
+/** 把「目标会话」名下的附件换进当前这一组（切进来时调） */
+window.restoreAttachments = function () {
+  try {
+    const sid = sessionId || 'default';
+    let list = _attachBySid.get(sid);
+    if (!Array.isArray(list)) {
+      /* 刷新回来 / 第一次切到这个会话：内存里没有，读盘 */
+      let raw = null;
+      try { raw = localStorage.getItem('xy.atts.' + sid); } catch {}
+      if (raw) { try { list = JSON.parse(raw); } catch { list = null; } }
+    }
+    attachments.length = 0;
+    for (const a of (Array.isArray(list) ? list : [])) {
+      if (!a || !a.path) continue;
+      attachments.push({
+        path: a.path,
+        name: a.name || baseName(a.path),
+        kind: a.kind || (isImg(a.path) ? 'image' : 'file'),
+        size: a.size,
+        dataUrl: a.dataUrl,
+      });
+    }
+    try { renderAttachBar(); } catch {}
+    try { syncSendBtn(); } catch {}
+  } catch {}
+};
+/** 一个会话的附件彻底不要了（会话被删时调） */
+window.dropAttachmentsOf = function (sid) {
+  try {
+    if (!sid) return;
+    _attachBySid.delete(sid);
+    try { localStorage.removeItem('xy.atts.' + sid); } catch {}
+  } catch {}
+};
 /** 浮层当前状态 */
 /**
  * 浮层当前状态。
@@ -7068,6 +7460,47 @@ async function commitPick() {
 
 document.getElementById("pickFile").onclick = () => openPicker("file");
 document.getElementById("pickImage").onclick = () => openPicker("image");
+
+/**
+ * 【2026-11-28 加】加号菜单里的「拍一张屏幕」—— 让她看一眼你现在的屏幕。
+ *
+ * 为什么不做成工具调用：主人按按钮是「我让你看」，不该在对话里凭空多一张工具卡。
+ * 这里只做一件事：调后端截一张 → 拿到本地路径 → 走**跟手动选图完全同一条路**
+ * （addAttachment），后面发送/落盘/给模型看全都复用，不另开一条链路。
+ *
+ * 失败要如实说：截不了（非 Windows / 被安全软件拦）就说截不了，
+ * 别悄悄什么都不发生 —— 主人按了按钮没反应是最糟的反馈。
+ */
+{
+  const btn = document.getElementById('pickScreen');
+  if (btn) {
+    btn.onclick = async () => {
+      setMenu(false);
+      const tip = btn.querySelector('.sub');
+      const before = tip ? tip.textContent : '';
+      if (tip) tip.textContent = '正在拍…';
+      btn.disabled = true;
+      try {
+        const r = await fetch('/api/screen/capture', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: window.sessionId || '' }),
+        }).then((x) => x.json());
+        if (!r || !r.ok) {
+          toast('没拍成：' + ((r && r.error) || '不知道什么原因'));
+          return;
+        }
+        addAttachment({ path: r.path, name: r.name || '屏幕截图.png', kind: 'image' });
+        toast('拍好了，已经挂在这条消息上');
+      } catch (e) {
+        toast('没拍成：' + (e && e.message ? e.message : e));
+      } finally {
+        if (tip) tip.textContent = before || '给她看';
+        btn.disabled = false;
+      }
+    };
+  }
+}
 if (/XiaoyuMobile/i.test(navigator.userAgent)) {
   const photoButton = document.getElementById('pickPhonePhoto');
   const photoInput = document.getElementById('phonePhotoInput');
@@ -7356,6 +7789,18 @@ function stripThinkingTags(input) {
 
 function mdInto(el, rawText) {
   if (!el) return;
+  /**
+   * 【2026-11-27 加·同文本直接跳过（R-2 的第一步）】
+   *
+   * React 那边因为别处 state 变化重渲染时，会带着**同一段**正文再次调 mdInto ——
+   * 而 mdInto 每次都把整段 markdown 重新解析、重建 DOM（长文几百个块）。
+   * 同一段文本、同一个元素，产物必然一样（等价性门禁已钉死），直接跳过即可。
+   *
+   * 只跳过「完全相同」的：文本一变就照旧整段重建（分块缓存是下一步，别在这儿偷懒）。
+   */
+  const __mdKey = String(rawText == null ? '' : rawText);
+  if (el.__mdText === __mdKey) return;
+  el.__mdText = __mdKey;
   /* 【2026-11-05】正文里偶尔会混进模型自己的 <thinking> 块，画之前先剥掉。 */
   const _cleaned = stripXmlToolCalls(stripCompressMemoryText(stripThinkingTags(rawText)));
   if (String(rawText || '').trim() && !String(_cleaned || '').trim()) {
@@ -8473,6 +8918,20 @@ function paintHealth(h) {
       meta.title = '工作目录: ' + h.workspace;
     }
   } catch {}
+  /**
+   * 【2026-11-25 加】「打开工作目录」按钮的悬停提示直接写**它真会打开的那个路径**，
+   * 而不是一句笼统的说明 —— 主人悬停就知道点下去会落到哪，不用点开才知道。
+   * 顺手把「右键开共享区」和共享区路径也写进去。
+   */
+  try {
+    const od = document.getElementById('openDir');
+    if (od && !od.hidden && h.workspace) {
+      od.title = '打开这个会话自己的工作目录：\n' + h.workspace
+        + (h.workspaceShared && h.workspaceShared !== h.workspace
+          ? '\n\n右键：打开共享区（老文件都在那儿）\n' + h.workspaceShared
+          : '');
+    }
+  } catch {}
   paintProbeBar(h.probe, h.baseURL);
 }
 
@@ -8555,7 +9014,27 @@ setTimeout(() => { if (sessionId) loadTopCfg(); }, 300);
 if (window.desktop) {
   const btn = document.getElementById('openDir');
   btn.hidden = false;
-  btn.onclick = () => window.desktop.openWorkspace();
+  /**
+   * 【2026-11-25 主人问·「打开的是整体还是每个会话自己的」】
+   *
+   * 以前这里写 `openWorkspace()`，一个参数都不传 —— 主进程写死 config.workspace，
+   * 也就是说**永远打开共享根**。可工作区早就按会话分了（`<共享根>/sessions/<sid>`），
+   * 右上角那句「工作目录」也早就是会话目录。于是屏幕上写着 A 路径、点开是 B 目录。
+   *
+   * 现在传当前会话 id：点开的就是她这会儿真正在用的那个目录。
+   * 右键（或按住 Shift）点它 → 打开共享根，老文件都在那边，需要时还能找回来。
+   */
+  const openDirNow = (wantShared) => {
+    const sid = (wantShared ? '' : String(sessionId || ''));
+    Promise.resolve(window.desktop.openWorkspace(sid)).then((r) => {
+      if (!r || r.ok) return;
+      console.warn('[openDir] 打开失败：', r && r.error, r && r.path);
+    }).catch(() => {});
+  };
+  btn.onclick = () => openDirNow(false);
+  /* 右键 = 共享区。在 Mac 上右键就是 ctrl+click，同一个事件。 */
+  btn.oncontextmenu = (e) => { e.preventDefault(); openDirNow(true); };
+  btn.title = '打开这个会话自己的工作目录（右键：打开共享区，老文件都在那儿）';
 }
 
 /**
@@ -8975,7 +9454,8 @@ function attachTime(wrap, ts) {
  */
 function maybeFoldBubble(el, rawText) {
   if (!el) return;
-  const len = String(rawText ?? '').length;
+  const s = String(rawText ?? '');
+  const len = s.length;
   /* 【2026-11-06 主人截图问「你的后面的消息呢？怎么被截断了？」】
    *  门槛原来是 1200 字 —— 我这种长回复几乎条条都超，等于每一条都被硬切在 460px，
    *  主人只看到半截，剩下的藏在按钮后面。折叠本来是为了「别让一条占满整屏」，
@@ -8989,8 +9469,25 @@ function maybeFoldBubble(el, rawText) {
    *  才折，折的时候按钮也会写着「展开全文（N 字）」，一眼知道下面还有东西。
    *
    *  取舍：长回复会占屏，但**能滚**；截断是看不到，比占屏糟得多。
+   *
+   * 【2026-11-22 主人定调】几百上千字就要折叠成框、框内滚动看全文，别再等到几万字。
+   *  门槛降到 800 字：超过就套 .folded（现在是 overflow-y:auto 的滚动框，不藏内容）。
+   *  真正要「截断」只在内容海量重复时兜底 —— 见下面的重复率检测。
    */
-  if (len < 40000) return;
+  // 【极端重复兜底】只有当内容超过 2 万字、且抽样看几乎全是同一段在疯转（唯一片段 <15%），
+  // 才真截断到前 8000 字 + 提示；正常长消息永远不截，靠上面的 .folded 框内滚动看全文。
+  if (len > 20000) {
+    const uniq = new Set();
+    for (let i = 0; i < len; i += 200) uniq.add(s.slice(i, i + 200));
+    const est = Math.ceil(len / 200);
+    if (uniq.size < est * 0.15) {
+      el.textContent = s.slice(0, 8000) + '\n\n…（后面是大量重复内容，已截断，原文共 ' + len + ' 字）';
+      el.classList.add('folded');
+      return;
+    }
+  }
+  const FOLD_MIN = 800;
+  if (len < FOLD_MIN) return;
   if (el.parentNode && el.parentNode.querySelector(':scope > .foldToggle')) return;
   el.classList.add('folded');
   const btn = document.createElement('button');
@@ -9270,7 +9767,9 @@ window.openFoldedArchive = function (sid) {
                   .then(function (x) {
                     if (x && x.ok) {
                       btn.textContent = '已恢复 ' + x.restored + ' 条（刷新会话可见）';
-                      try { if (typeof switchSession === 'function') switchSession(id); } catch (e) {}
+                      /* 【2026-11-28 修·同上】恢复历史段之后也要切会话，附件得跟着存/取。
+                       * 走 switchSessionSafe 而不是裸 switchSession，理由同搜索结果那一处。 */
+                      try { if (typeof switchSessionSafe === 'function') switchSessionSafe(id); } catch (e) {}
                     } else {
                       btn.textContent = (x && x.error) || '恢复失败';
                     }
@@ -9371,7 +9870,19 @@ function renderDiffView(body, files) {
  * 重建一遍，选区一断就白选（这就是「复制不了」的真身）。
  * 给个按钮，一次点完，不跟流式打架。
  */
-function attachCopyBtn(wrap) {
+/**
+ * 【2026-12-06 加·第二个参数：整轮正文的取法】
+ *
+ * 这个按钮一直是「只看自己这一条 div 里的 .bubble」。可一轮「说 → 调工具 → 再说」
+ * 在 2026-11-26 之后被拆成**好几个** .msg，于是复制永远只能拿到其中一段：
+ * 以前按钮挂链头 → 只拷到第一段；现在按钮挂链尾 → 只拷到最后一段。
+ * 一样是断的，只是断在另一头。
+ *
+ * 所以给调用方留一个口子：传了 getText 就用它（items.js 在收尾 pass 里把整轮的
+ * 正文汇总到链尾的 copyBubbles 上），没传就仍然走下面这套 DOM 兜底
+ * —— MateBubble 那边没传，行为一个字不变。
+ */
+function attachCopyBtn(wrap, getText) {
   if (!wrap || wrap.querySelector('.copyBtn')) return;
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -9381,12 +9892,18 @@ function attachCopyBtn(wrap) {
   btn.onclick = async () => {
     let t = '';
     try {
-      // 流式中的气泡 textContent 只是"已经画出来的"，_rawText 才是全文
-      const bs = [...wrap.querySelectorAll('.bubble')];
-      t = bs.map((b) => (typeof b._rawText === 'string' ? b._rawText : b.textContent) || '')
-        .join('\n\n')
-        .trim();
-    } catch {}
+      if (typeof getText === 'function') t = String(getText() || '');
+    } catch (e) { t = ''; }
+    if (!t.trim()) {
+      try {
+        // 流式中的气泡 textContent 只是"已经画出来的"，_rawText 才是全文
+        const bs = [...wrap.querySelectorAll('.bubble')];
+        t = bs.map((b) => (typeof b._rawText === 'string' ? b._rawText : b.textContent) || '')
+          .join('\n\n')
+          .trim();
+      } catch {}
+    }
+    t = String(t || '').trim();
     if (!t) {
       btn.textContent = '没文字';
       setTimeout(() => { btn.textContent = '⧉ 复制'; }, 1200);
@@ -10021,6 +10538,9 @@ const TOOL_NICE = {
   trace_turns: '翻轮次',
   /* 【2026-11-16 补】rename_session 一直漏在表外，界面露英文 rename_session */
   rename_session: '改会话名',
+  /* 【2026-11-21 补】工具 schema 渐进加载的展开口（见 src/tool-deferral.mjs）。
+   * 不补这一行界面上会直接露出 expand_tools 这个英文名。 */
+  expand_tools: '展开工具',
 };
 /**
  * 【2026-11-07 主人要·别什么都叫「跑命令」】
@@ -10155,11 +10675,34 @@ function toolArgsOf(args) {
   try { const o = JSON.parse(String(args)); return (o && typeof o === 'object') ? o : {}; } catch (e) { return {}; }
 }
 
+/**
+ * 【2026-11-24 加·模型自述优先】任何工具都认它自己写的那句「我在干嘛」。
+ *
+ * 从此前只在 run_command 一个分支里认 description，其余工具全被 TOOL_NICE 表压成
+ * 「读文件」「看一眼屏幕」这种两个字 —— 主人一眼看不出在干什么。
+ * 不同工具用了不同字段名，这里一并收；只在「像一句话」（≥2 字）时采用。
+ */
+function toolSelfNote(a) {
+  if (!a || typeof a !== 'object') return '';
+  const keys = ['description', 'why', 'reason', 'note', 'summary'];
+  for (const k of keys) {
+    const v = a[k];
+    if (typeof v === 'string') {
+      const s = v.replace(/\s+/g, ' ').trim();
+      if (s.length >= 2) return s;
+    }
+  }
+  return '';
+}
+
 function niceTool(name, args) {
   const n = String(name || '').trim();
   if (!n) return '工具';
+  const a = toolArgsOf(args);
+  /* 模型自述优先（见上面 toolSelfNote）—— 上限 32 字，这是标题不是正文。 */
+  const self = toolSelfNote(a);
+  if (self) return self.slice(0, 32);
   if (n === 'run_command') {
-    const a = toolArgsOf(args);
     const cmd = a && (a.command != null ? a.command : a.cmd);
     if (cmd) return niceCommand(cmd);
   }
@@ -11203,17 +11746,57 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
+    /**
+     * 【2026-11-28 加·收包耗时打点（只观测）】
+     *
+     * 为什么加在这儿：实测「帧耗时」从 1.5ms 涨到 11.4ms，可数据准备 0.1ms、markdown 0.1ms、
+     * DOM 节点数恒定、空闲时 0 次重画 —— 剩下唯一没被排除的嫌疑是**每帧收到的数据本身在变重**：
+     * 会话越长，服务端每帧推的增量/快照越大，解码 + JSON.parse 越贵，把 React 的提交一路往后推。
+     *
+     * 三个量：① 每帧字节数（evBytes/chunks）；② decode + JSON.parse 耗时；
+     * ③ 派发耗时（用「上一个事件 parse 完 → 下一个事件开始 parse」的间隔反推，不改原有结构）。
+     * 读法：window.__xyNetCost；清零：window.__xyNetCost.reset()。
+     */
+    const __nc = (window.__xyNetCost = window.__xyNetCost || {
+      chunks: 0, bytes: 0, decode: 0, evts: 0, evBytes: 0, parse: 0, dispatch: 0,
+      /* 【2026-11-28 补·帧间隔】相邻两个事件到达的间隔（含网络等待 + 上一帧派发），
+       * 用来分开「客户端处理慢」和「服务端发得慢」—— 这是同一时刻能拿到的两个独立信号。 */
+      gapMax: 0, gapSum: 0, gapN: 0,
+      reset: function () {
+        this.chunks = 0; this.bytes = 0; this.decode = 0;
+        this.evts = 0; this.evBytes = 0; this.parse = 0; this.dispatch = 0;
+        this.gapMax = 0; this.gapSum = 0; this.gapN = 0;
+      },
+    });
+    let __prevAfterParse = 0;
 
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      const __tDec = performance.now();
       buf += dec.decode(value, { stream: true });
+      __nc.decode += performance.now() - __tDec;
+      __nc.chunks += 1;
+      __nc.bytes += value ? (value.byteLength || 0) : 0;
       let i;
       while ((i = buf.indexOf('\n\n')) >= 0) {
         const raw = buf.slice(0, i);
         buf = buf.slice(i + 2);
         if (!raw.startsWith('data:')) continue;
+        const __tParse = performance.now();
         const ev = JSON.parse(raw.slice(5).trim());
+        __nc.parse += performance.now() - __tParse;
+        __nc.evts += 1;
+        __nc.evBytes += raw.length;
+        // 派发耗时：上一个事件 parse 完 → 这一个开始 parse，中间就是上面那一长串 if/else
+        if (__prevAfterParse) {
+          const __gap = __tParse - __prevAfterParse;
+          __nc.dispatch += __gap;
+          __nc.gapSum += __gap;
+          __nc.gapN += 1;
+          if (__gap > __nc.gapMax) __nc.gapMax = __gap;
+        }
+        __prevAfterParse = performance.now();
 
         /**
          * 小鱼被请出去了：服务端一个字都没发给她，也不会发任何内容回来。
@@ -11400,6 +11983,28 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
          */
         if (!onScreen()) continue;
 
+        /* 【2026-11-30 修·真增量两端都做了、中间没接线】
+         *
+         * 服务端（src/server.mjs:12311 起）从 11-27 就在 text/reasoning 帧上带
+         * `ipt = { i, len }`；store 那边 applyLiveDelta 也早写好了，还挂在
+         * window.__logStore 上。可这里一直无条件 `nudgeLive()` 拉整份快照 ——
+         * 一句话几十帧，就是几十次全量拉取 + 全量重画。
+         *
+         * 后果不只是慢：check-live-delta-render 的真机断言
+         * 「一轮里增量落账真的被用到（ok ≥ 1）」实测 ok=0 no=0 ——
+         * 一次都没调到。屏幕上字是全的（走快照当然全），所以肉眼看不出来，
+         * 只有那条门禁红着。**它红了很久，一直没人当回事。**
+         *
+         * 【为什么写成「先试增量、失败再落到下面那句 nudgeLive」而不是
+         *   在 if 链外面单开一段】（2026-11-30 第二稿）
+         * 第一稿是在大 if 之前插了一个独立的 `if (ev.type === 'text' ...)`，
+         * 里面成功就 continue。功能是对的，但 check-chat-events 会说
+         * 「屏幕段重复：text×2」—— 它按源码里出现几个 `ev.type === 'text'`
+         * 分支来判「同一个事件有没有两套画法」。我这属于**同一个分支的两次机会**，
+         * 不是两套画法，可结构上确实长成了两个分支。
+         * 与其去放宽那条门禁（第 18 条：别为了让断言闭嘴而改断言），
+         * 不如让结构本来就只有一个分支：增量成功就把下面那句 nudgeLive 跳掉。
+         */
         if (ev.type === 'text' || ev.type === 'reasoning'
           || ev.type === 'tool_start' || ev.type === 'tool_end'
           || ev.type === 'whale' || ev.type === 'agent'
@@ -11416,7 +12021,20 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
            * 跟 LogView 的「行数变多」各记各的账，一个工具计两次、一段话计三次，
            * 主人往上翻历史那会儿数字一秒蹦好几个。现在角标只有 LogView
            * 「行数变多」这一个记账人，这里不再重复记。 */
-          nudgeLive(turnSession);
+          /* 增量能不能就地落账：
+           *   能 → 这一帧已经画完了，不必再拉全量快照（省一次拉取 + 一次整屏重绘）
+           *   不能 → 照旧 nudgeLive 拉快照（返回 false 的六种情形：没带 ipt /
+           *          i 越界 / 类型不符 / len 不连续 / 不是这一屏 / 这一轮没在跑）
+           * 宁慢一帧，不许画错 —— 所以是「先试、不行就退回」，不是「只走增量」。 */
+          let _drawnInPlace = false;
+          if (_et === 'text' || _et === 'reasoning') {
+            try {
+              const _st = window.__logStore;
+              _drawnInPlace = !!(_st && typeof _st.applyLiveDelta === 'function'
+                && _st.applyLiveDelta(turnSession, ev));
+            } catch (e) { _drawnInPlace = false; }
+          }
+          if (!_drawnInPlace) nudgeLive(turnSession);
           continue;
         }
 
@@ -13055,22 +13673,71 @@ document.addEventListener('keydown', (e) => {
  * 剪贴板里的图没有路径，所以先 POST 到 /api/attach/upload 落一份盘，
  * 拿到绝对路径再走正常的 addAttachment（发送、预览、历史重画全都复用现有逻辑）。
  *
- * 纯文本粘贴不拦：如果剪贴板里没有图片，直接 return，让浏览器按原生行为来。
+ * 纯文本粘贴不拦：如果剪贴板里没有文件，直接 return，让浏览器按原生行为来。
+ *
+ * 【2026-11-30 扩·粘贴文件（不只是图）】
+ *
+ * 主人报「从资源管理器复制的文件，Ctrl+V 没反应」。
+ * 原来这里写死 `it.type.startsWith('image/')`，非图片的 file 条目直接跳过，
+ * 于是 PDF/docx/zip 一个都进不来。
+ *
+ * 剪贴板里的 file 其实分两种，必须分开走：
+ *   ① **本机文件**（资源管理器里 Ctrl+C 的文件）—— File 对象能拿到真实磁盘路径，
+ *      拿到路径就**一个字节都不用读**，直接走 addAttachment 就完事。
+ *      这条完全复用 dragDrop 的 intakeDropped（它也认任意类型），不另写一套。
+ *   ② **内存里的图**（截图工具、网页里复制的图）—— 没有路径，只能读成 dataUrl
+ *      上传落盘。这条路只对图片有意义（文本类东西读成 dataUrl 也没法当附件用）。
+ *
+ * 顺序不能反：先问 {@link window.desktop.pathForFile}（免费、无损），
+ * 拿不到再退到"读内存 + 上传"（要读全量、要占带宽）。
+ * 反过来做的话，一张 5MB 的本地图片会被白白读成 dataUrl 再上传一遍。
  */
 input.addEventListener('paste', async (e) => {
-  const items = e.clipboardData && e.clipboardData.items;
+  const cdt = e.clipboardData;
+  const items = cdt && cdt.items;
   if (!items || !items.length) return;
-  const pics = [];
+  /* 先把剪贴板里的 file 条目全收出来（不分图片/文件）。 */
+  const files = [];
   for (const it of items) {
-    if (it.kind === 'file' && String(it.type || '').startsWith('image/')) {
-      const f = it.getAsFile();
-      if (f) pics.push(f);
-    }
+    if (it.kind !== 'file') continue;
+    const f = it.getAsFile();
+    if (f) files.push(f);
   }
-  if (!pics.length) return;
+  if (!files.length) return;   // 纯文本 → 交回浏览器原生行为
   e.preventDefault();
-  for (const f of pics) {
+
+  const hasPathForFile = !!(window.desktop && window.desktop.pathForFile);
+
+  /* ① 全都有本机路径 → 整批交给拖拽那条路（任意类型都吃） */
+  if (hasPathForFile) {
+    const allLocal = files.every((f) => {
+      try { return Boolean(window.desktop.pathForFile(f)); } catch { return false; }
+    });
+    if (allLocal) { await intakeDropped(cdt); return; }
+  }
+
+  /* ② 混着来的 / 拿不到路径的图 → 一张一张处理 */
+  for (const f of files) {
+    let path = '';
+    if (hasPathForFile) {
+      try { path = window.desktop.pathForFile(f) || ''; } catch { path = ''; }
+    }
     try {
+      if (path) {
+        /* 有路径：跟拖拽同一个口径（图片补一张缩略图，别的类型不预览） */
+        const kind = isImg(path) ? 'image' : 'file';
+        let dataUrl;
+        if (kind === 'image') {
+          try {
+            const r = await fetch(`/api/attach/preview?path=${encodeURIComponent(path)}`).then((x) => x.json());
+            if (r && r.dataUrl) dataUrl = r.dataUrl;
+          } catch {}
+        }
+        addAttachment({ path, name: f.name || baseName(path), kind, size: f.size, dataUrl });
+        continue;
+      }
+      /* 没路径：只有图片能落盘（文本类没法当附件） */
+      if (!String(f.type || '').startsWith('image/')) continue;
       const dataUrl = await new Promise((ok, no) => {
         const rd = new FileReader();
         rd.onload = () => ok(String(rd.result || ''));
@@ -13085,7 +13752,7 @@ input.addEventListener('paste', async (e) => {
       if (r && r.error) throw new Error(r.error);
       addAttachment({ path: r.path, name: r.name, kind: 'image', size: r.size, dataUrl });
     } catch (err) {
-      try { addSysNote('⚠ 粘贴的图没存上：' + String(err && err.message ? err.message : err)); } catch (e2) {}
+      try { addSysNote('⚠ 粘贴的文件没加进去：' + String(err && err.message ? err.message : err)); } catch (e2) {}
     }
   }
 });
@@ -16225,12 +16892,19 @@ async function loadMobPairing() {
        * 连同一个 Wi-Fi 时用这个」）——卡片标题（同一个 Wi-Fi / 组网）已经说清是哪张，不再重复。
        * 第三条（「一般用不上…」）保留。 */
       const tip = e.kind === 2 ? '一般用不上，上面两个不行再试' : '';
+      /* 【2026-12-06 主人要求·二维码全部删掉，只留地址】
+       * 主人原话：「设置里那两个二维码删掉」「手机版也不要留有二维码」，
+       * 追问后选的方案是「删二维码但保留地址」。
+       *
+       * 所以这里不再输出 <div class="mobQrBox">…二维码…</div>，
+       * 一张 QR 都不画（.mobQrBox 的 CSS 保留不删，纯留着也不影响渲染）；
+       * 保留了「可复制的完整地址 + 复制按钮」，手机端手填连接照样通。
+       * 手机壳里也不出二维码 —— 手机端也是加载这一份页面，这里删了那边自然没有。 */
       return `<div class="mobQrCard${e.kind === 1 ? ' lan2' : ''}">
         <div class="mobQrHead">
           <b>${e.label || '局域网'}</b>
           <span class="hint">${e.name ? e.name + ' · ' : ''}${e.address}</span>
         </div>
-        <div class="mobQrBox">${e.qr || '<span class="hint">—</span>'}</div>
         <div class="mobQrFoot">
           <code>${e.url}</code>
           <button type="button" class="ghost" data-copyurl="${i}">复制地址</button>
@@ -16814,6 +17488,27 @@ function paintCronList(list) {
       (t.repeat === 'every' ? ' · 每天' : ' · 一次') +
       (t.runCount ? ' · 跑过' + t.runCount + '次' : '');
 
+    /* 【2026-11-28】停 / 继续：后端 POST /api/cron/toggle 一直都有（server.mjs 那段），
+       可前端从来没接过 —— 于是想临时停一条只能整个删掉再重建。
+       按钮只在「停」这个方向补偿：继续的时候当恢复原样。
+       文案用「停」/「开」，跟旁边的「删」一样短，一行装得下。 */
+    const on = t.enabled !== false;
+    const tgl = document.createElement('button');
+    tgl.type = 'button';
+    tgl.className = 'ghost';
+    tgl.textContent = on ? '停' : '开';
+    tgl.title = on ? '先停掉这条（不删，随时能再开起来）' : '重新开起来';
+    tgl.onclick = async () => {
+      try {
+        await fetch('/api/cron/toggle', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: t.id, on: !on }),
+        });
+      } catch {}
+      loadCron();
+    };
+
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'ghost';
@@ -16823,7 +17518,7 @@ function paintCronList(list) {
       loadCron();
     };
 
-    row.append(nm, wh, del);
+    row.append(nm, wh, tgl, del);
     box.appendChild(row);
   }
 }
@@ -17253,7 +17948,32 @@ paintFeatNow();
     paintFeatNow();
     return;
   }
+  /* 【2026-11-28 加·系统 / 自己加 两组标题】
+   *
+   * hint 那行早就写「38 个插件（系统 35 · 自己加 3）」，可列表里两者平铺在一起，
+   * 想让主人对上账还得自己一个个认。
+   *
+   * 三条约束（都是踩过的坑）：
+   *   ① **不改顺序**。featRows() 的次序是后面跟的代码认可的，重排会让某些
+   *      「按位置插卡片」的补丁错位。所以只在 custom 状态**第一次变化**时插一个
+   *      标题，同类再出现就不插（交错的情况下最多两个标题，不会满屏重复）。
+   *   ② **搜索时不分组**。筛出来的几条混着两半，硬分组会出现两个只有一张卡的
+   *      「一组」，比不分组还乱。
+   *   ③ 标题走 `grid-column: 1 / -1`，因为 .featList 是 auto-fill grid——
+   *      不跨列它会缩成一个小格，粘在某个卡片左边。
+   */
+  const showGroups = !featQuery.trim() && (all.some((f) => f.custom) || featApPlugins.length > 0);
+  let seenCustom = null;
+  const pushGroupHead = (isCustom) => {
+    if (seenCustom === isCustom) return;
+    seenCustom = isCustom;
+    const h = document.createElement('div');
+    h.className = 'featGroupHead';
+    h.textContent = isCustom ? '自己加的' : '系统自带';
+    featList.appendChild(h);
+  };
   for (const f of rows) {
+    if (showGroups) pushGroupHead(Boolean(f.custom));
     const row = document.createElement('div');
     row.className = 'featRow';
     row.dataset.id = f.id;
@@ -17538,20 +18258,53 @@ paintFeatNow();
     featList.appendChild(row);
   }
   /* 【2026-11-13 合并·mac 侧】外观插件（主题/壁纸/目录功能）跟在功能行后面 */
+  /* 【2026-11-28】插件目录里的每一条也都是主人自己装的，跟 custom 归同一组。
+     循环里最后一条如果本来就是 custom，这里就不必再插一个标题。 */
+  if (showGroups && apAll.length) pushGroupHead(true);
   for (const p of apAll) featList.appendChild(apPlugCard(p));
   const off = rows.filter((f) => !f.enabled).length;
-  const apOff = apAll.filter((p) => !p.enabled).length;
   /* 总数一律从 features 现算，不读 featState.total —— 后端那份 total 会随
    * 「按会话 / 带自定义」变（31 → 33），写死或另取一处必然对不上。
-   * customCount 后端有就用它的，没有就自己数一遍。 */
-  const own = Number.isFinite(featState.customCount) ? featState.customCount : rows.filter((f) => f.custom).length;
+   * （原来的 `own` 变量已并入下面 allOwn —— 它只数功能表里的 custom，
+   *   漏掉了插件目录那半边，正是主人对不上账的原因之一。） */
   if (featHint) {
-    /* 【2026-11-13 合并·mac 侧】统计两边一起算：功能 + 插件目录，一眼看清总共几个 */
-    const total = rows.length + apAll.length;
-    const offAll = off + apOff;
-    const head = own
-      ? `${total} 个插件（${own} 个自己加的功能）`
-      : `${total} 个插件`;
+    /**
+     * 【2026-11-27 主人问「插件页显示有 38 个插件，实际有 38 个吗」→ 这行字说不清】
+     *
+     * 原来只写一个总数（`rows.length + apAll.length`），最多在括号里补
+     * 「N 个自己加的功能」。问题有三个，主人对不上账就是因为它们：
+     *   ① **插件目录里的条目没算进「自己加的」** —— own 只数功能表里的 custom，
+     *      而插件目录（data/plugins/）里每一个也都是主人自己装的。于是「38」里
+     *      到底有几个是自带的、几个是自己加的，从这行字里看不出来；
+     *   ② 搜索时 apAll 被过滤过，那行字会跟着搜索变，看着像「插件变少了」；
+     *   ③ 总数和「插件目录」混在一起，没法一眼分清「系统插件」和「目录插件」。
+     *
+     * 现在按来源拆开写，并且**搜索时明确告诉你这是筛选后的数**：
+     *   全态：`38 个插件（系统 35 · 自己加 3）· 3 个关着`
+     *   搜索：`筛出 5 个 / 共 38 个 · 4 个关着`
+     */
+    /* 【关键·必须用全量算总数】这个函数里的 `rows` 是**搜索过滤之后**的，
+     * 拿它算 total 会让「共 N 个」跟着搜索一起变小（实测：搜「功能3」时
+     * 显示成「共 10 个」，而真实是 39 个）—— 主人一看就以为插件丢了。
+     * 所以分母一律取 `featRows()`（全量），分子才用过滤后的 rows / apAll。 */
+    const allRows = featRows();
+    const allOwn = allRows.filter((f) => f.custom).length;
+    const sysCount = allRows.length - allOwn;              // 系统自带的功能
+    const dirCount = featApPlugins.length;                 // 插件目录里一共几个（不受搜索影响）
+    const total = allRows.length + dirCount;
+    const offAll = allRows.filter((f) => !f.enabled).length
+      + featApPlugins.filter((p) => !p.enabled).length;
+    const filtering = Boolean(featQuery.trim()) && (rows.length + apAll.length) < total;
+    let head;
+    if (filtering) {
+      head = `筛出 ${rows.length + apAll.length} 个 / 共 ${total} 个`;
+    } else if (allOwn || dirCount) {
+      /* 有自己加的就拆开写，让主人对得上账 */
+      const mine = allOwn + dirCount;
+      head = `${total} 个插件（系统 ${sysCount} · 自己加 ${mine}）`;
+    } else {
+      head = `${total} 个插件（全是系统自带）`;
+    }
     featHint.textContent = offAll ? `${head} · ${offAll} 个关着` : `${head} · 全开`;
   }
   paintFeatNow();
@@ -17895,7 +18648,15 @@ document.getElementById('idSave').onclick = () => saveIdentityEdit();
   const setDefBtn2 = document.getElementById('idSetDefault');
   if (setDefBtn2) setDefBtn2.onclick = async (ev) => {
     ev.preventDefault();
-    if (!idState.sel) return;
+    /**
+     * 【2026-11-22 修·主人报「设为默认点了没用」】
+     *
+     * 原来这里写的是 `if (!idState.sel) return;` —— 但后端 identityState() 返回的是
+     * `{current, identities, ...}`，压根没有 `sel` 这个字段。于是这个判断恒为真，
+     * 一点按钮就静悄悄 return，什么都不发、什么都不提示（主人说的「点了没用」）。
+     * 正确要做的是「面板里正在选中哪个」，存在前端自己的 idSel 里。
+     */
+    if (!idState || !idSel) return;
     /**
      * 【2026-11-11 修·主人报「设为默认会把恢复出厂默认设成默认」】
      *
@@ -17913,7 +18674,7 @@ document.getElementById('idSave').onclick = () => saveIdentityEdit();
     };
     const r = await fetch('/api/identity/as-default', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: idState.sel, patch: _patch }),
+      body: JSON.stringify({ id: idSel, patch: _patch }),
     }).then((x) => x.json()).catch(() => null);
     const tip = document.getElementById('idTip');
     if (!r || r.error) { if (tip) tip.textContent = '没设成：' + ((r && r.error) || '网络问题'); return; }
@@ -17926,10 +18687,11 @@ document.getElementById('idSave').onclick = () => saveIdentityEdit();
   const restDefBtn2 = document.getElementById('idRestoreDefault');
   if (restDefBtn2) restDefBtn2.onclick = async (ev) => {
     ev.preventDefault();
-    if (!idState.sel) return;
+    // 【2026-11-22 修】同「设为默认」：idState.sel 不存在，判断恒真导致点了没反应。用 idSel。
+    if (!idState || !idSel) return;
     const r = await fetch('/api/identity/restore-default', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: idState.sel }),
+      body: JSON.stringify({ id: idSel }),
     }).then((x) => x.json()).catch(() => null);
     const tip = document.getElementById('idTip');
     if (!r || r.error) { if (tip) tip.textContent = '没恢复成：' + ((r && r.error) || '网络问题'); return; }
@@ -20005,60 +20767,35 @@ function appendTurnUsage(u, at, modelOverride, host, underMsg, replyChars, userC
    * 也不再挂悬停说明 —— 主人要的就是一个干净的数字。真要核对就翻服务端日志。
    */
   segs.push(mk(fmtTok(total) + ' tokens', 'tt'));
-  row.append(...segs);
 
-  // 花了多少钱。
-  // 【2026-11-02 改】优先用「这一轮当时存下来的模型名」（u.model，服务端写进 _usage 的），
-  // 其次才是传进来的 / 当前会话的 —— 主人在会话里换过模型，旧轮次还得按旧价算。
-  // 以前只用「现在用哪个」，一换模型历史全按新价重算，而且新模型认不出就整行不报价。
-  const model = String(u.model || '') || String(modelOverride || '')
-    || (typeof turnModelName === 'function' ? turnModelName() : '') || '';
-  const money = costOf(model, u);
-  if (money) {
-    row.append(mk('·', 'sep'));
-    // 倍率不是 1 就标出来：主人看到「×1.5」才知道这钱是按中转站的价算的，不是官方价
-    const rateMul = Number(money.markup || 1);
-    const mkTxt = Math.abs(rateMul - 1) > 1e-9 ? '（×' + (Math.round(rateMul * 100) / 100) + '）' : '';
-    const yen = mk('≈' + moneySign() + fmtMoney(inMoney(money.cost)) + mkTxt + (money.off ? '（谷）' : ''), 'cost');
-    row.append(yen);
-  } else if (model) {
-    // 【2026-11-02】价目表里没这个模型：别整行不报价让人以为坏了，明说一句为什么。
-    // 以前这里静默跳过 → 主人看到的就是「花费不显示了」。
-    row.append(mk('·', 'sep'));
-    const noRate = mk('没这个模型的价', 'na');
-    noRate.title = '价目表里没有「' + model + '」这条，算不出钱来。'
-      + '\n要么是自建/中转的模型名，要么是新模型还没加进 RATES（public/index.html 里那张表）。'
-      + '\ntoken 数是真数，可以照常看。';
-    row.append(noRate);
-  }
-
-  // 【2026-11-11 上下文用量百分比】静默小尾巴。pin = 最后一次请求的 prompt_tokens，
-  // 口径跟上面那条注释一致（上下文 = 最后一次请求有多大），拿它除以模型窗口。
-  // 模型没标注窗口（known:false）就不显示 —— 不猜。
-  try { appendCtxUsagePct(row, model, pin); } catch (e) {}
-
-  // 分支按钮不在这儿了 —— 见 attachBranchBtn：它现在贴着每条消息的气泡。
-
-  // host 是「画进哪个容器」：实时那一轮不传，直接挂到 log 上；
-  // 回放历史时传 frag，否则 renderTurns 最后的 log.replaceChildren(frag) 会把它一起冲掉（真踩过）。
-  /* 【2026-11-05 加·这一轮跑了多久】
+  /**
+   * 【2026-11-22 主人】「末尾那串 ↑输入 · ↓输出 · N tokens · ≈￥x · ▓ 0% 只留前三项」
    *
-   * 主人要的：在 tokens 消耗那行右边显示本轮耗时。
+   * 删掉两段：
+   *  · 价格（≈￥0.0036 / （谷）/（×倍率））—— 主人不想在气泡底下看见钱；
+   *  · 上下文百分比（▓ 0%）—— 同理，那是个诊断数字，不是聊天该看的东西。
+   * 两个都还能在别处查：价目表在模型面板，用量在服务端日志。
+   * 注意 costOf / appendCtxUsagePct 函数本体**留着**，别的地方还在用。
+   */
+
+  /* 【2026-11-05 加·这一轮跑了多久】主人要的：token 数后面显示本轮耗时。
    * 数据来自后端 usage._ms —— 在 runWithToolContext 那个统一出口补的，
    * 跟着 usage 一起落盘，所以重绘历史、切走再回来都还在。
-   * 旧消息没有这个字段，就不显示（不拿「现在 - 创建时间」瞎凑）。
-   */
+   * 旧消息没有这个字段，就不显示（不拿「现在 - 创建时间」瞎凑）。 */
   try {
     const ms = Number(u && u._ms);
     if (Number.isFinite(ms) && ms > 0) {
       const dur = document.createElement('span');
       dur.className = 'usageMs';
-      dur.textContent = '· ' + turnElapsedText(ms);
+      dur.textContent = ' · ' + turnElapsedText(ms);
       dur.title = '这一轮从开口到说完，一共 ' + (ms >= 60000 ? Math.round(ms / 1000) + ' 秒' : ms + ' 毫秒');
-      row.appendChild(dur);
+      segs.push(dur);
     }
   } catch (e) {}
 
+  row.append(...segs);
+  // host 是「画进哪个容器」：实时那一轮不传，直接挂到 log 上；
+  // 回放历史时传 frag，否则 renderTurns 最后的 log.replaceChildren(frag) 会把它一起冲掉（真踩过）。
   (host || log).appendChild(row);
   if (!host) noteNewContent();
 }
@@ -20439,6 +21176,16 @@ async function loadTopCfg() {
   // 左上角那竖列「屋里的人」也是跟着会话走的
   try { refreshWhoRail(); } catch { /* 忽略 */ }
   if (!selectedId) return;
+  /**
+   * 【2026-11-25 加·切会话之后「打开工作目录」那个 title 还是上一条会话的路径】
+   *
+   * title 是 paintHealth 用 `/api/health?sid=…` 的 `workspace` 写的。
+   * 可切会话时只走了 loadTopCfg（它只拉 session-config），没人重拉 health ——
+   * 于是鼠标悬停看到的路径停在上一个会话，点开的却是新的那个。
+   *
+   * 这里补一次：不阻塞任何东西（不 await），失败了也不影响切会话。
+   */
+  try { syncHealth(); } catch { /* 忽略 */ }
   const r = await fetch(`/api/session-config?sessionId=${encodeURIComponent(selectedId)}`)
     .then((x) => x.json()).catch(() => null);
   if (!isCurrent() || !r || r.error) return;
@@ -21218,7 +21965,13 @@ async function runFind() {
     }
     row.onclick = async () => {
       setFind(false);
-      await switchSession(h.id);
+      /* 【2026-11-28 修·搜索结果也是切会话，附件要跟着存/取】
+       * 这里原来直调 switchSession，绕过了 switchSessionSafe 里那两句
+       * stashAttachments / restoreAttachments —— 结果：从搜索结果跳过去，
+       * 刚挑好的附件没了，而且再切回来也不会回来（旧会话那份早被
+       * switchSession 里那句 `window.attachments = []` 清空了）。
+       * 切会话的三条入口（点列表 / 新建 / 搜索跳转）必须走同一条路。 */
+      await switchSessionSafe(h.id);
       sessDlg.close();
       // 跳到命中的那一条：给它加一下高亮，免得找不到
       const idx = h.samples[0] ? h.samples[0].idx : -1;
@@ -21284,6 +22037,9 @@ document.getElementById('sessBulkDel').onclick = async () => {
     paintBulkCount();
     return;
   }
+  /* 【2026-11-23 加】会话没了，它名下那份待发附件也别再占 localStorage（不然删得越多，
+   * 那些再也用不上的 dataUrl 就一直烂在盘上）。 */
+  try { for (const _sid of ids) window.dropAttachmentsOf(_sid); } catch {}
   picked.clear();
     try {
       if (hasCur) {
@@ -21402,6 +22158,8 @@ sessList.addEventListener('click', async (e) => {
     // 2026-10-26 主人报「删除失败」，其实是会话被保护拦住了，界面把原因吞了。
     if (r && r.refused) { alert('删不了：' + (r.error || '这个会话现在不能删')); return; }
     if (!r || r.error) { alert('删除失败' + (r && r.error ? '：' + r.error : '')); return; }
+    /* 【2026-11-23 加】这个会话没了，它名下那份待发附件一起清掉（同批量删除）。 */
+    try { window.dropAttachmentsOf(id); } catch {}
     try {
       if (id === sessionId) {
         // 删的就是当前这个：自动切到另一个（或新建一个），然后彻底回到能打字的状态
@@ -21658,8 +22416,14 @@ async function createSession() {
  * 等于「用她开一个新会话」（多开）。没给就是普通新会话（小鱼）。
  * @param {{quiet?: boolean, title?: string, agentId?: string, agentIds?: string[]}} opts
  */
-/* 【调试】让外部能把界面切到某个会话，用来复现「跑动中切走再切回」 */
-try { window.__xySwitch = (id) => switchSession(id); } catch {}
+/* 【调试】让外部能把界面切到某个会话，用来复现「跑动中切走再切回」
+ * 【2026-11-28 修·调试出口也得走正门】
+ * 原来这里是裸 switchSession(id) —— 探针/外部脚本用它切会话时，
+ * 附件的「切走存、切回取」全被绕过，我在写 check-attach-per-session 时
+ * 自己就被它糊出一屏假红（附件明明没回来，可代码是对的）。
+ * 调试口存在的意义是「复现主人的路」，不是「走一条主人走不到的路」——
+ * 所以它必须跟点列表、搜索结果、恢复历史段一样走 switchSessionSafe。 */
+try { window.__xySwitch = (id) => window.switchSessionSafe(id); } catch {}
 
 async function createSessionEx(opts = {}) {
   const { quiet = false, title = '', agentId = '', agentIds = [] } = opts;
@@ -22070,6 +22834,12 @@ const PROVIDERS = [
     hint: '地址已经带到 /v1，直接填这个就好。',
   },
   {
+    key: 'a6api', name: 'A6聚合', base: 'https://api.a6api.vip/v1',
+    match: /a6api/i,
+    models: ['deepseek-v4.1-flash', 'deepseek-v4.1', 'deepseek-v4-pro'],
+    hint: '地址已经带到 /v1，直接填这个就好。',
+  },
+  {
     key: 'openai', name: 'OpenAI 官方', base: 'https://api.openai.com/v1',
     match: /api\.openai\.com/i,
     models: ['gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-4o', 'gpt-4o-mini'],
@@ -22467,7 +23237,15 @@ if (mdlDiscoverBtn) {
          *
          * 现在按类型挑那一把（image 表单问 image key）就问它一个，
          * 返回的 ids 全部属于当前这把。kind 照旧带上，服务端靠它选 key。 */
-        body: JSON.stringify({ base, key, kind: (document.querySelector('input[name="mdlKind"]:checked') || {}).value || '' }),
+        body: JSON.stringify({
+          base,
+          key,
+          kind: (document.querySelector('input[name="mdlKind"]:checked') || {}).value || '',
+          /* 【2026-11-22】告诉服务端这是「编辑已有模型」还是「新增」：
+           * 编辑态下面板里 Key 框本来就是空的（后端不回传明文），需要服务端拿已存的 key 兜底；
+           * 新增态没填 key 就该直接拒绝 —— 不能偷偷用别的账号的 key 拉一堆模型出来。 */
+          editing: Boolean(mdlEditing),
+        }),
       }).then((x) => x.json()).catch(() => null);
       if (r && r.ok && Array.isArray(r.ids) && r.ids.length) {
         mdlDiscovered = { base, ids: r.ids };
@@ -22476,10 +23254,12 @@ if (mdlDiscoverBtn) {
          * 局部改动：id 排序保持服务商给的顺序（toSorted 不一定有，用 slice）。 */
         saveModelIdCache(base, r.ids);
         paintModelPicker(base);
-        /* 【2026-11-18 补】同地址上还存着别的 key 时，把这件事说清楚 ——
-         * 主人可能以为「只有这几个模型」，其实是另一把 key 能看的组。
-         * 只在多于一把时提示，一把的时候一个字都不加（别没事找话）。 */
-        if (mdlModelHint && !opts.silent && Number(r.keyCount) > 1) {
+        /* 【2026-11-22 主人】拉到之后明确告诉他「这批是拿哪把 key 拉的」，
+         * 免得又出现「我没填 key 怎么也有列表」这种摸不着头脑。 */
+        if (mdlModelHint && !opts.silent && r.keyHint) {
+          mdlModelHint.className = 'hint';
+          mdlModelHint.textContent = r.ids.length + ' 个模型（用' + r.keyHint + ' 拉的）';
+        } else if (mdlModelHint && !opts.silent && Number(r.keyCount) > 1) {
           mdlModelHint.className = 'hint';
           mdlModelHint.textContent = `${r.ids.length} 个模型（只属于当前这把 Key；这个地址还存着 ${r.keyCount - 1} 把，想看那批就把那条 Key 填进来再拉）`;
         }
@@ -22865,27 +23645,11 @@ function formPayload() {
   if (mdlEditing) payload.id = mdlEditing;
   // 生图那条走另一个端点；不带着它，后端只能当聊天模型存，测连通也会问错地方
   payload.kind = (mdlKindImage && mdlKindImage.checked) ? 'image' : 'chat';
-  // 倍率：空着就是 1（官方原价）。不做四舍五入到整数 —— 0.8 折很常见。
-  {
-    // 四格价目：填几格算几格，全空就不发（后端会当成「没填」，照官方价算）
-    const numOrNull = (el) => {
-      if (!el) return null;
-      const raw = String(el.value || '').trim();
-      if (!raw) return null;
-      const n = Number(raw);
-      return Number.isFinite(n) && n >= 0 ? n : null;
-    };
-    const price = {
-      inMiss: numOrNull(mdlPriceIn),
-      inHit: numOrNull(mdlPriceInHit),
-      out: numOrNull(mdlPriceOut),
-      cacheWrite: numOrNull(mdlPriceCW),
-    };
-    const any = Object.values(price).some((v) => v !== null);
-    payload.price = any ? price : null;
-    payload.priceCurrency = (mdlPriceUsd && mdlPriceUsd.checked) ? 'usd' : 'cny';
-  }
-    /* 【2026-11-01 倍率栏删了】不再读它。payload.markup 不传，服务端按 1 处理。 */
+  /* 【2026-11-22 主人】价格四格那栏已经整块删了（模型面板里不再填价），
+   * 所以这里**不再提交 price / priceCurrency**：
+   *  · 真传 null 会把老模型上已经填过的自定义价洗掉 —— 那才是坑；
+   *  · 不传 = 后端保持原值，新模型照官方价目表算。
+   * moneyCurrency（记账币种）是全局设置，跟单个模型无关，也不在这里改。 */
   return payload;
 }
 

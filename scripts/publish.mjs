@@ -82,6 +82,25 @@ const PRIVATE_ONLY = ['.private', '.drafts', '.local'];
 
 const EXCLUDE_EXT = new Set(['.log', '.bak', '.tmp', '.pyc', '.ps1.txt']);
 
+/**
+ * 【白名单·scripts/ 下 `_` 开头、允许随发布一起出门的基建模块】
+ *
+ * 只写**基名**（不带 .mjs），键的顺序无所谓。这里的每一条都是「别的机器上跑门禁要用到」的：
+ *   _base / _cdp-connect / _cdp-port / _harness_util / _test-instance / _ui-src
+ *        —— 2026-11-15 注释点名「必须发」，否则别人复现不了 UI 检查；
+ *   _isolate-env / _tmp / _sweep-tmp
+ *        —— 落盘隔离、临时目录、磁盘闸，门禁入口就 import 它们；
+ *   _gen-prompt
+ *        —— check-factory-prompt 消费它的 stdout，属于出厂底线链路。
+ *
+ * 任何**不在**这张表里的 `_*.mjs`，一律视为一次性探针，不进发布物。
+ */
+const SCRIPT_BASENAME_ALLOW = {
+  '_base': 1, '_cdp-connect': 1, '_cdp-port': 1, '_gen-prompt': 1,
+  '_harness_util': 1, '_isolate-env': 1, '_sweep-tmp': 1,
+  '_test-instance': 1, '_tmp': 1, '_ui-src': 1,
+};
+
 /** 文件名这些前缀/片段的，一律不发（测试探针、临时文件） */
 const EXCLUDE_PATTERNS = [
   /^__/, /^_?probe-/, /\.probe\./, /-probe\./, /^\./, /~(\d+)?$/,
@@ -109,6 +128,27 @@ const EXCLUDE_PATTERNS = [
    * 现在放宽成不带连字符：_patch 开头的无论后面接 - 还是 _ 一律不发。
    * 这一串前缀的共同点都是「我干活时临时敲的工具」：都不该带着本机路径出门。 */
   /^_t_/, /^_tmp/, /^_patch/, /^_peek-/, /^_dbg/, /^_cmp/, /^_hunt/, /^gen-actor-test\.mjs$/,
+  /* 【2026-11-27 加·「探针」类临时脚本也不发（按模式，不按名字列举）】
+   *
+   * check-release-boundary 卡在这一步跑不下去：`publish --dry` 直接中止，
+   * 报 `scripts/_probe_ws.mjs` / `scripts/_snaptest.mjs` / `_probe_ws2.mjs`
+   * 写死了本机绝对路径。它们都是干活时临时敲的探针（读本机 sessions、
+   * 验某个函数的返回值、往本机 dump/ 写文件），既没进 git 也不该出门。
+   *
+   * 它们躲过排除规则的原因是**扩展名**：`^_(?!.*\.mjs$)` 只挡非 .mjs，
+   * 而探针恰好都是 .mjs —— 于是被当成「基建」放行了。
+   *
+   * 【为什么这次不逐个列名字】
+   * 我第一版就是写 `/^_probe_ws\.mjs$/` + `/^_snaptest\.mjs$/` 两条，
+   * 结果紧接着又冒出一个 `_probe_ws2.mjs` —— 这就是上面 2026-11-18 那段
+   * 已经检讨过的「打地鼠」老毛病，我在同一段话下面又犯了一次。
+   * 换成模式：`_probe` / `_probe-` / `_probe_` 开头的一律不发，
+   * 外加 `_snaptest`。判据是**名字的语义**（探针/试手），不是这一次恰好叫啥。
+   *
+   * 注意跟「基建」的区别：`_base` / `_cdp-connect` / `_cdp-port` /
+   * `_harness_util` / `_test-instance` / `_ui-src` 这些是给别人复现用的，
+   * 必须发；探针是我一次性敲的，发出去只会带本机路径。 */
+  /^_probe[-_]/, /^_snaptest\.mjs$/,
   /**
    * 【2026-11-18 加·`_` 开头的只放行 .mjs】
    *
@@ -127,6 +167,24 @@ const EXCLUDE_PATTERNS = [
    * 打地鼠式黑名单在这里是错的方法 —— 漏一个就是一次泄漏。
    */
   /^_(?!.*\.mjs$)/,
+  /**
+   * 【2026-12-03 再修一次·「_ 开头的 .mjs 都可能是基建」这个假设已经破了】
+   *
+   * 上面那条 `/^_(?!.*\.mjs$)/` 只挡「_ 开头且不是 .mjs」，它默认
+   * 「scripts/ 下 _ 开头的 .mjs 全是基建」。12-03 实测被打破：
+   * 另一个会话排查 #83 压缩问题时落了一批一次性探针
+   * `scripts/_p83_all.mjs` / `_p83_dig2.mjs` … 共 21 个，
+   * 全都硬编码 `C:/Users/<本机用户名>/AppData/Roaming/小鱼Agent/data`
+   * 和 `D:/小鱼Agent/...`。它们全被 `.gitignore` 的 `_*.mjs` 挡住了（git 看不见），
+   * 但 `collectFiles` 走的是**文件系统**，于是照样会被打进发布包。
+   * 这一发是 `check-release-boundary` 抓出来的（`publish --dry` 敏感扫描中止），
+   * 也就是说**那条门禁这次拦下的是真的泄漏，不是误报**。
+   *
+   * 方法照旧：不再往黑名单加 `_p83`，而是**把基建名单写成显式白名单**。
+   * 新增 `_xxx.mjs` 要发布时，必须在这里签个到 —— 这是有意的摩擦：
+   * 一个基线文件一年加不了几次，而一次性探针每天都有。
+   */
+  new RegExp('^(?!(?:' + Object.keys(SCRIPT_BASENAME_ALLOW).join('|') + ')\\.mjs$)_'),
 
   /^run-all-checks\.mjs$/,
   /* 【2026-11-08 加·名字中间带 .bak 的备份会绕过扩展名规则】
@@ -169,7 +227,17 @@ function scanRules(extraNames) {
   const rules = [
     {
       id: 'win-user',
-      re: /C:[\\/]+Users[\\/]+(?!<|\{|\$|你|用户名|username|user\b)[A-Za-z0-9_.\-]+/gi,
+      /* 【2026-11-27 修·`C:\Users\...` 这种省略写法被误判成真用户名】
+       *
+       * 负向断言原来只排了 `<` `{` `$` 你/用户名/username/user，**没排点和省略号**。
+       * 而 `[A-Za-z0-9_.\-]+` 能把 `...` 里那个 `.` 吃下去 —— 于是注释里写
+       * `C:\Users\...\.state\slim\...`（明明是"此处省略"，一个字都不是真的）
+       * 也会被报成「Windows 用户目录里的真实用户名」，害得 `publish` 直接中止。
+       * 实测 `src/compact-core.mjs` 三处注释全栽在这，一条真泄漏都没有。
+       *
+       * 现在把 `\.`（后面紧跟点）和 `…` 一起排掉：省略号不是人名。
+       */
+      re: /C:[\\/]+Users[\\/]+(?!<|\{|\$|你|用户名|username|user\b|\.{2}|…)[A-Za-z0-9_-][A-Za-z0-9_.\-]*/gi,
       why: 'Windows 用户目录里的真实用户名',
       /* 【2026-11-10】测试基建脚本里写死本机路径是它的职责（隔离实例按真实
        * 数据目录建副本），跟 check-*.mjs 一样：用户拿 exe 用不上，不外发。
@@ -178,7 +246,9 @@ function scanRules(extraNames) {
     },
     {
       id: 'win-user-any',
-      re: /[Cc]:[\\/]Users[\\/](?!<|\{|%|\$|你|用户名|username)[^\s"'`<>)\]]{1,60}/g,
+      /* 同上：`C:\Users\...` 是省略写法，不是真路径。`[^\s...]` 会把 `...` 整段吃下去，
+       * 所以这里在负向断言里排掉「紧跟两个点以上」。 */
+      re: /[Cc]:[\\/]Users[\\/](?!<|\{|%|\$|你|用户名|username|\.{2}|…)[^\s"'`<>)\]]{1,60}/g,
       why: '写死的 Windows 用户绝对路径',
       skipFiles: ['scripts/_test-instance.mjs'],
     },
@@ -245,15 +315,22 @@ function scanRules(extraNames) {
   const personaPublic = [
     'scripts/publish.mjs', 'scripts/auto-publish.mjs', 'persona/xiaoyu.md',
     'persona/FACTORY-PROMPT.md',
-    /* 【2026-11-15 晚·主人明确要求「把当前的几个智能体（包括【鲸鱼娘】）连同出厂快照人设一起发布」】
+    /* 【2026-11-27 删·发布只留小鱼和小鲸】
      *
-     * persona/agents/*.md 是**出厂智能体卡的人设正文**（小白曦 / 旁白 / 鲸鱼娘），
-     * 由 agent-presets.mjs 在每台新机器第一次启动时铺成卡片。
-     * 它们必然命中 local-persona 片段 —— 因为出厂定稿本来就是从主人那套改出来的，
-     * 这跟 persona/xiaoyu.md、FACTORY-PROMPT.md 完全同一个道理：
-     * 出厂默认是给人装机看的，必须发；本机私设（.state/）才是不能发的。
-     * 只放行这三个文件，别的一律照旧拦。 */
-    'persona/agents/xiaobaixi.md', 'persona/agents/pangbai.md', 'persona/agents/jingyuniang.md',
+     * 这里原来放行 `persona/agents/{xiaobaixi,pangbai,jingyuniang}.md` 三份
+     * 出厂智能体人设正文。主人要求发布物里不再带这三个智能体，
+     * 那三份文件已经删除，放行项一并去掉（留着就是指向不存在文件的死配置）。
+     * 现在 `persona/agents/` 是空目录，`AGENT_PRESETS` 也是空数组 ——
+     * 出厂卡只剩 `src/agents.mjs` 里 builtin 的小鱼、小鲸。
+     */
+    /* 【2026-11-22 加·手机版内置人设同性质】
+     *
+     * mobile/.../LocalChatActivity.java 里的 DEFAULT_PERSONA 是**手机版出厂人设**：
+     * 主人明确要求「给小鱼Agent手机版内置以下人设」，装到任何一台手机上首次启动
+     * 就该是这一套。它命中 local-persona 片段是因为出厂定稿本来就沿用主人那套
+     * （跟 persona/xiaoyu.md、FACTORY-PROMPT.md 一模一样的关系），不是泄露私设。
+     * 本机私设仍然只活在 .state/ 里，照旧不外发。 */
+    'mobile/app/src/main/java/com/xiaoyu/agent/mobile/LocalChatActivity.java',
   ];
   for (const [i, frag] of mine.entries()) {
     const esc = frag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

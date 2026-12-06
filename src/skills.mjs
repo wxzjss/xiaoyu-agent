@@ -41,6 +41,24 @@ function skillsDir() {
   return user;
 }
 
+/**
+ * 【2026-11-22 修·随包新技能永远到不了老用户手里】
+ *
+ * 上面那条「用户目录有东西就用用户那份」是**二选一**。后果：
+ * 这台机器上 <dataDir>/skills/ 早在 11-05 就有 5 份了，于是
+ * **以后随包新增的技能，一个都进不来** —— 打包带了也没用，索引里不出现。
+ * 表现就是「明明加了技能，她好像不会」。
+ *
+ * 改成**两份都扫、同名以用户那份为准**（用户复制一份出来改，仍然能覆盖出厂版）。
+ * 顺序：用户目录在前 → 后面遇到同名就跳过，等于用户那份赢。
+ */
+function skillDirs() {
+  const list = [];
+  try { list.push(join(config.dataDir, 'skills')); } catch {}
+  try { list.push(join(config.root, 'skills')); } catch {}
+  return list.filter((d, i, a) => d && a.indexOf(d) === i && existsSync(d));
+}
+
 /** 名字只许字母数字横线，防路径穿越 */
 function safeName(raw) {
   const s = String(raw || '').trim();
@@ -50,14 +68,76 @@ function safeName(raw) {
 /**
  * 解析 frontmatter（只认最简单的 `key: value`，不引第三方 yaml）。
  * 认不出的行原样跳过 —— 宁可少读一个字段，也别让整份 skill 打不开。
+ *
+ * 【2026-11-27 修·YAML 折叠块写法被读成字面量 `>-`】
+ *
+ * 起因：想把 CLI-Anything（HKUDS，6.6 万 star）生成的 SKILL.md 拿来直接用。
+ * 它的 frontmatter 长这样：
+ *
+ *     ---
+ *     name: >-
+ *       cli-anything-gimp
+ *     description: >-
+ *       Command-line interface for Gimp - A stateful command-line interface ...
+ *     ---
+ *
+ * 老解析器只认单行 `key: value`，于是把 `>-` 这四个字符当成了值本身 ——
+ * 实测 `meta.name === '">-"'`、`meta.description === '">-"'`。
+ * 后果不是"少读一个字段"，是**这个技能在索引里叫 `>-`、描述也是 `>-`**：
+ * 她看到的是一行没有意义的乱码，等于这个技能根本没装上。
+ *
+ * 现在补上 YAML 的三种折叠/字面块：`>` `>-` `|` `|-`（前两种折成一行，后两种保留换行），
+ * 以及它们带缩进的续行。普通单行写法行为完全不变 —— 老技能一个字都不受影响。
  */
 function parseFrontmatter(text) {
   const s = String(text || '');
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(s);
   if (!m) return { meta: {}, body: s.trim() };
   const meta = {};
-  for (const line of m[1].split(/\r?\n/)) {
-    const mm = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line.trim());
+  const lines = m[1].split(/\r?\n/);
+
+  /**
+   * 块标题：`key: >-` / `key: |` / `key: >` / `key: |+` 等。
+   * 注意 `>` `|` 后面允许跟 `+` / `-` 修饰符 —— 它们只影响末尾换行怎么处理，
+   * 这里一律按「去尾空白」处理，够用且不会错。
+   */
+  const BLOCK_HEAD = /^([A-Za-z_][\w-]*)\s*:\s*([>|])([+-]?)\s*$/;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const line = raw.trim();
+
+    /* ① 先看是不是折叠块 / 字面块的开头 */
+    const bh = BLOCK_HEAD.exec(line);
+    if (bh) {
+      const key = bh[1];
+      const style = bh[2];          // '>' 折叠成一行，'|' 保留换行
+      const collected = [];
+      let j = i + 1;
+      /* 续行：比 key 那行缩进更深的行（空行也算块的一部分，但只有夹在中间时才算） */
+      for (; j < lines.length; j += 1) {
+        const nxt = lines[j];
+        if (nxt.trim() === '') { collected.push(''); continue; }
+        /* 没缩进（或缩进更浅）= 块结束 */
+        if (!/^\s/.test(nxt)) break;
+        collected.push(nxt.trim());
+      }
+      /* 去掉尾部空行（YAML 的 `-` 修饰符语义） */
+      while (collected.length && collected[collected.length - 1] === '') collected.pop();
+      let v = style === '|'
+        ? collected.join('\n')
+        /* `>` 折叠：相邻非空行用空格连起来，空行变成段落分隔 */
+        : collected.reduce((acc, cur) => {
+            if (cur === '') return acc + '\n\n';
+            return acc === '' ? cur : (acc.endsWith('\n\n') ? acc + cur : acc + ' ' + cur);
+          }, '').trim();
+      meta[key] = v;
+      i = j - 1;                    // 跳过已消费的续行
+      continue;
+    }
+
+    /* ② 原来的单行写法，一字不动 */
+    const mm = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line);
     if (!mm) continue;
     let v = mm[2].trim();
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
@@ -80,35 +160,38 @@ export function listSkills({ force = false } = {}) {
   const now = Date.now();
   if (!force && now - _cache.at < 1500) return _cache.list;
 
-  const dir = skillsDir();
   const out = [];
-  let names = [];
-  try {
-    names = readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-      .filter((n) => safeName(n));
-  } catch {
-    _cache = { at: now, list: [] };
-    return [];
-  }
-
-  for (const n of names) {
-    const file = join(dir, n, 'SKILL.md');
-    if (!existsSync(file)) continue;
+  const seen = new Set();
+  for (const dir of skillDirs()) {
+    let names = [];
     try {
-      const st = statSync(file);
-      const { meta } = parseFrontmatter(readFileSync(file, 'utf8'));
-      out.push({
-        name: String(meta.name || n),
-        dirName: n,
-        description: String(meta.description || '').slice(0, 160),
-        when: String(meta.when || '').slice(0, 120),
-        size: st.size,
-        mtime: st.mtimeMs,
-      });
-    } catch {
-      /* 某一份坏了不影响别的 */
+      names = readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .filter((n) => safeName(n));
+    } catch { continue; }
+
+    for (const n of names) {
+      /* 用户目录排前面：同名已经在 seen 里，就跳过出厂那份（用户覆盖出厂） */
+      if (seen.has(n)) continue;
+      const file = join(dir, n, 'SKILL.md');
+      if (!existsSync(file)) continue;
+      try {
+        const st = statSync(file);
+        const { meta } = parseFrontmatter(readFileSync(file, 'utf8'));
+        seen.add(n);
+        out.push({
+          name: String(meta.name || n),
+          dirName: n,
+          dir,
+          description: String(meta.description || '').slice(0, 160),
+          when: String(meta.when || '').slice(0, 120),
+          size: st.size,
+          mtime: st.mtimeMs,
+        });
+      } catch {
+        /* 某一份坏了不影响别的 */
+      }
     }
   }
 
@@ -128,7 +211,7 @@ export function readSkill(name) {
     return { ok: false, error: '没有这个 skill：' + want + '。现有：' + names };
   }
   try {
-    const raw = readFileSync(join(skillsDir(), hit.dirName, 'SKILL.md'), 'utf8');
+    const raw = readFileSync(join(hit.dir || skillsDir(), hit.dirName, 'SKILL.md'), 'utf8');
     const { body } = parseFrontmatter(raw);
     if (!body.trim()) return { ok: false, error: '这份 skill 正文是空的：' + hit.name };
     const cut = body.length > MAX_BODY;

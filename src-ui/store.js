@@ -74,8 +74,55 @@ let _falseWriteTimer = 0;
 let _falseWriteSid = '';
 let _falseWritePrevLive = null;
 let _falseWritePrevTurns = 0;
+/** 【2026-11-22】工具卡延迟出场用的定时器句柄（见 _syncToolHold 那段） */
+let _toolRevealTimer = 0;
 /** 系统提示（报错 / 限流 / 断线）。老实现里它挂在屏幕末尾，下次整屏重画时被冲掉 —— 口径照旧。 */
 let notes = [];
+/**
+ * 【2026-11-22 主人要求·别一股脑挤一起：文字先出现，工具卡紧随其后】
+ *
+ * 主人原话：「我希望不要一股脑把所有消息出现的瞬间全挤一块渲染出来，
+ *            先渲染发的消息，消息渲染完了才渲染工具调用消息」。
+ *
+ * 病根不在数据顺序（服务端 items 本来就是 正文 → 工具，顺序是对的），
+ * 而在**同一拍快照里同时出现**：模型吐完一句、立刻发工具调用，
+ * 这两个变化落在同一次拉取里 —— React 一次 setState 就把正文和柜子
+ * 一起摆上屏，看着就是「凭空蹦出一整块」。正文的打字机还在慢慢吐，
+ * 柜子已经抢先压在上面了。
+ *
+ * 做法：新出现的工具卡先不进屏，记下「它第一次被看见的时刻」，
+ * 隔一小会儿（等正文那版先渲染出来）再放行。
+ *   · key = 该卡在直播清单里的 key（l-<下标>），换轮就换 key，不会串。
+ *   · 只延后**新出现**的卡；已经在屏上的卡不重复延后（否则柜子会一直闪）。
+ */
+const _toolsHold = new Map();     // key → 第一次被看见的时刻
+const TOOL_REVEAL_MS = 260;       // ≈ 正文那一段先渲染出来的时间
+/** 每拍快照进来时登记新工具卡的「出场时间」，并清理已经不存在的 */
+function _syncToolHold(live) {
+  const items = Array.isArray(live?.items) ? live.items : null;
+  if (!items) { if (!live) _toolsHold.clear(); return; }
+  const now = Date.now();
+  const alive = new Set();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || it.k !== 'tool') continue;
+    const key = 'l-' + i;
+    alive.add(key);
+    if (!_toolsHold.has(key)) _toolsHold.set(key, now);
+  }
+  for (const k of _toolsHold.keys()) if (!alive.has(k)) _toolsHold.delete(k);
+}
+/** 这张工具卡现在该不该出现（刚冒出来的先等一会儿） */
+function _toolVisible(key, now) {
+  const t = _toolsHold.get(key);
+  if (t === undefined) return true;        // 没登记过（历史/换屏）→ 不拦
+  return now - t >= TOOL_REVEAL_MS;
+}
+/** 有卡还在等 → 告诉外面「一会儿还要重画一次」 */
+function _anyToolHolding(now) {
+  for (const t of _toolsHold.values()) if (now - t < TOOL_REVEAL_MS) return true;
+  return false;
+}
 /** 历史窗口起点（只画最近 N 轮）。key 是 sid。 */
 const histWin = new Map();
 let seq = 0;
@@ -268,6 +315,52 @@ let _liveRestoreTimer = 0;
 let _liveRestoreSid = '';
 let _liveRestoreObj = null;
 
+/**
+ * 【2026-11-27 加·真增量落账（前端这一半）】
+ *
+ * 服务端在 text / reasoning 帧上带 ipt = { i, len }（见 server.mjs 的 send 里那段）。
+ * 这里把新字**就地**并进 live.items[i]，前端不必为每一块字再拉一次全量快照。
+ *
+ * 契约（宁慢一帧，不许画错）：
+ *   · 只要有一处对不上 —— 没带 ipt / i 越界 / item 类型不符 /
+ *     len 与本地长度不连续 / 不是当前会话 / 这一轮没在跑 —— 一律 return false，
+ *     调用方（public/index.html 的 SSE 循环）会退回 nudgeLive 拉快照对账。
+ *   · 增量只做「追加」，从不改结构、从不建 item：结构由服务端追加的事件决定。
+ *   · 不发通知的帧（空 text）也返回 true —— 它确实被消费了，没必要再拉快照。
+ *
+ * 为什么计数不用另开账本：item.t 的长度本身就是唯一真相。
+ * 另开一个 Map 迟早会和 items 漂移（切会话/回放/快照顶掉都会），而一致性正是这里最怕丢的东西。
+ *
+ * @param {string} sid 这一屏的会话 id
+ * @param {object} ev  SSE 帧
+ * @returns {boolean} true = 已就地落账；false = 请调用方退回快照
+ */
+export function applyLiveDelta(sid, ev) {
+  try {
+    if (!ev || typeof ev !== 'object') return false;
+    if (ev.type !== 'text' && ev.type !== 'reasoning') return false;
+    if (ev.notice) return false;
+    const p = ev.ipt;
+    if (!p || !Number.isInteger(p.i) || !Number.isFinite(p.len)) return false;
+    const st = logState();
+    if (String(st.sid || '') !== String(sid || '')) return false;
+    const live = st.live;
+    if (!live || live.running !== true) return false;
+    const items = Array.isArray(live.items) ? live.items : null;
+    if (!items) return false;
+    const it = items[p.i];
+    if (!it || typeof it.t !== 'string') return false;
+    const kind = ev.type === 'reasoning' ? 'think' : 'text';
+    if (it.k !== kind) return false;
+    const add = String(ev.text == null ? '' : ev.text);
+    if (it.t.length + add.length !== Number(p.len)) return false;
+    if (add) { it.t += add; bump(); }
+    return true;
+  } catch (e) {
+    try { console.warn('[live-delta] 增量落账出错，退回快照：' + String((e && e.message) || e)); } catch (e2) {}
+    return false;
+  }
+}
 /** 写直播 + 维护快照缓存（null = 这一轮收摊，缓存一起删） */
 function writeLive(sid, live) {
   const st = logState();
@@ -330,6 +423,11 @@ export function setHistory(sid, turns) {
   st.turns = Array.isArray(turns) ? turns : [];
   /* 【2026-11-12 修】原来这里无条件 st.live = null（换屏清直播）。清还是要清，
    * 但「切回一个正在跑的会话」时先用本会话上一份快照垫住那一拍 —— 见 liveCache 注释。 */
+  /* 【2026-11-27 恢复·同屏 + 不 running → 清 live】
+   * 同屏时历史才是真源：一轮跑完收尾之后，那份 live 快照已经过时，
+   * 留着会让屏幕上多一份「还在跑」的壳。
+   * 只在「不 running」时清 —— 正在跑的时候清掉会闪一下空白。 */
+  if (!changedScreen && st.live && st.live.running !== true) st.live = null;
   if (changedScreen) {
     const _pad = restoreLiveFor(_sid || effectiveSid());
     st.live = _pad;
@@ -457,9 +555,20 @@ export function setLive(sid, live) {
    * 现在她一开口干活（直播 running 进来）提示就收掉 —— 它的使命
    * 只是「你回来时交代一句」，不是常驻横幅。主人发话也一样收（见 pushPendingUser）。 */
   if (live?.running && notes.length) notes = [];
+  /* 【2026-11-22】登记这一拍新冒出来的工具卡，让它们比正文晚一小会儿出场 */
+  try { _syncToolHold(live || null); } catch {}
   writeLive(sid, live);
   if (!live || _nowFalse) settleScreenPending(st.turns);
   bump();
+  /* 还有卡在等出场 → 到点自己再 bump 一次，把它们放上屏（不靠下一拍恰好有事件） */
+  try {
+    if (_anyToolHolding(Date.now()) && !_toolRevealTimer) {
+      _toolRevealTimer = setTimeout(() => {
+        _toolRevealTimer = 0;
+        try { bump(); } catch {}
+      }, TOOL_REVEAL_MS + 30);
+    }
+  } catch {}
   return true;
 }
 
@@ -509,6 +618,7 @@ export function notify() {
 
 /** 乐观插入一句主人刚发的话。返回一个 id，落盘后由 dropPending 撤掉。 */
 export function pushPendingUser(o) {
+  try { window.dispatchEvent(new Event('xiaoyu:user-message')); } catch (e) {}
   const it = o || {};
   seq += 1;
   const item = {
@@ -753,6 +863,11 @@ window.__logStore = {
   notify,
   setHistory,
   setLive,
+  /* 【2026-11-27】真增量：public/index.html 的 applyLiveDelta 直接调它（唯一实现）。 */
+  applyLiveDelta,
+  /* 【2026-11-22】「这张工具卡现在能不能出场」——items.js 渲染时问的就是这一句。
+   * 判定只在这里做一份，免得两处各写一套阈值。 */
+  toolVisible: (key) => _toolVisible(String(key || ''), Date.now()),
   pushPendingUser,
   setPendingRewind,
   dropPending,
@@ -766,3 +881,6 @@ window.__logStore = {
   endEdit,
   getEdit,
 };
+
+/* items.js 在渲染里问「这张卡能不能出场」，挂一个扁平版（它没有 store 实例可用）。 */
+try { window.__xyToolVisible = (key) => _toolVisible(String(key || ''), Date.now()); } catch {}

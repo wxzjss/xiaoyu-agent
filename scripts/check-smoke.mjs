@@ -33,11 +33,21 @@ const HEAVY = /_t_cdp|\bconnect\(|Page\.reload|\bfetch\(|spawnSync\(|setTimeout\
  * 而且只要有人（我或智能体）刚改完没同步就红 —— 放进冒烟只会误导。
  * 真要查同步，单独跑 node scripts/check-live-sync.mjs。 */
 const SKIP = new Set(['check-bom.mjs', 'check-live-sync.mjs']);
+/**
+ * 【2026-11-27 加·显式纳入】
+ *
+ * 有些检查天生要起隔离实例（源码里有 fetch），会被上面的 HEAVY 判成「重型」而**永远不跑**。
+ * 代价是「文档说 ✅、代码是空的」能躺几个月：check-stream-delta 就是这样躺了一夜 ——
+ * 它验的「真增量 ipt」两端都没实现，而冒烟一次都没跑过它。
+ * 这类脚本列在这里，冒烟**必跑**：多花 10~20 秒，换「关键契约每天都被验」。
+ */
+const ALWAYS = new Set(['check-stream-delta.mjs']);
 
 const all = readdirSync(DIR)
   .filter((f) => /^check-.*\.mjs$/.test(f) && f !== 'check-smoke.mjs' && !SKIP.has(f))
   .sort();
 const light = all.filter((f) => {
+  if (ALWAYS.has(f)) return true;
   try { return !HEAVY.test(readFileSync(path.join(DIR, f), 'utf8')); } catch { return false; }
 });
 const skipped = all.length - light.length;
@@ -51,8 +61,10 @@ for (const f of light) {
   /* 【2026-11-16 修】不传 cwd 时子进程继承父进程 cwd —— 从 scripts/ 里跑冒烟，
    * 子进程 cwd 就是 scripts/，那些写 readFileSync('src/server.mjs') 的检查
    * 全变成 scripts/src/server.mjs 直接 ENOENT（假红）。这里钉死仓库根。 */
+  // 语法门禁逐个启动 Node，耗时随文件数增长。其他轻量检查维持原上限。
+  const timeout = f === 'check-syntax.mjs' ? 120_000 : 60_000;
   const r = spawnSync(process.execPath, [path.join(DIR, f)], {
-    encoding: 'utf8', timeout: 60 * 1000, cwd: __ROOT,
+    encoding: 'utf8', timeout, cwd: __ROOT,
   });
   const ms = Date.now() - one;
   slow.push([f, ms]);

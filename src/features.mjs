@@ -1041,6 +1041,36 @@ export function setFeatureFor(sessionId, id, on) {
 }
 
 /**
+ * 【2026-12-03 加·删会话时清这一桶 —— 补进 forgetEverythingAboutSession】
+ *
+ * `feature-by-session.json` 长这样：`{ "<会话id>": { "<功能id>": true } }`。
+ * `pruneBySession` 只剪「指向已不存在插件」的键，**从来不剪会话** ——
+ * 它的注释还特意写了这个取舍（「不做一次性删文件，那属于动主人数据」），
+ * 但那个取舍说的是**批量清垃圾**，不是「删会话时顺手清自己这一桶」。
+ *
+ * 实测：3 个键里 2 个指向已不存在的会话（`smvz2fosnib5k` / `probe-a`）。
+ * 危害同 admin-mode：id 一旦复用，新会话会**顶着别人设的开关**起来
+ * （比如「关掉屏幕感知」这条从没在新会话里点过，却已经生效），而且不报错。
+ *
+ * 只删这一个会话的那一桶，别的一律不碰。
+ *
+ * @returns {boolean} 真删掉了一桶才 true
+ */
+export function forgetFeatureSession(sessionId) {
+  const sid = String(sessionId || '');
+  if (!sid) return false;
+  try {
+    const all = readBySession();
+    if (!Object.prototype.hasOwnProperty.call(all, sid)) return false;
+    delete all[sid];
+    writeFileSync(BY_SESSION_FILE, JSON.stringify(all, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 界面上点开关走这里：**该按会话的按会话，该全局的全局**（GLOBAL_ONLY_FEATURES）。
  *
  * 缺 sessionId 时 setFeatureFor 会抛 400 —— 不许偷偷写全局。
@@ -1162,15 +1192,67 @@ export function setFeatureNumber(key, value) {
   return v;
 }
 
+/**
+ * 【2026-11-21 加·元工具不受功能开关管】
+ *
+ * expand_tools 不是「某个功能的手」，它是「把长尾工具的参数展开」这扇门
+ * （见 tool-deferral.mjs）。它没有归属功能，所以 TOOL_FEATURE 里查不到 ——
+ * 如果就这样让它过 isToolEnabled，会被判成「不认识的工具」直接禁用，
+ * 结果所有长尾工具在一档下永久不可用。
+ *
+ * 只放这一个。以后再加元工具，往这里加名字，别去 FEATURES 里虚挂一个功能。
+ */
+const META_TOOLS = new Set(['expand_tools']);
+
+/**
+ * 【2026-11-22 加】把元工具名单交出去，供启动自检认。
+ *
+ * server.mjs 启动时有一道自检：tools 数组里的工具如果不在
+ * TOOL_FEATURE / TOOL_OWNERS 里，就打「会被静默关闭，永远用不了」的告警。
+ * 那道自检漏了 META_TOOLS 这一层豁免 —— expand_tools 明明由
+ * isToolEnabled 里显式放行、功能上永远可用，却每次启动都被报一次假警。
+ * 假警的坏处不只是吵：真的漏登记时，人已经习惯性忽略这条告警了。
+ */
+export function metaToolNames() {
+  return [...META_TOOLS];
+}
+
 /** 现在能用的工具名。给了 sessionId 就按会话算，没给退回全局。 */
+/**
+ * 【2026-11-26 加·外部工具（MCP）永不掉线】
+ * 功能开关表是主人手动配的，MCP 工具运行时才出现，不可能在里面；而 isToolEnabled 对查不到
+ * 归属的工具 return false（不是 true）。不开这扇门，MCP 工具会「注册了但模型永远看不见」。
+ * 只改内存、不落盘：重启后由 mcp.mjs 重新登记，避免「上次开过的工具」变成幽灵。
+ */
+const ALWAYS_ON_TOOLS = new Set();
+
+export function registerAlwaysOnToolNames(names) {
+  for (const n of Array.isArray(names) ? names : []) {
+    const s = String(n || '').trim();
+    if (s) ALWAYS_ON_TOOLS.add(s);
+  }
+}
+
+export function isAlwaysOnTool(name) {
+  return ALWAYS_ON_TOOLS.has(String(name ?? ''));
+}
+
 export function enabledToolNames(sessionId = '') {
-  return getFeatures(sessionId).enabledTools;
+  const list = getFeatures(sessionId).enabledTools;
+  const miss = [...META_TOOLS].filter((n) => !list.includes(n) && !ALWAYS_ON_TOOLS.has(n));
+  /* 外部工具追加在最后：既有工具顺序一个字节都不变（前缀缓存不能因为接了个 MCP 就全废）。 */
+  const extra = [...ALWAYS_ON_TOOLS].filter((n) => !list.includes(n));
+  return [...list, ...(miss.length ? miss : []), ...extra];
 }
 
 /** 这个工具现在能不能用；不认识的工具一律当不能用。 */
 export function isToolEnabled(name, sessionId = '') {
   const key = String(name ?? '');
   const sid = String(sessionId || '');
+  /* 【2026-11-21】元工具永远可用，理由见上面 META_TOOLS 那段。 */
+  if (META_TOOLS.has(key)) return true;
+  /* 【2026-11-26】运行时登记的外部工具（MCP）同样永远可用 —— 它们没有功能归属可查。 */
+  if (ALWAYS_ON_TOOLS.has(key)) return true;
   /* 【2026-11-03】一个工具可能被好几个功能声明（spawn_worker 同时属于办事模式和智能体）。
    * 只要**任意一个**声明它的功能开着，这个工具就该能用 —— 不然关掉一个功能会把
    * 另一个功能悄悄弄死。没有 TOOL_OWNERS 记录的（老工具）退回单功能判断。

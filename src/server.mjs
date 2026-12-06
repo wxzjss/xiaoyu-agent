@@ -313,7 +313,17 @@ import {
   endpointFor,
   restoreEnvModel,
   probeEndpoint,
+  launchEntryFor,
 } from './models.mjs';
+/**
+ * 【2026-12-06 接线·主人 11-25 要的「模型没开就自动拉起」】
+ *
+ * 这个模块 11-25 就写好了（探端口、按配方 spawn、等就绪、并发去重），
+ * 但**全库一个调用方都没有** —— 功能只有一个壳，主人点了「测连通」还是连不上。
+ * 现在接三个入口：启动时、测连通、拉一下。三条都只对**本机地址 + 配了配方**的
+ * 那条生效，远程服务商一律跳过（`ensureLocalUp` 自己会判，这里不重复判断）。
+ */
+import { ensureLocalUp, warmActiveLocal } from './local-launch.mjs';
 /* 【2026-11-16 严检】本机 DeepSeek 的 import 一并删掉（模块已不存在） */
 import { loadRewinds, effectiveIndexes, createRewind, undoLastRewind, restoreWorkspace, restoreMemory } from './rewind.mjs';
 /* 【2026-11-15 加】折叠存档：让主人能在界面上翻原文、把某一段恢复回会话 */
@@ -6453,7 +6463,32 @@ const server = createServer(async (req, res) => {
       return json(res, 400, { error: 'invalid JSON body' });
     }
     try {
-      return json(res, 200, await testModel(payload ?? {}));
+      /* 【2026-12-06 接线·「测连通」先把本机服务拉起来】
+       * 主人点这颗按钮时心里想的是「到底通不通」，而不是「因为我没开服务所以不通」。
+       * 只等 20 秒：按钮上还挂着人，等太久比不通更难受；超时就把拉起的失败原因
+       * 一并带回去，界面能说清是「没起来」还是「起来了但连不上」。
+       * 远程地址 / 没配配方的那条，ensureLocalUp 直接返回 skipped/noRecipe，
+       * 行为跟接线前一模一样 —— 不能因为这次改动去动别人的网络请求。 */
+      let _launch = null;
+      try {
+        const _le = launchEntryFor({ id: payload && payload.id, baseURL: payload && payload.baseURL });
+        if (_le) {
+          _launch = await ensureLocalUp(_le, { waitMs: 20_000 });
+          if (_launch && _launch.started) {
+            try { console.log('[模型] 测连通前自动拉起本地服务：' + _le.name); } catch {}
+          }
+        }
+      } catch (e2) {
+        _launch = { ok: false, error: String((e2 && e2.message) || e2) };
+      }
+      const _tested = await testModel(payload ?? {});
+      if (_launch && _launch.started) {
+        return json(res, 200, {
+          ..._tested,
+          launched: { ok: _launch.ok === true, pid: _launch.pid ?? null, error: _launch.error || '' },
+        });
+      }
+      return json(res, 200, _tested);
     } catch (err) {
       return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
     }
@@ -6519,6 +6554,22 @@ const server = createServer(async (req, res) => {
     let _usedKeyHint = '';
     if (!_base0) return json(res, 400, { ok: false, error: '先填接口地址' });
     if (!/^https?:\/\//i.test(_base0)) return json(res, 400, { ok: false, error: '接口地址要以 http:// 或 https:// 开头' });
+
+    /* 【2026-12-06 接线·「拉一下」也要先把本机服务拉起来】
+     * 同一件事的三个入口（启动 / 测连通 / 拉一下），主人 11-25 那句话里的
+     * 三个场景一个都不能少。否则主人配好配方、先点「拉一下」——
+     * 界面只会说「拉不到模型列表」，看起来像地址填错了。
+     * 这里等 20 秒，失败不拦路：照常往下问 /models，让界面报真实的错误。 */
+    let _discoverLaunched = null;
+    try {
+      const _dle = launchEntryFor({ baseURL: _base0 });
+      if (_dle) {
+        _discoverLaunched = await ensureLocalUp(_dle, { waitMs: 20_000 });
+        if (_discoverLaunched && _discoverLaunched.started) {
+          try { console.log('[模型] 拉列表前自动拉起本地服务：' + _dle.name); } catch {}
+        }
+      }
+    } catch (e2) { _discoverLaunched = { ok: false, error: String((e2 && e2.message) || e2) }; }
 
     /**
      * 【2026-11-10 修·「拉一下」永远 401（主人报「拉一下会没拉到」）】
@@ -16876,6 +16927,19 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
          */
         try { if (typeof warmEnv === 'function') warmEnv().catch(() => {}); } catch {}
         try { if (typeof refreshDevice === 'function') refreshDevice().catch(() => {}); } catch {}
+        /**
+         * 【2026-12-06 接线·开机把「当前选中的那条」本地模型拉起来】
+         *
+         * 主人 11-25：「启动小鱼Agent时…如果没开就自动开」。
+         * 只拉**当前选中 + 配了配方 + 本机地址**的那一条，其余静默跳过；
+         * 失败只打一行日志，绝不让主程序起不来（`warmActiveLocal` 内部全包了 try）。
+         * 不 await：主人要的是「窗口已经能点了，服务在后台热起来」，
+         * 而不是开机多等十几秒白屏。
+         */
+        try {
+          const _warm = launchEntryFor({ id: (listModels() || {}).activeId });
+          if (_warm) warmActiveLocal(_warm).catch(() => {});
+        } catch { /* 配方读不出来不影响启动 */ }
         try {
           const _warmEnvTimer = setInterval(() => { try { warmEnv().catch(() => {}); } catch {} }, 10 * 60 * 1000);
           const _warmDevTimer = setInterval(() => { try { refreshDevice().catch(() => {}); } catch {} }, 60 * 1000);

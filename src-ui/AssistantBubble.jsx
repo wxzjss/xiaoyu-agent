@@ -144,13 +144,22 @@ export default function AssistantBubble({ it, ask, streaming, modelBadge }) {
     const w = wrap.current;
     if (!w) return;
     try { if (!w.querySelector('.msgTime') && window.attachTime) window.attachTime(w, it.ts); } catch (e) {}
-    if (it.cont) return;
+    /* 【2026-12-06 改】原来只判 `it.cont` —— 续接段一律不挂按钮，按钮就全堆在
+     * 这一轮的**第一段**上；一轮说说停停分成好几段时，那排按钮就卡在整轮中间
+     * （主人截图：按钮夹在「还剩下什么」和下一段之间）。现在 items.js 把
+     * 整轮级字段（rewindId / usageRow）挪到了续接链的尾巴并打 actionOwner，
+     * 同时给链头打 actionMoved —— 两个标记缺一不可：
+     *   · actionMoved（链头，cont=false）：它不满足下面的 `it.cont` 判据，
+     *     光加 actionOwner 会让**链头和链尾都挂一排按钮**（真机渲染实测到的）。
+     *   · actionOwner（链尾，cont=true）：它满足 `it.cont`，得放行。 */
+    if (it.actionMoved) return;
+    if (it.cont && !it.actionOwner) return;
     try { window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId)); } catch (e) {}
     try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
     try { window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []); } catch (e) {}
     try { window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts); } catch (e) {}
     try { window.attachCopyBtn && window.attachCopyBtn(w); } catch (e) {}
-  }, [it.rewindId, it.ts, it.cont, it.key, ask && ask.at, ask && ask.text]);
+  }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text]);
 
   /* 超过 4 万字的长回复折起来（阈值和原来一致；短回复一个字都不折） */
   useEffect(() => {
@@ -193,7 +202,13 @@ export default function AssistantBubble({ it, ask, streaming, modelBadge }) {
    * 那种情况下两段之间的 26px（.msg 的 padding-bottom，本来是给按钮让位的）
    * 就成了纯空隙；用 CSS 压回 6px，读起来仍是一段话。（见 items.js 2026-11-26 注释） */
   const contNextCls = it.contNext ? ' contNext' : '';
-  const cls = 'msg assistant' + contCls + contNextCls + (it.edited ? ' edited' : '') + (editing ? ' editing' : '') + (it.aside ? ' aside' : '');
+  /* 【2026-12-06 加】链尾虽然算续接段（cont），但它挂着按钮和用量行 ——
+   * `.msg.assistant.cont { padding-bottom: 6px }` 是按"续接段不挂按钮"写的，
+   * 光靠 actionOwner 这个 JS 字段 CSS 看不见，所以还要落到类名上，
+   * 由 `.msg.assistant.cont.actionOwner { padding-bottom: 26px }` 把让位空间要回来。
+   * （忘了这一笔的后果是真机量出来的：按钮和用量行挤在 6px 里，重叠 19px。） */
+  const ownerCls = it.actionOwner ? ' actionOwner' : '';
+  const cls = 'msg assistant' + contCls + contNextCls + ownerCls + (it.edited ? ' edited' : '') + (editing ? ' editing' : '') + (it.aside ? ' aside' : '');
 
   return (
     <div

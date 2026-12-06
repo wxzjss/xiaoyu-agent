@@ -467,6 +467,16 @@
     .msg.assistant.contNext { padding-bottom: 6px; }
     /* 续接段本身不再需要给左下角按钮留位（它们一个都不挂，见 AssistantBubble 的 if (it.cont) return） */
     .msg.assistant.cont { padding-bottom: 6px; }
+    /**
+     * 【2026-12-06 加·链尾那条仍然是续接段，但它挂着按钮和用量行】
+     *
+     * items.js 的收尾 pass 把整轮级的按钮/用量字段挪到续接链尾巴，并打 actionOwner。
+     * 上面 `.cont { padding-bottom: 6px }` 是按"续接段不挂按钮"写的，
+     * 链尾现在挂 —— 所以它得把那 26px 要回来，否则按钮和用量行又会叠一起
+     * （实测过：6px 的 padding 里塞按钮 22px + 用量行，重叠 19px）。
+     * 这一条必须放在 .cont 之后，同特异性靠源码顺序取胜。
+     */
+    .msg.assistant.cont.actionOwner { padding-bottom: 26px; }
 
 /**
  * 小鲸的气泡。

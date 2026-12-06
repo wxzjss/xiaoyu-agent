@@ -1299,6 +1299,70 @@ export function buildMerged(snap) {
   }
 
   /**
+   * 【2026-12-06 加·「编辑/分支/删除/复制」那排按钮归到续接链的**尾巴**】
+   *
+   * 主人报：「最后那一大段话是两段话在同一个气泡里，且【编辑】【分支】等按钮
+   * 显示在消息中间」。截图里按钮卡在「还剩下什么」那段末尾和下一段之间。
+   *
+   * 根子在这条链的两个设计叠在一起：
+   *   ① 一轮里「说 → 调工具 → 再说」被拆成多条 assistant（为了工具卡留在原位），
+   *      第 2 段起打 cont（不挂按钮、不画署名），第 1 段打 contNext。
+   *   ② `.msg.assistant.contNext { padding-bottom: 6px }` 把那 26px
+   *      （原本给按钮让的高度）压成 6px —— 可 contNext 恰恰打在**挂着按钮的那条**上。
+   *      实测（真浏览器，页面里手工构造两条 .msg 量矩形）：
+   *        按钮 top 298 / bottom 322，用量行 top 302 —— **按钮和用量行叠了 19px**；
+   *        而两段正文之间只有 18px，按钮就正好卡在中间那条缝里。
+   *
+   * 所以真正的修法不是调像素，是**把「整轮级」的那套东西挪到这一轮最后那段**：
+   *   · rewindId（编辑/分支/删除都靠它定位，必须用**链头**的 = 整轮的起点，
+   *     用链尾自己的下标会退掉前半段）
+   *   · usageRow / usage / replyChars / userChars（用量行，一轮只该有一行）
+   *   · model 只**复制**不搬：LogView 用 it.model 判「这一轮换没换模型」，
+   *     搬空链头会让模型标签整个消失（链尾是 cont，不画署名，标签没地方挂）
+   *
+   * 只处理紧邻的 assistant 链（中间隔着工具卡时不打 contNext，见上面 1289 行），
+   * 直播中的条目（isLive）一律跳过 —— 那一轮还在写，按钮本来就被 body.xy-busy 藏着。
+   */
+  for (let _i = 0; _i < items.length; _i++) {
+    const _head = items[_i];
+    /* 只有**链头**（不是续接段、也不是直播条目）才有资格当 head */
+    if (!_head || _head.kind !== 'assistant' || _head.cont || _head.isLive) continue;
+    /* 往后找「本轮最后一段正文」。**允许中间隔着工具卡/思考/文件**——
+     * 主人截图里那一段就是隔着工具说的，而 contNext 在隔工具时**不打**
+     * （那个标记只管两段之间的 6px 间距），所以这里不能拿 contNext 当判据，
+     * 否则「说一句 → 跑工具 → 再说一句」这种最常见的轮次仍然把按钮留在第一段。 */
+    let _lastAsstIdx = -1;
+    for (let _j = _i + 1; _j < items.length; _j++) {
+      const _x = items[_j];
+      if (!_x) break;
+      /* 【2026-12-06 修·插话不算「下一轮开始」】
+       * 第一版这里是无条件 `if (_x.kind === 'user') break;`，结果主人插一句嘴
+       * （steer）就把这一轮劈成两半：按钮留在**插话前**那一段，插话后那段正文
+       * 一个按钮都没有 —— 屏幕上又变成「按钮夹在消息中间」，跟主人报的那个
+       * 症状一模一样，只是触发条件是插话。
+       * 这里的口径跟上面 1223 行一致：**插话是插进当前这一轮中间的一条 user，
+       * 不是主人新开的一轮**，所以它不该截断扫描。 */
+      if (_x.kind === 'user' && !(_x.steer || Number.isFinite(_x.steerAt))) break;
+      if (_x.kind === 'assistant') {
+        if (_x.isLive) break;                        /* 还在写，别动 */
+        if (!_x.cont) break;                         /* 另一轮的第一段 */
+        _lastAsstIdx = _j;
+      }
+    }
+    if (_lastAsstIdx < 0) continue;                  /* 本轮只有一段，什么都不用改 */
+    const _tail = items[_lastAsstIdx];
+    if (!_tail || _tail === _head) continue;
+    _tail.actionOwner = true;
+    _tail.rewindId = _head.rewindId;                 /* 整轮起点，不是链尾自己的下标 */
+    if (_head.usageRow) { _tail.usageRow = true; _head.usageRow = false; }
+    if (_head.usage) _tail.usage = _tail.usage || _head.usage;
+    if (!_tail.model) _tail.model = _head.model || '';
+    if (!_tail.replyChars) _tail.replyChars = _head.replyChars;
+    if (!_tail.userChars) _tail.userChars = _head.userChars;
+    _head.actionMoved = true;                        /* 渲染层/样式：这条不再给按钮留位 */
+  }
+
+  /**
  * 思考链归属：最终口径（2026-11-29 收敛，别再翻回去）
  *
  * 主人前后下过三条互相相反的话，按时间排清楚就是一条：

@@ -8458,6 +8458,35 @@
         }
       }
     }
+    for (let _i = 0; _i < items.length; _i++) {
+      const _head = items[_i];
+      if (!_head || _head.kind !== "assistant" || _head.cont || _head.isLive) continue;
+      let _lastAsstIdx = -1;
+      for (let _j = _i + 1; _j < items.length; _j++) {
+        const _x = items[_j];
+        if (!_x) break;
+        if (_x.kind === "user" && !(_x.steer || Number.isFinite(_x.steerAt))) break;
+        if (_x.kind === "assistant") {
+          if (_x.isLive) break;
+          if (!_x.cont) break;
+          _lastAsstIdx = _j;
+        }
+      }
+      if (_lastAsstIdx < 0) continue;
+      const _tail = items[_lastAsstIdx];
+      if (!_tail || _tail === _head) continue;
+      _tail.actionOwner = true;
+      _tail.rewindId = _head.rewindId;
+      if (_head.usageRow) {
+        _tail.usageRow = true;
+        _head.usageRow = false;
+      }
+      if (_head.usage) _tail.usage = _tail.usage || _head.usage;
+      if (!_tail.model) _tail.model = _head.model || "";
+      if (!_tail.replyChars) _tail.replyChars = _head.replyChars;
+      if (!_tail.userChars) _tail.userChars = _head.userChars;
+      _head.actionMoved = true;
+    }
     const _liveEnded = snap.live?.running === false && !awaitingHistory;
     const pend = _liveEnded || _pendingLanded ? [] : (snap.pendingUser || []).map((p) => ({
       kind: p.who && p.who !== "\u4E3B\u4EBA" ? "mate" : "user",
@@ -9074,7 +9103,8 @@
         if (!w.querySelector(".msgTime") && window.attachTime) window.attachTime(w, it.ts);
       } catch (e) {
       }
-      if (it.cont) return;
+      if (it.actionMoved) return;
+      if (it.cont && !it.actionOwner) return;
       try {
         window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId));
       } catch (e) {
@@ -9095,7 +9125,7 @@
         window.attachCopyBtn && window.attachCopyBtn(w);
       } catch (e) {
       }
-    }, [it.rewindId, it.ts, it.cont, it.key, ask && ask.at, ask && ask.text]);
+    }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text]);
     (0, import_react4.useEffect)(() => {
       const w = wrap.current;
       if (!w) return;
@@ -9130,7 +9160,8 @@
     const contCls = it.cont ? " cont" : "";
     const hideRole = it.roleHidden === true || it.cont === true && it.roleHidden !== false;
     const contNextCls = it.contNext ? " contNext" : "";
-    const cls = "msg assistant" + contCls + contNextCls + (it.edited ? " edited" : "") + (editing ? " editing" : "") + (it.aside ? " aside" : "");
+    const ownerCls = it.actionOwner ? " actionOwner" : "";
+    const cls = "msg assistant" + contCls + contNextCls + ownerCls + (it.edited ? " edited" : "") + (editing ? " editing" : "") + (it.aside ? " aside" : "");
     return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(
       "div",
       {

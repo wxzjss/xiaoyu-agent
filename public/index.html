@@ -2170,8 +2170,41 @@
      */
     /* 【2026-11-11 修·900px 思考值变 0】无下限的 min-width 让文字能一直缩到看不见
        （900px 时「当前思考强度」值可视只剩 4px）。96px 够放「▾」+2~3 字，
-       窄窗时该让位的是右侧按钮组，不是这里。 */
+       窄窗时该让位的是右侧按钮组，不是这里。
+       【2026-12-06 补·这条 min-width 是"下限"，可父容器没有对应下限，于是漏了】
+       `.topCfg` 是 `flex: 0 1 auto`，能被压到 85px；而这里两个按钮各要 96px 起 ——
+       子项撑不下去就溢出父盒，正好糊在后面那颗【会话】按钮上。实测（.tmp-inject/
+       probe-widths.mjs，真实 DOM 逐像素扫）重叠区间是 **740~860px**：
+         vw=860 .topCfg=195 溢出5   无重叠（只差一点点，视觉已蹭到）
+         vw=840 .topCfg=175 溢出25  topThink ↔ #openSessions
+         vw=750 .topCfg=85  溢出115 topThink ↔ #openSessions
+       截图里【当前思考强度】整颗被【会话】压住、只露出「自动」两个字，点击命中
+       也全是 #openSessions —— 那颗按钮在这段宽度里**根本点不动**。
+
+       ## 第一版修法是错的，记在这里免得再犯
+
+       第一版只给 `.topCfg` 补 min-width（96+96+8=200）。重叠是没了，
+       但 header 的总需求从 740 涨到 **849px** —— 740~840px 窗口装不下，
+       右侧【设置】【模型】被顶出视口。**等于把「思考强度点不到」换成了
+       「设置/模型点不到」，没变好。**（基线对照实测见 .tmp-inject/probe-clip.mjs）
+
+       真因不是"谁该有下限"，而是**这一排在 740~860 就装不下**：标题 + 2 个配置钮
+       + 9 颗按钮，基线是靠"子项漏出来叠在别的按钮上"把这件事藏住了。
+       所以解法是让整排在窄窗一起变紧凑（下一条 @media），而不是单给某一方加下限。
+       桌面（>900px）完全不受影响。 */
     .topCfg .cfgBox { min-width: 96px; overflow: hidden; }
+    /* 宽度 721~900（720 以下另有 header 折行的手机规则接手）：
+       整排一起收一档 —— 间隙、按钮内距、配置钮下限同步收紧，
+       实测 849px 的总需求降到 700 出头，740 起的窗口都装得下。
+       按钮内距/字号抄的是已有的 720px 那套（第 4398 行），不新增设计语言。 */
+    @media (max-width: 900px) and (min-width: 721px) {
+      header { gap: 8px; }
+      header button { padding: 4px 7px; font-size: 12px; }
+      .topCfg { gap: 6px; }
+      .topCfg .cfgBox { min-width: 72px; padding: 4px 7px; }
+      /* 父盒下限跟着子项走：72+72+6=150 */
+      header .topCfg { min-width: calc(72px + 72px + 6px); }
+    }
     /* 【同条·窄窗时前缀让位，只留值本身】760px 那种「中间地带」宽度下，
        96px 装不下前缀+值，前缀会把值挤成 0 —— 前缀直接藏掉。 */
     @media (max-width: 1000px) { .topCfg .cfgThink .thinkPrefix { display: none; } }
@@ -2182,19 +2215,37 @@
       padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px;
       background: #0f1319; color: var(--text); font: inherit; font-size: 12.5px;
       cursor: pointer; white-space: nowrap; max-width: 260px;
-      transition: border-color .15s, color .15s;
+      transition: border-color .12s ease, color .12s ease, background .12s ease;
     }
-    /* 【2026-11-28 加·顶栏两颗配置钮改成 pill】
-       原来是 8px 圆角的方框，跟顶栏那排同样方角的按钮挤在一起，看不出
-       「这俩是当前状态、旁边那排是入口」。改成全圆角 + 比面板亮一档的底，
-       形态上就跟按钮区分开了 —— 这是「状态」不是「动作」。
-       颜色全走主题变量，14 套主题跟着换；不用写死 #0f1319 之外的色号。 */
-    .cfgBox {
-      border-radius: 999px;
-      background: color-mix(in srgb, var(--raise) 92%, transparent);
+    /* 【2026-12-06 定稿·形状回滚原版，hover 特效跟顶栏那排完全同款】
+     *
+     * 主人这一串要求按时间排：
+     *   ① 「把界面左上角的模型切换按钮以及当前思考强度按钮的外观样式
+     *       回滚回原来的方形那款」        → 圆角 8px、底色 #0f1319（0948580^ 原文）
+     *   ② 「不仅是形状要回滚，还有 hover 渐变也要回滚回原来的」→ 当时理解成「不许有底渐变」，
+     *       于是把 background 钉成 #0f1319
+     *   ③ 「你可以看界面上的【会话】【清单】【定时】那些按钮，鼠标悬浮到上面会有什么特效，
+     *       给左上角模型切换以及当前强度按钮也搞一样的」← **最后一条，以它为准**
+     *
+     * ② 和 ③ 是相反的要求（顶栏 hover 恰恰**有**一层 accent 10% 底），按「后一条覆盖前一条」，
+     * 形状留 ②（原版方形），hover 特效听 ③（照抄顶栏）。顶栏原文见第 167-176 行：
+     *     header button      { transition: border-color .12s ease, color .12s ease, background .12s ease; }
+     *     header button:hover{ color: var(--accent); border-color: var(--accent);
+     *                          background: color-mix(in srgb, var(--accent) 10%, transparent); }
+     * 三个变化（字色 / 边框色 / 淡 accent 底）+ 同一条 transition，一样不多一样不少。
+     *
+     * 特异性提醒（踩过）：`header button:hover` 是 (0,0,2)，靠元素选择器堆的；
+     * `.cfgBox:hover` 是 (0,1,1)，一个类就压过它，所以这里写什么就是什么，不用 !important。
+     * 反过来，**静止态**那条 `header button` 也压不住 `.cfgBox`（类 > 元素），
+     * 所以 #0f1319 和 8px 能稳稳留着。
+     *
+     * 别把 background 写成 `inherit` —— 那取的是父元素（header）的透明底，
+     * 实测 hover 变成 rgba(0,0,0,0)，整块凹下去。
+     */
+    .cfgBox:hover {
+      background: color-mix(in srgb, var(--accent) 10%, transparent);
+      border-color: var(--accent); color: var(--accent);
     }
-    .cfgBox:hover { background: color-mix(in srgb, var(--accent) 10%, var(--raise)); }
-    .cfgBox:hover { border-color: var(--accent); color: var(--accent); }
     .cfgBox.open { border-color: var(--accent); color: var(--accent); }
     .cfgBox .caret { font-size: 10px; color: var(--dim); flex: 0 0 auto; }
     .cfgBox:hover .caret, .cfgBox.open .caret { color: var(--accent); }
@@ -5372,7 +5423,7 @@
           </div>
           <div id="mobBody" hidden>
             <div class="field">
-              <label>手机装上小鱼手机端（APK 在桌面／发布页的「小鱼Agent-手机端.apk」），打开后扫下面任意一张码；扫不出来也能手填地址和配对码。手机端不是另一套界面——它就是把电脑这份网页装进壳里，所以电脑改了界面，手机刷新即得。</label>
+              <label>手机装上小鱼手机端（APK 在桌面／发布页的「小鱼Agent-手机端.apk」），打开后把下面地址和配对码填进去就能连。手机端不是另一套界面——它就是把电脑这份网页装进壳里，所以电脑改了界面，手机刷新即得。</label>
               <div id="mobQr" class="mobQrWrap"></div>
               <div class="mobLine"><span class="hint">配对码</span><code id="mobToken">—</code>
                 <button type="button" class="ghost" id="mobCopy">复制</button>
@@ -16820,12 +16871,19 @@ async function loadMobPairing() {
        * 连同一个 Wi-Fi 时用这个」）——卡片标题（同一个 Wi-Fi / 组网）已经说清是哪张，不再重复。
        * 第三条（「一般用不上…」）保留。 */
       const tip = e.kind === 2 ? '一般用不上，上面两个不行再试' : '';
+      /* 【2026-12-06 主人要求·二维码全部删掉，只留地址】
+       * 主人原话：「设置里那两个二维码删掉」「手机版也不要留有二维码」，
+       * 追问后选的方案是「删二维码但保留地址」。
+       *
+       * 所以这里不再输出 <div class="mobQrBox">…二维码…</div>，
+       * 一张 QR 都不画（.mobQrBox 的 CSS 保留不删，纯留着也不影响渲染）；
+       * 保留了「可复制的完整地址 + 复制按钮」，手机端手填连接照样通。
+       * 手机壳里也不出二维码 —— 手机端也是加载这一份页面，这里删了那边自然没有。 */
       return `<div class="mobQrCard${e.kind === 1 ? ' lan2' : ''}">
         <div class="mobQrHead">
           <b>${e.label || '局域网'}</b>
           <span class="hint">${e.name ? e.name + ' · ' : ''}${e.address}</span>
         </div>
-        <div class="mobQrBox">${e.qr || '<span class="hint">—</span>'}</div>
         <div class="mobQrFoot">
           <code>${e.url}</code>
           <button type="button" class="ghost" data-copyurl="${i}">复制地址</button>

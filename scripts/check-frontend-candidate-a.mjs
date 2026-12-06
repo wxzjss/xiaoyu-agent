@@ -196,13 +196,49 @@ const reviewDoc = read('docs/frontend-candidate-a-review.md');
     /allRows\.length\s*\+\s*dirCount/.test(htmlNC) || /const\s+total\s*=\s*allRows\.length/.test(htmlNC));
 }
 
-/* ── 7. 配置钮 pill ─────────────────────────────────────────── */
+/* ── 7. 配置钮外观 ─────────────────────────────────────────── */
 {
-  /* .cfgBox 有两段（原有的一段 + 11-28 追加的一段），只看第一段会误判成没改 —— 这里查全文。 */
-  t.ok('配置钮改成 pill（border-radius: 999px 出现在 .cfgBox 后补那段里）',
-    /\.cfgBox\s*\{[^}]*border-radius\s*:\s*999px/s.test(htmlNC));
-  t.ok('原有的 hover / open 态没被顺手删',
-    /\.cfgBox:hover/.test(htmlNC) && /\.cfgBox\.open/.test(htmlNC));
+  /* 【2026-12-06 两次改·这里连踩了两个坑，都记下来免得再犯】
+   *
+   * 坑一（原断言）：`/.cfgBox\s*\{[^}]*border-radius\s*:\s*999px/` —— 硬锁「必须是胶囊」。
+   *   这一项自己的分类就是「纯观感」，而**形状是主人的审美偏好**：主人要求
+   *   「回滚回原来的方形那款」时，这条断言会把**主人要的改动**判成红。
+   *   正是 MEMORY 第 11 条「锁死字面量会把真修复拦死」（已踩 5 次）。
+   *
+   * 坑二（我修完坑一又踩的）：改成
+   *   `/.cfgBox\s*\{[^}]*background\s*:\s*(?:color-mix\([^)]*var\(|var\()/`
+   *   —— 「底色必须走主题变量，不能写死深色」。听着很对，可主人明确要求
+   *   「回滚回原来的那款、完全由原来的代码覆盖」，原版就是写死 `#0f1319`。
+   *   **换了个字面量继续锁死，同一个坑换个方向再踩一遍。**
+   *
+   * 所以现在守的只有**真语义**，一律不碰颜：
+   *   ① 配置钮有圆角（8px / 999px 都行，主人说了算）；
+   *   ② hover 特效跟顶栏那排同款 —— 字色 → accent、边框 → accent、
+   *      底 → accent 淡混合。这条是主人 2026-12-06 最后一条要求的原文：
+   *      「看界面上的【会话】【清单】【定时】那些按钮，鼠标悬浮到上面会有什么特效，
+   *        给左上角模型切换以及当前强度按钮也搞一样的」。
+   *      顶栏的三个变化见 index.html 第 173-176 行，这三点缺一个就算没做到。
+   *   ③ hover 的底色**不许**写成 `inherit` —— 那取的是 header 的透明底，
+   *      实测 hover 变 rgba(0,0,0,0)，整块凹下去。
+   *   ④ 原有的 open 态没被顺手删。
+   */
+  t.ok('配置钮有圆角样式（不锁具体数值：形状是审美，主人可改）',
+    /\.cfgBox\s*\{[^}]*border-radius\s*:\s*[^;}]+/s.test(htmlNC));
+
+  const cfgHover = (htmlNC.match(/\.cfgBox:hover\s*\{[\s\S]*?\}/) || [''])[0];
+  /* 注意：`color` 这条**不能**写成裸 `/color\s*:\s*var\(--accent\)/`。
+   * 注入验证时拆掉字色那条，剩下 `border-color: var(--accent);` 里的 `color:` 子串
+   * 照样命中，门禁保持全绿 —— 等于这条断言从来没守过字色。
+   * 前面加 `[{;\s]` 把 `-color` 里的那个排除掉（`border-color` 的 `color` 前面是 `-`）。 */
+  t.ok('hover 时字色跟顶栏一样亮 accent',
+    /[{;\s]color\s*:\s*var\(--accent\)/.test(cfgHover));
+  t.ok('hover 时边框跟顶栏一样亮 accent',
+    /border-color\s*:\s*var\(--accent\)/.test(cfgHover));
+  t.ok('hover 时跟顶栏一样泛一层 accent 淡底（这是主人点名要的"一样的特效"）',
+    /background(?:-color)?\s*:\s*color-mix\([^)]*var\(--accent\)[^)]*\)/.test(cfgHover));
+  t.ok('hover 底色没有写成 inherit（会取到 header 的透明底，实测变成全透明）',
+    !/background(?:-color)?\s*:\s*inherit/.test(cfgHover));
+  t.ok('原有的 open 态没被顺手删', /\.cfgBox\.open/.test(htmlNC));
 }
 
 /* ── 8. prefers-reduced-motion ──────────────────────────────── */

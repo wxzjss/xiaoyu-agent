@@ -29,6 +29,12 @@
  *   ⑤ 块间那几条「决策注释」一条不丢（坑一的另一半：注释里写的是
  *      「当年为什么删掉某项」，丢了不是少几行字，是下次没人知道为什么删）
  *
+ * 另有两处前置/口径，漏了会把下面全带偏：
+ *   · 切片合法性：`<dialog id="settingsDlg">` 的闭合必须存在，且切片里不许出现
+ *     第二个 `<dialog>`（自己少一个闭合时会一路切到下一个弹窗，所有"区间内"判据全错）
+ *   · 计数一律剥掉 HTML 注释：注释里写个 `<div`/`<legend>` 示例不该影响结构判据
+ *     （索引切片仍用原文，否则 slice 会错位）
+ *
  * 用法：node scripts/check-settings-sections.mjs
  */
 import fs from 'node:fs';
@@ -48,12 +54,32 @@ const html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8')
 const dlgPos = html.indexOf('<dialog id="settingsDlg">');
 ok(dlgPos > 0, '找到设置弹窗 #settingsDlg');
 const dlgEnd = html.indexOf('</dialog>', dlgPos);
-const dlg = html.slice(dlgPos, dlgEnd);
+/* 【必须断言，否则切片会悄悄截错】`html.slice(pos, -1)` 不会报错，
+ * 只会切到倒数第二个字符 —— 于是 dlg 变成「设置弹窗到文件末尾」，
+ * 下面所有「区间内」的判据全都在看错的区间：注释断言会把全页注释算进去（假绿），
+ * div 计数会变成几千个而不平（红是红了，但报的原因完全是误导）。 */
+ok(dlgEnd > dlgPos, '设置弹窗有闭合 </dialog>（切片区间合法）',
+  '</dialog> 找不到或位置在弹窗之前 —— 下面所有区间判据都不可信');
+const dlg = dlgEnd > dlgPos ? html.slice(dlgPos, dlgEnd) : '';
+/* 更实际的一种越界：设置弹窗少一个 </dialog> 时，indexOf 会一路找到**下一个**
+ * 弹窗的闭合 → dlg 里就含第二个 <dialog>。这时上面那条仍是绿的，
+ * 但下面所有判据都在看一段跨了两个弹窗的区间。
+ * 【注意要数「1 个」不是「0 个」】切片本身从 `<dialog id="settingsDlg">` 开始，
+ * 第一版写成 `!/<dialog\b/` —— 直接匹配到自己，基线就假红。 */
+const dlgTags = (dlg.match(/<dialog\b/g) || []).length;
+ok(dlgTags === 1, '切片没越界到别的弹窗（里面只有 1 个 <dialog>，实际 ' + dlgTags + '）',
+  '切片里出现了第二个 <dialog> —— 说明设置弹窗自己的 </dialog> 少了或被挪走，' +
+  '下面查的分区/配平/注释都不可信');
 
 const bodyStart = dlg.indexOf('<div class="dlgBody">');
 const footStart = dlg.indexOf('<div class="dlgFoot">', bodyStart);
 ok(bodyStart >= 0 && footStart > bodyStart, '找得到 dlgBody 与 dlgFoot 的边界');
-const body = dlg.slice(bodyStart, footStart);
+const body = bodyStart >= 0 && footStart > bodyStart ? dlg.slice(bodyStart, footStart) : '';
+
+/* 【剥注释再数标签】注释里写 `<div` 会把配平数算歪（当前没有，但一道"看结构"的
+ * 门禁不该怕有人在注释里写示例）。索引切片仍用带注释的原文，计数一律用剥注释的版本。 */
+const dlgNC = dlg.replace(/<!--[\s\S]*?-->/g, '');
+const bodyNC = body.replace(/<!--[\s\S]*?-->/g, '');
 
 /* ── ① 分区清单：这些是主人现在页面上应该看到的 ──
  * 只列"必须存在"，不列顺序。将来主人删掉某块，改这一行就行。 */
@@ -64,7 +90,8 @@ const legends = [];
 {
   const re = /<legend>([^<]*)<\/legend>/g;
   let m;
-  while ((m = re.exec(body)) !== null) legends.push(m[1].trim());
+  /* 用 bodyNC：注释里写一个 `<legend>xx</legend>` 示例就能骗过"分区不少" */
+  while ((m = re.exec(bodyNC)) !== null) legends.push(m[1].trim());
 }
 const missing = REQUIRED.filter((x) => !legends.includes(x));
 ok(missing.length === 0,
@@ -77,22 +104,30 @@ ok(new Set(legends).size === legends.length,
 /* ── ② 结构配平 ──
  * 这是坑二的教训：块内容全对、数量全对，但少一个闭合，整个内容区就套错了。 */
 {
-  const fsOpen = (body.match(/<fieldset\b/g) || []).length;
-  const fsClose = (body.match(/<\/fieldset>/g) || []).length;
+  const fsOpen = (bodyNC.match(/<fieldset\b/g) || []).length;
+  const fsClose = (bodyNC.match(/<\/fieldset>/g) || []).length;
   ok(fsOpen === fsClose, 'fieldset 开闭配平（' + fsOpen + '/' + fsClose + '）',
     '开 ' + fsOpen + ' 个、闭 ' + fsClose + ' 个 —— 有块没闭合');
 
   /* div 要看整个 dialog：dlgBody 自己那个 div 的闭合在 body 切片之后 */
-  const dOpen = (dlg.match(/<div\b/g) || []).length;
-  const dClose = (dlg.match(/<\/div>/g) || []).length;
+  const dOpen = (dlgNC.match(/<div\b/g) || []).length;
+  const dClose = (dlgNC.match(/<\/div>/g) || []).length;
   ok(dOpen === dClose, '设置弹窗内 div 开闭配平（' + dOpen + '/' + dClose + '）',
     '开 ' + dOpen + ' 个、闭 ' + dClose + ' 个 —— 上一版就是这里少一个，' +
     '把底部「保存」条挤进了内容区');
 
-  /* dlgFoot 必须在 dlgBody 外面（它是兄弟，不是孩子） */
-  const footInBody = /<div class="dlgFoot">/.test(body);
-  ok(!footInBody, 'dlgFoot 在 dlgBody 外面（没被误套进内容区）',
-    'dlgFoot 跑进 dlgBody 里了 —— 保存条会被当成内容的一部分滚走');
+  /* 【dlgFoot 必须是 dlgBody 的兄弟：它出现之前 div 深度必须已经归零】
+   * 上一版写的是 `/<div class="dlgFoot">/.test(body)` —— **恒真**。
+   * body 的定义就是 dlg.slice(bodyStart, footStart)，本来就不含 dlgFoot，
+   * 所以那条断言永远绿、从来没守过任何东西（MEMORY 第 14 条：绿不等于守住了）。
+   * 现在改成数深度：少一个 </div> 时深度会变成 1，症状正好是"保存条被塞进内容区"。 */
+  const footIdx = dlgNC.indexOf('<div class="dlgFoot">');
+  const segBeforeFoot = footIdx > 0 ? dlgNC.slice(0, footIdx) : '';
+  const depthBeforeFoot =
+    (segBeforeFoot.match(/<div\b/g) || []).length - (segBeforeFoot.match(/<\/div>/g) || []).length;
+  ok(footIdx > 0 && depthBeforeFoot === 0,
+    'dlgFoot 是 dlgBody 的兄弟（出现前 div 深度已归零，实际 ' + depthBeforeFoot + '）',
+    '深度 ' + depthBeforeFoot + ' ≠ 0 —— 保存条被套进了内容区（少一个 </div> 的典型症状）');
 }
 
 /* ── ③ 两列结构 ── */
@@ -101,6 +136,8 @@ const cols = [];
   const markers = [];
   const re = /<div class="setCol">/g;
   let m;
+  /* 这里必须用**带注释的 body**：markers 的 index 要拿去 slice body，
+   * 换成去掉注释的版本，索引就跟原文错位了。 */
   while ((m = re.exec(body)) !== null) markers.push(m.index);
   if (markers.length !== 2) {
     ok(false, '正好两列（实际 ' + markers.length + ' 列）');
@@ -129,11 +166,12 @@ const cols = [];
     { id: 'safeWords', inner: ['safeWords'], name: '安全词' },
   ];
   for (const s of stubs) {
-    const hasFs = new RegExp('<fieldset\\b[^>]*\\bid="' + s.id + '"').test(body) ||
-      new RegExp('\\bid="' + s.id + '"').test(body);
-    const innerOk = s.inner.every((x) => new RegExp('\\bid="' + x + '"').test(body));
+    /* 同样用 bodyNC：注释里描述「这里原来有 id="safeWords"」不能算它还在 */
+    const hasFs = new RegExp('<fieldset\\b[^>]*\\bid="' + s.id + '"').test(bodyNC) ||
+      new RegExp('\\bid="' + s.id + '"').test(bodyNC);
+    const innerOk = s.inner.every((x) => new RegExp('\\bid="' + x + '"').test(bodyNC));
     ok(innerOk, s.name + ' 的输入框还在（hidden 桩没被重排顺手删掉）',
-      '找不到 id="' + s.inner.filter((x) => !new RegExp('\\bid="' + x + '"').test(body)).join('" / "') +
+      '找不到 id="' + s.inner.filter((x) => !new RegExp('\\bid="' + x + '"').test(bodyNC)).join('" / "') +
       '" —— 设置脚本 getElementById 会拿到 null，静默失效');
     if (s.id === 'archiveWorkPanel') {
       ok(hasFs, '本地文本归档那一块本身还在（含 id）', '块没了，只有零散的 input');

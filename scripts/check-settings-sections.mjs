@@ -57,10 +57,13 @@ const dlgEnd = html.indexOf('</dialog>', dlgPos);
 /* 【必须断言，否则切片会悄悄截错】`html.slice(pos, -1)` 不会报错，
  * 只会切到倒数第二个字符 —— 于是 dlg 变成「设置弹窗到文件末尾」，
  * 下面所有「区间内」的判据全都在看错的区间：注释断言会把全页注释算进去（假绿），
- * div 计数会变成几千个而不平（红是红了，但报的原因完全是误导）。 */
-ok(dlgEnd > dlgPos, '设置弹窗有闭合 </dialog>（切片区间合法）',
-  '</dialog> 找不到或位置在弹窗之前 —— 下面所有区间判据都不可信');
-const dlg = dlgEnd > dlgPos ? html.slice(dlgPos, dlgEnd) : '';
+ * div 计数会变成几千个而不平（红是红了，但报的原因完全是误导）。
+ * 【dlgPos 也要一起判】dlgPos = -1 时 `dlgEnd > dlgPos` 反而成立（任何数 > -1），
+ * 这条会报绿；真正的拦截得靠下面「1 个 <dialog>」那条。一条判据管两件事更省心。 */
+const sliceOk = dlgPos > 0 && dlgEnd > dlgPos;
+ok(sliceOk, '设置弹窗切片区间合法（找得到开标签和闭合 </dialog>）',
+  '</dialog> 找不到、或在弹窗之前 —— 下面所有区间判据都不可信');
+const dlg = sliceOk ? html.slice(dlgPos, dlgEnd) : '';
 /* 更实际的一种越界：设置弹窗少一个 </dialog> 时，indexOf 会一路找到**下一个**
  * 弹窗的闭合 → dlg 里就含第二个 <dialog>。这时上面那条仍是绿的，
  * 但下面所有判据都在看一段跨了两个弹窗的区间。

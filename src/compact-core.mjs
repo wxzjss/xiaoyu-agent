@@ -279,13 +279,29 @@ export function decideCompact(input) {
   return { tier: 'none', reason: 'none', ratio, absTokens };
 }
 
-export function compactGate(messages, limit, sessionId) {
+/**
+ * 【2026-12-07 改·闸门也要能用真数】
+ *
+ * 量线（agent.mjs）已经改成「优先用网关回执的真实 prompt_tokens」。
+ * 而这里原来只会 `estTokens`（纯本地按字符估）—— 两边口径不同，就会回到
+ * 那个老症状：**量线喊「70% 极限」，闸门却算出「还没到 hard」，于是压不动**。
+ * 实测两边差 1.6 倍，这种分歧一点都不小。
+ *
+ * 所以加一个 `realTokens` 入参：调用方手里有**仍然有效**的真值时传进来，
+ * 闸门就用它判，跟量线说的是同一个数。没有真值就照旧估 —— 这时候两者又是同一个口径。
+ *
+ * @param {{realTokens?:number}} [opts]
+ */
+export function compactGate(messages, limit, sessionId, opts) {
   const before = estTokens(messages, sessionId);
+  const real = Number(opts && opts.realTokens);
+  /* 真值优先，但它只该替换「大小」这一件事；估出来的值照样算（下面日志要对比）。 */
+  const measured = Number.isFinite(real) && real > 0 ? real : before;
   const cap = Number(limit) || 0;
-  const ratio = cap > 0 ? before / cap : 0;
+  const ratio = cap > 0 ? measured / cap : 0;
   /* 【2026-11-27】判据只在 decideCompact 里写一份；这里只负责「量」。 */
-  const d = decideCompact({ ratio, absTokens: before });
-  return { before, limit: cap, ratio, tier: d.tier, tierReason: d.reason };
+  const d = decideCompact({ ratio, absTokens: measured });
+  return { before: measured, estimated: before, realTokens: measured === before ? 0 : measured, limit: cap, ratio, tier: d.tier, tierReason: d.reason };
 }
 
 /**
@@ -2064,8 +2080,8 @@ export function autoVerdictFromCompact(input) {
   const verdict = d.tier === 'hard' ? 'act' : d.tier === 'slim' ? 'critical' : 'comfortable';
   return { ratio: win > 0 ? before / win : 0, window: win, verdict, tier: d.tier, reason: d.reason };
 }
-export function planTurnCompact(messages, limit, sessionId) {
-  const gate = compactGate(messages, limit, sessionId);
+export function planTurnCompact(messages, limit, sessionId, opts) {
+  const gate = compactGate(messages, limit, sessionId, opts);
   return {
     ...gate,
     /** 要不要跑 L2（历史瘦身） */

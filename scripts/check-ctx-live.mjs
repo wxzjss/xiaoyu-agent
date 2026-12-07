@@ -94,6 +94,19 @@ out.cases.logLenMemory = M.compressLogOf(S2).length;
 M._resetForTest();
 out.cases.logLenFromDisk = M.compressLogOf(S2).length;
 
+/* 9b) 【核心回归】压完之后真值必须失效 —— 不然量线会立刻再喊一遍最高档。
+ *     这就是主人点名的「连续提醒压缩了好几次还提醒压缩」。 */
+const S4 = 'sid-probe-4';
+M.noteUsage(S4, { tokens: 920000, model: 'deepseek-v4.1-flash' });
+out.cases.freshBeforeCompress = M.freshUsageOf(S4);
+M.noteCompress(S4, { before: 920000, after: 300000, limit: 700000, estBefore: 900000, estAfter: 290000 });
+out.cases.freshAfterCompress = M.freshUsageOf(S4);
+out.cases.realAfterCompress = M.realUsageOf(S4);
+out.cases.textAfterCompress = M.ctxLiveText(S4, { model: 'deepseek-v4.1-flash', estimate: 290000 });
+/* 新回执回来 → 失效标记必须自动撤销，不能永久退化成估算 */
+M.noteUsage(S4, { tokens: 310000, model: 'deepseek-v4.1-flash' });
+out.cases.freshAfterNewReceipt = M.freshUsageOf(S4);
+
 // 10) 重启后从会话文件捡回真值
 const sessDir = path.join(config.dataDir, '.state', 'sessions');
 fs.mkdirSync(sessDir, { recursive: true });
@@ -168,6 +181,26 @@ ok('清掉内存后仍能从盘上读到 3 条', Number(C.logLenFromDisk) === 3,
 ok('重启后从会话文件里捡回 context_tokens', Number(C.fromDisk && C.fromDisk.tokens) === 98765,
   '实际 ' + JSON.stringify(C.fromDisk));
 
+/* 【核心回归·2026-12-07】压完不许立刻再喊最高档 */
+console.log('[7b] 压缩完之后真值必须失效（否则「连续提醒压缩好几次」会复发）');
+ok('压之前：真值有效', Number(C.freshBeforeCompress && C.freshBeforeCompress.tokens) === 920000,
+  '实际 ' + JSON.stringify(C.freshBeforeCompress));
+ok('压之后：真值失效（freshUsageOf 返回 null）', C.freshAfterCompress === null,
+  '实际 ' + JSON.stringify(C.freshAfterCompress));
+ok('压之后：realUsageOf 仍能报出「上次请求多大」（只是不代表现在）',
+  Number(C.realAfterCompress && C.realAfterCompress.tokens) === 920000);
+ok('压之后实况块不许说「已经超了」', !/已经超了/.test(String(C.textAfterCompress || '')));
+ok('压之后实况块明说「历史被压过，那个数不再代表现在」',
+  /不再代表现在/.test(String(C.textAfterCompress || '')));
+/* 压缩史那一行也必须是成对值：注入「用 before/after 显示」会显示成 920,000→300,000
+ * （真数减估算），而降幅百分比算出来是 67% 却配着不对应的两个数——自相矛盾。 */
+ok('压缩史用成对值显示（不是真数除估算）',
+  /900,000→290,000/.test(String(C.textAfterCompress || ''))
+  && !/920,000→/.test(String(C.textAfterCompress || '')));
+ok('新回执回来之后真值重新生效（不许永久退化成估算）',
+  Number(C.freshAfterNewReceipt && C.freshAfterNewReceipt.tokens) === 310000,
+  '实际 ' + JSON.stringify(C.freshAfterNewReceipt));
+
 /* ── 第 2 段：源码静态判据（接线有没有接上） ───────────────────────── */
 console.log('[8] 接线：实况块真的进了提示、量线真的用真数');
 const src = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
@@ -176,8 +209,12 @@ const agent = src('src/agent.mjs');
 /* 8.1 contextMessage 的返回数组里必须有实况块 —— 不做这一步，模块写得再好她也看不见 */
 ok('contextMessage 把 _ctxLive 拼进返回',
   /_memT,\s*_plan,\s*_now,\s*_ctxLive\]/.test(agent));
-/* 8.2 量线必须优先用真数，不能回去只认估算 */
-ok('量线优先用 realUsageOf 的真数', /realUsageOf\(sessionId\)/.test(agent));
+/* 8.2 量线必须优先用真数，不能回去只认估算；
+ *     而且必须是 **fresh** 那个 —— 用 realUsageOf 会在压缩完之后拿旧真值
+ *      再喊一嗓子最高档（「连续提醒压缩好几次」正是这个）。 */
+ok('量线优先用真数（且必须是 freshUsageOf）', /freshUsageOf\(sessionId\)/.test(agent));
+ok('量线不再直接读 realUsageOf 当判断依据',
+  !/const _real = realUsageOf\(sessionId\);/.test(agent));
 ok('量线保留估算兜底（没回执时不能变成 NaN）',
   /_realNow > 0 \? _realNow : estimateTokens\(messages, sessionId\)/.test(agent));
 /* 8.3 拿到 usage 要记账；压缩成功也要记账 —— 两处都要，缺一处实况就是残的 */
@@ -186,6 +223,23 @@ ok('压缩成功时记一笔账', /noteCompress\(sessionId/.test(agent));
 /* 8.4 实况块必须先取真再算水位，不许自己拍一个数 */
 ok('实况块用 effectiveContextLimit 取真水位',
   /limit: effectiveContextLimit\(_m\)/.test(agent));
+/* 8.5 闸门与压缩参数必须跟量线同一个口径，不然「喊该压、压不动」会回来。
+ * 【断言要指着那一行本身】第一版只查「agent 里出现过 realTokens: _freshTokensForGate()」，
+ * 而注入把闸门那一行换成 `{}` 之后，另外两处 compressHistory 的调用还带着同样的串 →
+ * 照样绿（守空气）。所以这里钉的是**闸门那一条赋值语句**的完整形状。 */
+ok('压缩闸门的赋值语句本身带 realTokens',
+  /const _gateOpts = \{ realTokens: _freshTokensForGate\(\) \};/.test(agent));
+ok('compressHistory 两个调用点都传了 realTokens（带逗号的两条）',
+  (agent.match(/realTokens: _freshTokensForGate\(\),/g) || []).length >= 2);
+const ctxlive = fs.readFileSync(path.join(ROOT, 'src/ctx-live.mjs'), 'utf8');
+const compressSrc = fs.readFileSync(path.join(ROOT, 'src/compress.mjs'), 'utf8');
+ok('历史被压过之后真值会被标过期（markUsageStale）', /markUsageStale/.test(ctxlive));
+/* 同样要指着那一行：注入把 `estBefore: _estimatedBefore, estAfter,` 整段换掉，
+ * 只查「文件里有没有 estBefore 这个词」会被别处的读回逻辑喂绿。 */
+ok('压缩成的返回值里真的带上成对估算值',
+  /estBefore: _estimatedBefore, estAfter,/.test(compressSrc));
+ok('「压了没降」的判断用成对值，不用可能混口径的 before/after',
+  /x\.estAfter\) > 0 \? Number\(x\.estAfter\)/.test(ctxlive));
 
 console.log('[9] 落盘：停止 / 退出不许丢最新那段');
 const server = src('src/server.mjs');

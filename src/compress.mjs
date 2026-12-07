@@ -977,13 +977,33 @@ export async function compressHistory({
   selfPlan = '',
   /** 只算「该不该压、能折多少」，不真动手 —— 用来先问我，等我写完再折。 */
   dryPlan = false,
+  /**
+   * 【2026-12-07 加】仍然有效的真实上下文大小（网关回执的 prompt_tokens）。
+   * 只有「这条回执之后历史没被改小过」时才该传 —— 见下面 before 那段注释。
+   */
+  realTokens = 0,
 } = {}) {
   const originalMessages = Array.isArray(messages) ? structuredClone(messages) : [];
   if (signal?.aborted) return { compressed: false, before: estimateTokens(messages, sessionId), after: estimateTokens(messages, sessionId), reason: 'aborted' };
 
   // 没显式给 limit 就去设置里问（带上模型名，自动档才能算对）
   const cap = limit === undefined ? effectiveContextLimit(model) : limit;
-  let before = estimateTokens(messages, sessionId);
+  /**
+   * 【2026-12-07 加·允许调用方给「仍然有效的真数」】
+   *
+   * 触发判断（autoRatioVerdict / 到线判定）用的就是这个 before。它原来是纯本地估算，
+   * 而量线那边已经改用网关回执的真实 prompt_tokens —— 两边差 1.6 倍（实测），
+   * 于是又回到那个老症状：量线喊「极限」，这里算出还没到线，压不动。
+   *
+   * 所以开放 realTokens：只在「这条回执仍然代表当前历史」时才该传（agent.mjs 会用
+   * freshUsageOf 过滤，压过之后就不传了）。不传就照旧估 —— 这时候两边是同一个口径。
+   *
+   * 注意：这里只替换「判断用的数」，后面真正落盘算 after 的地方仍然用真实消息量，
+   * 不然「压完剩多少」会凭空继承一个外部数字，越传越偏。
+   */
+  const _realIn = Number(realTokens);
+  const _estimatedBefore = estimateTokens(messages, sessionId);
+  let before = Number.isFinite(_realIn) && _realIn > 0 ? _realIn : _estimatedBefore;
   const beforeOrigin = before;
   if (!Number.isFinite(cap) || cap <= 0) {
     return { compressed: false, before, after: before, reason: 'disabled' };
@@ -2037,6 +2057,19 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
   messages.push(...next);
 
   const after = estimateTokens(messages, sessionId);
+  /**
+   * 【2026-12-07 加·记账要成对，不能一半真数一半估算】
+   *
+   * 上面 before 可能是调用方给的真数（网关回执），而 after 永远是本地估算 ——
+   * 两个数口径不同，直接相减/相除会得出荒唐结论：
+   * 「压前 76,603（真） → 压后 30,000（估）」这种比值会被下游拿去判
+   * 「这次压得好不好」，判出来的东西不代表任何真实比例。
+   *
+   * `estBefore` / `estAfter` 才是同一把尺子量出来的**成对**数字，专门给
+   * 「压了降多少」这类判断用（ctx-live 的压缩史就记这一对）。
+   * before/after 仍然按原样报出去 —— 那是「名义大小」，界面上和用量对得上。
+   */
+  const estAfter = after;
   // 尾巴被削得太薄 = 近况没了，模型接着干会失忆。不是致命错，但必须留痕。
   const thin = keep.length < MIN_KEEP_MSGS;
   if (thin) {
@@ -2059,6 +2092,9 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
   auditCompress(sessionId, { before, after, body: __summaryBody.length, es: String(summaryText || '').length, compressed: true, reason: trigger });
   return {
     compressed: true, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount, hasSummary: true, before, after, limit: cap, trigger,
+    /* 【2026-12-07】同一把尺子的成对值 —— 拿去判「压了降多少」只能用这两个。
+     * before/after 里 before 可能是外部真数，直接相除不代表任何真实比例。 */
+    estBefore: _estimatedBefore, estAfter,
     removed: old.length + dropped, kept: keep.length,
     ...(segInfo ? { segId: segInfo.id } : {}),
     start: cut,

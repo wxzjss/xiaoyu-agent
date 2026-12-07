@@ -30,6 +30,27 @@ const DIR = join(config.dataDir, '.state', 'ctx-live');
 
 /** 每个会话最近一条**真实**用量。键是 sessionId。 */
 const _usage = new Map();
+
+/**
+ * 真值「作废」标记：这个会话的历史被压过（或者被截断过）之后，
+ * 上一次请求的 prompt_tokens 就**不再代表当前上下文**了。
+ *
+ * 【2026-12-07 修·我自己引入的回归】
+ *
+ * 量线原来是 `estimateTokens(messages)` —— 压缩真的改小了 messages，
+ * 估出来的数立刻变小，所以压完不会马上又喊一遍。
+ *
+ * 我把它改成「优先用真实 prompt_tokens」之后，埋了一个必然复发的老症状：
+ * 真值回答的是「**上一次请求**发出去多大」，而压缩是之后才发生的。
+ * 于是压完这一圈：messages 已经小了，_usage 还是压前那个大数 →
+ * 量线还挂在最高档 → 档位刚被压成功清成 0 → **立刻再喊一次「70% 极限」**。
+ * 主人点名的病就是这句：「系统连续提醒压缩了好几次还提醒压缩」。
+ *
+ * 所以压缩成功/截断之后必须把真值标成 stale，让调用方回落到本地估算
+ * （估算此时才是「压制后的真实大小」的合理代表），一直等到下一次请求回执
+ * 把真值刷新回来为止。
+ */
+const _stale = new Set();
 /** 每个会话的压缩账（最近 KEEP 条）。 */
 const _log = new Map();
 /** 已经从盘上找过真实用量的会话 —— 只找一次，别每轮都读整个会话文件。 */
@@ -74,9 +95,28 @@ export function noteUsage(sessionId, info = {}) {
     model: String((info && info.model) || ''),
     at: Number(info && info.at) || Date.now(),
   });
+  /* 新回执来了 → 它代表的就是**刚发出去的那一份**，历史没再动过，作废标记撤掉。 */
+  _stale.delete(sid);
   _seeded.add(sid);
   trimMap(_usage);
   return true;
+}
+
+/**
+ * 把真值标成「过期」：历史刚被改小（压缩 / 截断），上一次回执不再是当前大小。
+ *
+ * 谁该调：任何真的动过 messages 长度的地方 —— 现在只有 agent.mjs 压缩成功那一处。
+ * 不调的话症状就是量线在压完之后立刻再喊一嗓子最高档（见 _stale 上的注释）。
+ */
+export function markUsageStale(sessionId) {
+  const sid = sidOf(sessionId);
+  if (_usage.has(sid)) _stale.add(sid);
+  return _stale.has(sid);
+}
+
+/** 这条真值现在还能不能当真（被压过之后就不能了）。 */
+export function usageIsStale(sessionId) {
+  return _stale.has(sidOf(sessionId));
 }
 
 /**
@@ -105,6 +145,19 @@ export function realUsageOf(sessionId) {
     // 读不到就算了：这一轮顶多显示「还没有真实用量」，不影响干活
   }
   return null;
+}
+
+/**
+ * 取真值，但**只在这条值仍然能代表当前历史时**才给。
+ *
+ * 跟 realUsageOf 的区别：这个给"拿它做判断"的地方用（量线、实况里的余量），
+ * 历史刚被压过时一律返回 null —— 让调用方回落到本地估算。
+ * 显示「上次请求多大」这种事仍然该用 realUsageOf（那个数没变，只是不代表现在）。
+ */
+export function freshUsageOf(sessionId) {
+  const sid = sidOf(sessionId);
+  if (_stale.has(sid)) return null;
+  return realUsageOf(sid);
 }
 
 /**
@@ -142,15 +195,30 @@ export function noteCompress(sessionId, info = {}) {
   const before = Number(info && info.before) || 0;
   const after = Number(info && info.after) || 0;
   if (before <= 0) return false;
+  /**
+   * 【2026-12-07】存两对数，各有各的用途，不能混：
+   *   before / after       —— 名义大小（可能一半真数一半估算），给「现在多大」看
+   *   estBefore / estAfter —— **同一把尺子**量的一对，给「这次压了降多少」判断
+   * 只有后者能做比值。混着算过一次：拿真数 76,603 除以估算 30,000，
+   * 得出「压完还剩 39%」，而实际是 61% —— 结论直接反了。
+   */
+  const estBefore = Number(info && info.estBefore) > 0 ? Number(info.estBefore) : before;
+  const estAfter = Number(info && info.estAfter) > 0 ? Number(info.estAfter) : (after > 0 ? after : before);
   const list = _log.get(sid) || [];
   list.push({
     at: Number(info && info.at) || Date.now(),
     before: Math.round(before),
     after: Math.round(after > 0 ? after : before),
+    estBefore: Math.round(estBefore),
+    estAfter: Math.round(estAfter),
     limit: Number(info && info.limit) || 0,
     tier: String((info && info.tier) || ''),
   });
   _log.set(sid, list.slice(-KEEP_LOG));
+  /* 【2026-12-07】压过之后真值就过期了 —— 上一次回执是压前那个大数，
+   * 拿它继续算余量/喊量线，就是「压了还喊、喊了又压」那个死循环。
+   * 这里顺手标掉：压缩账和真值过期本来就是同一件事，别指望调用方两处都记得。 */
+  markUsageStale(sid);
   try { _persist(sid); } catch { /* 记账挂了不影响压缩本身 */ }
   return true;
 }
@@ -175,6 +243,10 @@ function _loadFromDisk(sid) {
         at: Number(x.at) || 0,
         before: Math.round(Number(x.before) || 0),
         after: Math.round(Number(x.after) || 0),
+        /* 老账没有 estBefore/estAfter（那一版还没这一对）—— 退回名义值，
+         * 别让整段历史变成「没成对所以不许判断」，那等于把老会话的报警能力删了。 */
+        estBefore: Math.round(Number(x.estBefore) > 0 ? Number(x.estBefore) : Number(x.before) || 0),
+        estAfter: Math.round(Number(x.estAfter) > 0 ? Number(x.estAfter) : Number(x.after) || 0),
         limit: Number(x.limit) || 0,
         tier: String(x.tier || ''),
       }))
@@ -260,7 +332,13 @@ function hhmmss(at) {
 function _compressLooksStuck(log) {
   if (!Array.isArray(log) || log.length < 3) return null;
   const last3 = log.slice(-3);
-  const bad = last3.filter((x) => x.before > 0 && x.after / x.before >= 0.85);
+  /* 【2026-12-07】用 estBefore/estAfter 这一对（同一把尺子）。
+   * 用 before/after 会撞上「一半真数一半估算」，比值本身没有意义。 */
+  const bad = last3.filter((x) => {
+    const b = Number(x.estBefore) > 0 ? Number(x.estBefore) : Number(x.before);
+    const a = Number(x.estAfter) > 0 ? Number(x.estAfter) : Number(x.after);
+    return b > 0 && a / b >= 0.85;
+  });
   if (bad.length < 3) return null;
   return last3;
 }
@@ -281,6 +359,11 @@ export function ctxLiveText(sessionId, opts = {}) {
   if (!model) return '';
 
   const real = realUsageOf(sid);
+  /* 【2026-12-07】余量/占比要用「现在」的数，不能用「上次请求」的数。
+   * 历史刚被压过时真值已过期 —— 拿它算余量会说出「已经超了 20 万」这种
+   * 明明刚压完的假话，她照着这句去跟主人汇报就是错的。
+   * 这种情况下宁可用本地估算（它至少是照着当前 messages 算的），并明写是估的。 */
+  const fresh = _stale.has(sid) ? null : real;
   const known = windowIsKnown(model);
   let win = 0;
   try { win = contextWindowOf(model) || 0; } catch { win = 0; }
@@ -297,12 +380,16 @@ export function ctxLiveText(sessionId, opts = {}) {
 
   const lines = ['【上下文实况 · 每轮自动刷新，只给你自己看，界面上不显示】'];
 
-  if (real && real.tokens > 0) {
-    lines.push('· 这个会话现在占着：' + thousands(real.tokens) + ' token'
-      + '（**真数** —— 上一次请求网关回报的 prompt_tokens，' + hhmmss(real.at) + '）');
+  if (fresh && fresh.tokens > 0) {
+    lines.push('· 这个会话现在占着：' + thousands(fresh.tokens) + ' token'
+      + '（**真数** —— 上一次请求网关回报的 prompt_tokens，' + hhmmss(fresh.at) + '）');
   } else if (Number(opts && opts.estimate) > 0) {
     lines.push('· 这个会话现在占着：约 ' + thousands(opts.estimate) + ' token'
-      + '（**本地估算，不是真数** —— 这一轮还没拿到网关回执，别把它当真值用）');
+      + '（**本地估算，不是真数** —— '
+      + (real && real.tokens > 0
+        ? '上次请求是真数 ' + thousands(real.tokens) + ' token，但历史之后被压过，那个数不再代表现在'
+        : '这一轮还没拿到网关回执')
+      + '，别把它当真值用）');
   } else {
     lines.push('· 这个会话现在占着：还不知道（这一轮还没拿到网关回执，也没有本地估算）');
   }
@@ -314,7 +401,9 @@ export function ctxLiveText(sessionId, opts = {}) {
       + '按 ' + thousands(win) + ' 保守估 —— **这个窗口不是真值**，拿它算余量别当真');
   }
 
-  const used = real && real.tokens > 0 ? real.tokens : Number(opts && opts.estimate) || 0;
+  /* 【2026-12-07】余量只能用「当前」那个数算 —— 过期真值要落回估算。
+   * 否则刚压完就会说成「已经超了 N 万」，她照着念给主人听就是错的。 */
+  const used = fresh && fresh.tokens > 0 ? fresh.tokens : Number(opts && opts.estimate) || 0;
   if (off) {
     lines.push('· 自动压缩：**关着**（主人把这个会话的压缩关闭了）——'
       + '但窗口上限照样有，用超了就是网关直接报错，你自己留意着点');
@@ -332,9 +421,16 @@ export function ctxLiveText(sessionId, opts = {}) {
   }
 
   if (log.length) {
-    const tail = log.slice(-3).map((x) => hhmmss(x.at) + ' ' + thousands(x.before)
-      + '→' + thousands(x.after)).join('、');
-    lines.push('· 这个会话已经压过 ' + log.length + ' 次；最近几次：' + tail);
+    /* 【2026-12-07】这里也必须用成对值 —— before 可能是真数、after 恒为估算，
+     * 直接写「920,000→300,000」看起来像压掉了 67%，而按同一把尺子量其实是 67% 之外的另一个数。
+     * 她自己会拿这行去判断「上次压得管不管用」，给的必须是可比的。 */
+    const tail = log.slice(-3).map((x) => {
+      const b = Number(x.estBefore) > 0 ? Number(x.estBefore) : Number(x.before);
+      const a = Number(x.estAfter) > 0 ? Number(x.estAfter) : Number(x.after);
+      const pct = b > 0 ? Math.round((1 - a / b) * 100) : 0;
+      return hhmmss(x.at) + ' ' + thousands(b) + '→' + thousands(a) + '（降 ' + pct + '%）';
+    }).join('、');
+    lines.push('· 这个会话已经压过 ' + log.length + ' 次；最近几次（同一把尺子量的）：' + tail);
   } else {
     lines.push('· 这个会话还没压过');
   }

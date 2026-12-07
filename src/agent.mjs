@@ -81,6 +81,11 @@ import {
 } from './compress.mjs';
 // 压缩要我亲手挑重点（2026-10-30 主人原话：不许外包给模型）。
 import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate, clearSelfNote } from './self-compress.mjs';
+/* 【2026-12-06 加】上下文实况：让她每轮都看得见「用了多少 / 窗口多大 / 压过几次」。
+ * 这个模块只管**记账**和**拼文案**，绝不改历史、绝不发请求 —— 所以放在这里无所谓同步。 */
+import { noteUsage, realUsageOf, freshUsageOf, noteCompress, ctxLiveText, compressLogOf } from './ctx-live.mjs';
+/* 这一轮的压缩水位（自动档按模型窗口算，主人也可以关掉/写死）。 */
+import { effectiveContextLimit } from './settings.mjs';
 // 【2026-11 全面重做压缩】内核：到线就动手，不再等我看见提示才想起来压。
 // 老的那套 `thinHistory`（trim-tools.mjs）不再用了 —— 它只在「这一轮的工具过程」里擦，
 // 历史里几百条旧工具结果碰都不碰，而后者才是大头。slimHistory 是它的超集。
@@ -659,7 +664,44 @@ export function contextMessage(sessionId = 'default', opts = {}) {
    * 而它只有 175 字、一个字都不会变 —— 恒定块不许排在易变块后面，这条现在是门禁。
    */
   const _memT = retargetOwnerText(memory, _who);
-  return [_head, _tail, _silent, _docs, _memT, _plan, _now].filter(Boolean).join('\n\n');
+  /**
+   * 【2026-12-06 加·上下文实况】
+   *
+   * 主人原话：「要求 ai 能实时看到当前会话的上下文情况以及当前模型的上下文上限
+   * （这一点绝对要是真实的，不要出问题）」。
+   *
+   * 原来整段提示里**一个 token 数字都没有** —— 她能看到的只有量线越过某档时
+   * 才冒出来的那一句〔量线 40%〕，而且那还是本地按字符估的。
+   * 于是「上下文快满了」这件事她只有等程序喊才知道，估算一偏她就永远看不见。
+   *
+   * 现在挂在**最末尾**（`_now` 之后）：这个块每轮都在变（时间、水位），
+   * 放在前面会把记忆本、清单、项目说明的缓存全顶掉。放最后，一文钱不亏。
+   *
+   * 取不到真数就明写「还不知道 / 这是估的」，**绝不拿估算冒充真值** ——
+   * 那正是主人这次点名不许出的问题。
+   */
+  let _ctxLive = '';
+  try {
+    const _m = String(modelNameForSession(sessionId) || '');
+    /**
+     * 【2026-12-07 补·必须把当前估算一起传进去】
+     * 实况块在没有「有效真值」时要退回本地估算。不传 estimate，就只能写
+     * 「还不知道」—— 刚压完那一轮正是最该看见数字的时候，反倒一片空白。
+     *
+     * estimate 由调用方给（runAgent 手里就有**真正要发出去的那串** messages）。
+     * 这里**不去读盘**：盘上那份是原始历史，图片已经剥离、瘦身也没算进去，
+     * 拿它估出来的是另一个东西 —— 那就又变成「拿一个数冒充另一个数」。
+     */
+    _ctxLive = ctxLiveText(sessionId, {
+      model: _m,
+      limit: effectiveContextLimit(_m),
+      estimate: Number(opts && opts.estimate) || 0,
+    });
+  } catch (e) {
+    try { console.warn('[ctx-live] 实况块拼失败（不影响这一轮）：' + String((e && e.message) || e)); } catch {}
+    _ctxLive = '';
+  }
+  return [_head, _tail, _silent, _docs, _memT, _plan, _now, _ctxLive].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -924,7 +966,16 @@ const _truncIds = new Map();
 
   if (refreshSystem) {
     const text = systemPrompt(sessionId, { safeMode, safeWord, agentId, turnSource: turnSourcePromptBlock(sessionId) });
-    const ctx = contextMessage(sessionId, { safeMode, safeWord, agentId });
+    /**
+     * 【2026-12-07】把「这份历史现在多大」的本地估算一起递进去。
+     *
+     * 实况块只有在**没有有效真值**时才会用到它（刚压完、或这一轮一次回执都没有），
+     * 而那种时刻恰恰最需要看见一个数字。口径跟量线完全一致（同一个 estimateTokens），
+     * 免得同一个会话在同一轮里出现两个互相打架的「估算值」。
+     */
+    let _estForCtx = 0;
+    try { _estForCtx = estimateTokens(messages, sessionId); } catch { _estForCtx = 0; }
+    const ctx = contextMessage(sessionId, { safeMode, safeWord, agentId, estimate: _estForCtx });
     // 专业模式：text 和 ctx 都是空的。这时候一条 system、一条 context 都不该发 ——
     // 空 system 有的网关会直接 400，只有前言的 context 更是纯噪音。
     // 所以先把历史里残留的那两条清掉，再把对话本身整理好。
@@ -985,9 +1036,22 @@ const _truncIds = new Map();
          * 修法跟 resumeNote 同一套：给它们各自一个专属标记，重建时放行。
          * 标记在生成处打（server.mjs 的 prelude / 开场提示），不在这里猜。
          */
+        /* 【2026-12-06 加·`_sysNote` 要跟着重建活下来】
+         *
+         * 主人要求：「AI 能看到的系统提示、系统提醒要像上下文一样可以落盘，
+         * 但也要像上下文一样可被压缩」。
+         *
+         * 光让 sessions-core 读回来还不够 —— 这里是**每一轮开头**把 messages 清空重拼，
+         * 判据是 `!m.context`。`_sysNote` 全都带 context:true（前端不画成主人说的话），
+         * 于是哪怕读回来了，这一轮一开头又整条踢掉，等于白落盘。
+         *
+         * 所以放行它。放行之后它就跟普通历史一样：一直在上下文里，
+         * 直到压缩把它折进摘要（compress.mjs 那边同步放开了 _sysNote 的素材资格）。
+         */
         const withoutCtx = rest.filter((m) => !m.context || isSummary(m) || (m && m.resumeNote === true)
           || (m && m._prelude === true)
-          || (m && m._turnStartHint === true));
+          || (m && m._turnStartHint === true)
+          || (m && m._sysNote === true));
         messages.length = 0;
         messages.push(...sys, { role: 'user', content: ctx, context: true }, ...withoutCtx);
       }
@@ -1467,8 +1531,25 @@ for (let round = 0; round < config.maxRounds; round++) {
     }
 
     let _gate = { tier: 'none', before: 0, limit: 0, ratio: 0 };
+    /**
+     * 闸门该用的「真数」—— 只在它仍然能代表**当前**历史时才给。
+     *
+     * 两个条件缺一不可：① 这一轮拿到过回执（lastUsage 有值）；② 那条回执之后
+     * 历史没被改小过（freshUsageOf 里看 _stale）。少任何一条，拿它去判「该不该压」
+     * 都是在用一个过期的数 —— 压完立刻再判一次「还超」，就是主人报的死循环。
+     */
+    const _freshTokensForGate = () => {
+      try {
+        if (!lastUsage || !(Number(lastUsage.prompt_tokens) > 0)) return 0;
+        const f = freshUsageOf(sessionId);
+        return f && f.tokens > 0 ? f.tokens : 0;
+      } catch { return 0; }
+    };
     try {
-      _gate = planTurnCompact(messages, win, sessionId);
+      /* 【2026-12-07】闸门跟量线用同一个数：手里有有效真值就给它，
+       * 没有就让它自己估。两边口径不一致就会「喊该压、压不动」（见 compactGate 注释）。 */
+      const _gateOpts = { realTokens: _freshTokensForGate() };
+      _gate = planTurnCompact(messages, win, sessionId, _gateOpts);
       /* 【2026-11-07 主人要·真静默压缩】
        * 这里原来会推一条假的 tool_start（name='compress'）画成【压缩中】工具条。
        * 现在整条**不发任何事件** —— 压缩在界面上不留痕迹。
@@ -1480,7 +1561,8 @@ for (let round = 0; round < config.maxRounds; round++) {
             + _sl.before + ' → ' + _sl.after + ' tok（占窗口 '
             + (_gate.ratio * 100).toFixed(1) + '%，原文存 .state/slim/）');
           // 瘦完必须重量一次：L3 要不要动手，取决于「瘦完还剩多少」，不是「瘦之前多少」
-          _gate = planTurnCompact(messages, win, sessionId);
+          /* 瘦完历史真的变小了 → 刚才那个真值已经不代表现在，不能再传进去。 */
+          _gate = planTurnCompact(messages, win, sessionId, { realTokens: _freshTokensForGate() });
         }
       }
     } catch (e) {
@@ -1576,6 +1658,8 @@ for (let round = 0; round < config.maxRounds; round++) {
           sessionId: ctxNow()?.sessionId || config.sessionId || 'default',
           model: turnModel,
           dryPlan: true,
+          /* 【2026-12-07】跟闸门/量线用同一个数，免得「喊该压、压不动」。 */
+          realTokens: _freshTokensForGate(),
         });
       } catch { /* 量不出来就照老路走，别卡住 */ }
       if (probe?.needSelfCompress) {
@@ -1717,6 +1801,8 @@ for (let round = 0; round < config.maxRounds; round++) {
           // 我亲手写的就在这儿 —— 有它，模型一个字都不会被问。
           selfNote: _noteToUse || undefined,
           selfPlan: planText,
+          /* 【2026-12-07】同上：到线判断用真数，压完算 after 仍然按真实消息量。 */
+          realTokens: _freshTokensForGate(),
         });
       } catch (e) {
         console.warn('[compress] 压缩抛了，这一轮照常答（原文一条不动）：', String(e?.message ?? e));
@@ -1805,6 +1891,23 @@ for (let round = 0; round < config.maxRounds; round++) {
       warnedRec.tier = 0;
       warnedRec.at = 0;
       midWarned = 0;
+      /* 【2026-12-06 加】记账：这次压了多少 → 到多少。
+       * 「连续提醒压缩好几次」这件事只靠当前水位看不出来，得有这本账。
+       * 记失败不许影响压缩本身。 */
+      try {
+        noteCompress(sessionId || ctxNow()?.sessionId || '', {
+          before: Number(compressed.before) || 0,
+          after: Number(compressed.after) || 0,
+          /* 【2026-12-07】压缩史要记**同一把尺子**量出来的一对，不然「压了降多少」
+           * 会变成拿真数减估算。estBefore/estAfter 都是本地估算，成对可比；
+           * 老代码（没有这两项）就退回名义值，别让记账整个丢。 */
+          estBefore: Number(compressed.estBefore) || Number(compressed.before) || 0,
+          estAfter: Number(compressed.estAfter) || Number(compressed.after) || 0,
+          limit: Number(compressed.limit) || 0,
+          tier: String(compressed.trigger || ''),
+          at: Date.now(),
+        });
+      } catch {}
       /**
        * 【2026-11-17】这份笔记已经用掉了，作废掉（写墓碑）。
        *
@@ -2119,6 +2222,8 @@ for (let round = 0; round < config.maxRounds; round++) {
                * 前端画成大大的 SysNote 框。主人要求重续全程静默，这里同样去掉。
                * 也加 _dropRetryHint：一次性指令，别沉淀进历史（不然写 8 次就是 8 条）。 */
               _dropRetryHint: true,
+              /* 【2026-12-06】显式退货：截断续写指令是一次性的，不许读盘回来、不许接回历史 */
+              _sysDropped: true,
               context: true,
             });
             _truncated = false;
@@ -2309,6 +2414,8 @@ for (let round = 0; round < config.maxRounds; round++) {
               _internal: true,
               /* 标记：这是断流重试的临时指令，**不进历史、不参与压缩、下一次重试前摘掉** */
               _dropRetryHint: true,
+              /* 【2026-12-06】再接一道显式退货闸：读盘/接回历史时也认这条，别靠文案例外 */
+              _sysDropped: true,
               context: true,
             });
             /* 断流瞬间强制落盘（不推任何界面提示） */
@@ -2379,6 +2486,9 @@ for (let round = 0; round < config.maxRounds; round++) {
       usageTotal = sumUsage(usageTotal, usage);
       // 最后一次请求的原始用量：它的 prompt_tokens 就是「当前上下文有多大」
       lastUsage = { ...usage };
+      /* 【2026-12-06 加】把真数记进实况账 —— 下一轮 contextMessage 里那段
+       * 「上下文实况」全靠它。只认真实 prompt_tokens，估的一律不进这个账。 */
+      try { noteUsage(sessionId, { tokens: Number(usage.prompt_tokens ?? 0), model: turnModel, at: Date.now() }); } catch {}
 
       /**
        * 拿这一轮的真实用量，校准一下估算。
@@ -3112,7 +3222,33 @@ for (let round = 0; round < config.maxRounds; round++) {
        */
       if (win > 0) {
         try {
-          const midTokens = estimateTokens(messages, sessionId);
+          /**
+           * 【2026-12-06 改·量线先用真数，估的只当兜底】
+           *
+           * 原来一律 `estimateTokens(messages, sessionId)` —— 纯本地按字符估。
+           * 校准系数（calibRatio）就是为了补这个偏差才存在的，实测同一份历史
+           * 估算 47,439 而网关报 76,603（差 1.6 倍）。估算偏一点没关系，
+           * 偏了还在**每档边界**上判「该不该喊」，就会喊错：
+           * 明明 68% 报成 70%（白喊一次「极限」），或者 72% 报成 65%（一句不吭）。
+           * 主人报的「系统连续提醒压缩了好几次还提醒压缩」，一半是这个来的。
+           *
+           * 现在：这一轮只要拿到过**仍然有效**的网关回执，就用那条真实
+           * prompt_tokens 当水位（它**就是**当前上下文大小）；否则用估算。
+           *
+           * 【2026-12-07 补·必须用 freshUsageOf，不能用 realUsageOf】
+           * 真值回答的是「上一次请求发出去多大」。压缩之后 messages 已经小了，
+           * 真值还是压前那个大数 —— 压成功会把档位清成 0，紧接着这一行又拿旧真值
+           * 量一次，**当场再喊一遍「70% 极限」**。主人点名的病就是这个。
+           * freshUsageOf 在「历史被压过」时返回 null，自然回落到估算。
+           */
+          let _realNow = 0;
+          try {
+            const _fresh = freshUsageOf(sessionId);
+            if (_fresh && _fresh.tokens > 0 && lastUsage && Number(lastUsage.prompt_tokens) > 0) {
+              _realNow = _fresh.tokens;
+            }
+          } catch { _realNow = 0; }
+          const midTokens = _realNow > 0 ? _realNow : estimateTokens(messages, sessionId);
           /**
            * 【2026-11-01 修·压缩完必须能重新提醒】
            *
@@ -3237,7 +3373,7 @@ for (let round = 0; round < config.maxRounds; round++) {
         }
       } catch { /* 摘旧提示失败不影响这一轮 */ }
       for (const _m of _repeatHits) {
-        messages.push({ role: 'user', content: String(_m.content || ''), _internal: true, _dropRetryHint: true, context: true });
+        messages.push({ role: 'user', content: String(_m.content || ''), _internal: true, _dropRetryHint: true, _sysDropped: true, context: true });
       }
     }
   }

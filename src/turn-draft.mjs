@@ -18,7 +18,7 @@
  * 草稿里只放「还没进历史的那部分」，格式刻意跟 session.messages 里的条目一致，
  * 补进历史时直接塞进去就行，不用转换。
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
 
@@ -57,7 +57,24 @@ export function saveDraft(sessionId, draft) {
       reasoning: String(draft.reasoning || ''),
       toolCalls: draft.toolCalls || null,
     };
-    writeFileSync(draftPath(sessionId), JSON.stringify(body), 'utf8');
+    /**
+     * 【2026-12-06 改·草稿必须原子写】
+     *
+     * 主人原话：「一切落盘机制都要求必须实时落盘，我不想看到手动停止，
+     * 或退出重进后最新的那部分消息没有落盘」。
+     *
+     * 原来这里是 `writeFileSync(路径, JSON)` 整份覆盖 —— 草稿文件每 50ms 就被写一次，
+     * 正好在写一半的时候被 taskkill / 断电 / app.exit 掐掉，盘上留下的就是半截 JSON。
+     * 而 readDraft 一 `JSON.parse` 就抛、接住返回 null → **整份草稿作废**，
+     * 恰恰是最需要它救场的那种死法，它一点忙都帮不上。
+     *
+     * 现在先写 `.tmp` 再 rename：rename 在同一个卷上是原子的，
+     * 要么是旧的完整草稿，要么是新的完整草稿，不存在「半份」。
+     */
+    const target = draftPath(sessionId);
+    const tmp = `${target}.tmp`;
+    writeFileSync(tmp, JSON.stringify(body), 'utf8');
+    renameSync(tmp, target);
     return true;
   } catch (e) {
     // 磁盘满 / 权限问题之类：吞掉。草稿只是保险，不能反过来把对话搞挂。

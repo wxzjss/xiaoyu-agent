@@ -71,10 +71,11 @@ ok(!/runTurn\(\s*\{\s*text:\s*askText/.test(fn), '没有 runTurn({ text: askText
 /* ② 必须走「接着答」这一档 */
 ok(/runTurn\(\s*\{\s*resume:\s*true\s*\}\s*\)/.test(fn), '退完之后走 runTurn({ resume: true })：不追加 user 消息，按现有上下文重答');
 
-/* ③ 服务端 rewind 的语义：保留该条、删它之后的 */
-ok(/const removed = session\.messages\.length - \(i \+ 1\)/.test(SRV),
-  'rewind 仍是「该条保留、删它之后」（改了就说明语义被翻回去了）');
-ok(/session\.messages\.splice\(i \+ 1\)/.test(SRV), 'rewind 只 splice(i+1)，不动第 i 条本身');
+/* ③ 服务端 rewind 的语义：默认重发保留该条、删它之后；回退(inclusive)连该条一起删 */
+ok(/const _cut = inclusive \? i : i \+ 1;/.test(SRV),
+  'rewind 默认保留该条、inclusive 连它一起删（2026-12-20 回退按钮新语义，重发生效）');
+ok(/const removed = session\.messages\.length - _cut;/.test(SRV) && /session\.messages\.splice\(_cut\)/.test(SRV),
+  'rewind 按 _cut 砍尾巴，默认路径不动第 i 条本身');
 
 /* ④ /api/chat 的 resume 档确实不追加 user 消息 */
 const chat = (() => {

@@ -259,9 +259,12 @@ console.log('\n四、★恒定块不许排在易变块后面（2026-11-28 新增
     /* 块标题的形态：整行只有一个【xxx】，我们自己拼的块全是这个形状。
        只认「行首的【…】且到行尾」—— 正文里的【…】不会独占一行。 */
     const otherBlocks = afterNow.split(/\r?\n/)
-      .filter((l) => /^【[^】]{2,30}】$/.test(l.trim()));
-    ok('★【现在】是最后一块（它每轮都变）', otherBlocks.length === 0,
-      otherBlocks.length ? '【现在】后面还有块：' + otherBlocks.join(' / ') : '');
+      .filter((l) => /^【[^】]{2,60}】$/.test(l.trim()));
+    /* 【2026-12-22】尾部多了「上下文实况」块（每轮也变，紧跟在现在之后），只允许它 */
+    const allowed = (l) => /^【上下文实况/.test(l);
+    const unexpected = otherBlocks.filter((l) => !allowed(l));
+    ok('★【现在】是最后一块（其后只允许每轮都变的【上下文实况】）', unexpected.length === 0,
+      unexpected.length ? '【现在】后面还有块：' + unexpected.join(' / ') : '');
   }
 
   /* 断言⑤：反向验证 —— 这套判据真的能抓到顺序排错吗？

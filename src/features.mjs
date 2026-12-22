@@ -354,6 +354,9 @@ export const FEATURES = [
     desc: '管理和编辑智能体：这里能改小鱼、小鲸的人设和模型，也能新建别的智能体。小鲸是跑出去替你查事情的那一个 —— 自己翻文件、看目录、搜网页，查完把结论交回来，中间过程不占主对话的上下文。默认只能查、不能改主人的东西。开着专业模式并选了「派活」时，她派出去的临时 worker 也算在这一栏。',
     tools: ['ask_subagent', 'spawn_worker', 'list_workers'],
     defaultOn: true,
+    /* 【2026-12-22】主人要删掉【智能体】功能：界面不再显示这一条，
+     * 但底层 ask_subagent / spawn_worker / list_workers 等工具还要给小鱼/小鲸用。 */
+    hidden: true,
   },
   {
     // 会话之间递话：两个我互相能说上句话，不用主人当传话筒。
@@ -1101,7 +1104,10 @@ export function getFeatures(sessionId = '') {
   /* 【2026-11-10 按会话】给了 sessionId 就按这个会话算（三级回退），
    * 没给就退回全局表 —— 只为兼容老前端 / 老脚本，别再往这条路上加新调用。 */
   const enabled = sid ? enabledMapFor(sid) : getEnabledMap();
-  const features = snapshot().list.map((f) => ({
+  const allList = snapshot().list;
+  /* 【2026-12-22 主人：删除【智能体】功能】hidden 的内置功能不再出现在功能清单/界面上，
+   * 它管的工具仍按开关参与 enabledTools（下面单独从全量算）。 */
+  const features = allList.filter((f) => !f.hidden).map((f) => ({
     id: f.id,
     name: f.name,
     desc: f.desc,
@@ -1140,7 +1146,7 @@ export function getFeatures(sessionId = '') {
      * 两个功能都开着时 flatMap 会让它们各出现两次（实测 48 个里有 2 组重复）——
      * 交给网关的 tools 清单里出现同名工具，轻则被上游去重、重则按协议判非法。
      * 用 Set 保序去重。 */
-    enabledTools: [...new Set(features.filter((f) => f.enabled).flatMap((f) => f.tools))],
+    enabledTools: [...new Set(allList.filter((f) => enabled[f.id]).flatMap((f) => f.tools || []))],
     /** 这批 enabled 是按哪一层算的（session = 这个会话；global = 老前端没带 sessionId 的兜底） */
     scope: sid ? 'session' : 'global',
     sessionId: sid || null,

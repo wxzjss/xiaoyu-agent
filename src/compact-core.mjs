@@ -1862,10 +1862,26 @@ export function stripImages(messages, sessionId = '', opts = {}) {
    * 没有任何理由让它们跟着一起躲过清理。
    */
   let winSaved = 0;
+  /* 【2026-12-20 主人拍板改】工具读进来的图（read_file / read_image 返回的 base64）
+   * 当轮也得让模型看见：cut 之前的历史照旧全落盘；本轮内的图按阈值放行，
+   * 单张 ≤ 窗口 50% 且本轮总量 ≤ 窗口 60% 的留给模型看，其余照样落盘。 */
+  const _imgCtx = Number(process.env.CONTEXT_LIMIT) || 131072;
+  const TOOL_IMAGE_CHARS = Math.round(_imgCtx * 0.5 * 3.5);
+  const TOOL_IMAGE_BUDGET = Math.round(_imgCtx * 0.6 * 3.5);
+  let toolKeptChars = 0;
   for (let i = cut; i < messages.length; i++) {
     const m = messages[i];
     if (!m || !Array.isArray(m.content)) continue;
-    if (m.role === 'user') continue;      // ← 只有主人的新图留着给模型看
+    if (m.role === 'user') continue;      // 主人的新图走下面 user 那段的 15% 阈值
+    let _imgChars = 0;
+    for (const p of m.content) {
+      if (p && p.type === 'image_url' && p.image_url && typeof p.image_url.url === 'string'
+        && p.image_url.url.startsWith('data:')) _imgChars += p.image_url.url.length;
+    }
+    if (_imgChars > 0 && _imgChars <= TOOL_IMAGE_CHARS && toolKeptChars + _imgChars <= TOOL_IMAGE_BUDGET) {
+      toolKeptChars += _imgChars;        // 本轮工具读的小图：留一眼
+      continue;
+    }
     const n = slimImages(m, sessionId);
     if (n > 0) { changed++; saved += n; winSaved += n; }
   }

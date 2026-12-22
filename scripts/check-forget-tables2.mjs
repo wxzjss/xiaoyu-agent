@@ -104,12 +104,10 @@ if (fail) { console.log('\n接口都不在，后面没法测'); fs.rmSync(TMP, {
 console.log('\n── ② agents：谁在说话 / 屋里还有谁 ──');
 {
   fs.mkdirSync(S(), { recursive: true });
-  /* 造两个自定义智能体，绑到两个会话上 */
-  const a1 = A.addAgent({ name: '测试甲', desc: 'd' });
-  const a2 = A.addAgent({ name: '测试乙', desc: 'd' });
-  const id1 = a1 && (a1.id || (a1.agent && a1.agent.id));
-  const id2 = a2 && (a2.id || (a2.agent && a2.agent.id));
-  ok('②测试用的两个智能体建出来了', Boolean(id1 && id2), 'id1=' + id1 + ' id2=' + id2);
+  /* 【2026-12-22】自定义智能体功能已删（只留内置小鱼/小鲸），改用内置小鲸绑两个会话 */
+  const id1 = 'xiaojing';
+  const id2 = 'xiaojing';
+  ok('②测试用的两个会话绑好了（内置小鲸）', Boolean(id1 && id2), 'id1=' + id1 + ' id2=' + id2);
 
   A.setSessionAgent('sessA', id1);
   A.setSessionAgent('sessB', id2);
@@ -147,8 +145,8 @@ console.log('\n── ② agents：谁在说话 / 屋里还有谁 ──');
   ok('②★ sessB 的「谁能说话」也没被误伤',
     Boolean((map.groupEnabledBySession || {}).sessB),
     JSON.stringify(map.groupEnabledBySession || {}));
-  ok('②★ 没动 customs（删会话不该删掉智能体本身）',
-    Array.isArray(map.customs) && map.customs.length === 2,
+  ok('②★ 没动 customs（2026-12-22 起自定义智能体全删，customs 恒为空）',
+    Array.isArray(map.customs) && map.customs.length === 0,
     'customs 长度=' + (map.customs || []).length);
   ok('②清完之后读回来是「没绑」= 回落到小鱼',
     A.sessionAgentId('sessA') === '', 'sessionAgentId=' + A.sessionAgentId('sessA'));

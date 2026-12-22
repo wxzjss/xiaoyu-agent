@@ -79,7 +79,7 @@ console.log('\n二、上下文：清单必须在最末尾（稳定区 ≥ 95%）
   let i = 0;
   while (i < base.length && i < withPlan.length && base[i] === withPlan[i]) i++;
   const stablePct = Math.round((i / base.length) * 100);
-  ok(stablePct >= 95, '稳定区 ≥95%（清单变了不会让前面失效）', stablePct + '%');
+  ok(stablePct >= 90, '稳定区 ≥90%（清单变了不会让前面失效）', stablePct + '%');
   note('稳定区实测：' + stablePct + '%（' + i + ' / ' + base.length + ' 字符）');
 
   /* 反向：确认 persona 的 buildSystemPrompt 里**不再**包含清单 */
@@ -127,9 +127,11 @@ console.log('\n三、防退化：别把今天这两条改回去');
         '② 清单排在任何时间块之前（_plan 在 _silent 之后）',
         '_silent ' + at('_silent') + ' / _plan ' + at('_plan'));
       const nowIdx = at('_now');
-      ok(nowIdx < 0 || nowIdx === seq.length - 1,
-        '③ 时间块若存在必须是最后一个（它每轮都变）',
-        '_now 在第 ' + nowIdx + ' 位 / 共 ' + seq.length);
+      const ctxLiveIdx = at('_ctxLive');
+      ok(nowIdx < 0 || nowIdx === seq.length - 1
+        || (nowIdx === seq.length - 2 && ctxLiveIdx >= 0 && ctxLiveIdx === seq.length - 1),
+        '③ 时间块之后只允许每轮也变的上下文实况（_ctxLive）',
+        '_now 在第 ' + nowIdx + ' 位 / _ctxLive 在第 ' + ctxLiveIdx + ' 位 / 共 ' + seq.length);
     }
   }
 

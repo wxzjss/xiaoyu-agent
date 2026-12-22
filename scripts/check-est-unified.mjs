@@ -18,7 +18,7 @@ const ccSrc = fs.readFileSync(base + 'compact-core.mjs', 'utf8');
 chk('estTokens 接收 sessionId', /export function estTokens\(messages, sessionId\)/.test(ccSrc));
 chk('estTokens 读校准系数', /currentCalibration\(sessionId\)/.test(ccSrc));
 chk('不再硬编码 / 1\.5', !/Math\.ceil\(textChars \/ 1\.5\)/.test(ccSrc));
-chk('planTurnCompact 传 sessionId', /planTurnCompact\(messages, limit, sessionId\)/.test(ccSrc));
+chk('planTurnCompact 传 sessionId', /planTurnCompact\(messages, limit, sessionId(?:,|\))/.test(ccSrc));
 
 console.log('\n=== 真跑：两个口径必须一致 ===');
 const sid = 'smvwf26l5ap3c';

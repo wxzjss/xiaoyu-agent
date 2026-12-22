@@ -54,7 +54,7 @@ ok(decideCompact({ ratio: NaN, absTokens: 'x' }).tier === 'none', 'NaN/字符串
 
 /* ⑥ compactGate 真的委托（单份判据）+ planTurnCompact 映射一致 */
 const src = readFileSync(new URL('../src/compact-core.mjs', import.meta.url), 'utf8');
-ok(src.includes('decideCompact({ ratio, absTokens: before })'), 'compactGate 已委托 decideCompact');
+ok(/decideCompact\(\{\s*ratio,\s*absTokens:\s*(?:before|measured)\s*\}\)/.test(src), 'compactGate 已委托 decideCompact');
 ok(planTurnCompact([], 0, '').tier === 'none', '空历史 tier=none');
 const many = [{ role: 'system', content: 'x'.repeat(4000) }];
 const g1 = compactGate(many, 1000, '');

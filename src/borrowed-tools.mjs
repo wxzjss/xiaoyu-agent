@@ -159,6 +159,46 @@ function readImage(path) {
 }
 
 // ══════════════════════════════════════════════════════════
+//  【2026-12-20】大图先缩一版再给模型看
+//  原因：compact-core 的当轮放行阈值 = CONTEXT_LIMIT×0.5×3.5 字符（131072 时约 22.9 万），
+//  1024×1024 PNG 的 base64 五十多万字符，会被 slimImages 落盘成文字，模型就看不见了。
+//  这里在 read_image 时就缩成 ≤768px 的 jpeg，让它能进当轮上下文。
+// ══════════════════════════════════════════════════════════
+let _sharpPromise = null;
+function _loadSharp() {
+  if (!_sharpPromise) _sharpPromise = import('sharp').then((m) => m.default || m).catch(() => null);
+  return _sharpPromise;
+}
+
+export async function shrinkImageForContext(path) {
+  const p = isAbsolute(path) ? path : resolve(process.cwd(), path);
+  if (!existsSync(p)) return null;
+  const st = statSync(p);
+  const cap = Math.round((Number(process.env.CONTEXT_LIMIT) || 131072) * 0.5 * 3.5);
+  if (Math.ceil(st.size * 4 / 3) <= cap) return null;   // 本来就放得下，不缩
+  const sharp = await _loadSharp();
+  if (!sharp) return null;
+  const outDir = join(config.dataDir, '.state', 'images', 'ctx-small');
+  mkdirSync(outDir, { recursive: true });
+  const stem = basename(p).replace(/\.[^.]+$/, '').replace(/[^\w\u4e00-\u9fa5-]/g, '_').slice(0, 40);
+  const tries = [[768, 82], [640, 78], [512, 70], [384, 62]];
+  for (let i = 0; i < tries.length; i++) {
+    const [w, q] = tries[i];
+    try {
+      const buf = await sharp(p).rotate().resize({ width: w, withoutEnlargement: true }).jpeg({ quality: q }).toBuffer();
+      const chars = Math.ceil(buf.length * 4 / 3);
+      if (chars <= cap * 0.85 || i === tries.length - 1) {
+        const out = join(outDir, stem + '-' + w + '.jpg');
+        writeFileSync(out, buf);
+        const meta = await sharp(buf).metadata();
+        return { path: out, width: meta.width || w, height: meta.height || 0, bytes: buf.length, orig: p };
+      }
+    } catch { /* 换下一档 */ }
+  }
+  return null;
+}
+
+// ══════════════════════════════════════════════════════════
 //  四、目标常驻 —— 一口气干到一半上下文被压掉，目标不该跟着没
 // ══════════════════════════════════════════════════════════
 

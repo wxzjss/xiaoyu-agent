@@ -10,7 +10,9 @@ import { buildToolIndex } from './harness/tool-spec.mjs';
 // 工作方式、办事模式、本机私有规则、少说教、plan 进度、启动自检提示 这些「界面上看不见的规矩」
 // 已经按主人要求全部删除，不要再加回来。
 import { getSettings, settingsPromptBlock, matchSafeWord, safeWordNoteFor } from './settings.mjs';
-import { personaInfo } from './persona-store.mjs';
+import { personaInfo, fixedFishPersonaText } from './persona-store.mjs';
+/* 【2026-12-22】小鲸有自己跨会话保存的记忆本（whale-memory.md），不再读会话共享本子 */
+import { readWhaleMemory } from './whale-memory.mjs';
 import { skillIndexBlock } from './skills.mjs';
 import { knowIndexBlock } from './know.mjs';
 // 会话自己的记忆本子：一个会话一份，每轮拼在系统提示最后（见 memoryBlock）。
@@ -75,10 +77,12 @@ export function safeModeRules(word) {
  * 传了 sessionId 就取「这个会话用的那套」；没传就是老行为（全局那套）。
  */
 export function loadPersona(sessionId = '') {
+  /* 【2026-12-22 主人：删除人设管理，把小鱼的人设写进提示词】
+   * 固定用仓库自带的 persona/xiaoyu.md，不再读 .state 里改过的多套人设。 */
   try {
-    return personaInfo(sessionId).text;
+    return String(fixedFishPersonaText() || '');
   } catch {
-    return personaInfo().text;
+    return '';
   }
 }
 
@@ -704,7 +708,10 @@ const parts = [
    * 位置仍在会话记忆之前 —— 记忆是唯一每轮变长的，必须留在最后保缓存前缀。 */
   parts.push(ADAPT_BLOCK);
   // 会话记忆放最后：它是唯一一块每轮变长的，跟读者走，不能渲染前面的每一句。
-  const mem = memoryBlock(sessionId);
+  /* 【2026-12-22】小鲸（群聊卡/会话主声）读她自己的跨会话本子 whale-memory.md，
+   * 不读当前会话共享的 .state/memory/<sid>.md —— 记忆独立于所有会话之外。 */
+  const _isWhaleSpeaker = !!(_card && (_card.kind === 'whale' || String(_card.id || '') === 'xiaojing'));
+  const mem = _isWhaleSpeaker ? whaleMemoryBlock() : memoryBlock(sessionId);
   if (mem) parts.push(mem);
   /* 【2026-11-05 加】技能索引：只给名字 + 一句话，正文用 use_skill 现翻。没有技能就不占字。 */
   try { const _sk = skillIndexBlock(); if (_sk) parts.push(_sk); } catch (e) {}
@@ -1205,6 +1212,24 @@ function toolBlock(sessionId = '') {
  * 现在：有本子就读，没有就当空的（返回空串），不替谁开新本子。
  * 建骨架交给真正要写的那一刻（memory_add / 会话导出这类地方自己会 ensureMemory）。
  */
+/**
+ * 小鲸自己的记忆本子（跨所有会话独立，文件只有一份 .state/whale-memory.md）。
+ * 和下面 memoryBlock(sessionId) 的会话本子完全是两回事：换会话她这本子不变。
+ */
+function whaleMemoryBlock() {
+  let body = '';
+  try { body = String(readWhaleMemory() || '').trim(); } catch { body = ''; }
+  if (!body) return '';
+  return [
+    '【你自己的记忆本子】',
+    '下面是你（小鲸）自己攒下的东西：跟所有会话都无关，换多少会话、删多少会话都不会变。',
+    '把它当成你本来就记得的事，别复述，别说「我看了记忆文件」。',
+    '要更新就用 write_file 写 .state/whale-memory.md（你自己的本子）。',
+    '',
+    body,
+  ].join('\n');
+}
+
 function memoryBlock(sessionId) {
   /**
    * 小鱼不在场（顶栏那个「小鱼」按钮被禁用）：

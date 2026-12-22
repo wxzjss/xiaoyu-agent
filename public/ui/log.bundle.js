@@ -8351,7 +8351,11 @@
         const _pendList = Array.isArray(snap.pendingUser) ? snap.pendingUser : [];
         return _pendList.some((p) => {
           const _pn = _pendingNorm(p && p.text);
-          return Boolean(_pn) && (_pn === _uTxt || _uTxt.endsWith(_pn) || _pn.endsWith(_uTxt));
+          if (!Boolean(_pn)) return false;
+          if (!(_pn === _uTxt || _uTxt.endsWith(_pn) || _pn.endsWith(_uTxt))) return false;
+          const _pl = Number(p && p.pushLen);
+          if (Number.isFinite(_pl) && lastU < _pl) return false;
+          return true;
         });
       } catch {
         return false;
@@ -9999,14 +10003,44 @@
     const dl = fileUrl(f, true);
     const size = fmtSize(f.size);
     const name = String(f.name || "\u6587\u4EF6");
-    return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("a", { className: "fileCard", href: dl, download: name, title: name + " \xB7 " + size + "\uFF08\u70B9\u4E00\u4E0B\u4E0B\u8F7D\uFF09", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fk", children: iconOf(f.fkind, name) }),
-      /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "fmeta", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fname", children: name }),
-        /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fsize", children: size + " \xB7 \u70B9\u4E00\u4E0B\u5B58\u4E0B\u6765" })
-      ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fdl", children: "\u2B07" })
-    ] });
+    const openPreview = () => {
+      if (typeof window.openFilePreview === "function") window.openFilePreview(url, name);
+      else window.open(dl, "_blank");
+    };
+    return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
+      "div",
+      {
+        className: "fileCard",
+        role: "button",
+        tabIndex: 0,
+        onClick: openPreview,
+        onKeyDown: (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            openPreview();
+          }
+        },
+        title: name + " \xB7 " + size + "\uFF08\u70B9\u4E00\u4E0B\u770B\u5185\u5BB9\uFF09",
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fk", children: iconOf(f.fkind, name) }),
+          /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "fmeta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fname", children: name }),
+            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fsize", children: size + " \xB7 \u70B9\u4E00\u4E0B\u770B\u5185\u5BB9" })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+            "a",
+            {
+              className: "fdl",
+              href: dl,
+              download: name,
+              title: "\u4E0B\u8F7D\uFF1A" + name,
+              onClick: (e) => e.stopPropagation(),
+              children: "\u2B07"
+            }
+          )
+        ]
+      }
+    );
   }
   function FileCardInner({ it }) {
     const f = it || {};

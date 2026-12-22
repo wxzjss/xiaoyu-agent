@@ -181,6 +181,12 @@ try {
   ok('轮开局写了续跑账，且 autoResume 为真',
     Boolean(entry) && entry.autoResume === true,
     entry ? 'intent=' + entry.intent + ' autoResume=' + entry.autoResume : 'resume.json 里没有这条');
+  /* 【2026-12-20 加】重启续上「记忆没跟上、从头按主人最初消息重做」的根因之一：
+   * 记账时把主人原话记进 text，续跑词念成「你当时正说到：<主人原话>」。
+   * 新格式 text 必须为空（断点原文由草稿/末尾 assistant 取），taskLine 留主人原话。 */
+  ok('续跑账 text 不再记主人原话（空串），taskLine 记主人原话',
+    Boolean(entry) && entry.text === '' && entry.taskLine === '续跑落盘实测：这一轮要被硬杀',
+    entry ? 'text=' + JSON.stringify(String(entry.text || '').slice(0, 40)) + ' taskLine=' + JSON.stringify(String(entry.taskLine || '').slice(0, 40)) : '无账');
 
   /* ══ ④ 硬杀（走进程树，权威 pid，不靠端口猜） ══ */
   const pid = iso.serverPid;
@@ -281,6 +287,16 @@ try {
       ok('system 只有一条且在最前（历史是原样拼的，不是重排的）',
         r2.roles[0] === 'system' && r2.roles.filter((x) => x === 'system').length === 1,
         'roles[0]=' + r2.roles[0] + ' system 数=' + r2.roles.filter((x) => x === 'system').length);
+      /* 【2026-12-20 加】续跑词必须把「主人最后说的是」标成背景，不能冒充成
+       * 「你当时正说到」—— 否则模型只看得见主人最初那句话就从头重做。 */
+      const mSay = j.match(/你当时正说到：「([^」]*)」/);
+      const mOwn = j.match(/主人最后说的是（背景，不是进度）：「([^」]*)」/);
+      ok('续跑词把主人原话放在「背景，不是进度」里',
+        Boolean(mOwn) && mOwn[1].includes('续跑落盘实测：这一轮要被硬杀'),
+        mOwn ? mOwn[1].slice(-60) : '没找到「主人最后说的是（背景，不是进度）」');
+      ok('「你当时正说到」不拿主人原话充数',
+        !mSay || !mSay[1].includes('续跑落盘实测：这一轮要被硬杀'),
+        mSay ? mSay[1].slice(-80) : '（这轮没有断点原文，属正常）');
     }
 
     /* ══ ⑦ 工具真的执行了 + 正文真的落盘了 ══ */
@@ -316,6 +332,19 @@ try {
       await sleep(500);
     }
     ok('这一轮收尾后续跑账已清（不会下次开机再跑一遍）', cleared, cleared ? '' : '30 秒内账还在');
+
+    /* 【2026-12-20 加】续跑轮收尾必须把这一轮写进会话记忆本 —— 以前只有
+     * /api/chat 主轮写，续跑轮干的活本子无账，重启重读记忆自然「没跟上」。 */
+    let memText = '';
+    const memPath = join(iso.dataDir, '.state', 'memory', sid + '.md');
+    for (let i = 0; i < 40; i++) {
+      try { memText = readFileSync(memPath, 'utf8'); } catch { memText = ''; }
+      if (/摘要：主人说「续跑落盘实测/.test(memText)) break;
+      await sleep(500);
+    }
+    ok('续跑轮收尾把这一轮写进了会话记忆本',
+      /摘要：主人说「续跑落盘实测：这一轮要被硬杀」/.test(memText) && /run_command/.test(memText),
+      memText ? (memText.match(/摘要：.*/g) || []).slice(-2).join(' | ').slice(0, 160) : '记忆本不存在或为空');
 
     console.log('\n  假模型收到的请求一览：');
     requests.forEach((r) => console.log('    #' + r.n + ' 条数=' + r.count + ' lastRole=' + r.lastRole

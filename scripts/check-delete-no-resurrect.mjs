@@ -36,7 +36,7 @@ const server = readFileSync(join(__dir, '..', 'src', 'server.mjs'), 'utf8');
 ok('message-delete 真删前登记 _deletedKeys',
   /const drops = \[\.\.\.drop\]\.sort\(\(a, b\) => a - b\);[\s\S]{0,700}session\._deletedKeys = \[\.\.\._dead\];/.test(server));
 ok('rewind 砍尾巴前登记 _deletedKeys',
-  /const removed = session\.messages\.length - \(i \+ 1\);[\s\S]{0,900}session\._deletedKeys = \[\.\.\._deadTail\];/.test(server));
+  /const removed = session\.messages\.length - _cut;[\s\S]{0,900}session\._deletedKeys = \[\.\.\._deadTail\];/.test(server));
 ok('两处登记用的都是 messageKey（跟合流端同一套判据）',
   (server.match(/messageKey\(all\[di\]\)/g) || []).length >= 1
   && (server.match(/messageKey\(session\.messages\[_k\]\)/g) || []).length >= 1);

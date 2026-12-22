@@ -48,6 +48,7 @@ import { riskNoteFor, applyRiskNote } from './harness/exec-policy.mjs';
 import { webSearch, formatResults } from './search.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
 import { borrowedToolDefs } from './borrowed-tools-defs.mjs';
+import { shrinkImageForContext } from './borrowed-tools.mjs';
 /* 【2026-11-21 加·工具 schema 渐进加载】见 tool-deferral.mjs 文件头。 */
 import { CORE_TOOLS, EXPAND_TOOL, applyDeferral } from './tool-deferral.mjs';
 import { expandTools, expandedOf } from './tool-expand-book.mjs';
@@ -921,6 +922,17 @@ export const tools = [
       if (isImagePath(abs)) {
         const img = readImageDataUrl(abs);   // 先试着读一次，读不了要当场说清楚
         const kb = Math.round((img.size || 0) / 1024);
+        /* 【2026-12-20 修】read_file 读大图也走缩小一档再进上下文（同 read_image）。
+         * 原来只有 read_image 缩，read_file 拿原图直接塞 —— 大图超过当轮放行阈值，
+         * stripImages 又把它落盘成文字，模型照样看不见。 */
+        let small = null;
+        try { small = await shrinkImageForContext(abs); } catch { small = null; }
+        if (small) {
+          return {
+            text: '[这是一张图片] ' + path + '（' + img.mime + '，' + kb + ' KB）—— 原图太大进不了上下文，已缩成 ' + small.width + '×' + small.height + ' 的小图给你看（要看原图细节，就再看原文件）。',
+            images: [small.path],
+          };
+        }
         return {
           text: '[这是一张图片] ' + path + '（' + img.mime + '，' + kb + ' KB）—— 图已经直接给你了，看就行，别去猜。',
           images: [abs],

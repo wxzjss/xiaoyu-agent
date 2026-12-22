@@ -943,7 +943,7 @@ function publicSession(session) {
      * 按消息对象缓存 —— 同一条消息每次 publicSession 都会被重算，
      * 不缓存的话每次切会话都跑一遍百万字正则 + 重写同一张 png。
      */
-    if (m.role === 'assistant' && text.includes('data:image/')) {
+    if (m.role === 'assistant' && (text.includes('data:image/') || text.includes('data:video/'))) {
       let ex = _inlineStripped.get(m);
       if (!ex) {
         try { ex = extractInlineImages(text, 'inline'); } catch { ex = { text, images: [] }; }
@@ -952,14 +952,16 @@ function publicSession(session) {
       if (ex.images.length) {
         text = ex.text.trim();
         for (const im of ex.images) {
-          if (!Array.isArray(m._images)) m._images = [];
-          if (!m._images.includes(im.path)) m._images.push(im.path);
+          const _field = im.kind === 'video' ? '_videos' : '_images';
+          if (!Array.isArray(m[_field])) m[_field] = [];
+          if (!m[_field].includes(im.path)) m[_field].push(im.path);
         }
       }
     }
     const atts = [
       ...(Array.isArray(m._files) ? m._files.map((p) => ({ path: p, kind: 'file' })) : []),
       ...(Array.isArray(m._images) ? m._images.map((p) => ({ path: p, kind: 'image' })) : []),
+      ...(Array.isArray(m._videos) ? m._videos.map((p) => ({ path: p, kind: 'video' })) : []),
     ].map((a) => {
       const name = String(a.path).split(/[\\/]/).pop();
       // 顺手带上大小：界面要靠它显示「名字 · 12.3 MB · 下载」，跟「发文件」那套卡片一致。
@@ -1236,6 +1238,13 @@ function noteTurnDigest(sessionId, session, ownerSaid) {
     const what = [];
     for (let k = Math.max(0, uIdx + 1); k < msgs.length; k++) {
       const m = msgs[k];
+      if (m && m.role === 'assistant' && Array.isArray(m._out)) {
+        for (const o of m._out) {
+          if (!o) continue;
+          const w = o.kind === 'video' ? '生成了视频' : (o.kind === 'image' ? '生成了图片' : '');
+          if (w && !what.includes(w)) what.push(w);
+        }
+      }
       if (m && m.role === 'assistant' && Array.isArray(m.tool_calls)) {
         for (const tc of m.tool_calls) {
           const n = String(tc?.function?.name || '');
@@ -9965,6 +9974,7 @@ const server = createServer(async (req, res) => {
   async function sessionConfigView(sid, ov) {
     const picked = ov.modelId ? endpointFor(ov.modelId) : null;
     const ep = picked ?? activeEndpoint();
+    const _epKind = String(ep.kind || 'chat');
     const level = ov.level || '';
     const defaultLevel = levelFor(ep);
     const effectiveLevel = level || defaultLevel;
@@ -9972,15 +9982,17 @@ const server = createServer(async (req, res) => {
       sessionId: sid,
       modelId: picked?.id || '',
       modelName: ep.name || ep.model || '没配模型',
+      modelKind: _epKind,
       hasKey: Boolean(ep.apiKey),
       level,
       effectiveLevel,
       levelName: LEVELS.find((l) => l.id === effectiveLevel)?.name || effectiveLevel,
       isModelCustom: Boolean(picked),
       isLevelCustom: Boolean(level) && String(level) !== NEW_SESSION_DEFAULT_LEVEL,
-      models: listModels().models.map((m) => ({ id: m.id, name: m.name || m.model, active: m.id === ep.id })),
+      models: listModels().models.map((m) => ({ id: m.id, name: m.name || m.model, kind: m.kind || 'chat', active: m.id === ep.id })),
       /* 【2026-11-27 恢复·切会话不许等上游】wait:false：立刻给本地档位，探测在后台跑，下次就有准信。 */
-      levels: await detectSessionLevels(ep, fetch, { wait: false }),
+      /* 【2026-12-22】生图/生视频模型不做思考档位探测：它们没有聊天端点，问了也白问 */
+      levels: (_epKind === 'image' || _epKind === 'video') ? [] : await detectSessionLevels(ep, fetch, { wait: false }),
       defaultLevelName: LEVELS.find((l) => l.id === defaultLevel)?.name || '默认',
     };
   }
@@ -13526,13 +13538,17 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
          * （前端按 FileCard 画），正文里只留一句人话。幂等 —— 剥过一次就没有
          * data:image/ 了，下次自然跳过；流式那边处理过的正文也不会再有这个标记。
          */
-        if (m.role === 'assistant' && typeof m.content === 'string' && m.content.includes('data:image/')) {
+        if (m.role === 'assistant' && typeof m.content === 'string'
+            && (m.content.includes('data:image/') || m.content.includes('data:video/'))) {
           try {
             const _ex = extractInlineImages(m.content, 'inline');
             if (_ex.images.length) {
-              m._images = [...(Array.isArray(m._images) ? m._images : []), ..._ex.images.map((x) => x.path)];
+              for (const _im of _ex.images) {
+                const _field = _im.kind === 'video' ? '_videos' : '_images';
+                m[_field] = [...(Array.isArray(m[_field]) ? m[_field] : []), _im.path];
+              }
               m.content = _ex.text;
-              try { diagLog('inline-img', '落盘前剥出 ' + _ex.images.length + ' 张图'); } catch {}
+              try { diagLog('inline-media', '落盘前剥出 ' + _ex.images.length + ' 个内联媒体'); } catch {}
             }
           } catch { /* 剥不出来就按原文走，别把这一轮搞崩 */ }
         }
@@ -13699,6 +13715,74 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
     }
 
     try {
+      /* ══════════════════════════════════════════════════════════════════
+       * 【2026-12-22 加·会话模型选的是生图 / 生视频：这一句就是提示词】
+       *
+       * 以前左上角切到生图模型，发一句话会走 /chat/completions，上游直接 400
+       * 「该模型不支持当前接口，生图模型只能通过图片接口调用」—— 图上不了屏。
+       * 现在在这里分流：生图 → /images/generations，生视频 → /video/generations
+       * 或 /videos（见 gen-video.mjs）。生成成功就把文件挂到 assistant 消息的
+       * _out 上（FileCard 认 image/video，会直接画成图 / 播放器），失败就回一句
+       * 人话，绝不把 base64 当正文漏出去。
+       * 走完 send done 后 return，后面的 finally 照常负责存盘 / 清草稿 / 摘登记。
+       * ══════════════════════════════════════════════════════════════════ */
+      {
+        let _mEp = null;
+        try {
+          const _ov = getOverride(sessionId);
+          if (_ov && _ov.modelId) _mEp = endpointFor(_ov.modelId);
+        } catch {}
+        const _mKind = _mEp && (_mEp.kind === 'image' || _mEp.kind === 'video') ? _mEp.kind : '';
+        if (_mKind) {
+          const _prompt = String(message || (userMsgRef && userMsgRef._text) || lastUserLine(sessionId) || '').trim();
+          const _doneAt = userMsgRef ? session.messages.indexOf(userMsgRef) : -1;
+          if (_prompt) {
+            send({ type: 'text', text: _mKind === 'image' ? '（正在生图，可能要一两分钟…）' : '（正在生视频，可能要几分钟…）', notice: true });
+          }
+          let _gen = null;
+          if (!_prompt) {
+            _gen = { ok: false, error: '要说一句要生成什么（比如「画一只猫」或「一只猫在草地上奔跑」）' };
+          } else {
+            try {
+              if (_mKind === 'image') {
+                const { generateImage } = await import('./gen-image.mjs');
+                _gen = await generateImage({ prompt: _prompt, ep: _mEp, prefix: 'chat', signal: ac.signal });
+              } else {
+                const { generateVideo } = await import('./gen-video.mjs');
+                _gen = await generateVideo({ prompt: _prompt, ep: _mEp, prefix: 'chat', signal: ac.signal });
+              }
+            } catch (e) {
+              _gen = { ok: false, error: String((e && e.message) || e) };
+            }
+          }
+          const _now = Date.now();
+          const _ok = Boolean(_gen && _gen.ok && _gen.path);
+          let _say = '';
+          let _msg = null;
+          if (_ok) {
+            const _name = String(_gen.path).split(/[\\/]/).pop() || (_mKind === 'video' ? 'video.mp4' : 'image.png');
+            const _item = { path: _gen.path, name: _name, size: Number(_gen.bytes) || 0, kind: _mKind };
+            _say = _mKind === 'image' ? '画好了。' : '视频生成好了。';
+            _msg = { role: 'assistant', content: _say, _out: [_item], at: _now };
+            try { if (live && live.turnId) _msg._turn = live.turnId; } catch {}
+            send({ type: 'text', text: _say });
+            send({ type: 'files', items: [_item], at: session.messages.length });
+          } else {
+            const _why = String((_gen && _gen.error) || '没生成出来');
+            _say = (_mKind === 'image' ? '没画出图：' : '没生成出视频：') + _why;
+            _msg = { role: 'assistant', content: _say, at: _now };
+            try { if (live && live.turnId) _msg._turn = live.turnId; } catch {}
+            send({ type: 'text', text: _say });
+          }
+          session.messages.push(_msg);
+          try { saveSession(session); } catch {}
+          try { noteTurnDigest(sessionId, session); } catch {}
+          try { send({ type: 'done', usage: null, at: _doneAt, model: _mEp.model || '', turnTexts: [_say] }); } catch {}
+          try { res.end(); } catch {}
+          return;
+        }
+      }
+
       // 开场那一对已经在上面补进 history 了（seedOpeningMessages 是定稿文本，不跑模型）。
       // 这里以前是「让模型现场编开场白」的老写法，靠 session._openingUser 传值；
       // 定稿之后全库再没有任何地方给 _openingUser 赋值，这段只会拿到 undefined 然后崩。
@@ -14095,7 +14179,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
                 const _ex = _imgSink.push(String(ev.text));
                 if (_ex.images.length) {
                   for (const im of _ex.images) {
-                    try { sentFiles.push({ path: im.path, kind: 'image' }); } catch {}
+                    try { sentFiles.push({ path: im.path, kind: im.kind || 'image' }); } catch {}
                   }
                 }
                 if (_ex.text !== ev.text) ev = { ...ev, text: _ex.text };
@@ -14179,7 +14263,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
               const _f = _imgSink.flush();
               if (_f.images.length) {
                 for (const im of _f.images) {
-                  try { sentFiles.push({ path: im.path, kind: 'image' }); } catch {}
+                  try { sentFiles.push({ path: im.path, kind: im.kind || 'image' }); } catch {}
                 }
               }
               if (_f.text) {
@@ -14328,7 +14412,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         const _f = _imgSink.flush();
         if (_f.images.length) {
           for (const im of _f.images) {
-            try { sentFiles.push({ path: im.path, kind: 'image' }); } catch {}
+            try { sentFiles.push({ path: im.path, kind: im.kind || 'image' }); } catch {}
           }
         }
         if (_f.text) {
@@ -14375,7 +14459,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
              * 否则「话说一半就没了」这个老毛病换个地方再犯一次。 */
             const _fErr = _imgSink.flush();
             if (_fErr.images.length) {
-              for (const im of _fErr.images) { try { sentFiles.push({ path: im.path, kind: 'image' }); } catch {} }
+              for (const im of _fErr.images) { try { sentFiles.push({ path: im.path, kind: im.kind || 'image' }); } catch {} }
             }
             if (_fErr.text) { draftText += _fErr.text; send({ type: 'text', text: _fErr.text }); }
           } catch {}

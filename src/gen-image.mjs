@@ -17,6 +17,7 @@ import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { config } from './config.mjs';
+import { saveVideoBuffer } from './gen-video.mjs';
 
 /** 出图很慢：本机实测 33~40 秒。给到 3 分钟，宁可多等也别半路掐死。 */
 export const IMAGE_TIMEOUT_MS = 180_000;
@@ -124,16 +125,22 @@ export function savePng(b64, hint = 'img') {
  *
  * 返回 { text, images: [{ path, caption }] }
  */
-const INLINE_IMG_RE = /!\[[^\]]*\]\(\s*data:(image\/(?:png|jpe?g|webp|gif))\s*;base64,([A-Za-z0-9+/=\s]{200,})\s*\)/g;
+const INLINE_IMG_RE = /!\[[^\]]*\]\(\s*data:(image|video)\/([a-zA-Z0-9.+-]+)\s*;base64,([A-Za-z0-9+/=\s]{200,})\s*\)/g;
 
 export function extractInlineImages(text, prefix = 'inline') {
   const src = String(text ?? '');
-  if (!src || src.indexOf('data:image/') < 0) return { text: src, images: [] };
+  if (!src || (src.indexOf('data:image/') < 0 && src.indexOf('data:video/') < 0)) return { text: src, images: [] };
   const images = [];
-  let out = src.replace(INLINE_IMG_RE, (_all, mime, b64) => {
+  let out = src.replace(INLINE_IMG_RE, (_all, typ, sub, b64) => {
     try {
+      // 【2026-12-22】内联视频（data:video/mp4;base64,…）一样不能当文字漏出去：存成 mp4 文件
+      if (String(typ).toLowerCase() === 'video') {
+        const { path } = saveVideoBuffer(String(b64).replace(/\s+/g, ''), 'video/' + String(sub).toLowerCase(), prefix);
+        images.push({ path, caption: '', kind: 'video' });
+        return '（视频已取出来，就是上面那个）';
+      }
       const { path } = savePng(String(b64).replace(/\s+/g, ''), prefix);
-      images.push({ path, caption: '' });
+      images.push({ path, caption: '', kind: 'image' });
       return '（图已取出来，就是上面那张）';
     } catch {
       return '（图没取出来）';
@@ -146,7 +153,7 @@ export function extractInlineImages(text, prefix = 'inline') {
    * 只认带**生图专属键**的 JSON —— 她真的在给主人展示一段配置 JSON 时不误伤。
    */
   if (images.length) {
-    out = out.replace(/\{\s*"[^"]+"\s*:[^}]{0,20000}?\}\s*(?=（图已取出来)/g, (m) => {
+    out = out.replace(/\{\s*"[^"]+"\s*:[^}]{0,20000}?\}\s*(?=（(?:图|视频)已取出来)/g, (m) => {
       if (!/referenced_image_ids|is_style_transfer|b64_json|"prompt"\s*:/.test(m)) return m;
       return '';
     });
@@ -154,7 +161,7 @@ export function extractInlineImages(text, prefix = 'inline') {
   return { text: out.trim(), images };
 }
 
-export async function generateImage({ prompt, ep = null, size = DEFAULT_SIZE, prefix = 'img' } = {}) {
+export async function generateImage({ prompt, ep = null, size = DEFAULT_SIZE, prefix = 'img', signal = null } = {}) {
   const text = String(prompt || '').trim();
   if (!text) return { ok: false, error: '要画什么？prompt 是空的' };
   const use = ep || imageEndpoint();
@@ -163,21 +170,32 @@ export async function generateImage({ prompt, ep = null, size = DEFAULT_SIZE, pr
   }
   if (!use.baseURL || !use.model) return { ok: false, error: '生图模型这条缺地址或模型名' };
   if (!use.apiKey) return { ok: false, error: '生图模型这条没填 API Key' };
+  if (signal && signal.aborted) return { ok: false, error: '已停止' };
 
   const started = Date.now();
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; try { ac.abort(); } catch {} }, IMAGE_TIMEOUT_MS);
+  const onAbort = () => { try { ac.abort(); } catch {} };
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
   let res;
   try {
     res = await fetch(trimSlash(use.baseURL) + '/images/generations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + use.apiKey },
       body: JSON.stringify({ model: use.model, prompt: text, n: 1, size }),
-      signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
+      signal: ac.signal,
     });
   } catch (err) {
-    const e = err?.name === 'TimeoutError'
-      ? '等了 ' + Math.round(IMAGE_TIMEOUT_MS / 1000) + ' 秒还没出图，先算了'
-      : '连不上：' + (err?.message ?? err);
+    const e = (signal && signal.aborted)
+      ? '已停止'
+      : timedOut
+        ? '等了 ' + Math.round(IMAGE_TIMEOUT_MS / 1000) + ' 秒还没出图，先算了'
+        : '连不上：' + (err?.message ?? err);
     return { ok: false, error: e };
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
   }
   const body = await res.text().catch(() => '');
   if (!res.ok) {

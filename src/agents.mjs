@@ -26,6 +26,7 @@ import {
   currentPersonaText,
   savePersonaText,
   builtinPersonaText,
+  fixedFishPersonaText,
   resetPersona,
   withPersonaScope,
   createPersona,
@@ -124,7 +125,10 @@ function readAll() {
     if (!j || typeof j !== 'object' || Array.isArray(j)) return blank;
     const data = {
       version: 4,
-      customs: Array.isArray(j.customs) ? j.customs : [],
+      /* 【2026-12-22 主人：智能体只保留小鱼与小鲸，其他全删】
+       * 自定义智能体卡（agents.json 的 customs）全部不再生效；
+       * 旧数据文件里就算还留着条目，也当不存在。 */
+      customs: [],
       bySession: objOf(j.bySession),
       /**
        * 群聊名单：这个会话里除了小鱼，还有谁在场说得出话。
@@ -307,12 +311,13 @@ export function listAgents() {
   const pinfo = (() => {
     try { return personaInfo(); } catch { return { current: 'default', currentName: '默认人设' }; }
   })();
+  /* 【2026-12-22】人设写进提示词里固定了：界面/清单一律显示固定那一份 */
   const ownText = (() => {
-    try { return String(currentPersonaText() || ''); } catch { return ''; }
+    try { return String(fixedFishPersonaText() || ''); } catch { return ''; }
   })();
   const ownLit = ownText.length;
   const whale = (() => {
-    try { return whalePersonaForEditor(); } catch { return { persona: '', custom: false }; }
+    try { return { persona: defaultWhalePersonaText(), custom: false }; } catch { return { persona: '', custom: false }; }
   })();
 
   const builtin = [
@@ -326,7 +331,7 @@ export function listAgents() {
       snippet: personaSnippet(ownText),
       modelId: activeModelId(),
       modelFollows: true,
-      edited: !!pinfo.custom,
+      edited: false,
       /* 【2026-11-01 主人报：小鲸性子里那个勾明明是空的，她却每轮不说话】
          内置卡以前压根不带 quiet 字段，前端拿到 undefined 就当「没打勾」，
          可后端 isAgentQuiet() 里小鲸默认就是「叫才应」—— 显示和行为对不上。
@@ -353,7 +358,7 @@ export function listAgents() {
       snippet: personaSnippet(whale.persona),
       modelId: whaleModelId(),
       modelFollows: !whaleModelId(),
-      edited: !!whale.custom || !!whaleModelId(),
+      edited: false,
       quiet: Boolean(isAgentQuiet(AGENT_XIAOJING)),
       /* 主人可以在智能体面板里给她改色（存 data.colors[id]），改过就用改的 */
       color: (() => { try { return resolveBuiltinColor(AGENT_XIAOJING) || WHALE_DEFAULT_COLOR; } catch { return WHALE_DEFAULT_COLOR; } })(),
@@ -420,12 +425,13 @@ export function getAgent(id) {
     let text = '';
     let def = '';
     try { info = personaInfo(); } catch { /* 读不出来也不能把这张卡搞没 */ }
-    try { text = String(currentPersonaText() || ''); } catch { /* 同上 */ }
-    try { def = String(builtinPersonaText() || ''); } catch { /* 同上 */ }
+    /* 【2026-12-22】固定人设写进提示词：不读多套人设/私设 */
+    try { text = String(fixedFishPersonaText() || ''); } catch { /* 同上 */ }
+    try { def = String(fixedFishPersonaText() || ''); } catch { /* 同上 */ }
     return {
       id: AGENT_XIAOYU,
       name: '小鱼',
-      desc: '你自己。人设可以有好几套，在这一栏里切；这里是当前生效的那套的正文。',
+      desc: '你自己。',
       builtin: true,
       kind: 'persona',
       persona: text,
@@ -434,15 +440,13 @@ export function getAgent(id) {
       personaSetName: info.currentName || '默认人设',
       modelId: activeModelId(),
       modelFollows: true,
-      edited: !!info.custom,
-      // 她有多套人设 —— 界面得给个「去多套人设面板」的入口，别把多套压成一套
-      extra: { personaPanel: 'fish' },
+      edited: false,
     };
   }
 
   if (key === AGENT_XIAOJING) {
     let w = { persona: '', custom: false, defaultText: '' };
-    try { w = whalePersonaForEditor(); } catch { /* 同上 */ }
+    try { w = { persona: defaultWhalePersonaText(), custom: false, defaultText: defaultWhalePersonaText() }; } catch { /* 同上 */ }
     /**
      * 【2026-11-11 补·主人问「小鲸的名字为什么是白色的不是蓝色的」】
      *
@@ -468,8 +472,7 @@ export function getAgent(id) {
       defaultText: String(w.defaultText || defaultWhalePersonaText() || ''),
       modelId: whaleModelId(),
       modelFollows: !whaleModelId(),
-      edited: !!w.custom || !!whaleModelId(),
-      extra: { personaPanel: 'whale' },
+      edited: false,
     };
   }
 

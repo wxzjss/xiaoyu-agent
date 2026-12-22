@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
 import { ctxNow } from './tools.mjs';
-import { termStart, termSend, termRead, termClose, listTerminals, findFiles, readImage, goalSet, describeForSend } from './borrowed-tools.mjs';
+import { termStart, termSend, termRead, termClose, listTerminals, findFiles, readImage, shrinkImageForContext, goalSet, describeForSend } from './borrowed-tools.mjs';
 import { editFile, batchFileList, ralphPlan, traceTurns } from './borrowed-tools2.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
 
@@ -133,6 +133,14 @@ export const borrowedToolDefs = [
     run: async (args) => {
       const r = readImage(args.path);
       const kb = (r.size / 1024).toFixed(1);
+      let small = null;
+      try { small = await shrinkImageForContext(r.path); } catch { small = null; }
+      if (small) {
+        return {
+          text: '[这是一张图片] ' + r.path + '（' + r.mime + '，' + kb + ' KB）—— 原图太大进不了上下文，已缩成 ' + small.width + '×' + small.height + ' 的小图给你看（要看原图细节，就再看原文件）。',
+          images: [small.path],
+        };
+      }
       return {
         text: '[这是一张图片] ' + r.path + '（' + r.mime + '，' + kb + ' KB）—— 图已经直接给你了，看就行，别去猜。',
         images: [r.path],

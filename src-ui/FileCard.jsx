@@ -188,21 +188,28 @@ function VideoRow({ f }) {
   );
 }
 
-/** 普通文件：一张「图标 · 名字 · 大小 · ⬇」的下载卡（点一下存下来，不跳页） */
+/** 普通文件：一张「图标 · 名字 · 大小 · ⬇」的文件卡（点卡片右侧抽屉看内容，⬇ 才是下载） */
 function DownCard({ f }) {
   const url = fileUrl(f, false);
   const dl = fileUrl(f, true);
   const size = fmtSize(f.size);
   const name = String(f.name || '文件');
+  const openPreview = () => {
+    if (typeof window.openFilePreview === 'function') window.openFilePreview(url, name);
+    else window.open(dl, '_blank');
+  };
   return (
-    <a className="fileCard" href={dl} download={name} title={name + ' · ' + size + '（点一下下载）'}>
+    <div className="fileCard" role="button" tabIndex={0} onClick={openPreview}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPreview(); } }}
+      title={name + ' · ' + size + '（点一下看内容）'}>
       <div className="fk">{iconOf(f.fkind, name)}</div>
       <div className="fmeta">
         <div className="fname">{name}</div>
-        <div className="fsize">{size + ' · 点一下存下来'}</div>
+        <div className="fsize">{size + ' · 点一下看内容'}</div>
       </div>
-      <div className="fdl">{'⬇'}</div>
-    </a>
+      <a className="fdl" href={dl} download={name} title={'下载：' + name}
+        onClick={(e) => e.stopPropagation()}>{'⬇'}</a>
+    </div>
   );
 }
 

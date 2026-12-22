@@ -1202,6 +1202,64 @@ function lastUserTextOf(session) {
 
 
 /**
+ * 【2026-12-20 加·续跑/叫醒轮也要把这一轮记进会话记忆本】
+ *
+ * 病根（主人报「重启续上记忆没跟上，只看得见主人说了什么，然后从头按最开始那句重做」）：
+ * 往本子（.state/memory/<id>.md）记摘要的那段代码原来只写在 /api/chat 主轮的收尾里，
+ * 开机续跑（resumeInterruptedTurn）和叫醒/排队轮（startQueuedTurn）跑完一个字都不记。
+ * 于是重启后续跑做完的活，本子里查无此账 —— 下一轮/下次重启只读得到重启前的老账
+ * （本子的摘要恰恰以「主人说『…』」为主），看着就像「只记得主人说过什么，活从头再来」。
+ *
+ * 所以抽成一个公用函数，三条轮次路径收尾都调它。只记事实（主人原话 + 工具名/参数），
+ * 不抄正文、不额外调模型，跟主轮原口径一致。
+ */
+function noteTurnDigest(sessionId, session, ownerSaid) {
+  try {
+    if (featureOnFor(sessionId, 'memory') === false) return;
+    const msgs = (session && Array.isArray(session.messages)) ? session.messages : [];
+    // 本轮起点 = 最后一条「主人真说的话」（跳过 context / 摘要 / 程序 sysNote）
+    let uIdx = -1;
+    for (let k = msgs.length - 1; k >= 0; k--) {
+      const m = msgs[k];
+      if (m && m.role === 'user' && !m.context && !m.summary && !m._sysNote) { uIdx = k; break; }
+    }
+    if (uIdx < 0 && !String(ownerSaid || '').trim()) return;
+    /* 【2026-12-20 补】续跑轮：主人那条消息可能还没来得及落盘（轮次中途被杀），
+     * 扫出来的「最后一条 user」就成了上一轮的旧话（实测记成了更早的 HIST 消息）。
+     * 续跑记账里带着 taskLine（主人原话），调用方传进来就以它为准。 */
+    const um = uIdx >= 0 ? msgs[uIdx] : null;
+    const said = String(ownerSaid || (um ? (typeof um._text === 'string' ? um._text : (um.content ?? '')) : '')).trim();
+    if (!said || /^[【〔\[]/.test(said)) return;
+    const did = [];
+    const what = [];
+    for (let k = Math.max(0, uIdx + 1); k < msgs.length; k++) {
+      const m = msgs[k];
+      if (m && m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          const n = String(tc?.function?.name || '');
+          if (n && !did.includes(n)) did.push(n);
+          try {
+            const a = JSON.parse(String(tc?.function?.arguments || '{}'));
+            const pick = a.path || a.file || a.cmd || a.command || a.url || a.query || a.task || a.title || a.text || '';
+            if (pick) what.push(n + '(' + String(pick).replace(/\s+/g, ' ').slice(0, 50) + ')');
+          } catch {}
+        }
+      }
+    }
+    const clip = (str, n) => {
+      const one = String(str ?? '').replace(/\s+/g, ' ').trim();
+      return one.length > n ? one.slice(0, n) + '…' : one;
+    };
+    let line = '主人说「' + clip(said, 160) + '」';
+    if (what.length) line += '；做了 ' + what.slice(0, 5).join('、') + (what.length > 5 ? ' 等' : '');
+    else if (did.length) line += '；这一轮用了 ' + did.slice(0, 6).join('、') + (did.length > 6 ? ' 等' : '');
+    appendDigest(sessionId, line);
+  } catch (e) {
+    try { console.warn('[memory] 这一轮没记进本子（续跑/叫醒路径）：', String(e?.message ?? e)); } catch {}
+  }
+}
+
+/**
  * 问小鲸一句：主人刚说了这个，你要不要接？
  *
  * 【她的判断权】提示里明写「不想接就一个字都别回」，回空就是不接。
@@ -4573,7 +4631,7 @@ async function startQueuedTurn(sessionId, queue = null) {
   try {
     markInterrupted({
       sessionId,
-      text: lastUserLine(sessionId),
+      text: '',
       taskLine: lastUserLine(sessionId),
       intent: 'continue',
       autoResume: true,
@@ -4686,6 +4744,8 @@ async function startQueuedTurn(sessionId, queue = null) {
     }
     session.updatedAt = Date.now();
     saveSession(session);
+    /* 【2026-12-20 加】续跑轮干完也要记进会话记忆本（原来只有主轮记，重启后本子缺这一段） */
+    try { noteTurnDigest(sessionId, session); } catch {}
     // 跟主轮同一种收尾事件，前端才认得出「这一轮完了」
     send({
       type: 'done',
@@ -5189,12 +5249,41 @@ async function resumeInterruptedTurn(onlySessionId) {
     // 这句是给模型的临时提示，不是主人说的 —— 打 context 标记，
     // 这样它不进 turns、不参与压缩、跑完摘掉。
     const _liveOpen = liveOpenSteps(sessionId, info && info.openSteps);
+    /* 【2026-12-20 修·续跑词把「主人原话」冒充成「我当时正说到」】
+     *
+     * 轮次开局记账点（markInterrupted）以前把 text 记成 lastUserLine —— 那是主人
+     * 那句话。续跑时这里就念成「你当时正说到：<主人原话>」，模型看到的断点信息
+     * 只有主人最初那句 → 沿着它从头再做一遍（主人报的「记忆没跟上，只看得见
+     * 系统提示主人说了什么，然后从头按我一开始发的消息做」）。
+     *
+     * 现在：真正的「我说到哪」优先读草稿（续跑前 restoreDraftHalfTurn 刚回灌过，
+     * 历史末尾的 _recovered 消息就是原话；草稿没内容就取末尾一条 assistant 正文）；
+     * 若 info.text 跟主人原话一模一样（老记账格式），绝不拿来当「你正说到」。
+     * 主人原话单独用 taskLine 标成「主人最后说的是」，只当背景不当进度。 */
+    let _mineAtBreak = '';
+    try {
+      const _d = readDraft(sessionId);
+      _mineAtBreak = String(_d && _d.text || '').trim();
+    } catch {}
+    if (!_mineAtBreak) {
+      for (let k = session.messages.length - 1; k >= 0; k--) {
+        const m = session.messages[k];
+        if (!m || m.role !== 'assistant' || m.context) continue;
+        const c = typeof m.content === 'string' ? m.content.trim() : '';
+        if (c) { _mineAtBreak = c; break; }
+      }
+    }
+    const _ownerLine = String((info && (info.taskLine || lastUserLine(sessionId))) || '').trim();
+    const _rawBreak = String((info && info.text) || '').trim();
+    const _breakIsOwner = !_rawBreak || _rawBreak === _ownerLine || _rawBreak === String(lastUserLine(sessionId) || '').trim();
+    if (!_mineAtBreak && _rawBreak && !_breakIsOwner) _mineAtBreak = _rawBreak;
     history.push({
       role: 'user',
       content:
         '（上一轮跑到一半被打断了（程序重启 / 崩溃 / 被关掉都算）。你现在是在**接着**那一轮做，' +
         '不是重新开始；已经说过的话主人已经看到了，别从头复述。）' +
-        (info.text ? `\n你当时正说到：「${info.text.slice(-600)}」` : '') +
+        (_mineAtBreak ? `\n你当时正说到：「${_mineAtBreak.slice(-600)}」` : '') +
+        (_ownerLine ? `\n主人最后说的是（背景，不是进度）：「${_ownerLine.slice(-300)}」` : '') +
         /* 【2026-11-19 加·被打断的工具调用必须点名】
          * 主人在工作途中遇到重启，最危险的不是「话没说完」，而是
          * 「工具已经做完、结果还没记上，她却以为自己没做」—— 重启后原样再跑一遍。
@@ -5452,6 +5541,8 @@ async function resumeInterruptedTurn(onlySessionId) {
      * 不删的话下次重启 restoreDraftHalfTurn 会把这段当成「半截话」再补一条，
      * 屏幕上就是同一段话出现两遍（补草稿那条路自己也是幂等的，但没必要留着）。 */
     try { dropDraft(sessionId); } catch {}
+    /* 【2026-12-20 加】续跑轮干完也要记进会话记忆本（原来只有主轮记，重启后本子缺这一段） */
+    try { noteTurnDigest(sessionId, session, info && (info.taskLine || lastUserLine(sessionId))); } catch {}
     /* 【2026-11-05 修·续跑那一轮没有用量】
      *
      * 主人报「自动重启后没显示这一轮时长」。查下来是：续跑这条路跑完只打了日志、
@@ -10704,8 +10795,9 @@ const server = createServer(async (req, res) => {
   // 只遮蔽不删除：往会话里追加一个回退点，老消息原样留在日志里。
   if (req.method === 'POST' && url.pathname === '/api/sessions/rewind') {
     // 【2026-11-12 主人定的新语义】回退 = 该条本身保留，删它【之后】所有消息（真删，非遮蔽）。
+    // 【2026-12-20 主人改】消息旁【回退】按钮：连这条一起删（inclusive:true）。不带 inclusive 的（重发按钮）仍保留该条。
     // 旧语义（createRewind 遮蔽 + 快照/记忆还原）废弃，避免新旧逻辑打架。
-    const { id, at } = await body(req).catch(() => ({}));
+    const { id, at, inclusive } = await body(req).catch(() => ({}));
     if (!isSessionId(id)) return json(res, 400, { error: 'bad session id' });
     const session = getSession(id);
     if (!session) return json(res, 404, { error: 'session not found' });
@@ -10724,29 +10816,31 @@ const server = createServer(async (req, res) => {
     const i = Number(_real);
     if (!Number.isInteger(i) || i < 0 || i >= session.messages.length) return json(res, 400, { error: 'bad at' });
     const msg = session.messages[i];
-    // 该条本身保留（含它挂着的工具消息），只砍 i 之后的所有
-    const removed = session.messages.length - (i + 1);
+    // 默认：该条本身保留（含它挂着的工具消息），只砍 i 之后的所有
+    // inclusive:true（【回退】按钮）：连该条一起砍 → 起点 _cut = i
+    const _cut = inclusive ? i : i + 1;
+    const removed = session.messages.length - _cut;
     /* 【2026-11-28 加·砍掉的尾巴在记忆本子里还留着】
      * 只删 messages 不够 —— 记忆本子里那句摘要照样在，下一句她还记得。
      * 删除前先把要砍的那些消息抓出来（删完就没有了），删完再按正文清记忆。 */
-    const _goneMsgs = removed > 0 ? session.messages.slice(i + 1) : [];
+    const _goneMsgs = removed > 0 ? session.messages.slice(_cut) : [];
     if (removed > 0) {
       /* 【2026-11-15 修·同 message-delete】砍掉的尾巴也要先登记指纹，
        * 否则 saveSession 合流会把它们当成「没落盘的插话」一条条接回来（复活 + 乱序）。 */
       if (!Array.isArray(session._deletedKeys)) session._deletedKeys = [];
       const _deadTail = new Set(session._deletedKeys);
-      for (let _k = i + 1; _k < session.messages.length; _k++) {
+      for (let _k = _cut; _k < session.messages.length; _k++) {
         const _fk = messageKey(session.messages[_k]);
         if (_fk) _deadTail.add(_fk);
       }
       session._deletedKeys = [..._deadTail];
-      session.messages.splice(i + 1);
+      session.messages.splice(_cut);
     }
-    // 已有回退点下标重映射：指向 <= i 的保留；> i 的（指向被删区间）丢弃
+    // 已有回退点下标重映射：指向 < _cut 的保留；>= _cut 的（指向被删区间）丢弃
     if (Array.isArray(session.rewinds)) {
       session.rewinds = session.rewinds.filter(rw => {
         const a = typeof rw === 'number' ? rw : rw && rw.at;
-        return Number.isInteger(a) && a <= i;
+        return Number.isInteger(a) && a < _cut;
       });
     }
     saveSession(session);
@@ -10881,7 +10975,7 @@ const server = createServer(async (req, res) => {
     if (!view.keep.includes(idx)) {
       return json(res, 200, { ok: false, at: idx, error: '这条已经被回退过了', removed: 0, files: [], text: '' });
     }
-    const cut = view.keep.filter((i) => i > idx).length; // 新语义：该条保留，只数它之后的
+    const cut = view.keep.filter((i) => i >= idx).length; // 【2026-12-20】回退按钮连这条一起删（同 /api/sessions/rewind 的 inclusive）
     // 目标那条往后的文件快照并起来，作为「会还原哪些文件」的清单
     const paths = new Set(); // 新语义：不再还原文件快照，仅保留字段兼容前端
 
@@ -12977,9 +13071,11 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
      * 修法：轮**开局**就记账（autoResume:true），正常跑完在收尾清掉 ——
      * 硬杀后残留的账，就是开机要自动续的那一轮。 */
     try {
+      /* 【2026-12-20 修】text 不再记主人原话（同排队轮那条）：此刻「我说到哪」以
+       * 草稿为准，taskLine 才记主人原话 —— 否则续跑词会把主人原话当「你当时正说到」。 */
       markInterrupted({
         sessionId,
-        text: lastUserLine(sessionId),
+        text: '',
         taskLine: lastUserLine(sessionId),
         intent: 'continue',
         autoResume: true,
@@ -16508,7 +16604,29 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
           const _open = liveOpenSteps(_ri.sessionId || _sid, _ri.openSteps);
           const _lines = [];
           if (_ri.reason) _lines.push('中断原因：' + String(_ri.reason).slice(0, 120));
-          if (_ri.text) _lines.push('断的那一刻我正说到：' + String(_ri.text).slice(-600));
+          /* 【2026-12-20 修】老记账把主人原话塞在 _ri.text 里，这儿念成「我正说到」会
+           * 让模型只看见主人那句话、按它从头重做。真正的断点原文取草稿 / 末尾 assistant
+           * （restoreDraftHalfTurn 刚回灌过）；主人原话只当背景单独一行。 */
+          let _mine = '';
+          try { const _dd = readDraft(_sid); _mine = String(_dd && _dd.text || '').trim(); } catch {}
+          if (!_mine) {
+            try {
+              const _mm = Array.isArray(_s.messages) ? _s.messages : [];
+              for (let k = _mm.length - 1; k >= 0; k--) {
+                const m = _mm[k];
+                if (m && m.role === 'assistant' && !m.context && typeof m.content === 'string' && m.content.trim()) { _mine = m.content.trim(); break; }
+              }
+            } catch {}
+          }
+          const _riOwner = String(_ri.taskLine || lastUserLine(_sid) || '').trim();
+          const _riRaw = String(_ri.text || '').trim();
+          if (!_mine && _riRaw && _riRaw !== _riOwner && _riRaw !== String(lastUserLine(_sid) || '').trim()) _mine = _riRaw;
+          if (_mine) _lines.push('断的那一刻我正说到：' + _mine.slice(-600));
+          if (_riOwner) _lines.push('主人最后说的是（背景，不是进度）：' + _riOwner.slice(-300));
+          if (_ri.goal) _lines.push('这段活的目标：' + String(_ri.goal).slice(0, 200));
+          if (Array.isArray(_ri.decisions) && _ri.decisions.length) {
+            _lines.push('已经定过/做完的（别重做）：\n' + _ri.decisions.slice(-6).map((x) => '  · ' + String(x).slice(0, 160)).join('\n'));
+          }
           if (_open.length) {
             _lines.push('清单上还没打勾的 ' + _open.length + ' 步（从断点接着干，别从头重来）：');
             for (const st of _open.slice(0, 12)) {

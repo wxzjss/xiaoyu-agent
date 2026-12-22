@@ -1061,7 +1061,15 @@ export function buildMerged(snap) {
       const _pendList = Array.isArray(snap.pendingUser) ? snap.pendingUser : [];
       return _pendList.some((p) => {
         const _pn = _pendingNorm(p && p.text);
-        return Boolean(_pn) && (_pn === _uTxt || _uTxt.endsWith(_pn) || _pn.endsWith(_uTxt));
+        if (!Boolean(_pn)) return false;
+        if (!(_pn === _uTxt || _uTxt.endsWith(_pn) || _pn.endsWith(_uTxt))) return false;
+        /* 【2026-12-21 修·主人报「重复发同一句话后上一条回复消失」】
+         * 光比文本不够：主人把那句话原样又发一遍时，历史里最后那条同文 user 是**上一轮**的，
+         * 被当成「本轮那句已落盘」→ pendingLanded=true → 裁到 lastU+1，把上一轮的回复切没了。
+         * 以 push 时的历史长度（pushLen）为界：最后那条 user 在 pushLen 之前 = 上一轮的话，不算。 */
+        const _pl = Number(p && p.pushLen);
+        if (Number.isFinite(_pl) && lastU < _pl) return false;
+        return true;
       });
     } catch { return false; }
   })();

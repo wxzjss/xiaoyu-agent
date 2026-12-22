@@ -123,12 +123,9 @@ function personaFromLibrary() {
 }
 
 export function whalePersonaOverride() {
-  const lib = personaFromLibrary();
-  if (lib) return lib;
-  const p = getWhaleProfile();
-  const t = String(p.persona || '').trim();
-  if (t) return t;
-  // 人设栏空着 = 主人还没写过 -> 用内置默认人设
+  /* 【2026-12-22 主人：删除【智能体】里的【人设】，把小鲸的人设写进提示词】
+   * 固定用仓库里的内置人设文件，不再读 whale-profile.json / personas/whale/ 的私设。
+   * 老的私设文件留在盘上不删，只是不再生效。 */
   return defaultWhalePersonaText();
 }
 

@@ -123,7 +123,6 @@ function buildSessMain(s) {
       const sp = document.createElement('button');
       sp.type = 'button';
       sp.className = 'sessStop';
-      sp.textContent = '⏹';
       sp.title = '停掉这个会话正在跑的那一轮';
       sp.addEventListener('click', async (ev) => {
         ev.preventDefault();

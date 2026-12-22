@@ -1310,7 +1310,11 @@
        */
       max-width: 88vw; max-height: 88vh; display: block; border-radius: 10px;
       box-shadow: 0 10px 48px rgba(0, 0, 0, .62);
+      /* 2026-12-20 加：滚轮缩放 + 左键按住拖动看其他区域 */
+      cursor: grab; user-select: none; -webkit-user-drag: none;
+      transform-origin: center center;
     }
+    #imgView img:active { cursor: grabbing; }
     /* 【2026-11-05】大图右上角的关闭键（第一版只有 Esc，太反直觉） */
     #imgView .imgViewClose {
       /* 【2026-11-05】原来 absolute + top:4px 是挂在 dialog 里的，所以 dialog 得留 46px
@@ -1319,12 +1323,30 @@
       width: 34px; height: 34px; border-radius: 50%;
       border: 1px solid rgba(255, 255, 255, .4);
       background: rgba(30, 34, 42, .92); color: #fff;
-      font-size: 20px; line-height: 1;
+      /* 2026-12-20：× 字形在不同字体里上下位置不一样（实测偏下），改用两条伪元素线画叉，几何居中 */
+      font-size: 0; line-height: 0;
       display: flex; align-items: center; justify-content: center;
       cursor: pointer; padding: 0; z-index: 3;
       box-shadow: 0 2px 12px rgba(0, 0, 0, .45);
     }
+    #imgView .imgViewClose::before, #imgView .imgViewClose::after {
+      content: ''; position: absolute; left: 50%; top: 50%;
+      width: 14px; height: 2px; border-radius: 2px; background: currentColor;
+    }
+    #imgView .imgViewClose::before { transform: translate(-50%, -50%) rotate(45deg); }
+    #imgView .imgViewClose::after { transform: translate(-50%, -50%) rotate(-45deg); }
     #imgView .imgViewClose:hover { background: rgba(220, 70, 70, .95); border-color: rgba(255, 255, 255, .7); }
+    #imgView .imgViewDownload { /* 2026-12-20 加：叉号下面补一个下载键，看大图时能直接存 */
+      position: fixed; top: 56px; right: 14px;
+      width: 34px; height: 34px; border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, .4);
+      background: rgba(30, 34, 42, .92); color: #fff;
+      font-size: 18px; line-height: 1;
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer; padding: 0; z-index: 3;
+      box-shadow: 0 2px 12px rgba(0, 0, 0, .45);
+    }
+    #imgView .imgViewDownload:hover { background: rgba(60, 130, 220, .95); border-color: rgba(255, 255, 255, .7); }
 
     /* ---- 预览抽屉（preview-fixer · 2026-11-11）----
        点气泡里的文件路径从右侧滑出来看全文；气泡上的「查看改动」也走同一个抽屉。
@@ -1395,7 +1417,7 @@
     .fileCard .fmeta { flex: 1; min-width: 0; }
     .fileCard .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .fileCard .fsize { color: var(--dim); font-size: 11px; margin-top: 1px; }
-    .fileCard .fdl { color: var(--dim); font-size: 14px; flex: 0 0 auto; }
+    .fileCard .fdl { color: var(--dim); font-size: 14px; flex: 0 0 auto; text-decoration: none; padding: 0 2px; }
     .fileCard:hover .fdl { color: var(--accent, #7cc4ff); }
     .fileCard img.fthumb { max-width: 260px; max-height: 200px; border-radius: 7px; display: block; }
     .fileCard video { max-width: 300px; max-height: 220px; border-radius: 7px; display: block; background: #000; }
@@ -2456,10 +2478,9 @@
     /* 会话列表项：死灰底换成微填充 + 轻上浮 */
     /* 【2026-11-28 加·按天分组标题】
        分组只在「全部」这一档出现（见 public/ui/sessions.js 的 wantGroups）。
-       .sessList 是纵向 flex，标题跟行同宽；sticky 顶住 ——
-       列表本身 max-height:52vh 会滚，标题跟着滚上去就没用了。 */
+       列表本身 max-height:52vh 会滚。
+       【2026-12-20 主人说】不要 sticky —— 滚动时标题要跟着列表一起滚，不许钉在顶上。 */
     .sessGroupHead {
-      position: sticky; top: 0; z-index: 1;
       padding: 6px 4px 4px;
       font-size: 11px; letter-spacing: .5px;
       color: var(--dim); opacity: .8;
@@ -2835,16 +2856,17 @@
   .sessStop {
     flex: 0 0 auto; margin-left: auto; width: 18px; height: 18px;
     display: inline-flex; align-items: center; justify-content: center;
-    border-radius: 5px; border: 1px solid rgba(127,127,127,.30);
+    border: none;
     background: transparent; color: var(--dim); font-size: 10px;
     cursor: pointer; padding: 0;
   }
-  /* 【2026-11-23 改】方块用 CSS 画，不再用 ⏹ 字符（会被 emoji 字体染成蓝白） */
+  /* 【2026-11-23 改】方块用 CSS 画，不再用 ⏹ 字符（会被 emoji 字体染成蓝白）
+     【2026-12-20 改】外框去掉，只留一个方块（照 #stopBtn 一样只有一个正方形，不要两个方形） */
   .sessStop::before {
-    content: ''; width: 7px; height: 7px; border-radius: 1.5px;
+    content: ''; width: 10px; height: 10px; border-radius: 1.5px;
     background: currentColor;
   }
-  .sessStop:hover { color: var(--err); border-color: var(--err); }
+  .sessStop:hover { color: var(--err); }
 /* 会话名旁边的小标签：这个会话是哪张智能体卡在说话（没绑就不显示） */
 .sessAgent {
   flex: 0 0 auto;
@@ -4268,7 +4290,10 @@
    颜色一律用半透明灰 / 继承色，深色浅色皮肤都不会突兀。
    ───────────────────────────────────────────────────────────── */
 .bubble.md { white-space: normal; }
-.bubble.md .mdp { white-space: pre-wrap; margin: 0 0 8px; }
+/* 【2026-12-22 对齐思考内容的段间距】思考内容走 white-space:pre-wrap，段间空一行 = 一个
+   完整行高（1.86em）；正文的 <p class="mdp"> 原来 margin-bottom 1.15em，实测两段间距
+   42.13px，比思考的 52.06px 紧一截。改成 1.86em 后两者一致（行高本来都是 .assistant .bubble 的 1.86）。 */
+.bubble.md .mdp { white-space: pre-wrap; margin: 0 0 1.86em; }
 .bubble.md > *:last-child { margin-bottom: 0; }
 .bubble.md .mdh { font-weight: 600; margin: 10px 0 6px; line-height: 1.35; }
 .bubble.md .mdh:first-child { margin-top: 0; }
@@ -4276,8 +4301,8 @@
 .bubble.md .mdh2 { font-size: 1.22em; }
 .bubble.md .mdh3 { font-size: 1.1em; }
 .bubble.md .mdh4, .bubble.md .mdh5, .bubble.md .mdh6 { font-size: 1em; }
-.bubble.md ul, .bubble.md ol { margin: 4px 0 8px; padding-left: 22px; }
-.bubble.md li { margin: 2px 0; line-height: 1.55; }
+.bubble.md ul, .bubble.md ol { margin: 4px 0 1.86em; padding-left: 22px; }
+.bubble.md li { margin: 3px 0; line-height: 1.86; }
 .bubble.md code {
   font-family: ui-monospace, Consolas, "Courier New", monospace;
   font-size: .92em;
@@ -5166,27 +5191,12 @@
 
   <!-- agentChip挪出顶栏·2026-10-31 浮在右上、「清空当前」下面（见 CSS #agentChip）。
        从顶栏那一排挪出来的：留在这儿会挤顶栏间距，而且它不是顶栏按钮。 -->
-  <button id="agentChip" hidden title="这个会话现在是谁在说话">当前智能体：小鱼</button>
 
   <!-- 屋里的人：钉在顶栏下沿、聊天区左边那一竖列。
        主人 2026-10-31 指着截图定：「就像切换身份后那块『当前身份』一样，
        挂在顶栏下面、盖在聊天区上」。一条一个人：小鱼在最上面，
        接着是小鲸和主人勾进来的人。点一下 = 在输入框里叫她的名字。 -->
   <div id="whoRail" hidden></div>
-
-  <!-- 新建会话：先挑这间屋子里还坐着谁（小鱼和小鲸默认在场，不能取消；她俩在不在场由顶栏两颗按钮管） -->
-  <dialog id="newSessionDlg">
-    <div class="dlgHead">
-      <b>开一间新会话</b><span class="meta" id="nsHint"></span>
-    </div>
-    <p class="nsLead">默认一张都不勾 —— 想叫谁进来就勾谁（小鱼、小鲸也在里面）。<br>勾上之后可以按住上下拖，勾的先后就是左侧「屋里的人」从上往下的排法，也就是这一轮谁先说。</p>
-    <div class="nsList" id="nsList"></div>
-    <div class="nsBar">
-      <span class="nsNote" id="nsNote"></span>
-      <button type="button" class="ghost" id="nsCancel">取消</button>
-      <button type="button" class="primary" id="nsOk">开一间</button>
-    </div>
-  </dialog>
 
   <!-- 【2026-11-11 加·search-fixer】命令面板（Ctrl+K 呼出）。
        动作全部复用现有按钮的 onclick / 现有函数，这里只是给它们一个能搜能跑的入口。
@@ -5405,30 +5415,15 @@
   <dialog id="settingsDlg">
     <form method="dialog">
       <div class="dlgHead">
-        <b>设置</b><span class="meta">人设 · 底线 · 安全词</span>
+        <b>设置</b><span class="meta">底线 · 安全词</span>
         <button type="button" class="x" data-close="1">关闭</button>
       </div>
       <div class="dlgBody">
         <div class="setCol">
-<fieldset>
-          <legend>智能体</legend>
-          <div class="field">
-            <!-- 2026-10-29 主人：「可以在里面编辑小鱼与小鲸的人设，把小鱼的人设从设置里移过去」。
-                 所以人设那一整块搬到了【智能体】面板（功能页 → 智能体 → 小鱼的人设），
-                 这里只留一个入口，别再放第二份 —— 两份同源的东西迟早会打架。 -->
-            <label>小鱼、小鲸的人设、名字、模型都在【智能体】里改。这里点一下也能过去。</label>
-            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-              <!-- 2026-10-29：智能体不止两张了（主人要新建/多开），所以主入口是那张总面板，
-                   小鱼的多套人设再给一个直通按钮，省一次点击。 -->
-              <button type="button" class="primary" id="openAgentPanelFromSettings">打开智能体面板</button>
-            </div>
-          </div>
-        </fieldset>
-
         <fieldset>
           <legend>数据备份</legend>
           <div class="field">
-            <label>会话、人设、模型配置、设置……全部打包成一个文件。换电脑、重装、改安装方式时用它一次搬完。</label>
+            <label>会话、模型配置、设置……全部打包成一个文件。换电脑、重装、改安装方式时用它一次搬完。</label>
             <span class="hint" id="bakState">…</span>
           </div>
           <div class="field" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -5717,7 +5712,7 @@
         <div class="rwText" id="rwText"></div>
         <div class="rwFiles" id="rwFiles"></div>
         <div style="font-size:12px;color:var(--muted);line-height:1.7">
-          这条之后的内容会从对话里撤掉，模型下一轮就看不到了。老消息不会真的删——<b>只是藏起来</b>，随时能撤销回退。
+          这条和它之后的内容会从对话里删掉，模型下一轮就看不到了。这条原话会填回你的输入框。
         </div>
       </div>
       <div class="rwRow">
@@ -5738,29 +5733,6 @@
       <div class="askFoot">
         <button type="button" class="ghost3" id="askCancel">取消</button>
         <button type="submit" id="askOk">确定</button>
-      </div>
-    </form>
-  </dialog>
-
-  <!-- 新建智能体：名字 + 开场白 + 初始人设 -->
-  <dialog id="newAgDlg" class="askDlg">
-    <form method="dialog">
-      <div class="askHead">新建智能体</div>
-      <div class="askBody">
-        <label class="naLab">名字
-          <input id="naName" type="text" autocomplete="off" spellcheck="false" maxlength="24" placeholder="比如：写代码的那个她" />
-        </label>
-        <label class="naLab">开场白（她开口的第一句话）
-          <textarea id="naOpening" rows="3" placeholder="留空就按出厂那两句"></textarea>
-        </label>
-        <label class="naLab">初始人设
-          <textarea id="naPersona" rows="8" placeholder="她是谁、怎么说话、什么脾气、别做什么。留空就是空白人设。"></textarea>
-        </label>
-        <div class="askHint" id="naHint"></div>
-      </div>
-      <div class="askFoot">
-        <button type="button" class="ghost3" id="naCancel">取消</button>
-        <button type="submit" id="naOk">建好了</button>
       </div>
     </form>
   </dialog>
@@ -5881,37 +5853,6 @@
     </form>
   </dialog>
 
-  <dialog id="whalePersonaDlg">
-    <form method="dialog">
-      <div class="dlgHead">
-        <b>小鲸的人设</b><span class="meta">改一次，到处都用这一个她</span>
-        <button type="button" class="x" data-close="1">关闭</button>
-      </div>
-      <div class="wpBody">
-        <div class="wpTop">
-          <span>她是什么样的人 —— 换多少会话都是同一个小鲸，所以这里改一次就全局生效。</span>
-          <span class="wpGrow"></span>
-          <span id="wpHint"></span>
-        </div>
-        <textarea id="wpArea" spellcheck="false"></textarea>
-        <div class="wpStat" id="wpStat"></div>
-        <div class="wpModelRow">
-          <span>她干活用哪个模型</span>
-          <select id="wpModel"></select>
-          <span id="wpModelHint"></span>
-        </div>
-      </div>
-      <div class="dlgFoot">
-        <span class="hint" id="wpTip">写完全套替换「她是谁、跟小鱼怎么相处」那一部分；底线、安全词说明、她自己的本子、当前状态都不会被冲掉。</span>
-        <button type="button" class="ghost" id="wpSetDefault" title="把栏里这一套存成她自己的默认；以后点右边那颗「恢复默认」回来的就是这一套">设为默认</button>
-        <button type="button" class="ghost" id="wpRestoreDefault" title="回到你「设为默认」存下的那一套">恢复默认</button>
-        <button type="button" class="ghost" id="wpReset">恢复出厂默认</button>
-        <button type="button" class="ghost" id="wpResetAll">人设和模型都恢复出厂默认</button>
-        <button type="button" class="primary" id="wpSave">保存</button>
-        <button type="button" class="ghost" id="wpClose">返回</button>
-      </div>
-    </form>
-  </dialog>
 
   <!-- 小鱼的人设大面板。
        2026-10-29 主人：「可以在里面编辑小鱼与小鲸的人设，把小鱼的人设从设置里移过去」。
@@ -5919,114 +5860,11 @@
        从【智能体】面板点进来 —— 跟小鲸那个面板同一个路子，左清单右正文。
        元素 id 一个都没改（personaList / personaText / personaNew / personaRename / resetPersona），
        所以那一整套 persona 逻辑照旧能用。 -->
-  <dialog id="fishPersonaDlg">
-    <form method="dialog">
-      <div class="dlgHead">
-        <b id="fpTitle">小鱼的人设</b><span class="meta" id="fpWho">这就是她自己 —— 改一次，全部会话都跟着变</span>
-        <button type="button" class="x" data-close="1">关闭</button>
-      </div>
-      <div class="wpBody">
-        <div class="wpTop">
-          <span>上面点一套（点一下就切过去，下一句就生效），下面编辑的是当前这套的正文。</span>
-          <span class="wpGrow"></span>
-          <span class="hint" id="personaHint"></span>
-        </div>
-        <div class="pList" id="personaList"></div>
-        <div class="pTools">
-          <button type="button" class="ghost" id="personaNew">新建人设</button>
-          <button type="button" class="ghost" id="personaRename">改名</button>
-          <!-- 人设设默认按钮·2026-10-30 把当前这套存成默认；以后点「恢复成默认内容」回来的就是这一套 -->
-          <button type="button" class="ghost" id="personaAsDefault" title="把当前这一套的正文存成它自己的默认；以后点「恢复成默认内容」回来的就是这一套">设为默认</button>
-          <button type="button" class="ghost" id="resetPersona">恢复成默认内容</button>
-        </div>
-        <textarea id="personaText" spellcheck="false"></textarea>
-        <!-- 【2026-11-14 主人钦点】每套人设自己的开场白：新建会话时她自动说的第一句 -->
-        <div class="pOpenRow">
-          <label for="personaOpening">这套的开场白
-            <span class="hint">（新建会话时她自动说的第一句；留空 = 这套不开口）</span>
-          </label>
-          <textarea id="personaOpening" spellcheck="false" placeholder="比如：（尾巴轻轻晃了一下）我在的哦 (≧▽≦)"></textarea>
-          <span class="hint" id="personaOpeningHint"></span>
-        </div>
-      </div>
-      <div class="dlgFoot">
-        <span class="hint">改完点「保存」，下一句生效；平台自带那份文件不动。</span>
-        <button type="button" class="ghost" id="fpClose">返回</button>
-        <button type="button" class="primary" id="fpSave">保存</button>
-      </div>
-    </form>
-  </dialog>
 
   <!-- 智能体面板：一张卡一个智能体。
        2026-10-29 主人：「可以新建智能体，多开智能体，玩家可以自由完美切换身份」。
        左栏是卡，右栏是她的人设和模型。小鱼/小鲸两张是内置的，人设仍然存在各自的老地方；
        自己新建的卡存在 .state/agents.json。 -->
-  <dialog id="agentListDlg">
-    <form method="dialog">
-      <div class="dlgHead">
-        <b>智能体</b><span class="meta" id="agHeadHint">每个智能体都有自己的名字、人设和模型</span>
-        <button type="button" class="x" data-close="1">关闭</button>
-      </div>
-      <div class="agBody">
-        <div class="agList" id="agList"></div>
-        <div class="agEdit">
-          <div class="agRow">
-            <label>名字</label>
-            <input id="agName" type="text" maxlength="24" placeholder="她叫什么">
-            <label style="margin-left:8px">模型</label>
-            <select id="agModel"></select>
-          </div>
-          <!-- 【2026-11-09 主人：把智能体页的【这个会话由她说话】按钮删了】
-               这行是旧口径「给会话手动绑一张卡」的入口。现在主智能体 =
-               【屋里的人】从上往下第一个开着的（动态），排序/开关就是唯一开关；
-               再留一颗「让这个会话用她说话」只会跟它打架，也让主人以为是它没生效。 -->
-          <div class="agRow">
-            <!-- 2026-10-30【群聊：一个会话里好几个人说话】
-                 主人要「多开智能体」。上面那行管「谁替我说话」（一个人），
-                 这一行管「屋里还坐着谁」（好几个人）：点了谁，我答完她就接着补一句。
-                 小鲸不在这张名单里 —— 她走 ask_subagent 那条腿，有自己的一套开关。 -->
-            <label>一起说话的</label>
-            <div id="agGroup" class="agGroup"></div>
-            <span id="agGroupHint" class="agGroupHint"></span>
-          </div>
-          <!-- 2026-11-10 主人钦点：「把【屋里的人】艾特功能删除」。
-               于是「个性＝叫才应」这一项整条撤掉：它的全部意义就是「等我 @ 你」，
-               @ 不认了，勾上就等于「永远不说话」，留着只是个坑。
-               现在谁说不说只看左侧那颗开关；说话顺序＝竖列从上到下。
-               （原来这一行还留着一个空 .agRow，会在面板里多出一条 10px 空档，一并删了。） -->
-          <div class="agRow">
-            <!-- 2026-10-29 主人：「把原来删掉的【一句话】回滚回去，但改名为【开场白】…
-                 创建会话时智能体会默认自动发送该内容」。
-                 所以这一栏不是给人看的介绍，是她自己开口说的第一句：
-                 填了什么，新建会话时她就先发什么；留空（比如小鲸）就是一张白纸。 -->
-            <label>开场白</label>
-            <textarea id="agOpening" rows="3" spellcheck="false" placeholder="新建会话时她先说的那句；留空就是她不开口"></textarea>
-            <!-- 开场白开关·2026-10-31 主人要的：稿子留着，也能一键先关掉。 -->
-            <label class="agOpeningWrap" title="勾着：新建会话时她先开口；取消：这段字留着，但这次不开场">
-              <input type="checkbox" id="agOpeningOn" disabled>
-              <span>开场</span>
-            </label>
-          </div>
-          <textarea id="agPersona" spellcheck="false" placeholder="她的人设正文：她是谁、怎么说话、什么脾气……"></textarea>
-          <div class="agTip" id="agTip"></div>
-        </div>
-      </div>
-      <!-- 导入角色卡：选一个 .json（我们自己导出的那种，或者酒馆那种 character card 也认） -->
-      <input type="file" id="agCardFile" accept=".json,application/json" hidden />
-      <div class="dlgFoot">
-        <span class="hint" id="agHint"></span>
-        <!-- 角色卡·2026-11-01 主人要的「在【新建智能体】左侧增加【导入智能体】与【导出智能体】」 -->
-        <button type="button" class="ghost" id="agImport">导入智能体</button>
-        <button type="button" class="ghost" id="agExport">导出智能体</button>
-        <button type="button" class="ghost" id="agNew">新建智能体</button>
-        <button type="button" class="ghost" id="agPanel" hidden>多套人设…</button>
-        <button type="button" class="ghost" id="agReset">恢复出厂默认</button>
-        <button type="button" class="ghost" id="agDel">删掉这个</button>
-        <button type="button" class="ghost" id="agClose">返回</button>
-        <button type="button" class="primary" id="agSave">保存</button>
-      </div>
-    </form>
-  </dialog>
 
   <!-- 陪看屏幕 · 最近看过的那几张（2026-11-01）
        主人问过「她到底看了什么」。这里把最近 12 帧列出来：
@@ -9513,13 +9351,77 @@ function openImgView(src) {
   if (!dlg || !src) return;
   const pic = dlg.querySelector('img');
   if (pic) pic.src = src;
+  /* 2026-12-20：每次打开都回到原始大小（1 倍、无偏移） */
+  if (dlg._imgReset) dlg._imgReset();
   /* 【2026-11-05】第一次打开时把关闭方式接上：
-   * 右上角 ×，点图外空白处也能关，Esc 是原生行为。 */
+   * 右上角 ×，点图外空白也能关，Esc 是原生行为。 */
   if (!dlg._wired) {
     dlg._wired = true;
+    /* 2026-12-20 加：滚轮缩放（以光标为中心）+ 左键按住拖动平移 */
+    if (pic) {
+      pic.draggable = false;
+      let sc = 1, tx = 0, ty = 0, dragging = false, px = 0, py = 0;
+      const apply = () => {
+        if (!pic) return;
+        if (sc <= 1.0001) { sc = 1; tx = 0; ty = 0; }
+        pic.style.transform = sc === 1 && !tx && !ty ? '' : ('translate(' + tx + 'px,' + ty + 'px) scale(' + sc + ')');
+      };
+      dlg._imgReset = () => { sc = 1; tx = 0; ty = 0; dragging = false; apply(); };
+      dlg.addEventListener('wheel', (ev) => {
+        ev.preventDefault();
+        const r = pic.getBoundingClientRect();
+        const cx = ev.clientX - (r.left + r.width / 2);
+        const cy = ev.clientY - (r.top + r.height / 2);
+        const old = sc;
+        sc = Math.min(8, Math.max(1, old * (ev.deltaY < 0 ? 1.15 : 1 / 1.15)));
+        const k = sc / old;
+        tx = tx + cx * (1 - k);
+        ty = ty + cy * (1 - k);
+        apply();
+      }, { passive: false });
+      pic.addEventListener('mousedown', (ev) => {
+        if (ev.button !== 0) return;
+        if (sc <= 1.0001) return;
+        ev.preventDefault();
+        dragging = true; px = ev.clientX; py = ev.clientY;
+        try { pic.setPointerCapture && pic.setPointerCapture(ev.pointerId); } catch {}
+      });
+      const onMove = (ev) => {
+        if (!dragging) return;
+        tx += ev.clientX - px; ty += ev.clientY - py;
+        px = ev.clientX; py = ev.clientY;
+        apply();
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', () => { dragging = false; });
+      dlg.addEventListener('close', () => { dlg._imgReset && dlg._imgReset(); });
+    }
     const btn = dlg.querySelector('.imgViewClose');
     if (btn) btn.onclick = () => { try { dlg.close(); } catch {} };
     dlg.onclick = (e) => { if (e.target === dlg) { try { dlg.close(); } catch {} } };
+    const dlb = dlg.querySelector('.imgViewDownload');
+    if (dlb) dlb.onclick = () => { /* 2026-12-20 加：存图 */
+      try {
+        const pic2 = dlg.querySelector('img');
+        const s = (pic2 && pic2.src) || '';
+        if (!s) return;
+        let href = s, nm = 'image.png';
+        try {
+          const u = new URL(s, location.href);
+          const p = u.searchParams.get('path') || '';
+          const k = u.searchParams.get('key') || '';
+          if (p) nm = p.split(/[\\/]/).pop() || nm;
+          else if (k) nm = k.replace(/^o-[0-9a-f]+-/, '') || nm;
+          if (u.pathname === '/api/attach/raw' || u.pathname === '/api/attach/outbox-out' || u.pathname === '/api/file') {
+            u.searchParams.set('download', '1');
+            href = u.toString();
+          }
+        } catch {}
+        const a = document.createElement('a');
+        a.href = href; a.download = nm;
+        document.body.appendChild(a); a.click(); a.remove();
+      } catch {}
+    };
   }
   try { dlg.showModal(); } catch {}
 }
@@ -9609,6 +9511,196 @@ function openFileView(path) {
       })
       .catch(() => fvNote(body, '连不上服务，稍后再试。'));
   });
+}
+
+/** 2026-12-20 加：点文件卡片（我发的 / 主人发的文件）不直接下载，右侧抽屉里看内容；
+ *  下载只走卡片上的 ⬇ 键。url 是 outbox-out / attach 的同源地址，直接 fetch。 */
+function openFilePreview(url, name) {
+  const u = String(url || '');
+  const nm = String(name || '文件');
+  if (!u) return;
+  const ext = ((nm.match(/\.([A-Za-z0-9]{1,8})\s*$/) || [])[1] || '').toLowerCase();
+  fvShow(nm, (body) => {
+    body.textContent = '';
+    if (/^(png|jpg|jpeg|gif|webp|bmp|svg|ico)$/.test(ext)) {
+      const im = document.createElement('img');
+      im.className = 'fvImg'; im.alt = nm; im.src = u;
+      im.onerror = () => { body.textContent = ''; fvNote(body, '这张图打不开了，点卡片上的 ⬇ 下载吧。'); };
+      body.appendChild(im);
+      return;
+    }
+    if (/^(mp4|webm|mov|m4v)$/.test(ext)) {
+      const v = document.createElement('video');
+      v.className = 'fvImg'; v.controls = true; v.src = u;
+      body.appendChild(v);
+      return;
+    }
+    if (/^(mp3|wav|m4a|ogg|flac)$/.test(ext)) {
+      const a = document.createElement('audio');
+      a.controls = true; a.src = u;
+      body.appendChild(a);
+      return;
+    }
+    if (ext === 'pdf') {
+      const fr = document.createElement('iframe');
+      fr.src = u; fr.style.width = '100%'; fr.style.height = '82vh'; fr.style.border = '0';
+      body.appendChild(fr);
+      return;
+    }
+    fetch(u).then((r) => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.arrayBuffer().then((ab) => ({ ab, ct: r.headers.get('content-type') || '' }));
+    }).then(async ({ ab, ct }) => {
+      body.textContent = '';
+      const bytes = new Uint8Array(ab);
+      /* 2026-12-20：docx/xlsx/pptx 是 zip 包，以前当文本读 → 满屏乱码。解出里面的文字再显示。 */
+      if (/^(docx|xlsx|pptx)$/.test(ext)) {
+        let text = '';
+        try {
+          const z = await fvUnzip(bytes);
+          if (z) text = await fvOfficeText(ext, z);
+        } catch (e) { text = ''; }
+        if (text && text.trim()) {
+          const show = text.length > 300000 ? (text.slice(0, 300000) + '\n\n……（太长了，这里只显示前 30 万字）') : text;
+          const pre = document.createElement('pre');
+          pre.className = 'fvPre'; pre.textContent = show;
+          body.appendChild(pre);
+          return;
+        }
+        fvNote(body, '这个 ' + ext + ' 里的文字没解出来 —— 点卡片上的 ⬇ 下载，用办公软件打开吧。');
+        return;
+      }
+      /* 其他二进制（zip/rar/exe/旧版 doc/xls/ppt…）也别把乱码糊到眼前 */
+      const looksBin = (bytes.length > 2000 && bytes.subarray(0, 4000).includes(0)) ||
+        /^(zip|rar|7z|gz|tar|bz2|xz|doc|xls|ppt|exe|dll|apk|jar|psd|ai|ttf|otf|woff|woff2|db|sqlite|bin)$/.test(ext);
+      if (looksBin) {
+        fvNote(body, '这是二进制文件（' + (ext || '未知') + '），不是文本，没法在这儿看。点卡片上的 ⬇ 下载，用对应的软件打开吧。');
+        return;
+      }
+      const cs = ((ct.match(/charset=([^;]+)/i) || [])[1] || 'utf-8').trim();
+      let t = '';
+      try { t = new TextDecoder(cs).decode(bytes); } catch (e) { t = new TextDecoder('utf-8').decode(bytes); }
+      const show = t.length > 300000 ? (t.slice(0, 300000) + '\n\n……（太长了，这里只显示前 30 万字）') : t;
+      if (ext === 'md' || ext === 'markdown') {
+        if (typeof mdInto === 'function') {
+          const box = document.createElement('div');
+          box.className = 'bubble md';
+          mdInto(box, show);
+          body.appendChild(box);
+          return;
+        }
+      }
+      const pre = document.createElement('pre');
+      pre.className = 'fvPre'; pre.textContent = show;
+      body.appendChild(pre);
+    }).catch(() => fvNote(body, '读不到这个文件的内容（也可以点卡片上的 ⬇ 下载）。'));
+  });
+}
+window.openFilePreview = openFilePreview;
+
+/* 2026-12-20：zip 解包小工具 —— docx/xlsx/pptx 都是 zip，里面是 XML。 */
+async function fvUnzip(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 66000); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) return null;
+  const n = dv.getUint16(eocd + 10, true);
+  let p = dv.getUint32(eocd + 16, true);
+  const td = new TextDecoder('utf-8');
+  const files = new Map();
+  for (let k = 0; k < n; k++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    const method = dv.getUint16(p + 10, true);
+    const csize = dv.getUint32(p + 20, true);
+    const nlen = dv.getUint16(p + 28, true);
+    const elen = dv.getUint16(p + 30, true);
+    const clen = dv.getUint16(p + 32, true);
+    const off = dv.getUint32(p + 42, true);
+    files.set(td.decode(bytes.subarray(p + 46, p + 46 + nlen)), { method, csize, off });
+    p += 46 + nlen + elen + clen;
+  }
+  const out = new Map();
+  for (const [nm, f] of files) {
+    if (f.csize > 20 * 1024 * 1024) continue;
+    const ln = dv.getUint16(f.off + 26, true);
+    const le = dv.getUint16(f.off + 28, true);
+    const ds = f.off + 30 + ln + le;
+    const raw = bytes.subarray(ds, ds + f.csize);
+    let data;
+    if (f.method === 0) data = raw;
+    else if (f.method === 8) {
+      const st = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      data = new Uint8Array(await new Response(st).arrayBuffer());
+    } else continue;
+    out.set(nm, td.decode(data));
+  }
+  return out;
+}
+function fvXml(s) { return new DOMParser().parseFromString(s, 'application/xml'); }
+async function fvOfficeText(ext, z) {
+  if (ext === 'docx') {
+    const s = z.get('word/document.xml');
+    if (!s) return '';
+    const d = fvXml(s);
+    const out = [];
+    for (const p of d.getElementsByTagName('w:p')) {
+      let t = '';
+      for (const x of p.getElementsByTagName('w:t')) t += x.textContent;
+      if (t.trim()) out.push(t);
+    }
+    return out.join('\n');
+  }
+  if (ext === 'xlsx') {
+    const ss = z.get('xl/sharedStrings.xml');
+    const shared = [];
+    if (ss) for (const si of fvXml(ss).getElementsByTagName('si')) {
+      let t = '';
+      for (const x of si.getElementsByTagName('t')) t += x.textContent;
+      shared.push(t);
+    }
+    const blocks = [];
+    const names = [...z.keys()].filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/.test(n))
+      .sort((a, b) => (+(a.match(/(\d+)\.xml/) || [])[1]) - (+(b.match(/(\d+)\.xml/) || [])[1]));
+    for (const n of names) {
+      const d = fvXml(z.get(n) || '');
+      const lines = [];
+      for (const row of d.getElementsByTagName('row')) {
+        const cells = [];
+        for (const c of row.getElementsByTagName('c')) {
+          let v = '';
+          const tt = c.getAttribute('t');
+          const ve = c.getElementsByTagName('v')[0];
+          const is = c.getElementsByTagName('is')[0];
+          if (tt === 's' && ve) v = shared[+ve.textContent] || '';
+          else if (is) { for (const x of is.getElementsByTagName('t')) v += x.textContent; }
+          else if (ve) v = ve.textContent;
+          cells.push(v);
+        }
+        if (cells.some((x) => x !== '')) lines.push(cells.join('\t'));
+      }
+      blocks.push('【' + n.split('/').pop().replace('.xml', '') + '】\n' + lines.join('\n'));
+    }
+    return blocks.join('\n\n');
+  }
+  if (ext === 'pptx') {
+    const names = [...z.keys()].filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n))
+      .sort((a, b) => (+(a.match(/(\d+)\.xml/) || [])[1]) - (+(b.match(/(\d+)\.xml/) || [])[1]));
+    const blocks = [];
+    for (const n of names) {
+      const d = fvXml(z.get(n) || '');
+      const out = [];
+      for (const p of d.getElementsByTagName('a:p')) {
+        let t = '';
+        for (const x of p.getElementsByTagName('a:t')) t += x.textContent;
+        if (t.trim()) out.push(t);
+      }
+      blocks.push('【第 ' + (+(n.match(/(\d+)\.xml/) || [])[1]) + ' 页】\n' + out.join('\n'));
+    }
+    return blocks.join('\n\n');
+  }
+  return '';
 }
 
 /* 气泡里的文件路径：单击整段选中（保留「点一下就选中好复制」的习惯），
@@ -12476,6 +12568,31 @@ function pendingStoreKey() {
 
 function loadPendingQueue() {
   try {
+    /* 【2026-12-20 修·「A 会话的待发送消息切到 B 还挂在屏幕下方」】
+     *
+     * 内存里的 pendingQueue 记着它属于谁（_pendingOwner）。切会话时如果调用方
+     * 没先「存回旧 key、清空内存」就直接 loadPendingQueue()，下面那段按 id
+     * 合并会把 A 的条目并进 B 的磁盘队列，再 savePendingQueue() 写进 B 的 key；
+     * 而且 _pendingOwner 也被改成 B 了，2 秒轮询的「存回旧 key」分支永远等不到
+     * —— A 的那条就真的串进 B 了。切会话的 switchSession（chat.js）和轮询
+     * 谁先谁后不确定，所以把「归队」收进 loadPendingQueue 自己兜底：
+     * 内存里排队的不是当前会话的，先存回旧 key（按 id 合并，别覆盖旧 key 里
+     * 别的条目）再清空，然后才读当前会话的。 */
+    const cur = sessionId || '';
+    if (_pendingOwner && _pendingOwner !== cur && pendingQueue.length) {
+      try {
+        const oldKey = 'xy_pending_' + (_pendingOwner || 'none');
+        let oldArr = [];
+        try { oldArr = JSON.parse(localStorage.getItem(oldKey) || '[]'); } catch (e) { oldArr = []; }
+        if (!Array.isArray(oldArr)) oldArr = [];
+        const known = new Set(oldArr.map((x) => x && x.id).filter(Boolean));
+        for (const it of pendingQueue) {
+          if (it && it.id && !known.has(it.id)) oldArr.push(it);
+        }
+        localStorage.setItem(oldKey, JSON.stringify(oldArr));
+      } catch (e) {}
+      pendingQueue = [];
+    }
     const raw = localStorage.getItem(pendingStoreKey());
     const arr = raw ? JSON.parse(raw) : [];
     let disk = Array.isArray(arr)
@@ -12492,21 +12609,44 @@ function loadPendingQueue() {
      * 改成**按 id 去重合并**：磁盘的算底，内存里磁盘没有的接在后面。
      * 串会话由调用方先「存回旧 key + 清空内存」挡住（见轮询那段）。 */
     if (Array.isArray(pendingQueue) && pendingQueue.length) {
-      const known = new Set(disk.map((x) => x && x.id).filter(Boolean));
-      for (const it of pendingQueue) {
-        if (!it || !it.id || known.has(it.id)) continue;
-        disk.push(it);
+      /* 只有内存里这排队确实属于当前会话，才允许合并进来（防串会话） */
+      if (!_pendingOwner || _pendingOwner === cur) {
+        const known = new Set(disk.map((x) => x && x.id).filter(Boolean));
+        for (const it of pendingQueue) {
+          if (!it || !it.id || known.has(it.id)) continue;
+          disk.push(it);
+        }
       }
     }
     pendingQueue = disk;
-    _pendingOwner = sessionId || '';
+    _pendingOwner = cur;
     savePendingQueue();
   } catch (e) { pendingQueue = []; }
   renderPendingQueue();
 }
 
 function savePendingQueue() {
-  try { localStorage.setItem(pendingStoreKey(), JSON.stringify(pendingQueue)); } catch (e) {}
+  try {
+    /* 【2026-12-20 修·「退出重进待发送连同附件一起消失」】
+     *
+     * 附件里带着 dataUrl（整张图的 base64，几十 KB 到几 MB）。localStorage
+     * 总共只有 ~5MB，一张大图就能让 setItem 抛 QuotaExceeded —— 而这里
+     * catch 是空的，结果是整条队列（连文字）一个字都没存下去，退出重进
+     * 就全没了。发送时服务端只认 {path,name,kind}（图早在上传时已落盘），
+     * 所以落盘前把 dataUrl 摘掉，只留 path 等元数据；内存里的这份不动
+     * （当前页面缩略图还要用）。 */
+    const slim = (pendingQueue || []).filter(Boolean).map((x) => ({
+      id: x.id, text: x.text || '', at: x.at,
+      _uncertain: x._uncertain ? true : undefined,
+      _tries: x._tries || undefined,
+      atts: Array.isArray(x.atts) ? x.atts.filter((a) => a && a.path).map((a) => ({
+        path: a.path, name: a.name, kind: a.kind, size: a.size,
+      })) : [],
+    }));
+    localStorage.setItem(pendingStoreKey(), JSON.stringify(slim));
+  } catch (e) {
+    try { console.warn('[预发送] 队列没存进本地（可能是浏览器存储配额满了）', e && e.message); } catch (_) {}
+  }
 }
 
 function enqueueMessage(text, atts) {
@@ -12773,14 +12913,10 @@ let _pendingLoadedSid = '';
 let _pendingBusyShown = null;   // 【2026-11-15】上一次画队列时的忙碌状态：变了就重画一句文案
 setInterval(() => {
   try {
-    /* 会话一变就把那个会话的队列读出来（首次打开也走这条） */
+    /* 会话一变就把那个会话的队列读出来（首次打开也走这条）。
+     * 「内存里旧会话的排队存回旧 key」已收进 loadPendingQueue 自己兜底，
+     * 这里直接调它即可，不再另写一份（两份逻辑谁先跑谁后跑还会漏）。 */
     if (sessionId && sessionId !== _pendingLoadedSid) {
-      /* 【2026-11-15 加】走之前先把内存里的排队**存回它自己的 key**，再清空 ——
-       * 不清就会把 A 会话没发出去的话串到 B 会话去（两边都发一遍）。 */
-      if (_pendingOwner && _pendingOwner !== sessionId && pendingQueue.length) {
-        try { localStorage.setItem('xy_pending_' + _pendingOwner, JSON.stringify(pendingQueue)); } catch (e) {}
-        pendingQueue = [];
-      }
       _pendingLoadedSid = sessionId;
       loadPendingQueue();
     }
@@ -14011,7 +14147,7 @@ if (elPersonaOpening) {
 
 function fillPersona(info) {
   personaInfo = info;
-  elPersona.value = info.text || '';
+  if (!elPersona) return;
   try { loadPersonaOpening(info); } catch { /* 开场白读不出来不影响正文 */ }
   renderPersonaList(info);
   const touched = info.custom && info.current !== 'default';
@@ -16396,7 +16532,7 @@ async function saveQqBind() {
  *
  * 现在两样一起问（askPersonaNew）：填了正文就用正文；正文留空才复制当前这套，
  * 而且会明说出来，不让人猜。建完停在这套上，直接就能继续改。 */
-document.getElementById('personaNew').onclick = async () => {
+if (document.getElementById('personaNew')) document.getElementById('personaNew').onclick = async () => {
   const got = await askPersonaNew({ name: '', text: '' });
   if (!got) return;
   const body = String(got.text || '');
@@ -16413,7 +16549,7 @@ document.getElementById('personaNew').onclick = async () => {
 };
 
 // ---- 改名 ----
-document.getElementById('personaRename').onclick = async () => {
+if (document.getElementById('personaRename')) document.getElementById('personaRename').onclick = async () => {
   const cur = personaInfo;
   if (!cur) return;
   if (cur.current === 'default') { personaHint.textContent = '默认人设的名字不给改，方便你随时找回来'; return; }
@@ -16484,8 +16620,6 @@ document.getElementById('openSettings').onclick = async () => {
   // 汇率跟着设置一起下：切了币种也要立刻生效，不能等下次开机才换过来
   if (r.fx && Number(r.fx.usdPerCny) > 0) moneyFx = Number(r.fx.usdPerCny);
   fillSettings(r.settings);
-  const p = await fetch(PERSONA_API('/api/personas')).then(r => r.json()).catch(() => null);
-  if (p) fillPersona(p); else personaHint.textContent = '人设读取失败';
   closeOtherDialogs('settingsDlg');
   // 系统通知开关跟着打开面板刷一遍（prefs 启动时拉过，这里只重画）
   try { _ntPaint(); } catch {}
@@ -16606,17 +16740,7 @@ document.getElementById('saveSettings').onclick = async () => {
   if (_saveBtn.disabled) return;
   _saveBtn.disabled = true;
   try {
-  const p = await fetch(PERSONA_API('/api/personas/save'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: personaInfo ? personaInfo.current : undefined, text: elPersona.value }),
-  }).then(r => r.json()).catch(() => null);
-  if (!p || p.error) {
-    saveHint.textContent = '人设保存失败：' + (p && p.error ? p.error : '网络错误');
-    return;
-  }
-  fillPersona(p);
-
+  /* 【2026-12-22 主人：删除人设管理】设置保存只存底线/安全词等，不再读写人设 */
   const payload = {
     bottomLines: parseLines(elBottom.value),
     safeWords: parseWords(elWords.value),
@@ -16671,7 +16795,7 @@ document.getElementById('saveSettings').onclick = async () => {
 };
 
 /* 人设设默认按钮·2026-10-30 —— 把当前这套设成默认 */
-document.getElementById("personaAsDefault").onclick = async () => {
+if (document.getElementById("personaAsDefault")) document.getElementById("personaAsDefault").onclick = async () => {
   const cur = personaInfo;
   if (!cur || !cur.current) return;
   const btn = document.getElementById("personaAsDefault");
@@ -16687,7 +16811,7 @@ document.getElementById("personaAsDefault").onclick = async () => {
   } finally { btn.disabled = false; }
 };
 
-document.getElementById('resetPersona').onclick = async () => {
+if (document.getElementById('resetPersona')) document.getElementById('resetPersona').onclick = async () => {
   const cur = personaInfo;
   if (!cur) return;
   if (!(await askConfirm({ title: '恢复成这套的默认', body: `把「${cur.currentName}」的正文恢复成它自己的默认？你改过的会先备份。`, ok: '恢复', danger: true }))) return;
@@ -22310,7 +22434,7 @@ if (rwGo) {
     const r = await fetch('/api/sessions/rewind', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: sessionId, at: rewindAt }),
+      body: JSON.stringify({ id: sessionId, at: rewindAt, inclusive: true }),
     }).then((x) => x.json()).catch(() => null);
     rwGo.disabled = false;
     rewindDlg.close();
@@ -22349,12 +22473,12 @@ if (rwGo) {
      * 所以 ReferenceError 在此抛出 —— **这一行之后的代码全不执行**，
      * 回退后的「把原话填回输入框 + 自动重发」就这么静默失效了。
      * 换成本页通用的 toast()，并且不再依赖任何未声明的自由变量。 */
-    try { toast('已回退：这条之后的消息已删除，正在重发'); } catch (e) {}
-    // 回退=这条保留、后面全删；把那句话填回输入框并自动重发一遍
+    try { toast('已回退：这条及之后的消息已删除，原话已填回输入框'); } catch (e) {}
+    // 【2026-12-20 主人定】回退=这条及之后全删；原话填回输入框，不自动发
     const back = rwText.textContent;
     if (input && back && back !== '（这条没有文字）') {
       input.value = back;
-      setTimeout(() => { try { sendBuffered(); } catch (e) { input.focus(); } }, 60);
+      try { input.focus(); } catch (e) {}
     }
   };
 }
@@ -22548,24 +22672,16 @@ document.getElementById('openSessions').onclick = async () => {
 };
 
 document.getElementById('sessNew').onclick = async () => {
-  /**
-   * 2026-10-31 主人：「新建会话时选择智能体」。
-   * 所以这里不再直接建 —— 先把「屋里还有谁」挑一遍再建。
-   * 挑人框里读不到卡片清单时（接口挂了）也不能把人卡死：直接按默认建。
-   */
-  try {
-    const r = await fetch('/api/agents').then((x) => x.json()).catch(() => null);
-    const cards = (r && !r.error && Array.isArray(r.agents)) ? r.agents : [];
-    if (!cards.length) { await createSession(); settleComposer({ focus: true }); return; }
-    await openNewSessionDlg();
-  } catch (e) {
+  /* 【2026-12-22 主人：新建会话不再选择某个智能体，直接创建成功且使用默认的小鱼与小鲸】
+   * 一点就建：/api/sessions/new 不带 agentIds → 服务端按默认名单 [小鱼, 小鲸] 建会话。 */
+  try { await createSession(); } catch (e) {
     console.warn('[sessNew] 新建会话出错', e && e.message ? e.message : e);
-    try { await createSession(); } catch { /* 忽略 */ }
+  } finally {
     settleComposer({ focus: true });
   }
 };
-document.getElementById('nsOk').onclick = () => { submitNewSession(); };
-document.getElementById('nsCancel').onclick = () => {
+if (document.getElementById('nsOk')) document.getElementById('nsOk').onclick = () => { submitNewSession(); };
+if (document.getElementById('nsCancel')) document.getElementById('nsCancel').onclick = () => {
   const d = document.getElementById('newSessionDlg');
   try { if (d) d.close(); } catch { /* 忽略 */ }
 };
@@ -22828,13 +22944,13 @@ const PROVIDERS = [
     hint: '整合站，一个 key 走很多家。',
   },
   {
-    key: 'a6api', name: 'A6聚合', base: 'https://api.a6api.vip/v1',
+    key: 'a6api', name: 'A6聚合', base: 'https://a6api666.top/v1',
     match: /a6api/i,
     models: ['deepseek-v4.1-flash', 'deepseek-v4.1', 'deepseek-v4-pro'],
     hint: '地址已经带到 /v1，直接填这个就好。',
   },
   {
-    key: 'a6api', name: 'A6聚合', base: 'https://api.a6api.vip/v1',
+    key: 'a6api', name: 'A6聚合', base: 'https://a6api666.top/v1',
     match: /a6api/i,
     models: ['deepseek-v4.1-flash', 'deepseek-v4.1', 'deepseek-v4-pro'],
     hint: '地址已经带到 /v1，直接填这个就好。',
@@ -25336,7 +25452,7 @@ document.addEventListener('keydown', (e) => {
 </script>
 
 <!-- 【2026-11-05 加】点开看大图。平时不显示，showModal 时靠 ::backdrop 压暗背景 -->
-<dialog id="imgView"><button type="button" class="imgViewClose" title="关闭（Esc 也行）">×</button><img alt=""></dialog>
+<dialog id="imgView"><button type="button" class="imgViewClose" title="关闭（Esc 也行）">×</button><button type="button" class="imgViewDownload" title="下载这张图片">↓</button><img alt=""></dialog>
 
 <!-- 预览抽屉（preview-fixer · 2026-11-11）：点气泡里的文件路径看全文；「查看改动」也走它。
      内容全由 JS 画（openFileView / openTurnDiff），这里只留骨架。 -->

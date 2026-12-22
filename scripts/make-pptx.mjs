@@ -20,7 +20,13 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import PptxGenJS from 'pptxgenjs';
+import { createRequire } from 'node:module';
+/* 【2026-12-22 修·程序里 make_pptx 报「ptxgen.es.js 的 JSZip 导入失败」】
+ * pptxgenjs 4.x 的 exports.import 指向 dist/pptxgen.es.js，而它的 package.json 没有
+ * "type": "module"。系统 Node 22 有语法自动检测能硬跑，但 Electron 26 内置 Node 20
+ * 不认：`Cannot use import statement outside a module`。这里改走 require 条件
+ * （dist/pptxgen.cjs.js），两种运行时都能加载。 */
+const PptxGenJS = createRequire(import.meta.url)('pptxgenjs');
 
 const THEMES = {
   dark: {

@@ -758,6 +758,24 @@ export function builtinPersonaText() {
 }
 
 /**
+ * 【2026-12-22 主人：删除【智能体】里的【人设】，把小鱼的人设写进提示词】
+ *
+ * 提示词里固定用仓库自带的 persona/xiaoyu.md，不再读主人改过的 defaults / 多套人设 /
+ * 会话指定的人设。老的人设文件留在盘上不删（不替主人毁数据），只是不再生效。
+ */
+export function fixedFishPersonaText() {
+  const prev = _scope;
+  _scope = '';
+  try {
+    return readBasePersona();
+  } catch {
+    return '';
+  } finally {
+    _scope = prev;
+  }
+}
+
+/**
  * 官方内置的「可选人设」清单 —— 2026-11-04 主人要的。
  *
  * 【和一键新建的区别】

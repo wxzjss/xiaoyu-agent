@@ -115,13 +115,13 @@ t.ok(viaCustom.length !== BIG.length,
 
 // ---------------------------------------------------------------- 3 两种身份结构一致
 console.log('\n【三】两种身份要过同一套闸');
-t.ok(viaCustom.includes('【我的记忆本】'), '⑥ 自建身份也要有【我的记忆本】横幅');
+t.ok(viaCustom.includes('【闲聊记忆】'), '⑥ 自建身份也要有【闲聊记忆】横幅');
 t.ok(/文件：/.test(viaCustom), '⑦ 自建身份也要报出本子路径（她才知道往哪写）');
 t.ok(viaCustom.includes('memory_search'), '⑧ 自建身份也要有「更早的用 memory_search 查」提示');
 t.ok(/只给最近 \d+ 条/.test(viaCustom), '⑨ 自建身份也要有注入条数横幅（截断要让她知道）');
 t.ok(viaCustom.includes('归档索引'), '⑩ 自建身份也要带上归档索引段');
 
-t.ok(viaCustom.includes('【我的记忆本】') === viaBuiltin.includes('【我的记忆本】'),
+t.ok(viaCustom.includes('【闲聊记忆】') === viaBuiltin.includes('【闲聊记忆】'),
   '⑪ 横幅：两种身份一致');
 t.ok(/文件：/.test(viaCustom) === /文件：/.test(viaBuiltin), '⑫ 路径行：两种身份一致');
 /**
@@ -189,7 +189,7 @@ const zones = (x) => (x.match(/^# .+$/gm) || []).join('|');
 console.log(JSON.stringify({
   aLen: a.length, bLen: b.length,
   aZones: zones(a), bZones: zones(b),
-  aHasBanner: a.includes('【我的记忆本】'), bHasBanner: b.includes('【我的记忆本】'),
+  aHasBanner: a.includes('【闲聊记忆】'), bHasBanner: b.includes('【闲聊记忆】'),
 }));
 `;
   const out3 = execFileSync(process.execPath, ['--input-type=module', '-e', subScript3],
@@ -223,7 +223,7 @@ const ROOT = ${JSON.stringify(ROOT)};
 process.env.MINI_AGENT_DATA = ${JSON.stringify(TMP)};
 const mem = await import(pathToFileURL(join(ROOT, 'src/my-memory.mjs')).href);
 const t = mem.memoryText(${JSON.stringify(WHO)});
-console.log(JSON.stringify({ len: t.length, hasWarn: t.includes('只能看'), hasBanner: t.includes('【我的记忆本】'), tail: t.slice(-60) }));
+console.log(JSON.stringify({ len: t.length, hasWarn: t.includes('只能看'), hasBanner: t.includes('【闲聊记忆】'), tail: t.slice(-60) }));
 `;
   const out = execFileSync(process.execPath, ['--input-type=module', '-e', subScript],
     { cwd: ROOT, encoding: 'utf8', timeout: 60000 });
@@ -251,7 +251,7 @@ t.ok(/文件：/.test(emptyText), '⑱ 空本子也要给路径');
 console.log('\n【六】内置身份（不传 who）的行为必须一个字不变');
 const dflt = mem.memoryText();
 t.ok(typeof dflt === 'string' && dflt.length > 0, '⑲ memoryText() 照常返回内容', '长度 ' + dflt.length);
-t.ok(dflt.includes('【我的记忆本】'), '⑳ 内置横幅照旧');
+t.ok(dflt.includes('【闲聊记忆】'), '⑳ 内置横幅照旧');
 t.ok(/文件：/.test(dflt), '㉑ 内置路径照旧');
 
 // ---------------------------------------------------------------- 7 真实目录没被碰

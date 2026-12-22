@@ -19,7 +19,7 @@
  * ③ 记忆本必须走预算闸：造 99KB 的本子，注入段不许超过 4600 字
  *    （群聊每说一句付一次钱，speaker 还串行，不加闸就是账单炸弹）
  * ④ 三条断言都要真跑 `buildCardMessages`，不许查源码字面 ——
- *    「文件里出现过 【我的记忆本】」这种断言，删掉调用照样绿。
+ *    「文件里出现过 【闲聊记忆】」这种断言，删掉调用照样绿。
  *
  * 【隔离】必须用真名 MINI_AGENT_DATA（写成 XIAOYU_DATA_DIR 会静默落到真实目录，
  * 这条坑在计划书第 12 轮记过）。
@@ -93,8 +93,8 @@ console.log('\n一、群聊必须带上「记忆 / 钟点 / 别泄压」');
   const t = flat(out);
   note('群聊总字数：' + t.length + '（' + out.length + ' 条消息）');
 
-  ok('① 本子里有内容时，群聊必须带上长期记忆本', t.includes('【我的记忆本】'),
-    t.includes('【我的记忆本】') ? '' : '她只瞪最近 16 条记录现编');
+  ok('① 本子里有内容时，群聊必须带上长期记忆本', t.includes('【闲聊记忆】'),
+    t.includes('【闲聊记忆】') ? '' : '她只瞪最近 16 条记录现编');
   /* 内容也要真的到 —— 不能只有一个横幅 */
   ok('①b 记忆本正文真的到了（不是空横幅）',
     t.includes('GATEPROBE1') || t.includes('GATEPROBE2'),
@@ -106,8 +106,8 @@ console.log('\n一、群聊必须带上「记忆 / 钟点 / 别泄压」');
   /* 记忆本的横幅必须带「这不是这次…」的定性 —— 否则她会把本子当成别人发的资料。
    【别钉死「聊天」两个字】memoryText() 的横幅写的是「这是**对话**的内容」，
    钉死某一版文案就是钉字面量（MEMORY 第 18 条同款），文案换个说法就假红。
-   要守的是**语义**：有【我的记忆本】标题 + 有一句「不是这次…」的定性。 */
-  const bannerOk = t.includes('【我的记忆本】') && /不是这次[^\n]{0,6}的内容/.test(t);
+   要守的是**语义**：有【闲聊记忆】标题 + 有一句「不是这次…」的定性。 */
+  const bannerOk = t.includes('【闲聊记忆】') && /不是这次[^\n]{0,6}的内容/.test(t);
   ok('④ 记忆本横幅说清「不是这次的」', bannerOk,
     bannerOk ? '' : '没有这句定性，她会把记忆当成群里的聊天记录去接');
 }
@@ -143,7 +143,7 @@ console.log('\n二·补、长期记忆关掉时：本子照给，但必须说清
   const offWarned = /长期记忆(现在)?是\*\*关着\*\*|只能看/.test(t);
   ok('⑭ 关掉长期记忆时，群聊里也要说清「只能看不能写」', offWarned,
     offWarned ? '' : '她会以为能写，在群里反复试 memory_add 然后一直被拒');
-  ok('⑮ 关掉时本子照样给（不是一关了之，是只读）', t.includes('【我的记忆本】'),
+  ok('⑮ 关掉时本子照样给（不是一关了之，是只读）', t.includes('【闲聊记忆】'),
     '关掉≠消失，主人要的是"还能翻，只是不许添"');
 
   /* 恢复开 */
@@ -209,7 +209,7 @@ console.log('\n三、记忆本必须走预算闸（群聊每句都付钱）');
   note('造的样本：' + sizeBefore + ' 字节 / 滚动 ' + rollBefore + ' 条（真实结构）');
 
   const out = build('gate-grp'); // 同一个会话，确保读的是同一本
-  const seg = out.find((m) => String(m.content || '').includes('【我的记忆本】'));
+  const seg = out.find((m) => String(m.content || '').includes('【闲聊记忆】'));
   /**
    * 【判据必须是「记忆那一段」的长度，不是「那条消息」的长度】
    *
@@ -218,14 +218,14 @@ console.log('\n三、记忆本必须走预算闸（群聊每句都付钱）');
    * 而记忆预算闸可能工作得好好的。这正是 MEMORY 第 18 条：
    * **断言要盯真正的危害，不是盯一个顺带变了的东西**。
    *
-   * 真正的危害是「记忆本整份被塞进来」。所以只截「【我的记忆本】」到下一个
+   * 真正的危害是「记忆本整份被塞进来」。所以只截「【闲聊记忆】」到下一个
    * 「【」块标题之间那一段来量。
    */
   const full = seg ? String(seg.content) : '';
-  const memAt = full.indexOf('【我的记忆本】');
+  const memAt = full.indexOf('【闲聊记忆】');
   let memSeg = '';
   if (memAt >= 0) {
-    const after = full.slice(memAt + '【我的记忆本】'.length);
+    const after = full.slice(memAt + '【闲聊记忆】'.length);
     /* 下一个块标题（【现在】/【压缩不许出声】/【更早…】）或结尾 */
     const nextM = after.match(/\n\n【(?:现在|压缩不许出声|更早)/);
     memSeg = nextM ? after.slice(0, nextM.index) : after;
@@ -304,7 +304,7 @@ console.log('\n四、顺序：extras 要贴在 system 之后、聊天记录之�
 {
   const out = build();
   const sysAt = out.findIndex((m) => m.role === 'system');
-  const extrasAt = out.findIndex((m) => String(m.content || '').includes('【我的记忆本】'));
+  const extrasAt = out.findIndex((m) => String(m.content || '').includes('【闲聊记忆】'));
   const firstChatAt = out.findIndex((m) => String(m.content || '').startsWith('主人：'));
   note('system 在 ' + sysAt + ' / extras 在 ' + extrasAt + ' / 第一条聊天在 ' + firstChatAt);
   ok('⑪ extras 排在 system 之后', extrasAt > sysAt, extrasAt + ' > ' + sysAt);

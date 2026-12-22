@@ -195,8 +195,8 @@ console.log('\n四、★恒定块不许排在易变块后面（2026-11-28 新增
   const ANCHORS = [
     ['压缩铁律', '【压缩不许出声】'],
     ['项目说明', '【项目说明'],
-    ['会话记忆本子', '【这个会话的记忆本子】'],
-    ['长期记忆本', '【我的记忆本】'],
+    ['会话记忆本子', '【会话记忆本】'],
+    ['长期记忆本', '【闲聊记忆】'],
     ['清单进度', '【正在办】'],
     ['现在时间', '【现在】'],
   ];
@@ -234,7 +234,7 @@ console.log('\n四、★恒定块不许排在易变块后面（2026-11-28 新增
 
   /* 断言②：本条最直接守的那个危害 —— 压缩铁律必须在记忆本之前 */
   const silAt = ctx.indexOf('【压缩不许出声】');
-  const memAt = Math.min(...['【这个会话的记忆本子】', '【我的记忆本】']
+  const memAt = Math.min(...['【会话记忆本】', '【闲聊记忆】']
     .map((s) => ctx.indexOf(s)).filter((i) => i >= 0).concat([ctx.length + 1]));
   if (silAt >= 0 && memAt <= ctx.length) {
     ok('★压缩铁律排在记忆本之前（写记忆不许废掉它）', silAt < memAt,
@@ -271,16 +271,16 @@ console.log('\n四、★恒定块不许排在易变块后面（2026-11-28 新增
    * 用纯文本模拟「铁律排在记忆本后面」，喂给同一个判据逻辑，必须判错。
    * 不做这一步的话，「全绿」只证明判据没报错，不证明判据有效。 */
   {
-    const mockBad = '【我的记忆本】记忆内容\n\n【压缩不许出声】铁律';
-    const mockOk = '【压缩不许出声】铁律\n\n【我的记忆本】记忆内容';
+    const mockBad = '【闲聊记忆】记忆内容\n\n【压缩不许出声】铁律';
+    const mockOk = '【压缩不许出声】铁律\n\n【闲聊记忆】记忆内容';
     const rankOf = (txt) => {
-      const order = ['【压缩不许出声】', '【我的记忆本】'].map((a) => ({ a, i: txt.indexOf(a) }))
+      const order = ['【压缩不许出声】', '【闲聊记忆】'].map((a) => ({ a, i: txt.indexOf(a) }))
         .filter((x) => x.i >= 0).sort((x, y) => x.i - y.i);
       return order.map((x) => x.a).join('|');
     };
     ok('★反向验证：判据能抓出「铁律排在记忆本后面」',
-      rankOf(mockBad) === '【我的记忆本】|【压缩不许出声】'
-      && rankOf(mockOk) === '【压缩不许出声】|【我的记忆本】',
+      rankOf(mockBad) === '【闲聊记忆】|【压缩不许出声】'
+      && rankOf(mockOk) === '【压缩不许出声】|【闲聊记忆】',
       '坏例子识别为 ' + rankOf(mockBad) + '，好例子识别为 ' + rankOf(mockOk));
   }
 

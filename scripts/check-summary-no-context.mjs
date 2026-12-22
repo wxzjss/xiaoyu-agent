@@ -15,7 +15,7 @@
  * 每轮滚一圈越滚越厚。
  *
  * 当时补的护栏是「正文里出现『设定 / 记忆本子』的标志行就切掉」，靠三个硬编码标记：
- *   `\n下面是本次对话的设定与规则` / `\n【这个会话的记忆本子】` / `\n# 会话记忆`
+ *   `\n下面是本次对话的设定与规则` / `\n【会话记忆本】` / `\n# 会话记忆`
  *
  * **本轮把子Agent 和群聊的人设搬进 user 之后，开头变成了「（下面这段是设定和规矩…）」
  * 和「【本轮身份锚】」—— 三个标记一个都匹配不上，护栏静默失效。**
@@ -60,7 +60,7 @@ console.log('\n一、结构判据：context 消息不许进素材');
   const BIG = 'SETTING_MARK_'.repeat(2000);   // 约 2.4 万字，模拟整份人设
   const messages = [
     { role: 'user', content: '【本轮身份锚】你就是下面那条消息里写的那个人。SETTING_MARK_开头的人设在这儿', context: true },
-    { role: 'user', content: '【我的记忆本】记忆正文 MEMO_MARK_应该被排除', context: true },
+    { role: 'user', content: '【闲聊记忆】记忆正文 MEMO_MARK_应该被排除', context: true },
     { role: 'user', content: '主人：今天把门禁跑一遍' },
     { role: 'assistant', content: '好的，我跑完了' },
     { role: 'tool', content: '工具输出 TOOL_MARK' },

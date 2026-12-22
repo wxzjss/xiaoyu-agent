@@ -88,7 +88,7 @@ const { buildSystemPrompt } = await import(url('src/persona.mjs'));
 const AFTER = ['【你还会这些（按需翻）】', '【上下文太长的时候'];
 function memoryBlockText(sessionId) {
   const full = buildSystemPrompt({ sessionId });
-  const at = full.indexOf('【这个会话的记忆本子】');
+  const at = full.indexOf('【会话记忆本】');
   if (at < 0) return null;
   const cuts = AFTER.map((h) => full.indexOf(h, at)).filter((i) => i > 0);
   const seg = full.slice(at, cuts.length ? Math.min(...cuts) : full.length);

@@ -118,12 +118,19 @@ console.log('\n=== 第三组：清单全 done 时，提示文案里不许出现"
 ok('开场提示里的 _planLine 三分支已删除（别再回来）',
   !/_openNow\.length/.test(text));
 
-const mResumeTail = text.match(/Array\.isArray\(_open\) && _open\.length\)\s*\?\s*'([^']*)'\s*:\s*'([^']*)'/);
-ok('重启唤醒文案分了「有剩 / 没剩」两支', !!mResumeTail);
-if (mResumeTail) {
-  const noLeftMsg = mResumeTail[2];
-  ok('没剩那支明说「全部打勾做完」', /全部打勾做完/.test(noLeftMsg), noLeftMsg);
-  ok('没剩那支不催「接着干」', !/接着干/.test(noLeftMsg), noLeftMsg);
+/* 【2026-12-22 修】唤醒文案改成三支：还有剩 / 清单全打勾 / 根本没清单（中性，不能误报已完成） */
+const mHasLeft = text.match(/Array\.isArray\(_open\) && _open\.length\)\s*\?\s*'([^']*)'/);
+const mDoneNeutral = text.match(/\.allDone\s*\?\s*'([^']*)'\s*:\s*'([^']*)'/);
+ok('重启唤醒文案分了「有剩 / 全完成 / 没清单」三支', !!mHasLeft && !!mDoneNeutral);
+if (mHasLeft && mDoneNeutral) {
+  const leftMsg = mHasLeft[1];
+  const noLeftMsg = mDoneNeutral[1];
+  const nullPlanMsg = mDoneNeutral[2];
+  ok('有剩那支催「接着干」', /接着干/.test(leftMsg), leftMsg);
+  ok('全完成那支明说「全部打勾做完」', /全部打勾做完/.test(noLeftMsg), noLeftMsg);
+  ok('全完成那支不催「接着干」', !/接着干/.test(noLeftMsg), noLeftMsg);
+  ok('没清单那支不误报「已经全部打勾做完」', !/全部打勾做完/.test(nullPlanMsg), nullPlanMsg);
+  ok('没清单那支提醒别据此以为活已干完', /这不代表活已经干完|别据此以为活已干完/.test(nullPlanMsg), nullPlanMsg);
 }
 
 console.log('\n────────────────────────────');

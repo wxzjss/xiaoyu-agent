@@ -772,7 +772,7 @@ function renderForSummary(messages) {
      *      那不是对话内容，是被误当素材抄进来的。
      */
     let one = String(body ?? '');
-    for (const mark of ['\n下面是本次对话的设定与规则', '\n【这个会话的记忆本子】', '\n# 会话记忆']) {
+    for (const mark of ['\n下面是本次对话的设定与规则', '\n【这个会话的记忆本子】', '\n【会话记忆本】', '\n# 会话记忆']) {
       const at = one.indexOf(mark);
       if (at > 0) one = one.slice(0, at);
     }

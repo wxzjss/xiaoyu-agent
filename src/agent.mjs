@@ -97,7 +97,7 @@ import { planTextFor, formatPlan, markToolTouched, resetToolTouched, planEmptyHi
 // 我自己的长期记忆本：插在那条「user 版规则」末尾，跟着人设一起走。
 // 为什么不单开一条 system：很多网关会把 system 整段丢掉（今天实测过），
 // 只有 user 那趟是稳的。
-import { memoryText, readMemoryFor } from './my-memory.mjs';
+import { memoryText } from './my-memory.mjs';
 /* 【2026-11-18】设备状态（电量）—— 只拼进模型上下文，界面不显示。
  * 见 sysinfo.mjs 的注释（带 60 秒缓存，避免每轮都起 PowerShell）。 */
 import { batteryText, envText } from './sysinfo.mjs';
@@ -390,30 +390,9 @@ export function contextMessage(sessionId = 'default', opts = {}) {
   /* 【2026-11-10 按会话】记忆关没关问这个会话（三级回退：会话表 → 全局 → 出厂） */
   const __memOn = featureOnFor(sessionId, 'memory') !== false;
   try {
-    /* 【2026-10-31 主人要】自建智能体读自己的本子 ——
-       当前说话的身份要是「自建」的（identity 里 customs，就是没有 builtin 标记的那些），
-       就按它自己的 id 分一本，跟小鱼按人设分一个道理。
-       内置身份（主人 / 小鲸）还走老路，一个字不改。 */
-    let __mine = null;
-    try {
-      const __id = currentIdentity(sessionId);
-      if (__id && !__id.builtin && (__id.id || __id.name)) __mine = { id: __id.id, name: __id.name };
-    } catch {}
-    /**
-     * 【2026-11-27 修·P0-5】自建智能体也走 memoryText，不再直接读文件全文
-     *
-     * 原来是 `__mine ? (readMemoryFor(__mine) || '') : memoryText()` ——
-     * 自建身份那条路把文件**全文原样**拼进提示：没横幅、没路径、
-     * 没「关着只能看」的警告、没 memory_search 提示，
-     * 更没有 composeMemory 的 22 条 / 12000 字上限。
-     *
-     * 实测一份 44799 字节的本子：自建身份注入 44799 字节（≈3 万 token），
-     * 内置身份同一份只注入 125 字 —— **换个身份就把上下文预算的闸全拆了**。
-     *
-     * 本子还是那个本子（按 who 分），闸也是同一套闸。不要复制一份
-     * "给自建用的记忆注入" —— 本次四个 bug 的共同形状就是两份实现。
-     */
-    memory = memoryText(__mine);
+    /* 【2026-12-22 主人：闲聊记忆按全局分】不再按自建身份分本子，
+     * 统一读全局 `.state/my-memory.md`；按会话分的在 persona.mjs 的【会话记忆本】。 */
+    memory = memoryText(null, undefined, sessionId);
   } catch (e) {
     console.warn('[memory] 记忆本没读出来：', String(e?.message ?? e));
     memory = '';

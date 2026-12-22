@@ -105,25 +105,19 @@ function writeMemAtomic(file, text) {
   }
 }
 
-function memoryOff() {
+function memoryOff(sessionId = '') {
   try {
-    /* 【2026-11-10 说明】这里读的是**全局兜底**，故意没改成按会话。
-     * 主闸（工具侧 memory_add/pin、safePath 的记忆文件锁、run_command 的
-     * 命令文本闸）都已经按会话判了，这个函数只是本模块内部写盘前的二次兜底。
-     * 为「彻底一致」去改它要动一串签名，而这两块历史上出过事 —— 收益远小于风险。
-     * 如果哪天发现会话里关了记忆本子还在被写，先查工具侧那三道闸，不是这里。 */
-    /* 【2026-11-10】换成 featureOnFor('', 'memory')：**行为逐字等价**
-     * （全局表有值就用它，没有就 defaultOn），只是不再写「裸读全局表」那种形式 ——
-     * 那种写法是假关的温床，check-feature-readpaths 一律禁止。
-     * 注意：这里**故意不传会话**，兜底仍按全局；主闸（工具侧 memory_add/pin、
-     * safePath 记忆锁、run_command 命令闸）已经按会话判了。 */
-    return featureOnFor('', 'memory') === false;
+    /* 【2026-12-22 修】给了会话就按这个会话判（记忆本开关是按会话存的）；
+     * 不给就退回全局（写盘前的兜底、老调用不变）。
+     * 原来的问题：会话里把记忆本关掉后，注入提示仍读全局表以为开着 ——
+     * 本子照给却不说「只能看不能写」，她还会反复试 memory_add。 */
+    return featureOnFor(String(sessionId || ''), 'memory') === false;
   } catch {
     return false; // 读不到开关就当开着（宁可多记，也不因为一个异常把记忆整个锁死）
   }
 }
 
-const OFF_HINT = '长期记忆现在是关着的（只读）：记忆本能看，但不能往里写。要记就先在顶部【功能】里把长期记忆打开。';
+const OFF_HINT = '记忆本现在是关着的（只读）：能看，但不能往里写。要记就先在顶部【功能】里把「记忆本」打开。';
 
 /**
  * 本子在哪儿 —— 按人设分。
@@ -319,11 +313,14 @@ function mergeMemoryText(primary, secondary) {
   return renderMemory({ fixed, roll, detail: _dt.kept, archive });
 }
 
-/** 现在该读/写哪一本。 */
+/** 现在该读/写哪一本。
+ *
+ * 【2026-12-22 主人：按全局分的闲聊记忆】
+ * 这一本就是全局那本 `.state/my-memory.md`：跨所有会话共用，不再跟着人设/会话漂移
+ * （【智能体】里的人设已经固定，旧的多本人设本子只留作数据不参与注入）。
+ * 按会话分的任务/进展在 `.state/memory/<会话id>.md`（session-memory.mjs）。 */
 function activeFile() {
-  const who = currentPersona();
-  if (!who) return DEFAULT_FILE();
-  return memoryFileFor(who);
+  return DEFAULT_FILE();
 }
 
 /** 兼容老代码：本子路径。 */
@@ -386,8 +383,18 @@ export const ZONE_ROLL = '# 滚动摘要';
 export const ZONE_DETAIL = '# 最近详细区';
 export const ZONE_ARCHIVE = '# 归档索引';
 
-/** 固定区八个小节，顺序固定。 */
+/** 闲聊记忆固定区的小节（新本子用这套；老本子里的旧小节照旧可读可写） */
+export const CASUAL_SECTIONS = [
+  '## 主人是谁',
+  '## 喜好与习惯',
+  '## 称呼与相处',
+  '## 约定与禁忌',
+  '## 近况与其他',
+];
+
+/** 固定区小节全集：新版闲聊小节在前，旧版工作向小节保留兼容。 */
 export const FIXED_SECTIONS = [
+  ...CASUAL_SECTIONS,
   '## 任务目标',
   '## 用户约束/偏好',
   '## 当前状态',
@@ -404,13 +411,14 @@ export function memoryExists() {
 
 /** 新骨架。第一次用时写进去。 */
 function template() {
-  return `# 小鱼的记忆
+  return `# 闲聊记忆
 
-> 我自己攒的东西。每次开口前先看这里；别把寒暄塞进来。
+> 全局共用的闲聊记忆，换多少会话都记得：记主人平时的喜好、习惯、称呼、约定、身边人和闲聊里提过的事。
+> 某一次任务的目标/进度/报错不要写这里 —— 那是每个会话自己的【会话记忆本】。
 
 ${ZONE_FIXED}（永久保留，定期合并去重）
 
-${FIXED_SECTIONS.join('\n\n')}
+${CASUAL_SECTIONS.join('\n\n')}
 
 ${ZONE_ROLL}（最多 ${TURN_LIMIT} 条，满了最旧的滚出去归档）
 
@@ -622,9 +630,9 @@ export function renderMemory({ fixed = '', roll = [], detail = '', archive = [] 
     : detailAll;
 
   return [
-    '# 小鱼的记忆',
+    '# 闲聊记忆',
     '',
-    '> 我自己攒的东西。每次开口前先看这里；别把寒暄塞进来。',
+    '> 全局共用，换多少会话都记得：记主人平时的喜好、习惯、称呼、约定和闲聊里提过的事；任务进度写【会话记忆本】。',
     '',
     `${ZONE_FIXED}（永久保留，定期合并去重）`,
     '',
@@ -1805,7 +1813,7 @@ export function appendFixed(section, text) {
  * 所以正确做法是**这个函数多收一个预算**，让群聊也走它 —— 一份实现，两处用。
  * 传非法值时退回 MAX_CHARS（跟 composeMemory 同一个兜底口径）。
  */
-export function memoryText(who = null, maxChars = MAX_CHARS) {
+export function memoryText(who = null, maxChars = MAX_CHARS, sessionId = '') {
   /* 预算兜底：跟 composeMemory 同一口径，非法值退回默认，绝不把坏预算传下去 */
   const _b = Number(maxChars);
   const _budget = Number.isFinite(_b) && _b >= MIN_COMPOSE_BUDGET ? Math.floor(_b) : MAX_CHARS;
@@ -1822,7 +1830,7 @@ export function memoryText(who = null, maxChars = MAX_CHARS) {
    * 这两句必须写在**她读得到的地方**：光靠工具层拦，
    * 她不知道自己在做不该做的事，只会一遍遍试。
    */
-  const off = memoryOff();
+  const off = memoryOff(sessionId);
   /**
    * 自建身份读自己那本；内置走老的 `composeMemory()`（不传 file，行为不变）。
    * 【注意】给自建身份传了 file 之后**不能**再 `ensureFile()` ——
@@ -1840,7 +1848,7 @@ export function memoryText(who = null, maxChars = MAX_CHARS) {
    * 判据很简单：`_budget < MAX_CHARS` 就是"缩预算预览"，一律只读。
    * 主路预算没变，行为逐字不变。
    */
-  const _isPreview = _budget < MAX_CHARS;
+  const _isPreview = _budget < MAX_CHARS || off;
   const { text } = targetFile
     ? composeMemory(_budget, targetFile, { write: !_isPreview })
     : composeMemory(_budget, null, { write: !_isPreview });
@@ -1869,17 +1877,17 @@ export function memoryText(who = null, maxChars = MAX_CHARS) {
     }
   }
   const banner = off
-    ? '【我的记忆本】（这不是这次对话的内容，是我自己攒下来的）\n⚠ 长期记忆现在是**关着**的：这本子我只能看，不能往里写，也不能改。'
-    : '【我的记忆本】（这不是这次对话的内容，是我自己攒下来的）';
+    ? '【闲聊记忆】（全局·跨所有会话共用；这不是这次对话的内容，是我平时攒下来的）\n⚠ 记忆本现在是**关着**的（只读）：这本子我只能看，不能往里写，也不能改。'
+    : '【闲聊记忆】（全局·跨所有会话共用；这不是这次对话的内容，是我平时攒下来的）\n这里只记跨会话也用得上的闲聊与个人事：主人的喜好、习惯、称呼、约定、身边人、日常近况。某次任务的目标/进度/报错不写这里 —— 那些在【会话记忆本】里。';
   const footer = off
     ? '\n（上面这些是关掉之前记下的。现在不要调 memory_add / memory_pin，也别用 write_file 去改本子 —— 写了也不会进去。）'
     : '';
   const shownPath = targetFile || activeFile();
   if (!text) {
     const head = off
-      ? ['【我的记忆本】', `文件：${shownPath}`, '（现在还是空的。⚠ 长期记忆关着，我现在只能看，不能往里写。）']
+      ? ['【闲聊记忆】', `文件：${shownPath}`, '（现在还是空的。⚠ 记忆本关着，我现在只能看，不能往里写。）']
       : [
-          '【我的记忆本】',
+          '【闲聊记忆】',
           `文件：${shownPath}`,
           /**
            * 【2026-10-29：这一行里的「主人」也是漏点】
@@ -1889,11 +1897,21 @@ export function memoryText(who = null, maxChars = MAX_CHARS) {
            * 改用中性的「对方」——意思一样，不指认身份。
            * （这条只影响空本子时的提示行，本子正文里的词由 persona.mjs 的 memoryBlock 处理。）
            */
-          '（现在还是空的。值得记的事，用 memory_add 写一句；对方说了「以后都」「永远」这种话，用 memory_pin 写进固定区。）',
+          '（现在还是空的。闲聊里值得跨会话记住的事，用 memory_add 写一句；对方说了「以后都」「永远」这种话，用 memory_pin 写进固定区。）',
         ];
     return head.join('\n');
   }
   return [banner, `文件：${shownPath}`, '', text + footer].join('\n');
+}
+
+/** 读全局闲聊记忆原文（给 API / 审计看，不拼提示横幅）。 */
+export function readCasualText() {
+  try {
+    const f = activeFile();
+    return existsSync(f) ? readTextNoBom(f) : '';
+  } catch {
+    return '';
+  }
 }
 
 /** 给界面/自检看的状态。 */

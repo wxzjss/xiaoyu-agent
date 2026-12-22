@@ -711,7 +711,7 @@ const parts = [
   /* 【2026-12-22】小鲸（群聊卡/会话主声）读她自己的跨会话本子 whale-memory.md，
    * 不读当前会话共享的 .state/memory/<sid>.md —— 记忆独立于所有会话之外。 */
   const _isWhaleSpeaker = !!(_card && (_card.kind === 'whale' || String(_card.id || '') === 'xiaojing'));
-  const mem = _isWhaleSpeaker ? whaleMemoryBlock() : memoryBlock(sessionId);
+  const mem = _isWhaleSpeaker ? whaleMemoryBlock(sessionId) : memoryBlock(sessionId);
   if (mem) parts.push(mem);
   /* 【2026-11-05 加】技能索引：只给名字 + 一句话，正文用 use_skill 现翻。没有技能就不占字。 */
   try { const _sk = skillIndexBlock(); if (_sk) parts.push(_sk); } catch (e) {}
@@ -1216,15 +1216,19 @@ function toolBlock(sessionId = '') {
  * 小鲸自己的记忆本子（跨所有会话独立，文件只有一份 .state/whale-memory.md）。
  * 和下面 memoryBlock(sessionId) 的会话本子完全是两回事：换会话她这本子不变。
  */
-function whaleMemoryBlock() {
+function whaleMemoryBlock(sessionId = '') {
   let body = '';
   try { body = String(readWhaleMemory() || '').trim(); } catch { body = ''; }
   if (!body) return '';
+  let off = false;
+  try { off = featureOnFor(sessionId, 'memory') === false; } catch { off = false; }
   return [
     '【你自己的记忆本子】',
     '下面是你（小鲸）自己攒下的东西：跟所有会话都无关，换多少会话、删多少会话都不会变。',
     '把它当成你本来就记得的事，别复述，别说「我看了记忆文件」。',
-    '要更新就用 write_file 写 .state/whale-memory.md（你自己的本子）。',
+    ...(off
+      ? ['⚠ 记忆本现在是**关着**的（只读）：这本子只能看，不能往里写，也不要拿 write_file 改它。']
+      : ['要更新就用 write_file 写 .state/whale-memory.md（你自己的本子）。']),
     '',
     body,
   ].join('\n');
@@ -1270,9 +1274,12 @@ function memoryBlock(sessionId) {
   if (!body) return '';
   // 骨架刚建出来的那种（只有标题没有内容）就别往里塞了，白占 token
   if (body.replace(/[#\s（）()a-zA-Z\u4e00-\u9fa5/、，。-]/g, '') === '' && !body.includes('摘要：')) return '';
+  let _memOff = false;
+  try { _memOff = featureOnFor(sessionId, 'memory') === false; } catch { _memOff = false; }
   const out = [
-    '【这个会话的记忆本子】',
-    '下面是你（小鱼）为这一段对话记的本子。它不是别人发给你的资料，是你自己记得的事 ——',
+    '【会话记忆本】',
+    '下面是你（小鱼）为这个会话记的本子：只属于当前这个会话，换会话不共用，也不跟全局的【闲聊记忆】混在一起。',
+    '它不是别人发给你的资料，是你自己记得的事 ——',
     /**
      * 【这一句里也藏着「主人」两个字 —— 2026-10-29】
      *
@@ -1283,6 +1290,11 @@ function memoryBlock(sessionId) {
     me && me.id && me.id !== 'owner'
       ? '读的时候当成「我已经知道」，别复述它，别跟对方说「我看了记忆文件」。'
       : '读的时候当成「我已经知道」，别复述它，别跟主人说「我看了记忆文件」。',
+    /* 【2026-12-22 修】记忆本功能关着时，本子照看（只读），但不能再叫她 write_file 去改 ——
+     * 工具层会拦、她白试一次还以为是程序坏了。 */
+    ...(_memOff
+      ? ['⚠ 记忆本现在是**关着**的（只读）：这本子只能看，不能往里写，也不要拿 write_file 改它。要记就先在顶部【功能】里把「记忆本」打开。']
+      : []),
     /**
      * 【把真实路径给她】—— 2026-11
      *
@@ -1291,13 +1303,13 @@ function memoryBlock(sessionId) {
      * —— 她手上没有这个函数，也没地方去「拿」。读到这句只能瞪眼。
      * 直接把绝对路径写进提示词。拿不到就不提这句（宁可不说，也不给一句办不到的指令）。
      */
-    (() => {
+    (!_memOff ? (() => {
       try {
         return "要更新：直接用 write_file 写这个路径「" + memoryPath(sessionId) + "」（本会话自己的本子，路径已经开好了）。";
       } catch {
         return null;
       }
-    })(),
+    })() : null),
     '',
     /**
      * 【这一条是本子的规矩，不是这一轮的】—— 2026-10-28 补

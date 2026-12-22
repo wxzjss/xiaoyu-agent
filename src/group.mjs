@@ -64,7 +64,7 @@ const GROUP_MEMORY_BUDGET = 4000;
 function groupExtras(sessionId = 'default') {
   const bits = [];
   try {
-    const t = String(memoryText(null, GROUP_MEMORY_BUDGET) || '').trim();
+    const t = String(memoryText(null, GROUP_MEMORY_BUDGET, sessionId) || '').trim();
     if (t) bits.push(t);
   } catch { /* 记忆读不出来就当没有，别拖垮这一句 */ }
 

@@ -46,6 +46,8 @@ import { preludeContextMessage, preludeInfo, addPreludeFromPath } from './prelud
 import { ensureMemory, copyMemory, trashMemory, memoryInfo, readMemory, writeMemory, appendDigest, appendFixed, wipeMemory, snapMemory, SKELETON, saveTurnThink, lastTurnThink, digTurnThink } from './session-memory.mjs';
 // 记忆本整本界面：小鲸那本是跨会话的，也要给主人看（见 /api/memory/book）
 import { readWhaleMemory, memoryPath as whaleMemoryPath } from './whale-memory.mjs';
+// 全局闲聊记忆（跨会话）—— 也给 /api/memory/book 一并吐出来
+import { readCasualText as readCasualMemory, memoryPath as casualMemoryPath } from './my-memory.mjs';
 import { editMessage, undoEdit, editInfo, editDigest, digestLines, syncMemoryAfterEdit, unsyncMemoryAfterEdit, locateByMsgAt, purgeMemoryForMessages } from './edit.mjs';
 // 整份数据备份：会话 / 人设 / 模型配置 / 设置，换电脑或重装时救命用。
 import { backupSummary, buildBackup, restoreBackup } from './backup.mjs';
@@ -1246,6 +1248,11 @@ function noteTurnDigest(sessionId, session, ownerSaid) {
         }
       }
     }
+    /* 【2026-12-22 减噪】没调任何工具、只是「继续 / 好的 / 嗯 / 谢谢」这类应声：
+     * 不往会话记忆本里灌流水账（实测本子里有一堆这种占位）；真干了活或说了别的照记。 */
+    const _isAck = !did.length && !what.length
+      && /^(继续|好的?|好滴|嗯+|哦+|噢+|行|可以|谢谢|你好|在吗|哈+|ok|okay|hi|hello)[。.!！?？~～]*$/i.test(said);
+    if (_isAck) return;
     const clip = (str, n) => {
       const one = String(str ?? '').replace(/\s+/g, ' ').trim();
       return one.length > n ? one.slice(0, n) + '…' : one;
@@ -4831,6 +4838,18 @@ function liveOpenSteps(sessionId, snapshot) {
 }
 
 
+/** 这个会话有没有清单、清单是不是已经全部打勾（没有清单 ≠ 全部做完）。 */
+function planProgressOf(sessionId) {
+  try {
+    const p = loadPlan(sessionId);
+    const steps = (p && Array.isArray(p.steps)) ? p.steps : null;
+    if (!steps || !steps.length) return { hasPlan: false, allDone: false };
+    return { hasPlan: true, allDone: steps.every((x) => !x || x.status === 'done' || x.status === 'skipped') };
+  } catch {
+    return { hasPlan: false, allDone: false };
+  }
+}
+
 function lastUserLine(sessionId) {
   try {
     const session = getSession(sessionId);
@@ -5261,9 +5280,11 @@ async function resumeInterruptedTurn(onlySessionId) {
      * 若 info.text 跟主人原话一模一样（老记账格式），绝不拿来当「你正说到」。
      * 主人原话单独用 taskLine 标成「主人最后说的是」，只当背景不当进度。 */
     let _mineAtBreak = '';
+    let _mineFromDraft = false;
     try {
       const _d = readDraft(sessionId);
       _mineAtBreak = String(_d && _d.text || '').trim();
+      if (_mineAtBreak) _mineFromDraft = true;
     } catch {}
     if (!_mineAtBreak) {
       for (let k = session.messages.length - 1; k >= 0; k--) {
@@ -5276,13 +5297,15 @@ async function resumeInterruptedTurn(onlySessionId) {
     const _ownerLine = String((info && (info.taskLine || lastUserLine(sessionId))) || '').trim();
     const _rawBreak = String((info && info.text) || '').trim();
     const _breakIsOwner = !_rawBreak || _rawBreak === _ownerLine || _rawBreak === String(lastUserLine(sessionId) || '').trim();
-    if (!_mineAtBreak && _rawBreak && !_breakIsOwner) _mineAtBreak = _rawBreak;
+    if (!_mineAtBreak && _rawBreak && !_breakIsOwner) { _mineAtBreak = _rawBreak; _mineFromDraft = true; }
+    const _mineLabel = _mineFromDraft ? '你当时正说到' : '上一段我说到的最后一句';
+    const _planProg = planProgressOf(sessionId);
     history.push({
       role: 'user',
       content:
         '（上一轮跑到一半被打断了（程序重启 / 崩溃 / 被关掉都算）。你现在是在**接着**那一轮做，' +
-        '不是重新开始；已经说过的话主人已经看到了，别从头复述。）' +
-        (_mineAtBreak ? `\n你当时正说到：「${_mineAtBreak.slice(-600)}」` : '') +
+        '不是重新开始；已经说过的话都记在记录里了，别从头复述。）' +
+        (_mineAtBreak ? `\n${_mineLabel}：「${_mineAtBreak.slice(-600)}」` : '') +
         (_ownerLine ? `\n主人最后说的是（背景，不是进度）：「${_ownerLine.slice(-300)}」` : '') +
         /* 【2026-11-19 加·被打断的工具调用必须点名】
          * 主人在工作途中遇到重启，最危险的不是「话没说完」，而是
@@ -5323,7 +5346,9 @@ async function resumeInterruptedTurn(onlySessionId) {
         ((() => { try { const _t = lastTurnThink(sessionId); return _t ? '\n上一段我想清楚的：' + _t : ''; } catch { return ''; } })()) +
         (Array.isArray(_liveOpen) && _liveOpen.length
           ? ('\n清单还剩 ' + _liveOpen.length + ' 步没打勾，照上面那几步往下做。')
-          : '\n清单已经全部做完，没有剩余步骤 —— 别回头重做、别重新验证已经成立的事，做完手上这一下就收工。'),
+          : (_planProg.allDone
+              ? '\n清单已经全部打勾做完，没有剩余步骤 —— 别回头重做、别重新验证已经成立的事，做完手上这一下就收工。'
+              : '\n没有未打勾的清单步骤（本来就没列清单也算这一种）—— 别据此以为活已干完，按上面断点把这一轮收完；手上这一下做完再停。')),
       context: true,
       /* 【2026-11-19 加·不标这个就白写了】runAgent 进来会重建 system + context，
        * 判据是 `!m.context` —— 这条警告也是 user+context，会被当成「旧副本」踢掉。
@@ -10573,10 +10598,18 @@ const server = createServer(async (req, res) => {
         whaleText = readWhaleMemory() || '';
         whalePath = whaleMemoryPath();
       } catch {}
+      // 全局闲聊记忆（跨所有会话，与当前会话无关）
+      let casualText = '';
+      let casualPath = '';
+      try {
+        casualText = readCasualMemory() || '';
+        casualPath = casualMemoryPath();
+      } catch {}
       return json(res, 200, {
         id,
         title: sessionTitle,
         session: { text: sessionText, ...memoryInfo(id) },
+        casual: { text: casualText, path: casualPath },
         whale: { text: whaleText, path: whalePath },
       });
     } catch (err) {
@@ -14325,76 +14358,10 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
        * 300 字上限，appendDigest 里自动截；满了会把最旧的挪进归档段，一条不丢。
        */
       try {
-        /* 【功能开关：长期记忆】关着就不写。关掉之后既不该读也不该记 —— 只写不读就是黑洞，本子还会被悄悄改动。
-         * 【2026-11-10 按会话】改成问**这个会话**。原来读全局：主人在会话里把记忆关了，
-         * 工具层已经拦住 memory_add，可这道 digest 闸还认为「开着」，
-         * 每轮照样往本子里写 —— 主人以为关干净了，本子还在被悄悄改。 */
-        if (featureOnFor(sessionId, 'memory') === false) throw { __skip: 1 };
-        /**
-         * 这一轮干了什么：从历史里捞刚发生的工具调用。
-         * 只记工具名，不记参数、不记结果正文（那些太长，也都不是「话」）。
-         */
-        const said = lastUserTextOf(session);
-        const did = [];
-        /** 工具名 -> 那次调用干了什么（从参数里捞最有辨识度的一段） */
-        const what = [];
-        for (let k = history.length - 1; k >= 0; k--) {
-          const m = history[k];
-          if (!m) continue;
-          // 走到上一句主人说的话就停：那是上一轮了
-          if (m.role === "user" && !m.context && !m.summary) break;
-          if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
-            for (const tc of m.tool_calls) {
-              const n = String(tc?.function?.name || "");
-              if (n && !did.includes(n)) did.push(n);
-              /**
-               * 【为什么还要捞参数】
-               *
-               * 光记「这一轮用了 write_file」等于没说 —— 下一个我看见这条，
-               * 完全不知道到底改的是哪个文件、改成了什么，只能从头再查一遍，
-               * 查完又记一条「用了 write_file」…… 这就是循环的样子。
-               *
-               * 所以从参数里挑一个「最有辨识度」的字段当摘要：
-               * 文件路径、命令、URL、查什么 —— 按工具不同挑不同的字段。
-               */
-              try {
-                const a = JSON.parse(String(tc?.function?.arguments || "{}"));
-                const pick = a.path || a.file || a.cmd || a.command || a.url || a.query || a.task || a.title || a.text || "";
-                if (pick) what.push(n + "(" + String(pick).replace(/\s+/g, " ").slice(0, 50) + ")");
-              } catch {}
-            }
-          }
-        }
-        if (said) {
-          const clip = (str, n) => {
-            const one = String(str ?? "").replace(/\s+/g, " ").trim();
-            return one.length > n ? one.slice(0, n) + "…" : one;
-          };
-          // 主人说的话记清楚（这是他真说的、有用），我的话一个字不抄
-          let line = "主人说「" + clip(said, 160) + "」";
-          if (what.length) {
-            // 带参数的更值钱，优先它
-            line += "；做了 " + what.slice(0, 5).join("、") + (what.length > 5 ? " 等" : "");
-          } else if (did.length) {
-            line += "；这一轮用了 " + did.slice(0, 6).join("、") + (did.length > 6 ? " 等" : "");
-          }
-          if (!/^[【〔\[]/.test(String(said || '').trim())) { appendDigest(sessionId, line); }
-          /**
-           * 【同时把这一轮收进「当前状态」】—— 2026-11
-           *
-           * 实测 154 个本子 153 个固定记忆区空着。空着不只是难看：
-           * persona 每轮都把这一块发给她，四个标题横在那里一个字没有，
-           * 她读到的就是「我有个本子但里面什么都没记」。
-           *
-           * 为什么只写「当前状态」不写别的：四个小节里只有它是「滚动的」
-           * —— 任务目标、约束偏好、待办都得靠判断才能写对，程序瞎填只会填错。
-           * 它们留给她自己用 write_file 写（提示词里现在给的是真路径）。
-           *
-           * 只保留最新的几条：「当前状态」越堆越长就不叫当前了。而且同一句不重复写。
-           */
-          // （重复的那段过滤已删，上面那处 if 就是唯一入口）
-          
-        }
+        /* 【2026-12-22 统一·记忆本】主轮、续跑、叫醒轮共用 noteTurnDigest（一份实现），
+         * 不再在这里内联第二份——两处口径一漂移就会变成「主轮记的和续跑记的不一样」。
+         * 开关、主人原话过滤、工具摘要都在 helper 里；抛错照旧落到下面的 flush 兜底。 */
+        noteTurnDigest(sessionId, session);
       } catch (e) {
           if (!e?.__skip) console.warn('[memory] 这一轮没记进本子：', String(e?.message ?? e));
           /* 【2026-11-02 修·显示不全】上面那个大 try 里攒着的碎片（_opAcc），
@@ -16608,7 +16575,8 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
            * 让模型只看见主人那句话、按它从头重做。真正的断点原文取草稿 / 末尾 assistant
            * （restoreDraftHalfTurn 刚回灌过）；主人原话只当背景单独一行。 */
           let _mine = '';
-          try { const _dd = readDraft(_sid); _mine = String(_dd && _dd.text || '').trim(); } catch {}
+          let _mineFromDraft = false;
+          try { const _dd = readDraft(_sid); _mine = String(_dd && _dd.text || '').trim(); if (_mine) _mineFromDraft = true; } catch {}
           if (!_mine) {
             try {
               const _mm = Array.isArray(_s.messages) ? _s.messages : [];
@@ -16620,8 +16588,8 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
           }
           const _riOwner = String(_ri.taskLine || lastUserLine(_sid) || '').trim();
           const _riRaw = String(_ri.text || '').trim();
-          if (!_mine && _riRaw && _riRaw !== _riOwner && _riRaw !== String(lastUserLine(_sid) || '').trim()) _mine = _riRaw;
-          if (_mine) _lines.push('断的那一刻我正说到：' + _mine.slice(-600));
+          if (!_mine && _riRaw && _riRaw !== _riOwner && _riRaw !== String(lastUserLine(_sid) || '').trim()) { _mine = _riRaw; _mineFromDraft = true; }
+          if (_mine) _lines.push((_mineFromDraft ? '断的那一刻我正说到：' : '上一段我说到的最后一句：') + _mine.slice(-600));
           if (_riOwner) _lines.push('主人最后说的是（背景，不是进度）：' + _riOwner.slice(-300));
           if (_ri.goal) _lines.push('这段活的目标：' + String(_ri.goal).slice(0, 200));
           if (Array.isArray(_ri.decisions) && _ri.decisions.length) {
@@ -16639,10 +16607,13 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
              * 清单已经全打勾了，这里原来照样催一句「直接从没打勾那步接着干」，
              * 我读着就以为自己还有活没干，回头去翻历史查清单。
              * 现在按实时清单分流：没剩步骤就明说「已经做完了，别翻旧账」。 */
+            const _wp = planProgressOf(_ri.sessionId || _sid);
             _resumeMsg = '重启了。断点在这儿：\n' + _lines.join('\n') +
               ((Array.isArray(_open) && _open.length)
                 ? '\n\n（直接从没打勾那步接着干，不用等我再问。别回「我在」这种话。）'
-                : '\n\n（清单已经全部打勾做完，没有剩余步骤。别回头重做、别再验证已经成立的事；做完手上这一下就收工。）');
+                : (_wp.allDone
+                    ? '\n\n（清单已经全部打勾做完，没有剩余步骤。别回头重做、别再验证已经成立的事；做完手上这一下就收工。）'
+                    : '\n\n（没有未打勾的清单步骤 —— 这不代表活已经干完；按上面的断点把这一轮做完，别回「我在」这种话。）'));
           }
           /* 读完就把它销掉：断点已经抄进这条消息里了（会话里存得住），
            * 留着只会让下一次重启又读到同一个旧断点，把老账重念一遍。

@@ -2891,7 +2891,8 @@ public class LocalChatActivity extends Activity {
         }
 
         TextView b = new TextView(this);
-        b.setText(content);
+        /* 【1.1.10 加】助手消息把 `**字**` 渲染成真加粗（以前原样打出星号）；用户/错误气泡不动 */
+        b.setText(me || err ? content : ChatMd.render(content));
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         b.setTextColor(me ? 0xFFffffff : (err ? Ui.ERR_TEXT : Ui.TEXT));
         b.setTextIsSelectable(true);
@@ -2982,7 +2983,7 @@ public class LocalChatActivity extends Activity {
             if (stripped.isEmpty()) {
                 b.setVisibility(View.GONE);
             } else {
-                b.setText(stripped);
+                b.setText(me || err ? stripped : ChatMd.render(stripped));
             }
         }
         box.addView(b);
@@ -7534,7 +7535,7 @@ public class LocalChatActivity extends Activity {
             if (turn.shownReply < targetLen) {
                 int step = typeStep(targetLen - turn.shownReply, dt);
                 turn.shownReply = Math.min(targetLen, turn.shownReply + step);
-                turn.bubble.setText(turn.replyTarget.substring(0, turn.shownReply));
+                turn.bubble.setText(ChatMd.render(turn.replyTarget.substring(0, turn.shownReply)));
                 changed = true;
             } else if (turn.shownReply == 0 && turn.reasoning.length() > 0) {
                 turn.bubble.setText("思考中…");
@@ -7597,7 +7598,7 @@ public class LocalChatActivity extends Activity {
         setBusy(false);
         if (turn.finalReply != null && !turn.finalReply.isEmpty()) {
             /* 水位线可能因为 dt 截断停在差一两个字的位置，这里补一次，保证屏上是全文 */
-            turn.bubble.setText(turn.finalReply);
+            turn.bubble.setText(ChatMd.render(turn.finalReply));
             if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
         }
         /**

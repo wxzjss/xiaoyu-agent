@@ -127,6 +127,23 @@ res = body_of(raw, "onActivityResult")
 check("E2", "REQ_FILE_EXPORT" in res and "pendingExportFile" in res,
       "保存面板回来流式拷 pendingExportFile", "onActivityResult 没接 REQ_FILE_EXPORT")
 
+# F. 聊天气泡 Markdown 加粗（1.1.10 修：**字** 之前原样打出星号）
+md_file = ROOT / "ChatMd.java"
+md_raw = md_file.read_text(encoding="utf-8")
+# addBubble 有多个重载，body_of 抓到的是最上面那个转发壳；直接查真实 setText 行
+check("F1", "b.setText(me || err ? content : ChatMd.render(content));" in raw,
+      "气泡正文：助手消息过 ChatMd，用户/错误气泡原样", "addBubble 没接 Markdown 加粗渲染")
+check("F2", "b.setText(me || err ? stripped : ChatMd.render(stripped));" in raw,
+      "去图片占位符后的正文也过渲染", "stripped 分支没渲染")
+check("F3", raw.count("ChatMd.render(") >= 4 and "ChatMd.render(turn.replyTarget.substring" in raw
+      and "ChatMd.render(turn.finalReply)" in raw,
+      "流式更新与收尾都过渲染（流式不打星号）", "流式/收尾路径漏了渲染")
+check("F4", "StyleSpan" in md_raw and "Typeface.BOLD" in md_raw and "SpannableStringBuilder" in md_raw
+      and "indexOf(\"**\", open + 2)" in md_raw,
+      "ChatMd：成对 ** 转 StyleSpan(BOLD)，未配对原样保留（流式安全）", "ChatMd 实现不符")
+check("F5", 'close == open + 2' in md_raw and 'startsWith(" ")' in md_raw,
+      "**** 空内容 / 前导空格不吞星号", "ChatMd 边界处理缺失")
+
 failed = results.count(False)
 print("结果: %d 过 / %d 败" % (len(results) - failed, failed))
 sys.exit(1 if failed else 0)

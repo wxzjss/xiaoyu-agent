@@ -47,6 +47,7 @@ import { isMemoryBookPath, commandMentionsMemory } from './harness/memory-paths.
 import { riskNoteFor, applyRiskNote } from './harness/exec-policy.mjs';
 import { webSearch, formatResults } from './search.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
+import { imageGenTool } from './tools-image.mjs';
 import { borrowedToolDefs } from './borrowed-tools-defs.mjs';
 import { shrinkImageForContext } from './borrowed-tools.mjs';
 /* 【2026-11-21 加·工具 schema 渐进加载】见 tool-deferral.mjs 文件头。 */
@@ -2269,6 +2270,7 @@ export const tools = [
   },
   sayTool,
   sendFileTool,
+  imageGenTool,
   qqSendTool,
   /**
    * 【2026-11-21 加·工具 schema 渐进加载的展开口】

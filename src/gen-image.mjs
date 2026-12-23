@@ -14,8 +14,8 @@
  *   40 秒左右才回，所以超时给足 3 分钟 —— 比聊天长得多，别拿 LLM_IDLE_MS 套它。
  */
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { basename, extname, join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
 import { config } from './config.mjs';
 import { saveVideoBuffer } from './gen-video.mjs';
 
@@ -223,6 +223,123 @@ export async function generateImage({ prompt, ep = null, size = DEFAULT_SIZE, pr
       ok: false,
       error: '上游只给了图片地址（没给 base64），这个网关得配 b64 才行：' + String(d.url).slice(0, 120),
     };
+  }
+  return { ok: false, error: '上游回来的东西里既没有 b64_json 也没有 url' };
+}
+
+const REF_MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp',
+};
+
+/**
+ * 改图 / 参考图画图：POST {baseURL}/images/edits（multipart）。
+ *
+ * 为什么不能拿 /images/generations 代替：那个端点只收文字；带参考图必须走 edits。
+ * 传多个参考图时 OpenAI 约定字段名是 `image[]`，单张用 `image`；这里两种都按数量拼。
+ *
+ * @param {{prompt:string, images:string[], ep?:object, prefix?:string, signal?:AbortSignal}} opts
+ */
+export async function editImage({ prompt, images = [], ep = null, prefix = 'edit', signal = null } = {}) {
+  const text = String(prompt || '').trim();
+  if (!text) return { ok: false, error: '要改成什么？prompt 是空的' };
+  const list = (Array.isArray(images) ? images : [images]).map((p) => String(p || '').trim()).filter(Boolean);
+  if (!list.length) return { ok: false, error: '改图需要一张参考图，但一张都没给' };
+  const use = ep || imageEndpoint();
+  if (!use) return { ok: false, error: '还没配生图模型：在右上角模型面板里加一条，并把它标成「生图」' };
+  if (!use.baseURL || !use.model) return { ok: false, error: '生图模型这条缺地址或模型名' };
+  if (!use.apiKey) return { ok: false, error: '生图模型这条没填 API Key' };
+  if (signal && signal.aborted) return { ok: false, error: '已停止' };
+
+  let files;
+  try {
+    files = list.map((p) => {
+      const buf = readFileSync(p);
+      if (buf.length < 50) throw new Error('参考图是空的：' + p);
+      const ext = extname(p).toLowerCase();
+      return { path: p, name: basename(p), mime: REF_MIME[ext] || 'application/octet-stream', buf };
+    });
+  } catch (e) {
+    return { ok: false, error: '读参考图失败：' + (e?.message ?? e) };
+  }
+
+  const boundary = '----xyimg' + randomBytes(12).toString('hex');
+  const parts = [];
+  const addField = (name, value) => {
+    parts.push(Buffer.from(
+      '--' + boundary + '\r\n'
+      + 'Content-Disposition: form-data; name="' + name + '"\r\n\r\n'
+      + String(value) + '\r\n',
+      'utf8',
+    ));
+  };
+  addField('model', use.model);
+  addField('prompt', text);
+  addField('n', '1');
+  const fileField = files.length > 1 ? 'image[]' : 'image';
+  for (const f of files) {
+    const safeName = String(f.name).replace(/["\r\n]/g, '_');
+    parts.push(Buffer.from(
+      '--' + boundary + '\r\n'
+      + 'Content-Disposition: form-data; name="' + fileField + '"; filename="' + safeName + '"\r\n'
+      + 'Content-Type: ' + f.mime + '\r\n\r\n',
+      'utf8',
+    ));
+    parts.push(f.buf);
+    parts.push(Buffer.from('\r\n'));
+  }
+  parts.push(Buffer.from('--' + boundary + '--\r\n'));
+
+  const started = Date.now();
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; try { ac.abort(); } catch {} }, IMAGE_TIMEOUT_MS);
+  const onAbort = () => { try { ac.abort(); } catch {} };
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  let res;
+  try {
+    res = await fetch(trimSlash(use.baseURL) + '/images/edits', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'multipart/form-data; boundary=' + boundary,
+        Authorization: 'Bearer ' + use.apiKey,
+      },
+      body: Buffer.concat(parts),
+      signal: ac.signal,
+    });
+  } catch (err) {
+    const e = (signal && signal.aborted)
+      ? '已停止'
+      : timedOut
+        ? '等了 ' + Math.round(IMAGE_TIMEOUT_MS / 1000) + ' 秒还没改完图，先算了'
+        : '连不上：' + (err?.message ?? err);
+    return { ok: false, error: e };
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
+  const body = await res.text().catch(() => '');
+  if (!res.ok) {
+    return { ok: false, status: res.status, error: humanErrorOf(body, res.status) };
+  }
+  let json;
+  try {
+    json = JSON.parse(body);
+  } catch {
+    return { ok: false, error: '上游回的不是 JSON：' + body.slice(0, 120) };
+  }
+  const d = Array.isArray(json?.data) ? json.data[0] : null;
+  if (!d) return { ok: false, error: '上游回了个空，没给图' };
+  if (d.b64_json) {
+    try {
+      const saved = savePng(d.b64_json, prefix);
+      return { ok: true, ...saved, revised: d.revised_prompt || '', ms: Date.now() - started, edited: true };
+    } catch (e) {
+      return { ok: false, error: '存图的时候出错了：' + (e?.message ?? e) };
+    }
+  }
+  if (d.url) {
+    return { ok: false, error: '上游只给了图片地址（没给 base64），这个网关得配 b64 才行：' + String(d.url).slice(0, 120) };
   }
   return { ok: false, error: '上游回来的东西里既没有 b64_json 也没有 url' };
 }

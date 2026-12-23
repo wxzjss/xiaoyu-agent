@@ -241,6 +241,7 @@ import {
 // 同一个人连着说 → 拼成一段。实现在 merge-voice.mjs，抽出去是为了能真跑一遍验。
 import { mergeSameVoice } from './merge-voice.mjs';
 import { extractInlineImages } from './gen-image.mjs';
+import { setImageMemoryHooks, looksLikeEditPrompt } from './media-state.mjs';
 /* 【2026-12-03】删会话时忘掉它的常驻目标（goals.json 以 sessionId 为键、只增不减） */
 import { forgetGoalSession } from './borrowed-tools.mjs';
 import { makeInlineImageSink } from './inline-image.mjs';
@@ -12465,7 +12466,15 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       // 图片路径单独记一份：落盘只留路径，发请求前再读成 base64
       const imgPaths = attachments.map((a) => a && a.path).filter((p) => p && isImagePath(p));
       const filePaths = attachments.map((a) => a && a.path).filter((p) => p && !isImagePath(p));
-      if (imgPaths.length) userMsg._images = imgPaths;
+      if (imgPaths.length) {
+        userMsg._images = imgPaths;
+        /* 主人刚发来的图就是这个会话的「最近一张图」：之后切到生图模型说「把这图改成…」
+         * 或语言模型调 generate_image 传 last，都能接着这张改。 */
+        try {
+          session._lastImage = imgPaths[imgPaths.length - 1];
+          saveSession(session);
+        } catch {}
+      }
       if (filePaths.length) userMsg._files = filePaths;
       // 主人原话单独留一份：气泡只显示这句，附件说明不往气泡里塞
       userMsg._text = String(message).trim();
@@ -13745,8 +13754,20 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           } else {
             try {
               if (_mKind === 'image') {
-                const { generateImage } = await import('./gen-image.mjs');
-                _gen = await generateImage({ prompt: _prompt, ep: _mEp, prefix: 'chat', signal: ac.signal });
+                const { generateImage, editImage } = await import('./gen-image.mjs');
+                /* 参考图从哪来：① 这条消息带的图（优先，主人指着这张要改）
+                 * ② 这条没带图，但说「把最近那张改成…」→ 用会话最近一张
+                 * ③ 都没有 → 老老实实文生图 */
+                let _ref = '';
+                try {
+                  const _uImgs = userMsgRef && Array.isArray(userMsgRef._images)
+                    ? userMsgRef._images.filter(Boolean) : [];
+                  if (_uImgs.length) _ref = _uImgs[_uImgs.length - 1];
+                  else if (session._lastImage && looksLikeEditPrompt(_prompt)) _ref = session._lastImage;
+                } catch {}
+                _gen = _ref
+                  ? await editImage({ prompt: _prompt, images: [_ref], ep: _mEp, prefix: 'chat', signal: ac.signal })
+                  : await generateImage({ prompt: _prompt, ep: _mEp, prefix: 'chat', signal: ac.signal });
               } else {
                 const { generateVideo } = await import('./gen-video.mjs');
                 _gen = await generateVideo({ prompt: _prompt, ep: _mEp, prefix: 'chat', signal: ac.signal });
@@ -13765,6 +13786,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
             _say = _mKind === 'image' ? '画好了。' : '视频生成好了。';
             _msg = { role: 'assistant', content: _say, _out: [_item], at: _now };
             try { if (live && live.turnId) _msg._turn = live.turnId; } catch {}
+            /* 生出来的图记成这个会话的「最近一张图」：下一句「把它改成…」直接接着改 */
+            if (_mKind === 'image') { try { session._lastImage = _gen.path; } catch {} }
             send({ type: 'text', text: _say });
             send({ type: 'files', items: [_item], at: session.messages.length });
           } else {
@@ -15929,6 +15952,12 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
 
     const session = getSession(sessionId);
     if (!session) return json(res, 404, { error: 'session not found' });
+    /* 插话带的图也算这个会话的「最近一张图」：要么走信箱、要么收尾后直推，
+     * 两条路都把图存成附件路径，这里统一先记住最近一张。 */
+    try {
+      const _imgs = _att.map((a) => a && a.path).filter((p) => p && isImagePath(p));
+      if (_imgs.length) { session._lastImage = _imgs[_imgs.length - 1]; saveSession(session); }
+    } catch {}
 
     const turn = runningTurns.get(sessionId);
     /**
@@ -16811,6 +16840,26 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
    *
    * 落盘（renameSession，自带重名去重）+ 通知那一屏（session_title 事件）都在本文件，
    * 照 setPeerWake 的老办法注入给工具层。 */
+  /* 【2026-12-23 加·按会话的「最近一张图」】setImageMemoryHooks 由 tools-image.mjs
+   * 调 getLastImage / setLastImage —— 工具层不能反向 import server（会成环），
+   * 所以照 setPeerWake 的老办法注入。读/写都落在 session._lastImage，跟会话文件一起存盘。 */
+  setImageMemoryHooks({
+    get: (sid) => {
+      try {
+        const s = getSession(String(sid || ''));
+        return s && typeof s._lastImage === 'string' ? s._lastImage : '';
+      } catch { return ''; }
+    },
+    set: (sid, p) => {
+      try {
+        const s = getSession(String(sid || ''));
+        if (!s) return;
+        const v = String(p || '').trim();
+        if (v) s._lastImage = v; else delete s._lastImage;
+        try { saveSession(s); } catch {}
+      } catch {}
+    },
+  });
   setSessionRenamer((sid, title) => {
     try {
       const id = String(sid || '');

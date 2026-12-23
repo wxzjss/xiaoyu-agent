@@ -501,7 +501,10 @@ public class LocalChatActivity extends Activity {
     private boolean storeReadOnly;
 
     private static final class Turn {
-        final Session session;
+        /** 【1.1.13 改】不再 final：Activity 被系统销毁重建后要换成新实例里的同名 Session */
+        Session session;
+        /** 会话 id：重建后靠它把在途回合认回新实例的会话列表 */
+        final String sessionId;
         final String url;
         final String key;
         final byte[] payload;
@@ -571,9 +574,15 @@ public class LocalChatActivity extends Activity {
         long lastTickAt;
         /** 【2026-12-23 加】本轮 generate_image 工具画出来的图片文件名（非空就挂到这条回复上） */
         final List<String> producedImages = new ArrayList<>();
+        /** 【1.1.13 加】这一轮是生图（不是聊天）：界面重建后走 finishImageTurn 收尾 */
+        boolean imageTurn;
+        /** 【1.1.13 加】界面不在时暂存生图结果（参考图 / 落盘文件名） */
+        String imageRefPath = "";
+        String imageSavedName;
 
         Turn(Session session, String url, String key, byte[] payload) {
             this.session = session;
+            this.sessionId = session.id;
             this.url = url;
             this.key = key;
             this.payload = payload;
@@ -585,6 +594,24 @@ public class LocalChatActivity extends Activity {
     }
 
     private Turn activeTurn;
+    /**
+     * 【1.1.13 加·切后台回来不再停】
+     *
+     * 主人在回复途中切去别的界面再回来，原来会遇到两件事：
+     *   · Activity 被系统销毁重建（低内存 / 厂商省电 / 「不保留活动」）——
+     *     旧代码在 onDestroy 里无条件 cancelActiveTurn()：直接置 cancelled、断连接、
+     *     清掉吐字 Handler，回复永远停在半截；
+     *   · 就算 Activity 没被收，切后台的进程也可能被冻结/杀掉（由 TurnService 前台保活）。
+     * 现在在途回合放进进程级的 sLiveTurn：旧 Activity 销毁时只摘界面、不取消网络与
+     * 吐字水位线；新 Activity onCreate 里 attachLiveTurn() 把它接回来继续画、继续吐。
+     */
+    private static volatile Turn sLiveTurn;
+    /** 当前活着的界面实例（进程内同时只有一个），后台网络回调靠它找回该画到哪。 */
+    private static volatile LocalChatActivity sCurrent;
+    /** 进程级主线程 Handler：网络线程收尾时用它投回调，不绑定某一个 Activity。 */
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    /** 本实例已经 onDestroy 了：旧界面的回调看到它就收手（见 isCurrentTurn）。 */
+    private volatile boolean destroyed;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     @Override
@@ -672,7 +699,9 @@ public class LocalChatActivity extends Activity {
                 textPickerOpen = true;
             }
         }
-        render();
+        sCurrent = this;
+        /* 【1.1.13 加】后台有在途回合就把它接回这个新界面（见 attachLiveTurn）；没有才普通渲染 */
+        if (!attachLiveTurn()) render();
 
         /**
          * 【2026-11-23 加·启动时静默查更新】
@@ -6715,6 +6744,16 @@ public class LocalChatActivity extends Activity {
     @Override
     protected void onDestroy() {
         /**
+         * 【1.1.13 改·切后台回来不再停】
+         *
+         * 只有真的退出（isFinishing）才取消在途回合；系统低内存/省电回收
+         * （isFinishing 为 false）时，把在途回合留在进程级 sLiveTurn 里：
+         * 网络线程和吐字水位线都不动，等新 Activity 进来 attachLiveTurn() 接上。
+         * 旧代码这里无条件 cancelActiveTurn()，正是主人报的「切后台再回来就停了」。
+         */
+        destroyed = true;
+        if (sCurrent == this) sCurrent = null;
+        /**
          * 【0.9.52】退出前把临时图片收干净。
          *
          * 待发图片和拍照半成品都落在 filesDir/shots/ 里，不删就一直在，
@@ -6729,19 +6768,36 @@ public class LocalChatActivity extends Activity {
             cameraTarget = null;
         }
         finishTextImport(textImport, true);
-        cancelActiveTurn();
+        if (isFinishing()) {
+            cancelActiveTurn();
+        }
         /* 【1.1.12 加】退出时把新建了却一句话没发的空会话删掉（至少留一个会话） */
         if (isFinishing() && activeSession != null && sessions.size() > 1 && isBlankDraft(activeSession)) {
             sessions.remove(activeSession);
             scrollMemory.remove(activeSession.id);
             activeSession = orderedSessions().get(0);
             save();
+        } else if (activeTurn != null && activeTurn == sLiveTurn) {
+            /* 没退出、只是在途回合被留给下一个界面接：把旧视图引用摘掉，
+             * 别让进程级的 sLiveTurn 把整棵旧视图树拖在内存里（视图随旧 Activity 回收） */
+            activeTurn.bubble = null;
+            activeTurn.thinkBox = null;
+            activeTurn.thinkBody = null;
+            activeTurn.thinkHead = null;
+            activeTurn.toolLine = null;
+            activeTurn.followCleanup = null;
+            activeTurn = null;
+        }
+        /* 没有在途回合（或已经退出）就把保活服务收掉；还有回合在跑时服务继续挂着 */
+        if (isFinishing() || sLiveTurn == null) {
+            com.xiaoyu.agent.mobile.net.TurnService.stop(this);
         }
         ui.removeCallbacksAndMessages(null);
         stopMusic();
         stopVideoBackdrop();
-        /* 【2026-11-23 加】内置浏览器是个 View，不收会拖住整个 Activity 泄漏 */
-        if (browser != null) {
+        /* 【2026-11-23 加】内置浏览器是个 View，不收会拖住整个 Activity 泄漏；
+         * 【1.1.13 补】还有在途回合时先留着 —— 工具循环可能正用着它，回合结束后随旧实例一起被回收 */
+        if (browser != null && sLiveTurn == null) {
             browser.destroy();
             browser = null;
         }
@@ -7103,6 +7159,122 @@ public class LocalChatActivity extends Activity {
     }
 
     /**
+     * 【1.1.13 加·切后台回来不再停】把进程级在途回合接回这个新界面。
+     *
+     * 触发时机：onCreate 末尾（Activity 被系统回收后重建，loadHistory 刚跑完）。
+     * 为什么会有这一步：系统低内存 / 厂商省电 / 「不保留活动」时，切后台会把
+     * Activity 销毁重建；那一轮的数据（吐字水位线、已收到的部分正文、工具循环）
+     * 都在进程级的 sLiveTurn 里活着，只是界面没了。这里把气泡、思考框重新建出来，
+     * 已经收到的部分立刻显示，还在跑就继续吐字；网络已经收完（界面不在时收的）
+     * 就直接把回复补进历史并落定，不重播动画。
+     *
+     * @return true 表示已接上并画好（调用方不要再 render）；false 表示没有在途回合
+     */
+    private boolean attachLiveTurn() {
+        Turn turn = sLiveTurn;
+        if (turn == null || turn.cancelled) return false;
+        Session target = null;
+        for (Session s : sessions) {
+            if (s.id.equals(turn.sessionId)) {
+                target = s;
+                break;
+            }
+        }
+        if (target == null) {
+            sLiveTurn = null;
+            com.xiaoyu.agent.mobile.net.TurnService.stop(this);
+            return false;
+        }
+        turn.session = target;
+        activeSession = target;
+        activeTurn = turn;
+        /* 旧界面的视图引用全部作废：贴底监听随旧 list 一起没了，气泡 / 思考框 / 工具行重建 */
+        turn.followCleanup = null;
+        turn.toolLine = null;
+        turn.thinkBox = null;
+        turn.thinkBody = null;
+        turn.thinkHead = null;
+        turn.bubble = null;
+        turn.ticking = false;
+        setBusy(true);
+
+        if (turn.imageTurn) {
+            scrollToBottomNext = true;
+            render();
+            if (!turn.netDone) {
+                /* 还在画图：先摆个占位气泡继续等 */
+                turn.bubble = addBubble("assistant",
+                        turn.imageRefPath == null || turn.imageRefPath.isEmpty() ? "正在画图…" : "正在改图…");
+                return true;
+            }
+            /* 网已经收完/收错：借 finishImageTurn 收尾（它会自己重画整列） */
+            turn.bubble = addBubble("assistant", "画好了，图在下面");
+            finishImageTurn(turn, turn.imageRefPath == null ? "" : turn.imageRefPath,
+                    turn.imageSavedName, turn.finalError);
+            return true;
+        }
+
+        if (turn.netDone) {
+            if (turn.finalReply != null && !turn.finalReply.isEmpty()) {
+                /* 界面不在的时候网络已经收完：把回复补进历史，直接落定（不重播吐字动画） */
+                try {
+                    appendAssistantReply(target, turn, turn.finalReply);
+                    save();
+                } catch (JSONException e) {
+                    turn.finalReply = null;
+                    turn.finalError = "无法保存模型回复";
+                }
+            }
+            if (turn.finalReply == null || turn.finalReply.isEmpty()) {
+                scrollToBottomNext = true;
+                render();
+                finalizeFailedTurn(turn, turn.finalError);
+                return true;
+            }
+            turn.replyTarget = turn.finalReply;
+        }
+
+        scrollToBottomNext = true;
+        render();
+        String shown = turn.replyTarget == null ? "" : turn.replyTarget;
+        turn.bubble = addBubble("assistant", shown.isEmpty() ? "正在等待回复…" : shown);
+        try {
+            LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
+            LinearLayout think = buildThinkBox(turn);
+            think.setVisibility(View.GONE);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.bottomMargin = Ui.dp(this, 6);
+            bubbleBox.addView(think, 0, tlp);
+            /* 回来不重播思考动画：折叠框若已有内容就收着挂出来，点开能看；正文直接继续吐 */
+            turn.thinkClosed = true;
+            if (turn.reasoning.length() > 0) {
+                turn.thinkOpened = true;
+                think.setVisibility(View.VISIBLE);
+                if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
+                if (turn.thinkHead != null) {
+                    turn.thinkHead.setText("已思考 " + turn.reasoning.length() + " 字 ▾");
+                }
+            }
+        } catch (Exception e) {
+            turn.thinkBox = null;
+            turn.thinkBody = null;
+            turn.thinkHead = null;
+        }
+        /* 水位线追平当前已有内容：已经收到的部分立刻显示，后面的继续吐 */
+        turn.shownReply = shown.length();
+        turn.shownThink = turn.reasoning.length();
+
+        if (turn.netDone) {
+            /* 已经收完：直接落定全文 / 生图 / 语音按钮（completeTurn 会补一次全文并重画） */
+            completeTurn(turn);
+            return true;
+        }
+        pumpTurn(turn);
+        return true;
+    }
+
+    /**
      * 真正发请求的地方。send / 重新生成 / 重试 都从这里走，保证三条路的行为一致。
      *
      * @param userText 要追加的新用户消息；null = 不追加，直接用现有历史（重新生成、重试）
@@ -7292,7 +7464,7 @@ public class LocalChatActivity extends Activity {
             return;
         }
 
-        activeTurn = turn;
+        beginLiveTurn(turn);
         setBusy(true);
         // 图已经读进 payload 了，临时文件留着没用，直接删（存档里只留文字）
         clearPendingImages(true);
@@ -7394,7 +7566,8 @@ public class LocalChatActivity extends Activity {
             return;
         }
 
-        activeTurn = turn;
+        turn.imageTurn = true;
+        beginLiveTurn(turn);
         setBusy(true);
         clearPendingImages(true);
         save();
@@ -7439,13 +7612,13 @@ public class LocalChatActivity extends Activity {
         if (turn.cancelled) return;
         final String savedName = saved;
         final String finalErr = err;
-        ui.post(() -> finishImageTurn(turn, refPath, savedName, finalErr));
+        postImageResult(turn, refPath, savedName, finalErr);
     }
 
     private void finishImageTurn(Turn turn, String refPath, String savedName, String error) {
         if (!isCurrentTurn(turn)) return;
         if (error != null || savedName == null) {
-            activeTurn = null;
+            endLiveTurn(turn);
             setBusy(false);
             removeReplyBubble(turn);
             addErrorBubble((refPath.isEmpty() ? "画图失败：" : "改图失败：")
@@ -7468,7 +7641,7 @@ public class LocalChatActivity extends Activity {
                         .put("content", reply).put("images", new JSONArray().put(savedName)));
             } catch (Throwable ignored) {}
         }
-        activeTurn = null;
+        endLiveTurn(turn);
         setBusy(false);
         boolean atBottom = !scroll.canScrollVertically(1);
         render();
@@ -7631,6 +7804,20 @@ public class LocalChatActivity extends Activity {
         thinkingBtn.setEnabled(!busy);
     }
 
+    /** 【1.1.13 加】开始一轮：挂到当前界面 + 进程级在途记录，并请前台服务保活（切后台不被冻结）。 */
+    private void beginLiveTurn(Turn turn) {
+        activeTurn = turn;
+        sLiveTurn = turn;
+        com.xiaoyu.agent.mobile.net.TurnService.start(this);
+    }
+
+    /** 【1.1.13 加】一轮结束（完成/失败/取消/停）：清掉进程级在途记录并收掉保活服务。 */
+    private void endLiveTurn(Turn turn) {
+        if (sLiveTurn == turn) sLiveTurn = null;
+        if (activeTurn == turn) activeTurn = null;
+        com.xiaoyu.agent.mobile.net.TurnService.stop(this);
+    }
+
     private void stopTurn() {
         Turn turn = cancelActiveTurn();
         if (turn == null) return;
@@ -7640,6 +7827,8 @@ public class LocalChatActivity extends Activity {
 
     private Turn cancelActiveTurn() {
         Turn turn = activeTurn;
+        sLiveTurn = null;
+        com.xiaoyu.agent.mobile.net.TurnService.stop(this);
         if (turn == null) return null;
         turn.cancelled = true;
         /* 【2026-11-23 加】停掉吐字循环。cancelled 已经是 true，下一跳开头会自己
@@ -7664,7 +7853,8 @@ public class LocalChatActivity extends Activity {
     }
 
     private boolean isCurrentTurn(Turn turn) {
-        return !turn.cancelled && activeTurn == turn && activeSession == turn.session && !isFinishing();
+        return !turn.cancelled && activeTurn == turn && activeSession == turn.session
+                && !isFinishing() && !destroyed;
     }
 
     /**
@@ -7740,8 +7930,12 @@ public class LocalChatActivity extends Activity {
     }
 
     private void removeReplyBubble(Turn turn) {
-        View bubbleRow = (View) turn.bubble.getParent().getParent();
-        list.removeView(bubbleRow);
+        try {
+            if (turn.bubble == null) return;
+            View bubbleRow = (View) turn.bubble.getParent().getParent();
+            list.removeView(bubbleRow);
+        } catch (Exception ignored) {
+        }
     }
 
     /**
@@ -7843,6 +8037,67 @@ public class LocalChatActivity extends Activity {
      * 免得以后有人照着它写回「一口气刷完」的老路 —— 那样思考链就没有吐字过程了。
      */
 
+    /**
+     * 【1.1.13 加】网络线程往界面投回调，一律走这几个静态入口。
+     *
+     * 以前直接 `ui.post(() -> pumpTurn(turn))` 绑死在发起那一轮的 Activity 上：
+     * Activity 被系统销毁重建后，回调还往旧实例的视图上画，或者在旧实例上
+     * isCurrentTurn 直接返回 false 把结果丢掉。现在每次投递都找**当前活着的界面**，
+     * 它不在 / 还没挂上这一轮就把结果留在 turn 上，等 attachLiveTurn() 落定。
+     */
+    private static void postPump(final Turn turn) {
+        MAIN.post(() -> {
+            LocalChatActivity host = sCurrent;
+            if (host != null && !host.destroyed && host.activeTurn == turn) host.pumpTurn(turn);
+        });
+    }
+
+    private static void postToolLine(final Turn turn, final String text) {
+        MAIN.post(() -> {
+            LocalChatActivity host = sCurrent;
+            if (host != null && !host.destroyed && host.activeTurn == turn && host.isCurrentTurn(turn)) {
+                host.showToolLine(turn, text);
+            }
+        });
+    }
+
+    private static void postClearToolLine(final Turn turn) {
+        MAIN.post(() -> {
+            LocalChatActivity host = sCurrent;
+            if (host != null && !host.destroyed && host.activeTurn == turn) host.clearToolLine(turn);
+        });
+    }
+
+    private static void postTurnResult(final Turn turn, final String reply, final String error) {
+        MAIN.post(() -> {
+            LocalChatActivity host = sCurrent;
+            if (host != null && !host.destroyed && host.activeTurn == turn) {
+                host.finishTurn(turn, reply, error);
+                return;
+            }
+            /* 界面不在或还没接上：结果先记在 turn 上，回来 attachLiveTurn 时落定 */
+            turn.finalReply = reply;
+            turn.finalError = error;
+            turn.netDone = true;
+            turn.ticking = false;
+        });
+    }
+
+    private static void postImageResult(final Turn turn, final String refPath,
+                                        final String savedName, final String error) {
+        MAIN.post(() -> {
+            LocalChatActivity host = sCurrent;
+            if (host != null && !host.destroyed && host.activeTurn == turn) {
+                host.finishImageTurn(turn, refPath, savedName, error);
+                return;
+            }
+            turn.imageRefPath = refPath == null ? "" : refPath;
+            turn.imageSavedName = savedName;
+            turn.finalError = error;
+            turn.netDone = true;
+        });
+    }
+
     private void runTurn(Turn turn) {
         String reply = null;
         String error = null;
@@ -7862,34 +8117,34 @@ public class LocalChatActivity extends Activity {
                         text -> {
                             if (turn.cancelled) return;
                             turn.replyTarget = text.toString();
-                            ui.post(() -> pumpTurn(turn));
+                            postPump(turn);
                         },
                         delta -> {
                             if (turn.cancelled) return;
                             turn.reasoning.append(delta);
-                            ui.post(() -> pumpTurn(turn));
+                            postPump(turn);
                         },
                         new ToolLoop.Listener() {
                             @Override
                             public void onTool(String name, String summary) {
-                                ui.post(() -> {
-                                    if (isCurrentTurn(turn)) showToolLine(turn, "正在" + summary);
-                                });
+                                postToolLine(turn, "正在" + summary);
                             }
 
                             @Override
                             public void onToolResult(String name, String result) {
-                                ui.post(() -> {
-                                    if (isCurrentTurn(turn)) showToolLine(turn, "工具完成：" + result);
-                                });
+                                postToolLine(turn, "工具完成：" + result);
                             }
 
                             @Override
                             public void onRoundDone(int round) {
                                 /* 每一轮结束都把已想到的东西收起来，让下一轮重新展开 ——
                                  * 不然搜了三四轮，思考链会一直挂着不收，正文被顶得很低。 */
-                                ui.post(() -> {
-                                    if (isCurrentTurn(turn) && !turn.thinkClosed) closeThinkBox(turn);
+                                MAIN.post(() -> {
+                                    LocalChatActivity host = sCurrent;
+                                    if (host != null && !host.destroyed && host.activeTurn == turn
+                                            && host.isCurrentTurn(turn) && !turn.thinkClosed) {
+                                        host.closeThinkBox(turn);
+                                    }
                                 });
                             }
 
@@ -7906,7 +8161,7 @@ public class LocalChatActivity extends Activity {
                         .extra(turn.extraBody);
                 turn.toolLoop = loop;
                 reply = loop.run();
-                ui.post(() -> clearToolLine(turn));
+                postClearToolLine(turn);
             } else {
                 reply = askModel(turn, new Consumer<CharSequence>() {
                     /**
@@ -7923,7 +8178,7 @@ public class LocalChatActivity extends Activity {
                     public void accept(CharSequence text) {
                         if (turn.cancelled) return;
                         turn.replyTarget = text.toString();
-                        ui.post(() -> pumpTurn(turn));
+                        postPump(turn);
                     }
                 });
             }
@@ -7933,9 +8188,7 @@ public class LocalChatActivity extends Activity {
             error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
         }
         if (turn.cancelled) return;
-        String finalReply = reply;
-        String finalError = error;
-        ui.post(() -> finishTurn(turn, finalReply, finalError));
+        postTurnResult(turn, reply, error);
     }
 
     /**
@@ -8295,7 +8548,7 @@ public class LocalChatActivity extends Activity {
      */
     private void completeTurn(Turn turn) {
         turn.ticking = false;
-        if (activeTurn == turn) activeTurn = null;
+        endLiveTurn(turn);
         if (turn.followCleanup != null) {
             turn.followCleanup.run();
             turn.followCleanup = null;
@@ -8419,19 +8672,7 @@ public class LocalChatActivity extends Activity {
         if (!isCurrentTurn(turn)) return;
         if (reply != null) {
             try {
-                JSONObject keep = new JSONObject().put("role", "assistant").put("content", reply);
-                /* 思考链也存档：重开这个会话时折叠框里还能点开看当时怎么想的。
-                 * 只存纯文本，不含任何请求字段 —— 下次发给模型的是 content，不带 reasoning。 */
-                if (turn.reasoning.length() > 0) {
-                    keep.put("reasoning", turn.reasoning.toString());
-                }
-                /* 【2026-12-23 加】generate_image 画出来的图挂在回复上，重开这个会话还看得见 */
-                if (!turn.producedImages.isEmpty()) {
-                    JSONArray imgs = new JSONArray();
-                    for (String n : turn.producedImages) imgs.put(n);
-                    keep.put("images", imgs);
-                }
-                turn.session.messages.put(keep);
+                appendAssistantReply(turn.session, turn, reply);
                 save();
             } catch (JSONException e) {
                 error = "无法保存模型回复";
@@ -8448,10 +8689,35 @@ public class LocalChatActivity extends Activity {
             return;
         }
         // 失败：不进入历史，也不播动画，直接把占位气泡换成错误气泡。
+        finalizeFailedTurn(turn, error);
+    }
+
+    /**
+     * 【1.1.13 抽】把这一轮回复追加进会话历史：正文 + 思考链 + generate_image 画出来的图。
+     * 从 finishTurn 里抽出来，是因为「界面不在时网络先收完」也要能在 attachLiveTurn 里补记。
+     */
+    private static void appendAssistantReply(Session session, Turn turn, String reply) throws JSONException {
+        JSONObject keep = new JSONObject().put("role", "assistant").put("content", reply);
+        /* 思考链也存档：重开这个会话时折叠框里还能点开看当时怎么想的。
+         * 只存纯文本，不含任何请求字段 —— 下次发给模型的是 content，不带 reasoning。 */
+        if (turn.reasoning.length() > 0) {
+            keep.put("reasoning", turn.reasoning.toString());
+        }
+        /* 【2026-12-23 加】generate_image 画出来的图挂在回复上，重开这个会话还看得见 */
+        if (!turn.producedImages.isEmpty()) {
+            JSONArray imgs = new JSONArray();
+            for (String n : turn.producedImages) imgs.put(n);
+            keep.put("images", imgs);
+        }
+        session.messages.put(keep);
+    }
+
+    /** 【1.1.13 抽】失败收尾：不进入历史，占位气泡换成错误气泡（没有气泡时直接出错误气泡）。 */
+    private void finalizeFailedTurn(Turn turn, String error) {
         turn.finalError = error == null ? "未知错误" : error;
         turn.netDone = true;
         turn.ticking = false;
-        activeTurn = null;
+        endLiveTurn(turn);
         if (turn.followCleanup != null) {
             turn.followCleanup.run();
             turn.followCleanup = null;

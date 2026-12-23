@@ -59,9 +59,13 @@ python check_life.py
 
 
 echo
-echo "── 9/10 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
+echo "── 9/11 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
 python check_ui111.py
 
 echo
-echo "── 10/10 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
+echo "── 10/11 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
 python check_ui112.py
+
+echo
+echo "── 11/11 切后台回复不再停（在途回合接回 + 前台保活）哨兵 ──"
+python check_ui113.py

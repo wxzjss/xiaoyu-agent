@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.13（2026-12-24）
+
+- **手机版：修「运行过程中切后台到其他界面再切回来就停了」**（两层根因一起修）：
+  - **根因一：在途回合只挂在 Activity 实例上，Activity 被系统回收重建就没了。** 原来 `onDestroy()` 无条件 `cancelActiveTurn()`（置 `cancelled`、断开连接、清掉吐字 Handler），低内存 / 厂商省电 / 「不保留活动」时一切后台就永远停在半截。现在 `onDestroy()` 只在 `isFinishing()`（真退出）时取消；非退出时把这一轮留在进程级 `sLiveTurn` 里，只摘掉旧视图引用，网络线程和吐字水位线不动。
+  - **回来自动接上**：`onCreate` 里 `attachLiveTurn()` 按会话 id 把在途回合认回新界面 —— 已收到的部分立刻显示、气泡与思考框重建、水位线追平后继续吐字；若界面不在时网络已经收完，直接把回复补进历史并落定（不重播吐字动画），失败/生图结果同样能补记。
+  - **根因二：切后台的进程可能被冻结或杀掉。** 新增 `net/TurnService`：每一轮开始（聊天 / 生图 / 工具循环）时挂成 `dataSync` 前台服务（常驻通知「小鱼正在回复… · 切到别的界面也会继续写完」，点通知回聊天页），并持一个 10 分钟兜底的 `PARTIAL_WAKE_LOCK` 防止锁屏后 CPU 休眠断流；这一轮完成 / 失败 / 取消时立刻收掉服务与通知。Manifest 增加 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、`WAKE_LOCK` 权限与 `<service>` 声明。
+  - **回调不再绑死旧 Activity**：`runTurn()` / `runImageTurn()` 里网络线程往界面投的回调改走静态入口（`postPump / postToolLine / postClearToolLine / postTurnResult / postImageResult`），每次都找当前活着的界面 `sCurrent`；它不在或还没挂上这一轮，就把结果留在 `Turn` 上等 `attachLiveTurn()` 落定。`isCurrentTurn()` 增加 `!destroyed`，旧界面回调自动收手。
+  - 顺带：`removeReplyBubble()` 容忍没有气泡；`appendAssistantReply()` / `finalizeFailedTurn()` 从 `finishTurn()` 抽出复用；`recreate()`（换主题等）触发重建时也不会再中断在途回复。
+- 离线哨兵：新增 `check_ui113.py`（17 项：onDestroy 仅退出时取消 / 旧视图摘引用 / 保留服务、进程级在途字段与 `attachLiveTurn` 接回、静态投递兜底、TurnService 前台保活与 Manifest 声明），`run.sh` 扩为 11 步，全绿。
+
 ## 1.1.12（2026-12-23）
 
 - **手机版：会话记忆真正按会话存 + 自动压缩 + 关键词检索**（纯 Java 零依赖，没有引任何第三方库）：

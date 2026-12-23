@@ -1442,10 +1442,12 @@ public class LocalChatActivity extends Activity {
      * 点遮罩就收。顺序按使用频率排，不是按原来的分组。
      */
     private void openPlusSheet() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
+        /**
+         * 【1.1.16 改·主人问「发消息过程中为什么点不动加号」】
+         * 以前这里 activeTurn != null 就直接 toast 返回，等于整颗加号在回复期间是死的。
+         * 现在面板照常打开；里面真会跟在途回合打架的动作（拍照/相册/导入/人设/她的本事/
+         * 模型设置）各自在入口里给提示，只读的「文件区」「会话记忆」照常能看。
+         */
         /**
          * 【0.9.54 改】「本机记忆」→「会话记忆」。
          *
@@ -1711,6 +1713,10 @@ public class LocalChatActivity extends Activity {
 
     /** 相册：系统文档选择器，只挑图片。选完压缩落地到 shots/。 */
     private void pickImage() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Intent i = new Intent(Intent.ACTION_GET_CONTENT);
         i.setType("image/*");
         i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -1724,6 +1730,10 @@ public class LocalChatActivity extends Activity {
 
     /** 拍照：先查相机权限，再拉起系统相机写进我们自己的临时文件。 */
     private void takePhoto() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (Build.VERSION.SDK_INT >= 23
                 && checkSelfPermission(android.Manifest.permission.CAMERA)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -2258,6 +2268,11 @@ public class LocalChatActivity extends Activity {
                 if (!picked.add(session.id)) picked.remove(session.id);
                 refreshDrawer();
             } else {
+                /* 在途回合不允许切走：留在抽屉里，提示一句，别把抽屉关了让人以为点动了 */
+                if (session != activeSession && activeTurn != null) {
+                    Toast.makeText(this, "等这一轮说完再切会话", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 if (jump >= 0) {
                     pendingJumpIndex = jump;
                     pendingJumpQuery = sessionQuery;
@@ -2932,6 +2947,12 @@ public class LocalChatActivity extends Activity {
          * 看着像「搜了没反应」。所以有定位需求时，即使同一个会话也重画一遍。
          */
         if (session == activeSession && pendingJumpIndex < 0) return;
+        /* 【1.1.16 加】回复在跑时侧边栏也能打开了，但切到别的会话会导致在途回合
+         * 的 isCurrentTurn 变 false（结果会丢、按钮还卡在「停止」），这里拦住并说清楚。 */
+        if (session != activeSession && activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再切会话", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (session != activeSession) {
             /**
              * 换会话时把待发图片收掉：那几张是「准备发给上一个会话」的，
@@ -3209,9 +3230,11 @@ public class LocalChatActivity extends Activity {
                 b.setEllipsize(expanded[0] ? null : android.text.TextUtils.TruncateAt.END);
                 toggle.setText(expanded[0] ? "收起" : "展开全文");
                 if (!expanded[0]) {
-                    // 收起时要让气泡自己露出来，否则主人收完发现眼前是空的
+                    /* 收起时要让气泡自己露出来，否则主人收完发现眼前是空的。
+                     * 【1.1.16 修】以前用 box.getTop()——那是相对气泡自己容器的局部坐标（≈0），
+                     * 滚过去等于直接跳回列表顶部（以前的消息位置）。改成累加到 list 的偏移。 */
                     scroll.post(() -> {
-                        int y = box.getTop() - Ui.dp(this, 60);
+                        int y = offsetInList(box) - Ui.dp(this, 60);
                         scroll.smoothScrollTo(0, Math.max(0, y));
                     });
                 }
@@ -3432,7 +3455,10 @@ public class LocalChatActivity extends Activity {
     }
 
     private void showSessionModel() {
-        if (activeTurn != null) return;
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Session target = activeSession;
         /**
          * 【2026-12-23 改·会话可切「语言模型 / 生图模型」】
@@ -3595,7 +3621,10 @@ public class LocalChatActivity extends Activity {
     }
 
     private void showSessionThinking() {
-        if (activeTurn != null) return;
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Session target = activeSession;
         String base = baseFor(target);
         String model = modelFor(target);
@@ -4504,7 +4533,12 @@ public class LocalChatActivity extends Activity {
         imgPanel.addView(imgHint, ihp);
         col.addView(imgPanel);
 
-        final boolean[] showImg = {isImageSession(activeSession)};
+        /* 【1.1.16 修·主人问「会话里切了生图，设置页模型设置为什么也显示生图页」】
+         * 这里（设置 → 模型设置）管的是**全局默认**，跟当前会话是聊天还是生图无关；
+         * 以前按 isImageSession(activeSession) 决定默认分页，会话切了生图再进设置就
+         * 跟着停在生图页，看起来像「全局也被改了」。现在固定从「语言模型」页打开，
+         * 想看全局生图配置点一下「生图模型」标签即可。 */
+        final boolean[] showImg = {false};
         final Runnable refreshTabs = () -> {
             boolean img = showImg[0];
             chatPanel.setVisibility(img ? View.GONE : View.VISIBLE);
@@ -4843,14 +4877,23 @@ public class LocalChatActivity extends Activity {
         /**
          * 多行框放进 ScrollView 里限高：人设动辄几百字，不限高会把按钮顶出屏幕，
          * 键盘一弹更是直接看不见「保存」。
+         * 【1.1.16 修】以前是写死 42% 屏高的固定高度 + 深色底，框里内容只有五行时
+         * 下面空出一大块没填充的深色区域。改成 WRAP_CONTENT + 上限 42%（同 openSheet
+         * 里那套 onMeasure 限高），内容少时框跟着内容收，内容多时才出现滚动。
          */
-        ScrollView box = new ScrollView(this);
-        box.setBackgroundColor(Ui.BG);
+        final int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.42f);
+        ScrollView box = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                super.onMeasure(widthSpec,
+                        View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+            }
+        };
+        box.setVerticalScrollBarEnabled(false);
         box.addView(field, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.42f);
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, maxH);
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bp.topMargin = Ui.dp(this, 12);
         card.addView(box, bp);
 
@@ -4943,13 +4986,20 @@ public class LocalChatActivity extends Activity {
         field.setText(defaultPersonaText());
         field.setSelection(field.getText().length());
 
-        ScrollView box = new ScrollView(this);
-        box.setBackgroundColor(Ui.BG);
+        /* 【1.1.16 修】同 showPersonaSheet：WRAP_CONTENT + 上限 42%，别在框下面留空 */
+        final int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.42f);
+        ScrollView box = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                super.onMeasure(widthSpec,
+                        View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+            }
+        };
+        box.setVerticalScrollBarEnabled(false);
         box.addView(field, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.42f);
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, maxH);
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bp.topMargin = Ui.dp(this, 12);
         card.addView(box, bp);
 
@@ -7645,7 +7695,8 @@ public class LocalChatActivity extends Activity {
         }
         endLiveTurn(turn);
         setBusy(false);
-        boolean atBottom = !scroll.canScrollVertically(1);
+        boolean atBottom = isNearBottom();
+        scrollToBottomNext = true;
         render();
         if (atBottom) scrollToBottomReliably();
     }
@@ -7814,7 +7865,12 @@ public class LocalChatActivity extends Activity {
      */
     private void setBusy(boolean busy) {
         sendBtn.setText(busy ? "停止" : "发送");
-        drawerBtn.setEnabled(!busy);
+        /**
+         * 【1.1.16 改·主人问「发消息过程中为什么点不动加号和左上角侧边栏按钮」】
+         * 侧边栏不再跟着 busy 禁用：回复在跑时也该能打开看会话列表、搜索。
+         * 真正会冲突的动作（切换会话 / 新建 / 删除）各自在入口里拦一句提示。
+         */
+        drawerBtn.setEnabled(true);
         modelBtn.setEnabled(!busy);
         thinkingBtn.setEnabled(!busy);
     }
@@ -7901,25 +7957,27 @@ public class LocalChatActivity extends Activity {
                 if (b - t == ob - ot) return;          // 高度没变，白滚一次
                 /* 每次高度变化都滚一次，然后**继续等**下一次：长消息会连着长好几帧。
                  * 只有这一轮结束（isCurrentTurn 变假）时才把自己摘掉。 */
+                /* 先判断「这次长高之前主人是不是还在底部」：容差要用旧高度 ob-ot 算，
+                 * 不能拿长高后的新高度算 —— 否则一次吐字长高超过 120px 就会被误判成
+                 * 「主人主动往上翻了」，监听自摘、画面停在半路（1.1.16 修）。 */
+                int oldH = Math.max(0, ob - ot);
+                boolean wasNearBottom = oldH <= scroll.getHeight()
+                        || oldH - scroll.getHeight() - scroll.getScrollY() <= 120;
+                if (!wasNearBottom) {
+                    list.removeOnLayoutChangeListener(this);
+                    turn.followPending = false;
+                    return;
+                }
                 if (!isCurrentTurn(turn)) {
                     list.removeOnLayoutChangeListener(this);
                     turn.followPending = false;
                     return;
                 }
-                /**
-                 * 【0.9.55 补·滚动抢夺】监听触发时再确认一次主人还在底部：
-                 * 布局长高会触发这里，但主人可能刚在这两帧之间上翻了 ——
-                 * 不检查的话，主人每次往上滑一点点都会被这一下拉回底部，
-                 * 表现就是主人报的「每次滚动，上下文都会小幅回滚一下」。
-                 * 容差 120px：底部 120px 以内的轻微抖动不算"主人主动离开"。
-                 */
-                if (scroll.canScrollVertically(1)
-                        && list.getHeight() - scroll.getHeight() - scroll.getScrollY() > 120) {
-                    list.removeOnLayoutChangeListener(this);
-                    turn.followPending = false;
-                    return;
-                }
-                scroll.post(() -> scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight())));
+                scroll.post(() -> {
+                    if (scroll != null && list != null && !isFinishing()) {
+                        scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                    }
+                });
             }
         };
         list.addOnLayoutChangeListener(listener);
@@ -7929,6 +7987,18 @@ public class LocalChatActivity extends Activity {
             turn.followPending = false;
         };
         scroll.post(() -> scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight())));
+    }
+
+    /** 视口底部离内容底部还差多少像素；不贴底时为正。 */
+    private int bottomGap() {
+        if (scroll == null || list == null) return 0;
+        return list.getHeight() - scroll.getHeight() - scroll.getScrollY();
+    }
+
+    /** 主人是否还贴在底部（容差 120px：吐字长高/一帧里还没滚到位不算离开）。 */
+    private boolean isNearBottom() {
+        if (scroll == null || list == null) return true;
+        return !scroll.canScrollVertically(1) || bottomGap() <= 120;
     }
 
     private void scrollToBottomReliably() {
@@ -8476,7 +8546,15 @@ public class LocalChatActivity extends Activity {
         if (dt > 0.2f) dt = 0.2f;          // 切后台回来别一口气吐几千字
         if (dt < 0.016f) dt = 0.016f;
 
-        boolean atBottom = !scroll.canScrollVertically(1);
+        /**
+         * 【1.1.16 修·主人报「发消息后上下文滚到以前消息位置」】
+         *
+         * 判据从「!canScrollVertically(1)」改成带 120px 容差：上一帧吐字让内容
+         * 长高、scroll 还没被 followBottom 滚到位时，严格的 canScrollVertically(1)
+         * 已经是 true，atBottom 会被误判成 false，下一跳不再 followBottom →
+         * 画面永远停在长高前的位置（看上去就是滚回了以前的消息）。
+         */
+        boolean atBottom = isNearBottom();
         boolean changed = false;
 
         /* ── ① 思考链 ── */
@@ -8600,7 +8678,9 @@ public class LocalChatActivity extends Activity {
          * （里面的 images 已经写进那条 assistant 消息了）。
          */
         if (!turn.producedImages.isEmpty()) {
-            boolean atBottom = !scroll.canScrollVertically(1);
+            boolean atBottom = isNearBottom();
+            /* 【1.1.16】重画前明确「这次要到底」，别让 render() 去读 scrollMemory 旧坐标 */
+            scrollToBottomNext = true;
             render();
             if (atBottom) scrollToBottomReliably();
             return;
@@ -8752,7 +8832,7 @@ public class LocalChatActivity extends Activity {
             turn.followCleanup = null;
         }
         setBusy(false);
-        boolean atBottom = !scroll.canScrollVertically(1);
+        boolean atBottom = isNearBottom();
         removeReplyBubble(turn);
         addErrorBubble("回复未完成：" + turn.finalError);
         if (atBottom) scrollToBottomReliably();

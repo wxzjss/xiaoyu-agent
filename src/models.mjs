@@ -15,15 +15,18 @@ export const ENV_ID = 'env';
  * 一条模型是拿来干嘛的。
  *
  *   chat  —— 说话、干活（默认，走 /chat/completions）
- *   image —— 出图（走 /images/generations）
+ *   image —— 生图（走 /images/generations）
+ *   video —— 生视频（走 /video/generations 或 /videos）
  *
- * 为什么要分：生图模型当聊天模型用，上游会回一句人话、状态码 400
- * （code 是 upstream_text_reply），看着像「坏了」，其实只是问错了端点。
- * 分清楚之后，「测连通」也知道该去哪儿测。
+ * 为什么要分：生图/生视频模型当聊天模型用，上游会回一句人话、状态码 400
+ * （code 是 upstream_text_reply 或「该模型不支持当前接口」），看着像「坏了」，
+ * 其实只是问错了端点。分清楚之后，「测连通」知道该去哪儿测，
+ * 会话左上角选到它们时，/api/chat 会走媒体生成而不是聊天。
  */
-export const MODEL_KINDS = ['chat', 'image'];
+export const MODEL_KINDS = ['chat', 'image', 'video'];
 export const KIND_CHAT = 'chat';
 export const KIND_IMAGE = 'image';
+export const KIND_VIDEO = 'video';
 const normKind = (v) => (MODEL_KINDS.includes(String(v || '')) ? String(v) : KIND_CHAT);
 /**
  * 中转站倍率。
@@ -198,7 +201,15 @@ export function listModels() {
     list.push(publicView(m));
   }
   const valid = new Set(list.map((m) => m.id));
-  const active = activeId && valid.has(activeId) ? activeId : (list[0]?.id ?? null);
+  let active = activeId && valid.has(activeId) ? activeId : (list[0]?.id ?? null);
+  /* 【2026-12-22】老配置里 activeId 可能被自动选中过生图/生视频模型（现在不让选了）：
+   * activeEndpoint 已经会退到能说话的聊天模型，列表里的「正在用」也得跟着退，
+   * 否则界面写着生图模型「正在用」、实际说话的是另一条。 */
+  const _act = list.find((m) => m.id === active);
+  if (_act && (_act.kind === 'image' || _act.kind === 'video')) {
+    const _chat = list.find((m) => m.kind === 'chat' || !m.kind);
+    if (_chat) active = _chat.id;
+  }
   return {
     models: list,
     activeId: active,
@@ -216,9 +227,9 @@ export function listModels() {
 export function activeEndpoint() {
   const { models, activeId } = readRaw();
   const pick = models.find((m) => m && m.id === activeId);
-  // 生图那条不能拿来「说话」：它没有聊天端点，硬发过去上游只会回一句人话 + 400。
+  // 生图/生视频那条不能拿来「说话」：它没有聊天端点，硬发过去上游只会回人话 + 400。
   // 万一 activeId 真指到它身上（老配置 / 手动改文件），这里退到一条能说话的。
-  if (pick && pick.baseURL && pick.model && normKind(pick.kind) !== KIND_IMAGE) {
+  if (pick && pick.baseURL && pick.model && normKind(pick.kind) === KIND_CHAT) {
     return {
       id: pick.id,
       name: pick.name || pick.model,
@@ -235,7 +246,7 @@ export function activeEndpoint() {
   // 选中的是 .env 那条、可 .env 里没有 key（装成 exe 之后根本没有 .env 文件），
   // 或者选中的是生图那条：别报「API Key 不能为空」，退到界面里已经配好 key 的第一套能说话的模型。
   if (!config.apiKey || !pick) {
-    const withKey = models.find((m) => m && m.baseURL && m.model && m.apiKey && normKind(m.kind) !== KIND_IMAGE);
+    const withKey = models.find((m) => m && m.baseURL && m.model && m.apiKey && normKind(m.kind) === KIND_CHAT);
     if (withKey) {
       return {
         id: withKey.id,
@@ -321,6 +332,7 @@ export function endpointFor(id) {
     baseURL: trimSlash(pick.baseURL),
     apiKey: pick.apiKey || '',
     source: 'user',
+    kind: normKind(pick.kind),
     /* 见 activeEndpoint 里的说明：这一条说的是哪家的思考方言（可不填） */
     thinkingFormat: String(pick.thinkingFormat ?? ''),
     thinkingLevels: pick.thinkingLevels,
@@ -507,6 +519,11 @@ export function selectModel(id) {
   if (!id || !valid.has(id)) throw Object.assign(new Error('没有这个模型'), { status: 404 });
   if (id === ENV_ID && !envModel()) throw Object.assign(new Error('.env 里没有可用配置'), { status: 400 });
   if (id === ENV_ID && data.hideEnv) throw Object.assign(new Error('这条已经从列表里删掉了'), { status: 400 });
+  const _picked = data.models.find((m) => m && m.id === id);
+  if (_picked && normKind(_picked.kind) !== KIND_CHAT) {
+    const _word = normKind(_picked.kind) === KIND_VIDEO ? '生视频' : '生图';
+    throw Object.assign(new Error('「' + _word + '」模型不能设为默认聊天模型；在会话左上角切到它，发一句话就会生成'), { status: 400 });
+  }
   data.activeId = id;
   writeRaw(data);
   return listModels();
@@ -581,6 +598,7 @@ export async function testModel(input = {}) {
   if (!ep.apiKey) throw Object.assign(new Error('API Key 不能为空'), { status: 400 });
 
   if (kind === KIND_IMAGE) return await testImageModel(ep);
+  if (kind === KIND_VIDEO) return await testVideoModel(ep);
 
   const started = Date.now();
   // 测连通：这家服务商响应飘得厉害（实测最慢飘到 9 秒以上），所以
@@ -711,6 +729,54 @@ async function testImageModel(ep) {
     );
   }
   return { ok: true, kind: KIND_IMAGE, ms, model: ep.model, baseURL: trimSlash(ep.baseURL) };
+}
+
+/**
+ * 生视频那条的「测连通」：只验证地址能到、Key 能过、模型在列表里 —— 不真去生成。
+ *
+ * 为什么不跟生图一样真画一张：视频一条要跑几分钟、按秒计费（一条几块到十几块），
+ * 点一下「测连通」就下单太贵了。这里改成读 /models：401/403 说明 Key 不对，
+ * 列表里没有它说明模型名或渠道不对；都过了就说明地址和身份没问题，真正生成留到聊天里。
+ */
+async function testVideoModel(ep) {
+  const started = Date.now();
+  let res;
+  try {
+    res = await fetch(`${trimSlash(ep.baseURL)}/models`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${ep.apiKey}` },
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (err) {
+    const msg = err?.name === 'TimeoutError' ? '等了 30 秒还没连上' : `连不上：${err?.message ?? err}`;
+    throw Object.assign(new Error(msg), { status: 502 });
+  }
+  const ms = Date.now() - started;
+  const text = await res.text().catch(() => '');
+  if (!res.ok) {
+    throw Object.assign(new Error(humanTextOf(text, `接口回了 ${res.status}`)), { status: 502 });
+  }
+  let ids = [];
+  try {
+    const json = JSON.parse(text);
+    ids = (Array.isArray(json?.data) ? json.data : [])
+      .map((x) => (typeof x === 'string' ? x : x?.id))
+      .filter(Boolean);
+  } catch { /* 不是 JSON 也当列表没给 */ }
+  if (ids.length && !ids.includes(ep.model)) {
+    throw Object.assign(
+      new Error('这个地址的模型列表里没有「' + ep.model + '」—— 核对模型名（视频模型要在服务商那边开通）'),
+      { status: 502 },
+    );
+  }
+  return {
+    ok: true,
+    kind: KIND_VIDEO,
+    ms,
+    model: ep.model,
+    baseURL: trimSlash(ep.baseURL),
+    listChecked: ids.length ? 'listed' : 'unlisted',
+  };
 }
 
 /** 给提示词/顶栏用的一句话描述。 */

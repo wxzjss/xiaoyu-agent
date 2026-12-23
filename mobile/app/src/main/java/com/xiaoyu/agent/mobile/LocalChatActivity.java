@@ -92,6 +92,15 @@ public class LocalChatActivity extends Activity {
     private static final String K_BASE = "base";
     private static final String K_KEY = "key";
     private static final String K_MODEL = "model";
+    /**
+     * 【2026-12-23 加·手机版生图】
+     *
+     * 生图模型单独一组配置（地址 / 密钥 / 模型名），三项都留空时地址和密钥回落到
+     * 上面那组聊天配置 —— 主人在同一家中转上聊天又画图时只填模型名就行。
+     */
+    private static final String K_IMG_BASE = "img_base";
+    private static final String K_IMG_KEY = "img_key";
+    private static final String K_IMG_MODEL = "img_model";
     private static final String K_SYS = "sys";
     /**
      * 【2026-11-23 加】内置联网开关。
@@ -366,6 +375,15 @@ public class LocalChatActivity extends Activity {
         boolean pinned = false;
         /** 【0.9.52 加】最后动过的时间，侧边栏按它倒序（老的存档是 0，稳定排序保持原顺序） */
         long updatedAt = 0L;
+        /**
+         * 【2026-12-23 加·生图模型会话】
+         *
+         * "image" = 这个会话用生图模型：发一句话直接画图，带图/说「改最近那张」走改图。
+         * 空串或 "chat" = 普通语言模型会话。跟桌面端「会话切生图模型」同一套语义。
+         */
+        String kind = "";
+        /** 【2026-12-23 加】本会话最近一张图的文件名（chat-images 里的裸名），改图时当参考图 */
+        String lastImage = "";
 
         Session(String id, JSONArray messages) {
             this.id = id;
@@ -494,6 +512,8 @@ public class LocalChatActivity extends Activity {
         boolean ticking;
         /** 上一次 pump 的时间戳（算 dt 用） */
         long lastTickAt;
+        /** 【2026-12-23 加】本轮 generate_image 工具画出来的图片文件名（非空就挂到这条回复上） */
+        final List<String> producedImages = new ArrayList<>();
 
         Turn(Session session, String url, String key, byte[] payload) {
             this.session = session;
@@ -1244,9 +1264,14 @@ public class LocalChatActivity extends Activity {
         subtitle.setText(storeReadOnly ? "存档只读" : "本机独立聊天");
         subtitle.setContentDescription(storeReadOnly ? "旧存档无法读取，本次聊天不会覆盖它"
                 : "本机独立聊天，模型接口 " + hostOf(base));
-        modelBtn.setText("模型 · " + model + " ▾");
-        modelBtn.setContentDescription("切换当前会话模型，当前：" + model);
-        thinkingBtn.setVisibility(support == ThinkingSupport.NONE ? View.GONE : View.VISIBLE);
+        modelBtn.setText(isImageSession(activeSession)
+                ? "生图 · " + clip(displayModelFor(activeSession), 24) + " ▾"
+                : "模型 · " + clip(modelFor(activeSession), 24) + " ▾");
+        modelBtn.setContentDescription(isImageSession(activeSession)
+                ? "切换当前会话生图，当前：" + clip(displayModelFor(activeSession), 24)
+                : "切换当前会话模型，当前：" + clip(modelFor(activeSession), 24));
+        thinkingBtn.setVisibility(support == ThinkingSupport.NONE || isImageSession(activeSession)
+                ? View.GONE : View.VISIBLE);
         /* 【2026-11-23 改】主人要的文案是「当前思考强度：默认」。
          * 手机上这颗胶囊在右侧、空间有限，用「思考强度 · 默认 ▾」——
          * 语义一样、少两个字，390dp 下不会把模型胶囊挤掉。 */
@@ -3024,6 +3049,45 @@ public class LocalChatActivity extends Activity {
         return session.modelOverride.isEmpty() ? defaultModel() : session.modelOverride;
     }
 
+    /* ─────────────── 生图模型（2026-12-23 加） ─────────────── */
+
+    private static boolean isImageSession(Session session) {
+        return session != null && "image".equals(session.kind);
+    }
+
+    /** 生图接口地址：单独填了就用它，没填回落到聊天接口地址。 */
+    private String imageBase() {
+        String v = sp.getString(K_IMG_BASE, "").trim();
+        return v.isEmpty() ? sp.getString(K_BASE, DEFAULT_BASE) : v;
+    }
+
+    /** 生图密钥：同理回落。 */
+    private String imageKey() {
+        String v = sp.getString(K_IMG_KEY, "").trim();
+        return v.isEmpty() ? sp.getString(K_KEY, "").trim() : v;
+    }
+
+    /** 默认生图模型名（设置里填的那个，可以为空 = 还没配）。 */
+    private String imageModel() {
+        return sp.getString(K_IMG_MODEL, "").trim();
+    }
+
+    /** 生图会话当前显示的模型名：会话覆盖 > 默认生图模型 > 提示没配。 */
+    private String displayModelFor(Session session) {
+        if (isImageSession(session)) {
+            if (session != null && !session.modelOverride.isEmpty()) return session.modelOverride;
+            String m = imageModel();
+            return m.isEmpty() ? "未配置" : m;
+        }
+        return modelFor(session);
+    }
+
+    /** 生图会话真正用的模型名（没配就是空串，发消息时提示去设置）。 */
+    private String imageModelFor(Session session) {
+        if (session != null && !session.modelOverride.isEmpty()) return session.modelOverride;
+        return imageModel();
+    }
+
     /**
      * 【2026-11-23 加·人设按会话】
      *
@@ -3044,16 +3108,19 @@ public class LocalChatActivity extends Activity {
     private void showSessionModel() {
         if (activeTurn != null) return;
         Session target = activeSession;
-        EditText field = Ui.input(this, defaultModel(), true);
-        field.setText(target.modelOverride);
-        field.setSelectAllOnFocus(true);
-
         /**
-         * 【0.9.54 改】系统弹窗换成自绘 sheet，跟重命名同一个路子。
-         * 三个按钮的排列也理清了：左边「用默认模型」（次要动作）、
-         * 右边「取消 / 保存」。系统弹窗那块是「左中右」三段式，
-         * 中间突兀地夹一个按钮，手机上离拇指还远。
+         * 【2026-12-23 改·会话可切「语言模型 / 生图模型」】
+         *
+         * 跟桌面端左上角那个切换一个意思：
+         *   · 语言模型会话 —— 聊天；要画图时模型自己调 generate_image 工具；
+         *   · 生图模型会话 —— 发一句话直接画图；带图、或者说「把最近那张改成…」走改图，
+         *     改的是本会话最近一张图（上次发的图或上次画出来的图）。
+         * 两种会话的模型 ID 各记各的：切过去再切回来，原来填的模型不会被冲掉。
          */
+        final boolean[] kindImage = {isImageSession(target)};
+        final String[] chatOverride = {isImageSession(target) ? "" : target.modelOverride};
+        final String[] imgOverride = {isImageSession(target) ? target.modelOverride : ""};
+
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
@@ -3061,17 +3128,70 @@ public class LocalChatActivity extends Activity {
         card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
 
         card.addView(Ui.text(this, "当前会话模型", 17, Ui.TEXT, true));
-        TextView tip = Ui.text(this, "填当前接口支持的模型 ID。留空时跟随默认模型。", 13, Ui.DIM, false);
+
+        /* 两选一：语言模型 / 生图模型 */
+        LinearLayout kindRow = Ui.row(this);
+        LinearLayout.LayoutParams krp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        krp.topMargin = Ui.dp(this, 10);
+        final TextView chipChat = Ui.text(this, "语言模型", 14, Ui.DIM, true);
+        final TextView chipImage = Ui.text(this, "生图模型", 14, Ui.DIM, true);
+        chipChat.setPadding(Ui.dp(this, 12), Ui.dp(this, 7), Ui.dp(this, 12), Ui.dp(this, 7));
+        chipImage.setPadding(Ui.dp(this, 12), Ui.dp(this, 7), Ui.dp(this, 12), Ui.dp(this, 7));
+        chipChat.setGravity(Gravity.CENTER);
+        chipImage.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams halfLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        kindRow.addView(chipChat, halfLp);
+        LinearLayout.LayoutParams halfLp2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        halfLp2.leftMargin = Ui.dp(this, 8);
+        kindRow.addView(chipImage, halfLp2);
+        card.addView(kindRow, krp);
+
+        final TextView tip = Ui.text(this, "", 13, Ui.DIM, false);
         tip.setLineSpacing(Ui.dp(this, 3), 1f);
         LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tp.topMargin = Ui.dp(this, 6);
+        tp.topMargin = Ui.dp(this, 8);
         card.addView(tip, tp);
 
+        final EditText field = Ui.input(this, "模型 ID", true);
+        field.setSelectAllOnFocus(true);
         LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ep.topMargin = Ui.dp(this, 12);
+        ep.topMargin = Ui.dp(this, 10);
         card.addView(field, ep);
+
+        final Runnable refresh = () -> {
+            boolean img = kindImage[0];
+            field.setText(img ? imgOverride[0] : chatOverride[0]);
+            field.setHint(img
+                    ? (imageModel().isEmpty() ? "生图模型 ID，如 gpt-image-1" : "留空用默认生图模型：" + imageModel())
+                    : "语言模型 ID，如 deepseek-flash");
+            tip.setText(img
+                    ? "生图会话：发一句话直接画图；带图、或说「把最近那张改成…」会改本会话最近一张图，画完自动记住新图。"
+                    : "语言模型会话：正常聊天；要画图时它会自己调生图模型生成图片。留空跟随默认模型。");
+            chipChat.setTextColor(img ? Ui.DIM : Ui.ACCENT);
+            chipImage.setTextColor(img ? Ui.ACCENT : Ui.DIM);
+            chipChat.setBackground(Ui.roundStroke(img ? Ui.PANEL : Ui.chipSolid(),
+                    img ? Ui.LINE : Ui.ACCENT, 999, LocalChatActivity.this));
+            chipImage.setBackground(Ui.roundStroke(!img ? Ui.PANEL : Ui.chipSolid(),
+                    !img ? Ui.LINE : Ui.ACCENT, 999, LocalChatActivity.this));
+        };
+        chipChat.setOnClickListener(v -> {
+            if (kindImage[0]) {
+                kindImage[0] = false;
+                refresh.run();
+            }
+        });
+        chipImage.setOnClickListener(v -> {
+            if (!kindImage[0]) {
+                kindImage[0] = true;
+                refresh.run();
+            }
+        });
+        refresh.run();
 
         LinearLayout buttons = Ui.row(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
@@ -3079,7 +3199,7 @@ public class LocalChatActivity extends Activity {
         useDefault.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
         useDefault.setOnClickListener(v -> {
             closeSheet();
-            setSessionModel(target, "");
+            setSessionModel(target, kindImage[0] ? "image" : "", "");
         });
         buttons.addView(useDefault, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
@@ -3092,7 +3212,8 @@ public class LocalChatActivity extends Activity {
         save.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
         save.setOnClickListener(v -> {
             closeSheet();
-            setSessionModel(target, field.getText().toString().trim());
+            setSessionModel(target, kindImage[0] ? "image" : "",
+                    field.getText().toString().trim());
         });
         buttons.addView(save);
         card.addView(buttons);
@@ -3100,13 +3221,17 @@ public class LocalChatActivity extends Activity {
         showSheetLayer(card, true);
     }
 
-    private void setSessionModel(Session target, String modelOverride) {
-        if (activeTurn != null || activeSession != target || target.modelOverride.equals(modelOverride)) return;
-        String previousModel = modelFor(target);
+    private void setSessionModel(Session target, String kind, String modelOverride) {
+        if (activeTurn != null || activeSession != target) return;
+        String newKind = "image".equals(kind) ? "image" : "";
+        if (newKind.equals(target.kind) && target.modelOverride.equals(modelOverride)) return;
+        target.kind = newKind;
         target.modelOverride = modelOverride;
-        if (!previousModel.equals(modelFor(target))) target.thinking = ThinkingLevel.DEFAULT;
+        target.thinking = ThinkingLevel.DEFAULT;
         save();
         updateHeader();
+        /* 会话从「生图」切回「聊天」时，副标题/空状态等也顺手刷新一下 */
+        if (target.messages.length() == 0) render();
     }
 
     private void showSessionThinking() {
@@ -3414,6 +3539,13 @@ public class LocalChatActivity extends Activity {
         eKey.setText(sp.getString(K_KEY, ""));
         final EditText eModel = Ui.input(this, DEFAULT_MODEL, true);
         eModel.setText(sp.getString(K_MODEL, DEFAULT_MODEL));
+        /* 【2026-12-23 加·生图模型】地址和密钥留空就用上面聊天那组，只填模型名也能用 */
+        final EditText eImgBase = Ui.input(this, "留空同上面的接口地址", true);
+        eImgBase.setText(sp.getString(K_IMG_BASE, ""));
+        final EditText eImgKey = Ui.input(this, "留空同上面的密钥", true);
+        eImgKey.setText(sp.getString(K_IMG_KEY, ""));
+        final EditText eImgModel = Ui.input(this, "如 gpt-image-1 / doubao-seedream-3-0-t2i-250415", true);
+        eImgModel.setText(sp.getString(K_IMG_MODEL, ""));
 
         /**
          * 【2026-11-23 删·主人要求「模型设置里不要有人设/系统提示」】
@@ -3431,6 +3563,12 @@ public class LocalChatActivity extends Activity {
         col.addView(eKey);
         col.addView(label("默认模型名"));
         col.addView(eModel);
+        col.addView(label("生图模型名（生图 / 改图用，可留空以后再填）"));
+        col.addView(eImgModel);
+        col.addView(label("生图接口地址（留空同上面的接口地址）"));
+        col.addView(eImgBase);
+        col.addView(label("生图密钥（留空同上面的密钥）"));
+        col.addView(eImgKey);
 
         /**
          * 【2026-11-23 加·联开关】
@@ -3525,6 +3663,9 @@ public class LocalChatActivity extends Activity {
                     .putString(K_BASE, base)
                     .putString(K_KEY, eKey.getText().toString().trim())
                     .putString(K_MODEL, model)
+                    .putString(K_IMG_BASE, eImgBase.getText().toString().trim())
+                    .putString(K_IMG_KEY, eImgKey.getText().toString().trim())
+                    .putString(K_IMG_MODEL, eImgModel.getText().toString().trim())
                     .putBoolean(K_TOOLS, cbTools.isChecked())
                     .apply();
             closeSheet();
@@ -5502,10 +5643,28 @@ public class LocalChatActivity extends Activity {
             if (pendingImages.isEmpty()) return;
             text = "看看这张图";
         }
-        if (!hasKey()) return;
+        if (!hasKeyFor(activeSession)) return;
         List<String> urls = pendingImageUrls();
         input.setText("");
         startTurn(text, urls);
+    }
+
+    /** 【2026-12-23 加】按会话类型检查密钥：生图会话看生图密钥 / 生图模型名。 */
+    private boolean hasKeyFor(Session session) {
+        if (isImageSession(session)) {
+            if (imageKey().isEmpty()) {
+                Toast.makeText(this, "请先填写生图密钥（或主密钥）", Toast.LENGTH_LONG).show();
+                showSettings();
+                return false;
+            }
+            if (imageModelFor(session).isEmpty()) {
+                Toast.makeText(this, "请先在设置里填生图模型名", Toast.LENGTH_LONG).show();
+                showSettings();
+                return false;
+            }
+            return true;
+        }
+        return hasKey();
     }
 
     private boolean hasKey() {
@@ -5521,7 +5680,7 @@ public class LocalChatActivity extends Activity {
     /** 重试用：历史里已经有一条没答上的用户消息，直接再问一遍。 */
     private void retryLast() {
         if (activeTurn != null) return;
-        if (!hasKey()) return;
+        if (!hasKeyFor(activeSession)) return;
         JSONArray msgs = activeSession.messages;
         if (msgs.length() == 0) return;
         JSONObject last = msgs.optJSONObject(msgs.length() - 1);
@@ -5539,6 +5698,11 @@ public class LocalChatActivity extends Activity {
      * @param images   随这条消息一起发的图片（base64 data URL 列表）；null/空 = 纯文字
      */
     private void startTurn(String userText, List<String> images) {
+        /* 【2026-12-23 加·生图模型会话】不走聊天接口、也不带工具循环，直接走生图/改图 */
+        if (isImageSession(activeSession)) {
+            startImageTurn(userText, images);
+            return;
+        }
         String key = sp.getString(K_KEY, "").trim();
         String base = sp.getString(K_BASE, DEFAULT_BASE);
         String url = chatUrl(base);
@@ -5684,6 +5848,165 @@ public class LocalChatActivity extends Activity {
             turn.thinkBox = null;
         }
         new Thread(() -> runTurn(turn), "local-chat").start();
+    }
+
+    /**
+     * 【2026-12-23 加·生图模型会话的一轮】
+     *
+     * 跟 startTurn 平行的另一条路：不拼 messages、发聊天接口，而是
+     *   · 没参考图 → /images/generations 纯文字画
+     *   · 有参考图 → /images/edits 改图
+     * 参考图怎么挑，跟桌面端媒体分流轮同一套判据：
+     *   ① 这次消息里带了图 → 用最后一张（主人刚发的那张）；
+     *   ② 没带图 → 只有「像在改图」的话（改/最近那张/背景…）且本会话最近一张图还在盘上，才拿它改；
+     *      否则就当作纯文字画新图（「画一只鲸鱼」不会莫名叠到上一张上）。
+     * 画完/改完把新图记成会话最近一张图，下回「把最近那张改成…」才接得上。
+     */
+    private void startImageTurn(String userText, List<String> images) {
+        Session target = activeSession;
+        String base = imageBase();
+        String key = imageKey();
+        String model = imageModelFor(target);
+        if (model.isEmpty()) {
+            Toast.makeText(this, "请先在设置里填生图模型名", Toast.LENGTH_LONG).show();
+            showSettings();
+            return;
+        }
+        if (key.isEmpty()) {
+            Toast.makeText(this, "请先填写生图密钥（或主密钥）", Toast.LENGTH_LONG).show();
+            showSettings();
+            return;
+        }
+        String prompt;
+        String refPath = "";
+        Turn turn;
+        try {
+            List<String> keptNames = saveImagesForArchive(images);
+            if (userText != null) {
+                JSONObject raw = new JSONObject().put("role", "user")
+                        .put("content", contentOf(userText, images));
+                JSONObject archived = new JSONObject().put("role", "user")
+                        .put("content", flatText(raw.get("content")));
+                if (!keptNames.isEmpty()) {
+                    JSONArray arr = new JSONArray();
+                    for (String n : keptNames) arr.put(n);
+                    archived.put("images", arr);
+                }
+                target.messages.put(archived);
+                target.updatedAt = System.currentTimeMillis();
+                prompt = userText;
+            } else {
+                prompt = lastUserPlainText(target);
+                if (prompt.isEmpty()) return;
+            }
+            if (!keptNames.isEmpty()) {
+                /* 主人这次带来了图：它既是参考图，也成为会话新的「最近一张图」 */
+                String newest = keptNames.get(keptNames.size() - 1);
+                target.lastImage = newest;
+                File f = imageFile(newest);
+                if (f != null) refPath = f.getAbsolutePath();
+            } else if (!target.lastImage.isEmpty()
+                    && com.xiaoyu.agent.mobile.net.ImageGen.looksLikeEditPrompt(prompt)) {
+                File f = imageFile(target.lastImage);
+                if (f != null) refPath = f.getAbsolutePath();
+            }
+            turn = new Turn(target, "", key, new byte[0]);
+            turn.messages = new JSONArray();
+            turn.extraBody = new JSONObject();
+        } catch (Exception e) {
+            Toast.makeText(this, "无法组装生图请求", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        activeTurn = turn;
+        setBusy(true);
+        clearPendingImages(true);
+        save();
+        scrollToBottomNext = true;
+        render();
+        turn.bubble = addBubble("assistant", refPath.isEmpty() ? "正在画图…" : "正在改图…");
+        final String p = prompt;
+        final String r = refPath;
+        new Thread(() -> runImageTurn(turn, p, model, base, key, r), "local-image").start();
+    }
+
+    /** 重新生成时取最后一条用户消息的文字：去掉 [图片] 占位，留真实那句话。 */
+    private static String lastUserPlainText(Session session) {
+        for (int i = session.messages.length() - 1; i >= 0; i--) {
+            JSONObject m = session.messages.optJSONObject(i);
+            if (m == null || !"user".equals(m.optString("role"))) continue;
+            String t = flatText(m.opt("content")).replaceAll("\\[图片(?: ×\\d+)?\\]", "").trim();
+            if (!t.isEmpty() && !"看看这张图".equals(t)) return t;
+        }
+        return "";
+    }
+
+    private void runImageTurn(Turn turn, String prompt, String model, String base, String key, String refPath) {
+        String saved = null;
+        String err = null;
+        try {
+            turn.throwIfCancelled();
+            byte[] out;
+            if (refPath.isEmpty()) {
+                out = com.xiaoyu.agent.mobile.net.ImageGen.generate(base, key, model, prompt);
+            } else {
+                File rf = new File(refPath);
+                out = com.xiaoyu.agent.mobile.net.ImageGen.edit(
+                        base, key, model, prompt, readAllBytes(rf), rf.getName());
+            }
+            if (turn.cancelled) return;
+            saved = com.xiaoyu.agent.mobile.net.ImageGen.save(imagesDir(), out);
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            err = (msg == null || msg.isEmpty()) ? e.getClass().getSimpleName() : msg;
+        }
+        if (turn.cancelled) return;
+        final String savedName = saved;
+        final String finalErr = err;
+        ui.post(() -> finishImageTurn(turn, refPath, savedName, finalErr));
+    }
+
+    private void finishImageTurn(Turn turn, String refPath, String savedName, String error) {
+        if (!isCurrentTurn(turn)) return;
+        if (error != null || savedName == null) {
+            activeTurn = null;
+            setBusy(false);
+            removeReplyBubble(turn);
+            addErrorBubble((refPath.isEmpty() ? "画图失败：" : "改图失败：")
+                    + (error == null ? "没拿到图片" : error));
+            scrollToBottomReliably();
+            return;
+        }
+        String reply = refPath.isEmpty() ? "画好了，图在下面" : "改好了，图在下面";
+        try {
+            JSONObject keep = new JSONObject().put("role", "assistant").put("content", reply);
+            keep.put("images", new JSONArray().put(savedName));
+            turn.session.messages.put(keep);
+            turn.session.lastImage = savedName;
+            turn.session.updatedAt = System.currentTimeMillis();
+            save();
+        } catch (JSONException e) {
+            /* 存不下也算画出来了：图已经在盘上，下面 render 从内存里照样显示 */
+            try {
+                turn.session.messages.put(new JSONObject().put("role", "assistant")
+                        .put("content", reply).put("images", new JSONArray().put(savedName)));
+            } catch (Throwable ignored) {}
+        }
+        activeTurn = null;
+        setBusy(false);
+        boolean atBottom = !scroll.canScrollVertically(1);
+        render();
+        if (atBottom) scrollToBottomReliably();
+    }
+
+    private static byte[] readAllBytes(File f) throws Exception {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        }
     }
 
     /**
@@ -6101,7 +6424,8 @@ public class LocalChatActivity extends Activity {
                             @Override
                             public void onSendFile(String path) {
                             }
-                        }, buildRegistry(turn.url, turn.key, modelFor(turn.session), turn.extraBody))
+                        }, buildRegistry(turn.url, turn.key, modelFor(turn.session), turn.extraBody,
+                                turn.producedImages))
                         .model(modelFor(turn.session))
                         .extra(turn.extraBody);
                 turn.toolLoop = loop;
@@ -6163,7 +6487,7 @@ public class LocalChatActivity extends Activity {
      * 文件区的 Context 也可能换了（比如 Activity 重建）。重建成本极低（就是几个对象）。
      */
     private com.xiaoyu.agent.mobile.net.ToolRegistry buildRegistry() {
-        return buildRegistry(null, null, null, null);
+        return buildRegistry(null, null, null, null, null);
     }
 
     /**
@@ -6178,8 +6502,52 @@ public class LocalChatActivity extends Activity {
      * 模型自己决定什么时候派、派几件事。挂在表里，模型才知道它存在（指令里能看见）。
      */
     private com.xiaoyu.agent.mobile.net.ToolRegistry buildRegistry(
-            String url, String key, String model, org.json.JSONObject extraBody) {
+            String url, String key, String model, org.json.JSONObject extraBody,
+            final List<String> producedImages) {
         com.xiaoyu.agent.mobile.net.ToolRegistry reg = new com.xiaoyu.agent.mobile.net.ToolRegistry();
+        /**
+         * 【2026-12-23 加·生图工具】
+         *
+         * 挂在注册表里，语言模型才会知道「画图可以调 generate_image」。
+         * 生图配置每次现取（主人刚在设置里填完不用重启），画出来的图立即回传给
+         * 本轮 producedImages —— 回复落地时挂到这条消息上，界面就显示出图了。
+         */
+        reg.add(new com.xiaoyu.agent.mobile.net.ImageGenTool(new com.xiaoyu.agent.mobile.net.ImageGenTool.Host() {
+            @Override
+            public String imageBase() {
+                return LocalChatActivity.this.imageBase();
+            }
+
+            @Override
+            public String imageKey() {
+                return LocalChatActivity.this.imageKey();
+            }
+
+            @Override
+            public String imageModel() {
+                return LocalChatActivity.this.imageModel();
+            }
+
+            @Override
+            public String lastImagePath() {
+                Session s = activeSession;
+                if (s == null || s.lastImage.isEmpty()) return "";
+                File f = imageFile(s.lastImage);
+                return f == null ? "" : f.getAbsolutePath();
+            }
+
+            @Override
+            public File imagesDir() {
+                return LocalChatActivity.this.imagesDir();
+            }
+
+            @Override
+            public void onImageMade(String fileName) {
+                Session s = activeSession;
+                if (s != null) s.lastImage = fileName;
+                if (producedImages != null) producedImages.add(fileName);
+            }
+        }));
         /* 联网：web_search / fetch_url —— 这个永远有，不依赖任何运行时状态 */
         reg.add(com.xiaoyu.agent.mobile.net.NetTools.searchTool());
         reg.add(com.xiaoyu.agent.mobile.net.NetTools.fetchTool());
@@ -6448,6 +6816,17 @@ public class LocalChatActivity extends Activity {
             if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
         }
         /**
+         * 【2026-12-23 加】这一轮 generate_image 画过图：气泡里得把图也画出来。
+         * 占位气泡是纯 TextView，挂不了 ImageView —— 直接整列重画一次，读的是刚落盘的存档
+         * （里面的 images 已经写进那条 assistant 消息了）。
+         */
+        if (!turn.producedImages.isEmpty()) {
+            boolean atBottom = !scroll.canScrollVertically(1);
+            render();
+            if (atBottom) scrollToBottomReliably();
+            return;
+        }
+        /**
          * 【2026-11-23 加·她说完之后能出声】
          *
          * 开关在「小鱼说话」面板里（K_TTS_AUTO）。默认**关** ——
@@ -6548,6 +6927,12 @@ public class LocalChatActivity extends Activity {
                  * 只存纯文本，不含任何请求字段 —— 下次发给模型的是 content，不带 reasoning。 */
                 if (turn.reasoning.length() > 0) {
                     keep.put("reasoning", turn.reasoning.toString());
+                }
+                /* 【2026-12-23 加】generate_image 画出来的图挂在回复上，重开这个会话还看得见 */
+                if (!turn.producedImages.isEmpty()) {
+                    JSONArray imgs = new JSONArray();
+                    for (String n : turn.producedImages) imgs.put(n);
+                    keep.put("images", imgs);
                 }
                 turn.session.messages.put(keep);
                 save();
@@ -6833,6 +7218,8 @@ public class LocalChatActivity extends Activity {
                 JSONObject entry = new JSONObject().put("id", session.id).put("messages", session.messages);
                 if (!session.modelOverride.isEmpty()) entry.put("modelOverride", session.modelOverride);
                 if (session.thinking != ThinkingLevel.DEFAULT) entry.put("thinking", session.thinking.id);
+                if (!session.kind.isEmpty()) entry.put("kind", session.kind);
+                if (!session.lastImage.isEmpty()) entry.put("lastImage", session.lastImage);
                 if (!TextUtils.isEmpty(session.persona)) entry.put("persona", session.persona);
                 // 【0.9.52】新字段都可选：老版本读到会忽略，新版本读老存档就是空/假/0
                 if (!TextUtils.isEmpty(session.title)) entry.put("title", session.title);
@@ -6886,6 +7273,9 @@ public class LocalChatActivity extends Activity {
                 Session session = new Session((String) id, validateMessages(entry.getJSONArray("messages")));
                 session.modelOverride = messageText(entry, "modelOverride").trim();
                 session.thinking = ThinkingLevel.fromId(messageText(entry, "thinking"));
+                session.kind = "image".equals(messageText(entry, "kind")) ? "image" : "";
+                String lastImg = messageText(entry, "lastImage").trim();
+                session.lastImage = imageFile(lastImg) != null ? lastImg : "";
                 session.persona = messageText(entry, "persona");
                 session.title = messageText(entry, "title").trim();
                 session.pinned = entry.optBoolean("pinned", false);

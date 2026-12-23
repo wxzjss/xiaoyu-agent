@@ -2979,6 +2979,7 @@
     }
     .mdlName .badge.env { color: var(--dim); border-color: var(--border); }
 .mdlName .badge.img { color: #c8a34a; border-color: #6b5527; }
+.mdlName .badge.vid { color: #7cc4ff; border-color: #2f5a7a; }
     /* 地址 / 模型名：输入框 + 预设下拉并排。输入框仍然能随便写，下拉只是省事 */
     .pickRow { display: flex; gap: 8px; align-items: stretch; }
     .pickRow input { flex: 1 1 auto; min-width: 0; }
@@ -5667,7 +5668,8 @@
             <label>这条拿来干嘛</label>
             <div class="mdlKindRow">
               <label class="mdlKind"><input type="radio" name="mdlKind" value="chat" id="mdlKindChat" checked /><span>说话 / 干活</span></label>
-              <label class="mdlKind"><input type="radio" name="mdlKind" value="image" id="mdlKindImage" /><span>出图</span></label>
+              <label class="mdlKind"><input type="radio" name="mdlKind" value="image" id="mdlKindImage" /><span>生图</span></label>
+              <label class="mdlKind"><input type="radio" name="mdlKind" value="video" id="mdlKindVideo" /><span>生视频</span></label>
             </div>
           </div>
         </div>
@@ -10512,6 +10514,7 @@ const TOOL_NICE = {
   t2s_convert: '繁转简',
   say: '念给主人听',
   send_file: '发文件',
+  generate_image: '生图',
   // 【借鉴工具 2026-11-16】从 dsh / WorkBuddy / Claude Code 挑来重写的，中文名跟着「发文件」这套走
   edit_file: '改文件一小段',
   term_start: '开个终端',
@@ -21358,7 +21361,7 @@ function openCfgMenu(which) {
       const on = cfgState.isModelCustom ? cfgState.modelId === m.id : !cfgState.isModelCustom && m.active;
       b.innerHTML = '<span class="ck">' + (on ? '✓' : '') + '</span>';
       const nm = document.createElement('span');
-      nm.textContent = m.name;
+      nm.textContent = m.name + (m.kind === 'image' ? '（生图）' : m.kind === 'video' ? '（生视频）' : '');
       nm.style.overflow = 'hidden';
       nm.style.textOverflow = 'ellipsis';
       b.appendChild(nm);
@@ -23046,6 +23049,7 @@ const mdlBase = document.getElementById('mdlBase');
 const mdlKey = document.getElementById('mdlKey');
 const mdlKindChat = document.getElementById('mdlKindChat');
 const mdlKindImage = document.getElementById('mdlKindImage');
+const mdlKindVideo = document.getElementById('mdlKindVideo');
 const mdlKindHint = document.getElementById('mdlKindHint');
 // 「这一条怎么算钱」那四个格 + 币种（2026-11-03）
 const mdlPriceCny = document.getElementById('mdlPriceCny');
@@ -23644,10 +23648,11 @@ function openForm(model) {
   mdlBase.value = model ? model.baseURL : (first.base || mdlState.envDefaults?.baseURL || '');
   // 新加的时候，模型名一填上，名字也跟着填好（不用主人再写一遍）
   syncNameWithModel();
-  // 出图那条：单选要跟着这条的 kind 走，不然一编辑就被默默改回「说话」
-  const wantImage = Boolean(model) && model.kind === 'image';
-  if (mdlKindChat) mdlKindChat.checked = !wantImage;
-  if (mdlKindImage) mdlKindImage.checked = wantImage;
+  // 类型单选要跟着这条的 kind 走，不然一编辑就被默默改回「说话」
+  const kindOfForm = model ? String(model.kind || 'chat') : 'chat';
+  if (mdlKindChat) mdlKindChat.checked = kindOfForm === 'chat';
+  if (mdlKindImage) mdlKindImage.checked = kindOfForm === 'image';
+  if (mdlKindVideo) mdlKindVideo.checked = kindOfForm === 'video';
 
   // 价目回填：填过的四格 + 当时用的哪种钱。没填过就全空（= 照官方价）
   {
@@ -23759,8 +23764,9 @@ function formPayload() {
   // 编辑时 Key 留空 = 保留原来那个，不能拿空串把已有 Key 洗掉
   if (apiKey) payload.apiKey = apiKey;
   if (mdlEditing) payload.id = mdlEditing;
-  // 生图那条走另一个端点；不带着它，后端只能当聊天模型存，测连通也会问错地方
-  payload.kind = (mdlKindImage && mdlKindImage.checked) ? 'image' : 'chat';
+  // 生图/生视频走各自的生成端点；不带着它，后端只能当聊天模型存，测连通也会问错地方
+  payload.kind = (mdlKindVideo && mdlKindVideo.checked) ? 'video'
+    : (mdlKindImage && mdlKindImage.checked) ? 'image' : 'chat';
   /* 【2026-11-22 主人】价格四格那栏已经整块删了（模型面板里不再填价），
    * 所以这里**不再提交 price / priceCurrency**：
    *  · 真传 null 会把老模型上已经填过的自定义价洗掉 —— 那才是坑；
@@ -23801,12 +23807,20 @@ function paintModels() {
       b.textContent = '.env';
       nameLine.appendChild(b);
     }
-    // 出图那条标出来：它说不了话，点它「切过去」只会让下一句发不出去
+    // 生图/生视频那条标出来：它说不了话，点它「切过去」只会让下一句发不出去
     const isImage = m.kind === 'image';
+    const isVideo = m.kind === 'video';
+    const isMedia = isImage || isVideo;
     if (isImage) {
       const b = document.createElement('span');
       b.className = 'badge img';
-      b.textContent = '出图';
+      b.textContent = '生图';
+      nameLine.appendChild(b);
+    }
+    if (isVideo) {
+      const b = document.createElement('span');
+      b.className = 'badge vid';
+      b.textContent = '生视频';
       nameLine.appendChild(b);
     }
     const sub = document.createElement('div');
@@ -23896,12 +23910,14 @@ function paintModels() {
       row.appendChild(acts);
     }
 
-    if (isImage) {
-      // 出图那条不参与「正在用哪条」的切换：它没有聊天端点
-      row.title = '这条是出图用的，不参与「用哪条说话」的切换';
+    if (isMedia) {
+      // 生图/生视频那条不参与「正在用哪条」的切换：它们没有聊天端点
+      row.title = isVideo
+        ? '这条是生视频用的，不参与「用哪条说话」的切换；在会话左上角选它来生成视频'
+        : '这条是生图用的，不参与「用哪条说话」的切换；在会话左上角选它来生成图片';
       row.style.cursor = 'default';
     }
-    row.onclick = isImage ? null : async () => {
+    row.onclick = isMedia ? null : async () => {
       if (m.id === mdlState.activeId) return;
       const r = await fetch('/api/models/select', {
         method: 'POST',
@@ -24216,7 +24232,7 @@ document.getElementById('mdlTest').onclick = async () => {
 
     /* ---------- 别的预设：老样子 ---------- */
     if (!payload.model || !payload.baseURL) { clearFormHint('err', '地址和模型名先填上'); return; }
-    clearFormHint('', '正在连…');
+    clearFormHint('', payload.kind === 'video' ? '正在连（只查模型列表，不会自动生成视频）…' : '正在连…');
     const res = await fetch('/api/models/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -24244,9 +24260,11 @@ document.getElementById('mdlSave').onclick = async () => {
     const r = await jsonOrError(res);
     mdlState = r;
     // 主人要求：编辑保存后自动启用这条模型（不用再手动点一下行）
+    // 但生图/生视频不是聊天模型，不能顶掉默认聊天模型，也不该去调 select（后端会拒）
     try {
       const savedId = r && r.model && r.model.id;
-      if (savedId && mdlState.activeId !== savedId) {
+      const savedKind = r && r.model && r.model.kind;
+      if (savedId && mdlState.activeId !== savedId && savedKind === 'chat') {
         const sel = await fetch('/api/models/select', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

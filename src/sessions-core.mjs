@@ -320,6 +320,8 @@ function shapeSession(id, raw) {
     edits: Array.isArray(raw.edits) ? raw.edits : [],
     // 老会话没有这个字段 -> 当人设档处理，不去补写盘
     mode: raw.mode && typeof raw.mode === 'object' && raw.mode.word ? { word: String(raw.mode.word), since: Number(raw.mode.since) || 0 } : null,
+    // 这个会话最近一张图（生图/改图接着用）；没记过就是空串
+    _lastImage: typeof raw._lastImage === 'string' ? raw._lastImage : '',
   };
 }
 
@@ -556,6 +558,8 @@ export function saveSession(session, _attempt = 0) {
     /* 【2026-11-18】名字是谁起的 —— 见 renameSession 的注释。
      * 只在有值时写，别给老会话平白多一个字段。 */
     ...(session.titleBy ? { titleBy: String(session.titleBy) } : {}),
+    // 这个会话最近一张图（生图/改图接着用）。没记过就不写，老会话不多余字段。
+    ...(session._lastImage ? { _lastImage: String(session._lastImage) } : {}),
   };
   /**
    * 【删过的指纹跟着落盘】2026-10-29

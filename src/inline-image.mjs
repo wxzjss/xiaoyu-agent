@@ -30,6 +30,7 @@
  *   const tail = sink.flush();   // 收尾别忘了 flush
  */
 import { savePng } from './gen-image.mjs';
+import { saveVideoBuffer } from './gen-video.mjs';
 
 /** 一张图最多收多少 base64 字（约 30MB 的 PNG）。超了就砍掉，别把内存吃干净。 */
 const INLINE_B64_MAX = 40 * 1024 * 1024;
@@ -41,26 +42,41 @@ function isB64Char(c) {
     || c === '\n' || c === '\r' || c === ' ' || c === '\t';
 }
 
-/** 正文尾巴上如果是「图片前缀」的半截，剥掉它（否则正文里会留下 "![image_1](" ） */
+/** 正文尾巴上如果是「媒体前缀」的半截，剥掉它（否则正文里会留下 "![image_1](" ） */
 const MD_PREFIX_RE = /!\[[^\]]*\]\(\s*$/;
-const IMG_TAG_RE = /<img[^>]*src\s*=\s*["']?\s*$/i;
+const IMG_TAG_RE = /<(?:img|video)[^>]*src\s*=\s*["']?\s*$/i;
 
-/** "data:image/" 的所有前缀（流式可能切在任意位置，得认得出半截） */
-const MARKER = 'data:image/';
+/** 【2026-12-22】内联媒体不只图片：视频模型也可能把 `data:video/mp4;base64,…` 塞进正文 */
+const MARKERS = ['data:image/', 'data:video/'];
 
-/** idle 态恒定扣住末尾多少字不发（够容纳 markdown 的 `![xx](` 和 html 的 `<img src=`） */
+/** idle 态恒定扣住末尾多少字不发（够容纳 markdown 的 `![xx](` 和 html 的 `<video src=`） */
 const IDLE_HOLD = 24;
 const DATA_TAILS = (() => {
   const out = [];
-  for (let i = 1; i <= MARKER.length; i++) out.push(MARKER.slice(0, i));
+  for (const marker of MARKERS) {
+    for (let i = 1; i <= marker.length; i++) out.push(marker.slice(0, i));
+  }
   return out;
 })();
+
+/** 在 pending 里找最早出现的 `data:image/` 或 `data:video/` */
+function findMarker(s) {
+  let best = -1;
+  let mark = '';
+  for (const m of MARKERS) {
+    const i = s.indexOf(m);
+    if (i >= 0 && (best < 0 || i < best)) { best = i; mark = m; }
+  }
+  return { at: best, marker: mark };
+}
 
 export function makeInlineImageSink(prefix = 'inline') {
   let pending = '';               // 还没放行的尾巴
   let state = 'idle';             // idle | header | b64
   let b64 = '';
   let tooBig = false;
+  let mediaKind = 'image';        // image | video
+  let curMime = 'image/png';
   /**
    * 【2026-11-17 补·刚收完一张图时，它的 HTML 收尾符可能还在下一块里】
    *
@@ -96,7 +112,7 @@ export function makeInlineImageSink(prefix = 'inline') {
 
       for (;;) {
         if (state === 'idle') {
-          const at = pending.indexOf(MARKER);
+          const { at, marker } = findMarker(pending);
           if (at < 0) {
             /* 没有完整标记：扣住「可能是标记前半截」的尾巴，其余放行 */
             let hold = 0;
@@ -133,17 +149,19 @@ export function makeInlineImageSink(prefix = 'inline') {
         }
 
         if (state === 'header') {
-          const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,/.exec(pending);
+          const m = /^data:(image|video)\/([a-zA-Z0-9.+-]+)\s*;base64,/i.exec(pending);
           if (!m) {
             /* 头还没拼全（比如只到 "data:image/png;base6"），等下一块。
-             * 但给个上限：40 字还拼不出头，说明那句话里只是**提到了**
-             * data:image 这几个字，不是真图 —— 原样当文字放出去。 */
-            if (pending.length < 40) break;
+             * 但给个上限：60 字还拼不出头，说明那句话里只是**提到了**
+             * data:image / data:video 这几个字，不是真媒体 —— 原样当文字放出去。 */
+            if (pending.length < 60) break;
             out += pending;
             pending = '';
             reset();
             break;
           }
+          mediaKind = String(m[1]).toLowerCase() === 'video' ? 'video' : 'image';
+          curMime = mediaKind + '/' + String(m[2]).toLowerCase();
           pending = pending.slice(m[0].length);
           state = 'b64';
           b64 = '';
@@ -163,11 +181,14 @@ export function makeInlineImageSink(prefix = 'inline') {
           break;
         }
 
-        /* 遇到不属于 base64 的字符 = 这张图收完了（通常是 ) 或 " 或空格） */
+        /* 遇到不属于 base64 的字符 = 这张图/这段视频收完了（通常是 ) 或 " 或空格） */
         const rest = pending.slice(i);
         try {
           if (!tooBig) {
-            const saved = savePng(b64, prefix);
+            const saved = mediaKind === 'video'
+              ? saveVideoBuffer(b64, curMime, prefix)
+              : savePng(b64, prefix);
+            const _isVideo = mediaKind === 'video';
             /**
              * 把紧随其后的收尾符号顺手吃掉，别在正文里留下 ` />` `")` 这种碎渣：
              *   · markdown：`)`
@@ -184,17 +205,17 @@ export function makeInlineImageSink(prefix = 'inline') {
               if (rest[t] === '/' && rest[t + 1] === '>') t += 2;
               else if (rest[t] === '>') t++;
             }
-            images.push({ path: saved.path, caption: '' });
-            out += '（图已取出来，就是上面那张）';
+            images.push({ path: saved.path, caption: '', kind: mediaKind });
+            out += _isVideo ? '（视频已取出来，就是上面那个）' : '（图已取出来，就是上面那张）';
             pending = rest.slice(t);
             /* 收尾符可能还没到（`"` 到了、` />` 还在下一块）—— 标记一下，下一块开头削掉 */
             justClosed = !rest.slice(0, t).includes('>');
           } else {
-            out += '（这张图太大，超过程序的接收上限，已丢弃 —— 让它重新画一张小点的）';
+            out += '（这段媒体太大，超过程序的接收上限，已丢弃 —— 让它重新生成小点的）';
             pending = rest;
           }
         } catch {
-          out += '（图没取出来）';
+          out += '（媒体没取出来）';
           pending = rest;
         }
         reset();
@@ -235,14 +256,16 @@ export function makeInlineImageSink(prefix = 'inline') {
       if (state === 'b64') {
         if (b64 && !tooBig) {
           try {
-            const saved = savePng(b64, prefix);
-            images.push({ path: saved.path, caption: '' });
-            out += '（图已取出来，就是上面那张）';
+            const saved = mediaKind === 'video'
+              ? saveVideoBuffer(b64, curMime, prefix)
+              : savePng(b64, prefix);
+            images.push({ path: saved.path, caption: '', kind: mediaKind });
+            out += mediaKind === 'video' ? '（视频已取出来，就是上面那个）' : '（图已取出来，就是上面那张）';
           } catch {
-            out += '（图没取出来）';
+            out += '（媒体没取出来）';
           }
         } else if (tooBig) {
-          out += '（这张图太大，超过程序的接收上限，已丢弃）';
+          out += '（这段媒体太大，超过程序的接收上限，已丢弃）';
         }
       } else if (pending) {
         /* idle / header 状态压着的都是正常文字（或者只是提到了 data:image） */

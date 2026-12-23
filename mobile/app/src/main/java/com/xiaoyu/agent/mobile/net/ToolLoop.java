@@ -456,6 +456,11 @@ public final class ToolLoop {
             if ("write_file".equals(name)) return "写：" + args.optString("path", "");
             if ("delete_file".equals(name)) return "删：" + args.optString("path", "");
             if ("send_file".equals(name)) return "发给主人：" + args.optString("path", "");
+            if ("generate_image".equals(name)) {
+                String p = args.optString("prompt", "").trim();
+                if (p.length() > 20) p = p.substring(0, 20) + "…";
+                return "画图：" + p;
+            }
             if ("use_skill".equals(name)) return "翻自己的本事：" + args.optString("name", "");
             if ("save_skill".equals(name)) {
                 String nm = args.optString("name", "").trim();

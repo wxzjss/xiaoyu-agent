@@ -1700,6 +1700,18 @@ public class LocalChatActivity extends Activity {
                     Toast.LENGTH_LONG).show();
             return;
         }
+        if (req == REQ_LOCATION_PERM) {
+            boolean ok = false;
+            for (int i = 0; i < perms.length && i < granted.length; i++) {
+                if (android.Manifest.permission.ACCESS_FINE_LOCATION.equals(perms[i])
+                        || android.Manifest.permission.ACCESS_COARSE_LOCATION.equals(perms[i])) {
+                    if (granted[i] == android.content.pm.PackageManager.PERMISSION_GRANTED) ok = true;
+                }
+            }
+            Toast.makeText(this, ok ? "好了，小鱼现在能定位到米级了（可以再让她查一次位置）"
+                    : "没给位置权限，只能按网络 IP 估个大概城市", Toast.LENGTH_LONG).show();
+            return;
+        }
         if (req == REQ_GALLERY_PERM) {
             final java.io.File f = pendingGalleryFile;
             final String name = pendingGalleryName;
@@ -2697,6 +2709,33 @@ public class LocalChatActivity extends Activity {
      *   · Android 10 及以下：直接拉起系统运行时权限弹窗申请 WRITE_EXTERNAL_STORAGE。
      * 可被工具线程调用，内部统一抛回主线程。
      */
+    /** 【1.1.10 加】弹窗请主人给位置权限（get_location 没权限时由工具线程回调过来）。 */
+    private void askLocationAccess() {
+        ui.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            boolean fine = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            if (fine) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("让小鱼知道你在哪")
+                    .setMessage("查天气、找附近的东西、算路程时需要位置。允许「精确位置」后小鱼能拿到 GPS 级坐标；"
+                            + "不给我也照样能聊，只是位置只能按网络 IP 估个大概城市。")
+                    .setNegativeButton("先不用", null)
+                    .setPositiveButton("允许", (d, w) -> {
+                        try {
+                            requestPermissions(new String[]{
+                                    android.Manifest.permission.ACCESS_FINE_LOCATION,
+                                    android.Manifest.permission.ACCESS_COARSE_LOCATION
+                            }, REQ_LOCATION_PERM);
+                        } catch (Exception e) {
+                            Toast.makeText(this, "这台手机拉不起位置授权，请到系统设置里给小鱼开位置权限",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .show();
+        });
+    }
+
     private void askAllFilesAccess() {
         ui.post(() -> {
             if (isFinishing() || isDestroyed()) return;
@@ -5638,6 +5677,8 @@ public class LocalChatActivity extends Activity {
     private static final int REQ_GALLERY_PERM = 4313;
     /** 【1.1.9 加】Android 10 及以下申请「所有文件访问权限」（写外存运行时权限） */
     private static final int REQ_STORAGE_PERM = 4314;
+    /** 【1.1.10 加】get_location 申请精确位置（ACCESS_FINE/COARSE_LOCATION 运行时权限） */
+    private static final int REQ_LOCATION_PERM = 4315;
     /** 【0.9.52】相册选图 */
     private static final int REQ_GALLERY = 4304;
     /** 【0.9.52】拍照（结果落在 LocalFileProvider 给的 content:// 上） */
@@ -6495,6 +6536,16 @@ public class LocalChatActivity extends Activity {
                     + "最多用 video_probe 量出哪里有声音、哪里静音。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + videoCap;
             /**
+             * 【1.1.10 加·生活小工具】时间/天气/位置。位置能精确到米级但有权限门槛，
+             * 得让模型知道「没权限会弹窗、拒绝后可退回 IP 城市级」，别一失败就说做不到。
+             */
+            String lifeCap = "生活小工具：get_time 看现在几点（系统时钟，可传 tz 查别的时区）；"
+                    + "get_weather 查城市实时天气（city 留空=按网络 IP 自动认城市）；"
+                    + "get_location 看主人在哪 —— 有位置权限时是 GPS/网络定位，返回经纬度（WGS-84）、精度（米）和反查地址；"
+                    + "没权限时会弹出授权提示请主人给，给完再调一次就行；拒绝或定位服务没开时会退回公网 IP 的城市级位置（误差几十公里），要如实告诉主人这是估算。"
+                    + "主人问「现在几点 / 今天天气 / 我在哪 / 附近有什么」先用这三个。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + lifeCap;
+            /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
              * 渐进式披露：这里只放「有这么个东西、大概干什么」，几十字一条；
@@ -7331,6 +7382,8 @@ public class LocalChatActivity extends Activity {
         }
         /* 【1.1.10 加】看视频 / HLS 下载：video_info / video_sheet / video_frame / video_probe / download_hls */
         reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccess));
+        /* 【1.1.10 加】时间 / 天气 / 精确位置（get_location 授权走 askLocationAccess 弹窗） */
+        reg.addAll(com.xiaoyu.agent.mobile.life.LifeTools.tools(this, this::askLocationAccess));
         /* 内置浏览器：8 个工具，没 attach 成功就不给（给了也会全失败，不如不给） */
         if (browser != null && browser.isReady()) {
             reg.addAll(browser.tools());

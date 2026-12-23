@@ -10,7 +10,9 @@
   - `download_hls`：下载 HLS 视频流（`.m3u8`）—— master 清单按 BANDWIDTH 选最高码率子清单、解析 `EXT-X-KEY` / `EXT-X-MAP` / `EXT-X-MEDIA-SEQUENCE`、AES-128 解密（显式 IV 或分片序号大端 16 字节 IV，`javax.crypto` `AES/CBC/PKCS5Padding`）、顺序拉取分片拼成 `.ts`（MPEG-TS，不转码），默认存 `下载/小鱼Agent/`（有全盘权限）或文件区 `downloads/`；SAMPLE-AES/Widevine 明确拒绝并说明，超过 4000 段拒绝，直播清单注明只下了当前段。`download_file` 遇到 `.m3u8` 自动转走这套逻辑；
   - 系统提示里写明看视频的步骤（先 `video_sheet` 看图版 → 再 `video_frame` 裁切细看 → 要给她主人看就 `send_file`）与边界（只能看画面帧、听不到声音内容，只能量响度/静音段）；`ToolLoop` 过程行加中文摘要；导出 MIME 补 `ts/mkv/webm/mov/m3u8`（`.ts` → `video/mp2t`）。
 - **手机版：聊天气泡里的 `**字**` 显示成真加粗**：主人反馈她输出加粗时把星号原样打出来 —— 气泡一直是纯 `setText`。新增零依赖 `ChatMd.java`，把成对的 `**文字**` 转成 `StyleSpan(Typeface.BOLD)` 并吃掉星号（助手气泡、流式输出、收尾、去图片占位符后的正文都过一遍；用户/错误气泡不动；`****`、前导空格、流式半截 `**` 都原样保留不吞）；`check_media.py` 加 5 项断言（共 20 项）。
-- 离线检查新增 `check_video.py`（27 项：五个工具齐全、零第三方依赖/不跑命令行、抽帧拼版与 API 降级、取帧裁切、帧差切点冻结、PCM 解响度、HLS master/AES-128/MAP/序号 IV/拒非 AES-128、接线与权限未增加），`run.sh` 扩为 7 步。
+- **手机版 + 电脑版：收编小鱼自写的「时间 / 天气 / 位置」三个小工具**（原来是她的 Python 脚本 `tools.py`，手机跑不了 Python、电脑也依赖装了 Python）：手机端新增 `life/LifeTools.java`、电脑端新增 `src/tools-life.mjs`（`features.mjs` 登记 `life` 功能、`tools.mjs` 挂载），工具名一致：`get_time`（系统时钟+时区，可传 `tz`，离线可用）、`get_weather`（wttr.in 中文，`city` 留空按 IP 自动认城市）、`get_location`。
+- **手机版：位置从「大概」升级到「精确」+ 位置权限弹窗**：`get_location` 优先走 `LocationManager`（`ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`，清单已声明）：取各 provider 的 last known，不够新就当场等一次实时定位（最多 8 秒、`CountDownLatch`，结束必 `removeUpdates`），返回纬度/经度（WGS-84，注明国内外地图坐标系偏移）、精度（米）、来源与时间，并用 `Geocoder` 反查地址。**没权限时先弹窗说明再拉系统授权**（`askLocationAccess` → `REQ_LOCATION_PERM`，授权回来 toast 提示再查一次）；只有粗略权限时如实说明精度只有几百米到几公里；系统定位没开/定不到时退回公网 IP 城市级（`ip-api.com`）并明确标注「误差几十公里，不是 GPS」；电脑端仍为 IP 城市级并在输出里说明米级要去手机端。系统提示与 `ToolLoop` 摘要同步。
+- 离线检查新增 `check_video.py`（27 项：五个工具齐全、零第三方依赖/不跑命令行、抽帧拼版与 API 降级、取帧裁切、帧差切点冻结、PCM 解响度、HLS master/AES-128/MAP/序号 IV/拒非 AES-128、接线与权限未增加），`run.sh` 扩为 8 步；另新增 `check_life.py`（28 项：三工具齐全、时间/时区校验、wttr.in 中文、位置权限与弹窗接线、实时定位超时清理、IP 兜底标注、清单权限、电脑端登记与挂载）。
 - 说明：无真机未实测，抽帧/拼版/音频解码/HLS 下载均为代码级 + 编译 + 离线哨兵验证；视频只能看画面帧，不能听内容也不能转文字；HLS 产物为 `.ts` 而非 mp4。
 
 ## 1.1.9（2026-12-23）

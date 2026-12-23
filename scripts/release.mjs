@@ -1295,9 +1295,36 @@ async function main() {
       throw new Error('标签已指向其他提交：' + TAG);
     }
   }
-  const tagged = await fetch(`${api}/releases/tags/${TAG}`, { headers });
-  if (!tagged.ok && tagged.status !== 404) throw new Error('查询版本失败 HTTP ' + tagged.status);
-  let rel = tagged.ok ? await tagged.json() : null;
+  /* 【2026-12-23 修·草稿续传】GitHub 的 /releases/tags/ 不返回草稿（draft），
+     以前这里查不到就把已经上传了一半的旧草稿晾在一边、每次新建一份——
+     网络一抖（117MB 传到一半 fetch failed）就会攒出好几个同名草稿。
+     现在改成列 /releases 找同 tag 的草稿：挑附件最多的那份继续传，
+     其余重复草稿顺手删掉；已上传且大小一致的附件直接跳过。 */
+  let rel = null;
+  {
+    const listRes = await fetch(`${api}/releases?per_page=100`, { headers });
+    if (!listRes.ok) throw new Error('查询版本列表失败 HTTP ' + listRes.status);
+    const all = await listRes.json();
+    const same = all.filter((r) => r && r.tag_name === TAG);
+    const drafts = same.filter((r) => r.draft === true);
+    const published = same.find((r) => r.draft === false);
+    if (published) throw new Error('此版本已发布，请使用新版本号');
+    drafts.sort((a, b) => (b.assets?.length || 0) - (a.assets?.length || 0));
+    rel = drafts[0] || null;
+    for (const extra of drafts.slice(1)) {
+      try {
+        const del = await fetch(`${api}/releases/${extra.id}`, { method: 'DELETE', headers });
+        console.log(`deleted stale draft id=${extra.id}（HTTP ${del.status}）`);
+      } catch (e) {
+        console.log(`（旧草稿 id=${extra.id} 没删掉：${String(e?.message ?? e)}）`);
+      }
+    }
+    if (!rel) {
+      const tagged = await fetch(`${api}/releases/tags/${TAG}`, { headers });
+      if (tagged.ok) rel = await tagged.json();
+      else if (tagged.status !== 404) throw new Error('查询版本失败 HTTP ' + tagged.status);
+    }
+  }
   if (rel && !rel.draft) throw new Error('此版本已发布，请使用新版本号');
 
   if (!rel) {
@@ -1318,27 +1345,50 @@ async function main() {
     throw new Error('发布草稿响应校验失败');
   }
   const have = rel.assets;
-  const collisions = files.filter(({ name }) => have.some((asset) => asset.name === name));
-  if (collisions.length) {
-    throw new Error('此版本已有同名附件，请使用新版本号：' + collisions.map(({ name }) => name).join(', '));
+  const uploadedMap = new Map(have.filter((a) => a && a.state === 'uploaded').map((a) => [a.name, a]));
+  for (const { name: base, size } of files) {
+    const done = uploadedMap.get(base);
+    if (done && done.size === size) {
+      console.log('  ✓ ' + base + '（已上传，跳过）');
+      continue;
+    }
+    if (done) {
+      /* 同名但大小不对（上次传坏了）：删掉重传 */
+      try {
+        await fetch(`${api}/releases/assets/${done.id}`, { method: 'DELETE', headers });
+        console.log('  删掉尺寸不符的旧附件 ' + base);
+      } catch (ignored) {}
+    }
   }
 
   for (const { abs, size, name: base } of files) {
-    console.log(`uploading ${base} (${(size / 1048576).toFixed(1)} MB)…`);
-    const res = await fetch(
-      `https://uploads.github.com/repos/${REPO}/releases/${rel.id}/assets?name=${encodeURIComponent(base)}`,
-      {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) },
-        body: createReadStream(abs),
-        duplex: 'half',
-      },
-    );
-    const out = await res.json();
-    if (!res.ok || out.state !== 'uploaded' || out.size !== size) {
-      throw new Error(`附件上传未通过校验：${base}（HTTP ${res.status}）`);
+    const done = uploadedMap.get(base);
+    if (done && done.size === size) continue;
+    let ok = false, lastErr = null;
+    for (let attempt = 1; attempt <= 3 && !ok; attempt++) {
+      console.log(`uploading ${base} (${(size / 1048576).toFixed(1)} MB)…（第 ${attempt} 次）`);
+      try {
+        const res = await fetch(
+          `https://uploads.github.com/repos/${REPO}/releases/${rel.id}/assets?name=${encodeURIComponent(base)}`,
+          {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) },
+            body: createReadStream(abs),
+            duplex: 'half',
+          },
+        );
+        const out = await res.json();
+        if (!res.ok || out.state !== 'uploaded' || out.size !== size) {
+          throw new Error(`附件上传未通过校验：${base}（HTTP ${res.status}）`);
+        }
+        ok = true;
+        console.log('  ✓ ' + base);
+      } catch (e) {
+        lastErr = e;
+        console.log(`  ✗ 第 ${attempt} 次失败：${String(e?.message ?? e)}`);
+      }
     }
-    console.log('  ✓ ' + base);
+    if (!ok) throw new Error(`附件上传失败：${base}（${String(lastErr?.message ?? lastErr)}）`);
   }
 
   const published = await fetch(`https://api.github.com/repos/${REPO}/releases/${rel.id}`, {

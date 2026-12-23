@@ -4358,6 +4358,81 @@
   user-select: none;
 }
 .bubble.md .mdcode.haslang .mdcopy { right: 58px; }
+/* 【1.1.11 加·代码框三件套】右上角：复制 / 放大 / 预览，横排不打架 */
+.bubble.md .mdactions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 4px;
+  z-index: 2;
+}
+.bubble.md .mdcode.haslang .mdactions { right: 58px; }
+.bubble.md .mdactions .mdcopy { position: static; right: auto; }
+.bubble.md .mdactions button {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(127, 127, 127, .35);
+  background: rgba(127, 127, 127, .12);
+  color: inherit;
+  cursor: pointer;
+  opacity: .75;
+  line-height: 1.5;
+}
+.bubble.md .mdactions button:hover { opacity: 1; }
+/* 全屏代码 / 预览弹层 */
+.mdmodal {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  background: rgba(0, 0, 0, .72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.mdmodal-box {
+  width: min(1100px, 94vw);
+  height: min(86vh, 900px);
+  background: #1b1f27;
+  color: #e6edf3;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, .5);
+}
+.mdmodal-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+  background: #232a35;
+  flex: 0 0 auto;
+}
+.mdmodal-bar .mdmodal-title { flex: 1; font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdmodal-bar button {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, .22);
+  background: rgba(255, 255, 255, .08);
+  color: #e6edf3;
+  cursor: pointer;
+}
+.mdmodal-bar button:hover { background: rgba(255, 255, 255, .18); }
+.mdmodal-body { flex: 1; min-height: 0; overflow: auto; }
+.mdmodal-body pre {
+  margin: 0;
+  padding: 14px;
+  font-family: ui-monospace, Consolas, "Courier New", monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre;
+  color: #e6edf3;
+}
+.mdmodal-body iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+.mdmodal-body .mdmodal-note { padding: 16px; color: #9aa6b5; font-size: 13px; }
 /* 【2026-11-11 加·md 补齐四类】删除线 / 引用块 / 任务列表勾选框（只读） */
 .bubble.md del { opacity: .62; }
 .bubble.md blockquote {
@@ -7627,6 +7702,87 @@ function stripThinkingTags(input) {
   return s;
 }
 
+/**
+ * 【1.1.11 加·桌面端代码框】放大全屏看代码 / 预览运行。
+ * 预览只支持浏览器能跑的：HTML / SVG / JS / CSS 用 sandbox iframe（allow-scripts，不放开同源），
+ * JSON 只做格式校验；Python/Java 等桌面上也没法在气泡里直接跑，老实提示。
+ */
+function __mdModal(title, bodyEl, onClose) {
+  const mask = document.createElement('div');
+  mask.className = 'mdmodal';
+  const box = document.createElement('div');
+  box.className = 'mdmodal-box';
+  const bar = document.createElement('div');
+  bar.className = 'mdmodal-bar';
+  const tt = document.createElement('div');
+  tt.className = 'mdmodal-title';
+  tt.textContent = title;
+  bar.appendChild(tt);
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.textContent = '✕ 关闭';
+  const doClose = () => { try { mask.remove(); } catch {} try { onClose && onClose(); } catch {} };
+  close.onclick = doClose;
+  bar.appendChild(close);
+  box.appendChild(bar);
+  const body = document.createElement('div');
+  body.className = 'mdmodal-body';
+  body.appendChild(bodyEl);
+  box.appendChild(body);
+  mask.appendChild(box);
+  mask.addEventListener('mousedown', (e) => { if (e.target === mask) doClose(); });
+  document.body.appendChild(mask);
+  return mask;
+}
+function showCodeModal(lang, code) {
+  const wrap = document.createElement('div');
+  const pre = document.createElement('pre');
+  pre.textContent = code || '';
+  wrap.appendChild(pre);
+  __mdModal('代码' + (lang ? ' · ' + lang : ''), wrap);
+}
+function __previewDoc(lang, code) {
+  const l = String(lang || '').toLowerCase().replace(/^\./, '');
+  const esc = (s) => String(s).replace(/<\/script/gi, '<\\/script');
+  if (l === 'html' || l === 'htm' || l === 'xhtml') return { html: code };
+  if (l === 'svg') return { html: '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#fff}</style></head><body>' + code + '</body></html>' };
+  if (l === 'css') return { html: '<!doctype html><html><head><meta charset="utf-8"><style>' + code + '</style></head><body style="margin:16px;font-family:sans-serif"><h1>标题示例 Heading</h1><p>这是一段示例文字，<a href="#">链接</a> <b>粗体</b></p><button>按钮 Button</button> <input placeholder="输入框"><ul><li>列表项一</li><li>列表项二</li></ul></body></html>' };
+  if (l === 'js' || l === 'javascript' || l === 'mjs' || l === 'node') {
+    return { html: '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#1b1f27;color:#e6edf3;font:13px/1.6 ui-monospace,Consolas,monospace}#out{white-space:pre-wrap;word-break:break-word;padding:12px;min-height:40vh}.err{color:#ff8a80}.ok{color:#7ee787}</style></head><body><div id="out"></div><script>\nvar __o=document.getElementById("out");\nfunction __p(s,cls){var d=document.createElement("div");if(cls)d.className=cls;d.textContent=s;__o.appendChild(d);}\nfunction __fmt(a){return Array.prototype.map.call(a,function(x){try{return typeof x==="object"?JSON.stringify(x):String(x);}catch(e){return String(x);}}).join(" ");}\nconsole.log=function(){__p(__fmt(arguments));};\nconsole.info=function(){__p(__fmt(arguments));};\nconsole.warn=function(){__p("⚠ "+__fmt(arguments),"err");};\nconsole.error=function(){__p("✗ "+__fmt(arguments),"err");};\nwindow.onerror=function(m,s,l){__p("✗ "+m+"（第 "+l+" 行）","err");return true;};\ntry{\n' + esc(code) + '\n}catch(e){__p("✗ "+(e&&e.stack?e.stack:e),"err");}\n__p("—— 运行结束 ——","ok");\n<\/script></body></html>' };
+  }
+  return null;
+}
+function previewCodeBlock(lang, code) {
+  const l = String(lang || '').toLowerCase().replace(/^\./, '');
+  if (l === 'json') {
+    let out;
+    try { out = 'JSON 格式正确 ✓\n\n' + JSON.stringify(JSON.parse(code), null, 2); }
+    catch (e) { out = 'JSON 解析失败 ✗\n' + (e && e.message ? e.message : e); }
+    const wrap = document.createElement('div');
+    const pre = document.createElement('pre');
+    pre.textContent = out;
+    wrap.appendChild(pre);
+    __mdModal('JSON 检查', wrap);
+    return;
+  }
+  if (!l || l === 'md' || l === 'markdown' || l === 'txt' || l === 'text' || l === 'plaintext') {
+    if (typeof window.TOOL_HUB_TOAST === 'function') window.TOOL_HUB_TOAST('这段是文本内容，点「放大」可以全屏看');
+    else alert('这段是文本内容，点「放大」可以全屏看');
+    return;
+  }
+  const doc = __previewDoc(lang, code);
+  if (!doc) {
+    const msg = '「' + lang + '」代码没法在气泡里直接运行。可以点「复制」，到对应环境里跑。';
+    if (typeof window.TOOL_HUB_TOAST === 'function') window.TOOL_HUB_TOAST(msg);
+    else alert(msg);
+    return;
+  }
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('sandbox', 'allow-scripts');
+  iframe.srcdoc = doc.html;
+  __mdModal('预览 · ' + (lang || 'HTML'), iframe, () => { try { iframe.srcdoc = ''; } catch {} });
+}
+
 function mdInto(el, rawText) {
   if (!el) return;
   /**
@@ -7753,7 +7909,26 @@ function emitMdBlocks(target, lines) {
         catch { cp.textContent = '失败'; }
         setTimeout(() => { cp.textContent = '复制'; }, 1200);
       };
-      box.appendChild(cp);
+      /* 【1.1.11 改】右上角改成「复制 / 放大 / 预览」三件套（复制保持 .mdcopy 方便老样式/测试认） */
+      const codeText = buf.join('\n');
+      const acts = document.createElement('div');
+      acts.className = 'mdactions';
+      acts.appendChild(cp);
+      const big = document.createElement('button');
+      big.type = 'button';
+      big.className = 'mdzoom';
+      big.textContent = '放大';
+      big.title = '全屏看这段代码';
+      big.onclick = () => showCodeModal(lang, codeText);
+      acts.appendChild(big);
+      const run = document.createElement('button');
+      run.type = 'button';
+      run.className = 'mdrun';
+      run.textContent = '▶ 预览';
+      run.title = '运行查看这段代码的结果';
+      run.onclick = () => previewCodeBlock(lang, codeText);
+      acts.appendChild(run);
+      box.appendChild(acts);
       box.appendChild(pre);
       target.appendChild(box);
       continue;

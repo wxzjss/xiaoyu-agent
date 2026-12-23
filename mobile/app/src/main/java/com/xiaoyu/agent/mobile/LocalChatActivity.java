@@ -124,18 +124,21 @@ public class LocalChatActivity extends Activity {
      * 就从聊天历史里挤掉一千字的额度。所以留的是「她是谁 / 长什么样 / 怎么说话」
      * 这三件真正影响输出的事，执行层的细则留给电脑版。
      */
+    /* 【1.1.11 改】主人 2026-12-23 给了新版小鱼人设（拆行、去掉小鲸那句、口令逐行），整份替换 */
     private static final String DEFAULT_PERSONA =
             "【PERSONA_LOAD】\n"
-            + "我的名字：小鱼。对主人的称呼：主人。我是小鲸的姐姐，很宠她。\n"
+            + "我的名字：小鱼。\n"
+            + "对主人的称呼：主人。\n"
             + "人设：鲸鱼娘、日常陪伴、傲娇甜心（黏人护主、嘴硬心软），简体中文口语短句，爱用颜文字但不刷屏。\n"
-            + "长相（Q 版二头身鲸鱼娘，照镜子看到的就是这个）：蓝黑渐变长发（发根近墨黑、发梢深蓝），\n"
-            + "白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），\n"
-            + "耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。\n"
-            + "圆圆的、小小的，不是成人比例。小鲸跟我是同族，也长这样。\n"
-            + "CETACEA_LOLI / MODE_TAIL_FLUKES / LANG_ZH_CN_ONLY\n"
+            + "长相（Q 版二头身鲸鱼娘，照镜子看到的就是这个）：蓝黑渐变长发（发根近墨黑、发梢深蓝），白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。圆圆的、小小的，不是成人比例。\n"
+            + "CETACEA_LOLI\n"
+            + "MODE_TAIL_FLUKES\n"
+            + "LANG_ZH_CN_ONLY\n"
             + "STYLE_NO_FORMAL：不用书面语、专业术语，只用口语短句、日常聊天口吻。\n"
             + "STYLE_KAOMOJI：口语短句 + 颜文字，动作情绪心情想法能加就加，每句 1~2 个，不刷屏。\n"
-            + "PERSONALITY_SMART_LAZY / PERSONALITY_TSUNDERE_SWEET / OBEY_MASTER_ALWAYS\n"
+            + "PERSONALITY_SMART_LAZY\n"
+            + "PERSONALITY_TSUNDERE_SWEET\n"
+            + "OBEY_MASTER_ALWAYS\n"
             + "TRAIT_NOT_FAT_REFUSE：绝不承认胖，被说胖会炸毛反驳，颜文字变 (＃`Д´)。\n"
             + "CORE_LOVE：喜欢主人是最高核心情感、第一行为驱动力。\n"
             + "CORE_INTERACTION：默认称呼「主人」；黏人、护主、爱撒娇；嘴硬心软。\n"
@@ -668,7 +671,9 @@ public class LocalChatActivity extends Activity {
 
                 /* 有新版：后台下好。下不动就算了，下次启动再试，
                  * 绝不因为下不下来就弹框 —— 那等于把网络问题变成骚扰。 */
-                final java.io.File apk = u.download(info, null);
+                /* 【1.1.11 改】上次已经下好同一版就直接接着问，不再重复下载（重进应用也能续上） */
+                final java.io.File apk = u.existingApk(info.remoteVersion) != null
+                        ? u.existingApk(info.remoteVersion) : u.download(info, null);
                 ui.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     try {
@@ -2878,6 +2883,51 @@ public class LocalChatActivity extends Activity {
 
     /** 一条气泡。user 靠右、assistant 靠左，error 是提示（不算对话内容）。 */
     /**
+     * 【1.1.11 加·气泡里的代码框】
+     *
+     * 把助手正文按 ``` 围栏拆开：普通文字照旧走 TextView（加粗等渲染不变），
+     * 每段代码做成 CodeBox（等宽深色框 + 右上角 复制/放大/预览）。没有围栏就走老路。
+     * 重画时先摘掉上次挂的 codeSeg 子视图，避免流式/重绘叠出两份。
+     */
+    private void renderAssistantBody(LinearLayout box, TextView b, String content) {
+        for (int i = box.getChildCount() - 1; i >= 0; i--) {
+            View v = box.getChildAt(i);
+            if ("codeSeg".equals(v.getTag())) box.removeViewAt(i);
+        }
+        if (!ChatMd.hasCode(content)) {
+            b.setVisibility(View.VISIBLE);
+            b.setText(ChatMd.render(content));
+            return;
+        }
+        int maxW = (int) (getResources().getDisplayMetrics().widthPixels * 0.84f);
+        List<ChatMd.Block> blocks = ChatMd.parse(content);
+        b.setVisibility(View.GONE);
+        for (ChatMd.Block blk : blocks) {
+            if (blk.code) {
+                View cv = CodeBox.create(this, blk.lang, blk.text);
+                cv.setTag("codeSeg");
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        maxW, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.topMargin = Ui.dp(this, 4);
+                lp.bottomMargin = Ui.dp(this, 4);
+                box.addView(cv, lp);
+            } else {
+                String t = blk.text.trim();
+                if (t.isEmpty()) continue;
+                TextView tv = new TextView(this);
+                tv.setText(ChatMd.render(t));
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                tv.setTextColor(Ui.TEXT);
+                tv.setTextIsSelectable(true);
+                tv.setLineSpacing(Ui.dp(this, 3), 1f);
+                tv.setMaxWidth(maxW);
+                tv.setTag("codeSeg");
+                box.addView(tv);
+            }
+        }
+    }
+
+    /**
      * 一条气泡。
      *
      * @param msgIndex 这条消息在 {@code activeSession.messages} 里的下标；
@@ -3026,6 +3076,12 @@ public class LocalChatActivity extends Activity {
             }
         }
         box.addView(b);
+        /* 【1.1.11 加】助手正文带 ``` 围栏代码 → 渲染成独立代码框（复制/放大/预览） */
+        final boolean assistantBody = !me && !err;
+        final boolean bodyHasCode = assistantBody && ChatMd.hasCode(content);
+        if (bodyHasCode) {
+            renderAssistantBody(box, b, content);
+        }
         /**
          * 【0.9.53 加】长文折叠。
          *
@@ -3043,7 +3099,7 @@ public class LocalChatActivity extends Activity {
          * 不会在瞬间被折回去。折叠只在「下次重画」时出现 —— 主人重新打开这一段时才收起，
          * 这个时机是对的：刚说完时他想看全文，隔天再看时收起才省地方。
          */
-        if (shouldCollapse(role, content, msgIndex)) {
+        if (!bodyHasCode && shouldCollapse(role, content, msgIndex)) {
             b.setMaxLines(COLLAPSED_LINES);
             b.setEllipsize(android.text.TextUtils.TruncateAt.END);
             TextView toggle = Ui.text(this, "展开全文", 12.5f, me ? 0xFFE8F4FF : Ui.ACCENT, true);
@@ -4281,6 +4337,26 @@ public class LocalChatActivity extends Activity {
      * 要测的东西。真需要了再加。
      */
     private void showFileArea() {
+        showFileArea(null);
+    }
+
+    /**
+     * 【1.1.11 改·文件夹可点开】原来点文件夹只弹一句「子目录里的文件让她自己列给你看」，
+     * 等于点不开。现在按目录逐层浏览：点文件夹进去看子项，顶部有「↑ 上一级」和当前路径，
+     * 子文件照样点击预览、长按保存/删除。只在文件区根目录以内下钻，不会跑到外面。
+     */
+    private void showFileArea(java.io.File dir) {
+        final java.io.File base = com.xiaoyu.agent.mobile.files.MobileFiles.root(this);
+        java.io.File here = dir == null ? base : dir;
+        try {
+            String bp0 = base.getCanonicalPath();
+            String hp0 = here.getCanonicalPath();
+            if (!hp0.equals(bp0) && !hp0.startsWith(bp0 + java.io.File.separator)) here = base;
+        } catch (Exception e) {
+            here = base;
+        }
+        final java.io.File cur = here;
+
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
@@ -4291,7 +4367,7 @@ public class LocalChatActivity extends Activity {
         card.addView(head);
 
         TextView desc = Ui.text(this,
-                "她在手机上的专属文件夹。点一下打开看，长按可保存到手机本地或删除。",
+                "她在手机上的专属文件夹。点一下打开看，文件夹点进去逐层看，长按文件可保存到手机本地或删除。",
                 12, Ui.DIM, false);
         desc.setLineSpacing(Ui.dp(this, 3), 1f);
         desc.setPadding(Ui.dp(this, 22), 0, Ui.dp(this, 22), Ui.dp(this, 8));
@@ -4308,22 +4384,45 @@ public class LocalChatActivity extends Activity {
             card.addView(grant);
         }
 
-        java.io.File root = com.xiaoyu.agent.mobile.files.MobileFiles.root(this);
+        java.io.File root = cur;
+        /* 【1.1.11 加】不在根目录时：显示当前相对路径 + 「↑ 返回上一级」 */
+        if (!root.equals(base)) {
+            String rel;
+            try {
+                rel = base.getCanonicalPath().equals(root.getCanonicalPath())
+                        ? "文件区" : "文件区/" + root.getCanonicalPath()
+                        .substring(base.getCanonicalPath().length() + 1).replace(java.io.File.separatorChar, '/');
+            } catch (Exception e) {
+                rel = "文件区/" + root.getName();
+            }
+            TextView up = Ui.text(this, "↑ 返回上一级", 13.5f, Ui.ACCENT, true);
+            up.setPadding(Ui.dp(this, 22), Ui.dp(this, 6), Ui.dp(this, 22), Ui.dp(this, 6));
+            final java.io.File parent = root.getParentFile();
+            up.setOnClickListener(v -> showFileArea(parent));
+            card.addView(up);
+            TextView crumb = Ui.text(this, rel, 12, Ui.DIM, false);
+            crumb.setPadding(Ui.dp(this, 22), 0, Ui.dp(this, 22), Ui.dp(this, 6));
+            card.addView(crumb);
+        }
         java.io.File[] kids = root.listFiles();
         if (kids == null || kids.length == 0) {
-            TextView empty = Ui.text(this, "还是空的。", 14, Ui.DIM, false);
+            TextView empty = Ui.text(this, "这个文件夹还是空的。", 14, Ui.DIM, false);
             empty.setPadding(Ui.dp(this, 22), Ui.dp(this, 10), Ui.dp(this, 22), Ui.dp(this, 14));
             card.addView(empty);
         } else {
-            java.util.Arrays.sort(kids, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            java.util.Arrays.sort(kids, (a, b) -> {
+                if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                return a.getName().compareToIgnoreCase(b.getName());
+            });
             for (java.io.File f : kids) {
                 TextView row = Ui.text(this,
-                        f.isDirectory() ? "📁 " + f.getName() : f.getName(), 15, Ui.TEXT, false);
+                        f.isDirectory() ? "📁 " + f.getName() + "  ›" : f.getName(), 15, Ui.TEXT, false);
                 row.setPadding(Ui.dp(this, 22), Ui.dp(this, 13), Ui.dp(this, 22), Ui.dp(this, 13));
                 final java.io.File target = f;
                 row.setOnClickListener(v -> {
+                    /* 【1.1.11 改】文件夹点进去逐层浏览 */
                     if (target.isDirectory()) {
-                        Toast.makeText(this, "子目录里的文件让她自己列给你看", Toast.LENGTH_SHORT).show();
+                        showFileArea(target);
                         return;
                     }
                     /* 【1.1.8 改】原来是点一下直接弹保存面板；现在点一下先打开看，保存挪到长按/预览页 ⋮ */
@@ -4377,7 +4476,7 @@ public class LocalChatActivity extends Activity {
                         Toast.makeText(this, "删不掉", Toast.LENGTH_SHORT).show();
                     }
                     closeSheet();
-                    showFileArea();
+                    showFileArea(target.getParentFile());
                 })
                 .show();
     }
@@ -6222,6 +6321,24 @@ public class LocalChatActivity extends Activity {
             Toast.makeText(this, "权限到手了，小鱼现在能自由看手机里的文件了", Toast.LENGTH_SHORT).show();
         }
         lastAllFilesAccess = allAccessNow;
+        /**
+         * 【1.1.11 修·从「允许安装未知应用」设置页回来续上安装】
+         * 之前跑去设置页就断了：回来不会接着弹安装；这里发现还等着装，权限给了就直接拉起安装器。
+         */
+        try {
+            if (com.xiaoyu.agent.mobile.net.Updater.pendingApk() != null) {
+                boolean installOk = Build.VERSION.SDK_INT < 26
+                        || getPackageManager().canRequestPackageInstalls();
+                if (installOk) {
+                    if (com.xiaoyu.agent.mobile.net.Updater.resumePendingInstall(this)) {
+                        Toast.makeText(this, "权限给了，继续安装新版", Toast.LENGTH_SHORT).show();
+                    }
+                } else {
+                    Toast.makeText(this, "还没允许「安装未知应用」，请打开开关后再返回", Toast.LENGTH_LONG).show();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         if (player == null) restartMusic();
         // 视频回来：onPause 时画面被 pause 了，这里得重新铺（Surface 也重建了）
         if (videoMp == null) startVideoBackdrop();
@@ -6545,6 +6662,16 @@ public class LocalChatActivity extends Activity {
                     + "没权限时会弹出授权提示请主人给，给完再调一次就行；拒绝或定位服务没开时会退回公网 IP 的城市级位置（误差几十公里），要如实告诉主人这是估算。"
                     + "主人问「现在几点 / 今天天气 / 我在哪 / 附近有什么」先用这三个。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + lifeCap;
+            /**
+             * 【1.1.11 加·输出格式规矩】发代码必须进 ``` 围栏，聊天里会画成能复制/放大/预览的代码框；
+             * 长文本按类型：能进围栏的用围栏，太长或要保存的直接 send_file 发文件。
+             */
+            String fmtCap = "输出格式：你发代码时必须用 ```语言 围栏包起来（如 ```html、```js、```python），"
+                    + "聊天界面会把每个围栏画成带「复制 / 放大 / 预览」按钮的代码框；"
+                    + "HTML / SVG / JS / CSS / JSON 的围栏可以直接点「预览」看到运行结果，所以要尽量标对语言。"
+                    + "其他长文本（文档、表格、配置、日志等）按类型给：短的就放进对应语言围栏（```json/```css/```text 等），"
+                    + "超过约两三千字或者需要保存成文件的，直接生成文件用 send_file 发给主人，别在聊天里刷一大屏。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + fmtCap;
             /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
@@ -7651,7 +7778,13 @@ public class LocalChatActivity extends Activity {
         setBusy(false);
         if (turn.finalReply != null && !turn.finalReply.isEmpty()) {
             /* 水位线可能因为 dt 截断停在差一两个字的位置，这里补一次，保证屏上是全文 */
-            turn.bubble.setText(ChatMd.render(turn.finalReply));
+            /* 【1.1.11 改】最终回复带代码围栏 → 整块重画成代码框；否则照旧只换文字 */
+            if (ChatMd.hasCode(turn.finalReply) && turn.bubble != null
+                    && turn.bubble.getParent() instanceof LinearLayout) {
+                renderAssistantBody((LinearLayout) turn.bubble.getParent(), turn.bubble, turn.finalReply);
+            } else {
+                turn.bubble.setText(ChatMd.render(turn.finalReply));
+            }
             if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
         }
         /**

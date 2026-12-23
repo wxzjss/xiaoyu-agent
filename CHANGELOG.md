@@ -1,5 +1,18 @@
 # 变更记录
 
+## 1.1.11（2026-12-23）
+
+- **手机版：聊天里的代码框（复制 / 放大 / 预览）**：`ChatMd.parse()` 按 ``` 围栏把回复切成正文段与代码段；助手气泡（历史重画与本轮收尾）里每段代码渲染成独立 `CodeBox.java`（深色圆角、等宽字体、限高 340dp 可滚、可选中），右上角三个按钮：
+  - `⧉` 复制：一键把这框代码整段写进剪贴板并提示「代码已复制」；
+  - `⤢` 放大：全屏弹层看代码（顶栏有复制/关闭，正文可选中、横竖滚动）；
+  - `▶ 预览`：能离线跑的直接跑 —— HTML / SVG / CSS 用系统 WebView 渲染，JS 包一层页面接住 `console.log` / 报错并显示运行结果（「—— 运行结束 ——」），JSON 校验并格式化；Python/Java/C 等手机上跑不了的老实提示「没法直接运行，复制到对应环境里跑」。
+  - 系统提示加「输出格式」段：发代码必须用 ```语言 围栏并标对语言；长文本按类型进对应围栏，超过约两三千字或要保存的直接 `send_file` 发文件。
+- **电脑端同步**：`public/index.html` 的 `mdInto` 代码块右上角在「复制」旁加「放大」（全屏弹层）与「▶ 预览」（HTML/SVG/CSS/JS 走 `sandbox="allow-scripts"` iframe，JSON 只校验，其他语言提示）；`src/persona.mjs` 加 `FORMAT_BLOCK` 同样的输出格式规矩。
+- **手机版：文件区文件夹能点开了**：原来点文件夹只弹一句「子目录里的文件让她自己列给你看」。现在点 📁 进入该文件夹逐层浏览（文件夹排前、带 `›`），顶部有「↑ 返回上一级」+ 当前相对路径；只允许在文件区根目录以内下钻；子文件照样点击预览、长按保存/删除，删除后刷新当前目录。
+- **手机版：自动更新去开「允许安装未知应用」返回后接着装**：`Updater` 在没权限跳设置页前记住待装 APK（`pendingInstallApk`），`onResume` 发现权限已给就调 `resumePendingInstall()` 直接续上拉起系统安装器；若还没开则提示「还没允许…打开开关后再返回」。重进应用时 `checkUpdateSilently` 先用 `existingApk()` 复用已下好的同版本 APK 直接询问，不再重复下载。
+- **小鱼人设更新（主人 2026-12-23 给的新版）**：手机内置 `DEFAULT_PERSONA` 与电脑 `persona/xiaoyu.md` 同步替换 —— 去掉了「我是小鲸的姐姐，很宠她 / 小鲸跟我是同族」等句，口令行逐行分拆（`CETACEA_LOLI` / `MODE_TAIL_FLUKES` / `LANG_ZH_CN_ONLY` / `PERSONALITY_SMART_LAZY` / `PERSONALITY_TSUNDERE_SWEET` / `OBEY_MASTER_ALWAYS`），长相描述合并成整段；其余规则与颜文字库按原文保留。
+- **离线哨兵**：`check_media.py` D 段改查带参 `showFileArea(java.io.File)` 并新增 D4（文件夹下钻 + 返回上一级）；`check_fullaccess.py` F4 改查授权入口关键片段；新增 `check_ui111.py`（20 项）覆盖代码框三按钮 / WebView 预览 / JS console / JSON / 气泡接入 / 输出格式提示 / 桌面代码块按钮 / 更新续装 / 文件夹浏览 / 新版人设；`run.sh` 扩到 9 步，全绿（21+28+27+28+20）。
+
 ## 1.1.10（2026-12-23）
 
 - **手机版：终于能「看视频」了（纯 Java / 零依赖 / 不引 ffmpeg）**：新增 `video/VideoTools.java`，全部用平台自带的 `android.media`（`MediaMetadataRetriever` / `MediaExtractor` / `MediaCodec`）+ `Bitmap/Canvas`，APK 不变大、不加任何权限：

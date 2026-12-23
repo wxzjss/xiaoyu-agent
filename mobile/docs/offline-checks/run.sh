@@ -56,3 +56,8 @@ python check_video.py
 echo
 echo "── 8/8 时间 / 天气 / 精确位置哨兵 ──"
 python check_life.py
+
+
+echo
+echo "── 9/9 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
+python check_ui111.py

@@ -122,7 +122,9 @@ check("F2", "MobileFiles.tools(this, this::askAllFilesAccess)" in src,
       "注册文件工具时传入了授权弹窗回调", "tools 没传 askAllFilesAccess")
 check("F3", "REQ_STORAGE_PERM" in body_of(raw, "onRequestPermissionsResult"),
       "权限回调接住 REQ_STORAGE_PERM", "onRequestPermissionsResult 没接 REQ_STORAGE_PERM")
-check("F4", "开启「所有文件访问权限」" in raw and "hasAllFilesAccess(this)" in body_of(raw, "showFileArea"),
+# 【1.1.11 改】showFileArea 已拆两层重载，直接查关键片段（入口仍在文件区面板里）
+check("F4", "开启「所有文件访问权限」" in raw and "hasAllFilesAccess(this)" in raw
+      and "grant.setOnClickListener(v -> askAllFilesAccess())" in raw,
       "文件区面板有授权入口", "文件区没有授权入口")
 
 # G. 大小上限清掉

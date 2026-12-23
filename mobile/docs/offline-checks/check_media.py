@@ -109,12 +109,29 @@ perm = body_of(raw, "onRequestPermissionsResult")
 check("C4", "REQ_GALLERY_PERM" in perm,
       "权限回调里续上保存到相册", "onRequestPermissionsResult 没接 REQ_GALLERY_PERM")
 
-# D. 文件区
-fa = body_of(raw, "showFileArea")
+# D. 文件区（【1.1.11 改】带两层重载：无参转给 showFileArea(java.io.File)，正文在带参那层）
+#    直接用带参签名定位，案卷里既有目录下钻也有文件预览/长按菜单
+_m = re.search(r"(?m)^[ \t]*private\s+void\s+showFileArea\s*\(\s*java\.io\.File", raw)
+if not _m:
+    raise SystemExit("源码里找不到 showFileArea(java.io.File dir)")
+_i = raw.find("{", _m.end())
+_d = 0
+_k = _i
+while _k < len(raw):
+    if raw[_k] == "{":
+        _d += 1
+    elif raw[_k] == "}":
+        _d -= 1
+        if _d == 0:
+            break
+    _k += 1
+fa = raw[_i + 1:_k]
 check("D1", "openFilePreview(target)" in fa and "beginExportFromFiles(target.getName())" in fa,
       "文件行点一下打开预览，长按菜单里才有导出", "文件区点击/长按绑定不对")
 check("D2", "保存到手机本地" in fa and "confirmDeleteFile" in fa,
       "长按菜单含保存到手机本地 + 删除", "长按菜单缺项")
+check("D4", "showFileArea(target)" in fa and "返回上一级" in fa,
+      "文件夹点进去逐层浏览，并有返回上一级", "文件夹点了进不去 / 没有返回上一级")
 prev = body_of(raw, "openFilePreview")
 check("D3", "readImportedAny(in, name, null, PREVIEW_TEXT_LIMIT)" in prev and "isImageFileName" in prev,
       "预览分流：图片进查看器、文本/PDF/Word 走提取", "文件预览分流不对")

@@ -66,6 +66,21 @@ public final class Updater {
     private final Activity host;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
+    /**
+     * 【1.1.11 修·去设置页回来安装提示没了】
+     *
+     * 以前没给「安装未知应用」权限时跳到系统设置页就结束了，回来后没人接着装，
+     * 重进也只能重新查/重新下。这里把「正等着装的包」记在静态字段里：
+     * 主人从设置页返回（onResume）时如果权限已给，直接续上拉起安装器。
+     */
+    private static volatile File pendingInstallApk;
+
+    /** 当前是否有一个等她开权限后接着装的包。 */
+    public static File pendingApk() {
+        File f = pendingInstallApk;
+        return (f != null && f.isFile()) ? f : null;
+    }
+
     public Updater(Activity host) {
         this.host = host;
     }
@@ -200,6 +215,8 @@ public final class Updater {
     public boolean install(File apk) {
         if (apk == null || !apk.isFile()) return false;
         if (Build.VERSION.SDK_INT >= 26 && !host.getPackageManager().canRequestPackageInstalls()) {
+            /* 【1.1.11 修】记下这个包：主人从设置页回来时 onResume 会调 resumePendingInstall 接着装 */
+            pendingInstallApk = apk;
             /* 没给「安装未知应用」权限：直接弹系统设置页，这比只说一句"请授权"有用得多 */
             try {
                 Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -209,6 +226,12 @@ public final class Updater {
             }
             return false;
         }
+        pendingInstallApk = null;
+        return launchInstaller(apk);
+    }
+
+    /** 真正拉起系统安装器（权限已经确认过）。 */
+    private boolean launchInstaller(File apk) {
         try {
             Intent i = new Intent(Intent.ACTION_VIEW);
             /**
@@ -223,6 +246,42 @@ public final class Updater {
             return true;
         } catch (Throwable e) {
             return false;
+        }
+    }
+
+    /**
+     * 【1.1.11 加】从「允许安装未知应用」设置页回来时接着装。
+     * @return true = 权限已给并且已经把安装器拉起来了；false = 还没权限/没待装包。
+     */
+    public static boolean resumePendingInstall(Activity host) {
+        if (host == null) return false;
+        File apk = pendingInstallApk;
+        if (apk == null || !apk.isFile()) {
+            pendingInstallApk = null;
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !host.getPackageManager().canRequestPackageInstalls()) {
+            return false;
+        }
+        pendingInstallApk = null;
+        Updater u = new Updater(host);
+        boolean ok = u.launchInstaller(apk);
+        if (!ok) pendingInstallApk = apk;
+        return ok;
+    }
+
+    /** 【1.1.11 加】上次已经下好在本地的新版 APK（重进应用时直接用，不再重下）。 */
+    public File existingApk(String remoteVersion) {
+        if (remoteVersion == null || remoteVersion.isEmpty()) return null;
+        File dir = apkDir();
+        if (dir == null) return null;
+        File f = new File(dir, "XiaoyuAgent-" + remoteVersion + "-Mobile.apk");
+        if (!f.isFile() || f.length() <= 0 || f.length() > MAX_APK) return null;
+        try {
+            verify(f);
+            return f;
+        } catch (Throwable e) {
+            return null;
         }
     }
 

@@ -23,28 +23,32 @@ if [ ! -x "$JAVAC" ] && [ ! -f "$JAVAC.exe" ]; then
     exit 1
 fi
 
-echo "── 1/6 副本与源码一致性 ──"
+echo "── 1/7 副本与源码一致性 ──"
 python check_sync.py
 
 echo
-echo "── 2/6 根层叠放顺序哨兵 ──"
+echo "── 2/7 根层叠放顺序哨兵 ──"
 python check_layers.py
 
 echo
-echo "── 3/6 编译并真跑断言 ──"
+echo "── 3/7 编译并真跑断言 ──"
 rm -rf out
 "$JAVAC" -nowarn -encoding UTF-8 -d out org/json/*.java Pure.java CheckBootLogic.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckBootLogic
 
 echo
-echo "── 4/6 DocText（DOCX / PDF 提取） ──"
+echo "── 4/7 DocText（DOCX / PDF 提取） ──"
 "$JAVAC" -nowarn -encoding UTF-8 -d out ../../app/src/main/java/com/xiaoyu/agent/mobile/net/DocText.java CheckDocText.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckDocText
 
 echo
-echo "── 5/6 看图 / 文件预览 / 存相册哨兵 ──"
+echo "── 5/7 看图 / 文件预览 / 存相册哨兵 ──"
 python check_media.py
 
 echo
-echo "── 6/6 全盘文件访问 / 权限弹窗哨兵 ──"
+echo "── 6/7 全盘文件访问 / 权限弹窗哨兵 ──"
 python check_fullaccess.py
+
+echo
+echo "── 7/7 看视频 / HLS 下载哨兵 ──"
+python check_video.py

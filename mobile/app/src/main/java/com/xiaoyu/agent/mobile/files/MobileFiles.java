@@ -734,6 +734,11 @@ public final class MobileFiles {
         }
         String scheme = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
         if (!scheme.equals("http") && !scheme.equals("https")) return "失败：只支持 http/https 地址";
+        // 【1.1.10 加】HLS 清单不是普通文件，交给 VideoTools.downloadHls 去拉分片、解密、拼接
+        String probePath = url.getPath() == null ? "" : url.getPath().toLowerCase(Locale.ROOT);
+        if (probePath.endsWith(".m3u8") || urlStr.toLowerCase(Locale.ROOT).contains(".m3u8")) {
+            return com.xiaoyu.agent.mobile.video.VideoTools.downloadHls(c, urlStr.trim(), pathArg);
+        }
 
         String fileName = guessFileName(url);
         File dest;

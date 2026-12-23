@@ -2,6 +2,7 @@ package com.xiaoyu.agent.mobile;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Insets;
@@ -9,10 +10,13 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.media.MediaPlayer;
+import android.media.MediaScannerConnection;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -250,6 +254,17 @@ public class LocalChatActivity extends Activity {
      */
     private FrameLayout sheet;
     private boolean sheetOpen;
+    /**
+     * 【2026-12-23 1.1.8 加】全屏看图 / 文件预览那一层。
+     *
+     * 挂在 root 最末尾（模态，盖住底下所有层），关掉时整个 removeView。
+     * 它跟 sheet 不是一回事：sheet 是点遮罩就关的临时面板，这里要整屏、要缩放拖动、
+     * 还要右上角 ⋮ 弹保存菜单 —— 混在一起会让「点空白关面板」误伤看图。
+     */
+    private FrameLayout viewer;
+    private boolean viewerOpen;
+    private String viewerPath;
+    private String viewerName;
 
     /**
      * 【2026-11-23 加·内置浏览器】
@@ -1678,6 +1693,27 @@ public class LocalChatActivity extends Activity {
             Toast.makeText(this, ok ? "好了，按住「说话」就行" : "没给麦克风权限，发不了语音", Toast.LENGTH_LONG).show();
             return;
         }
+        if (req == REQ_STORAGE_PERM) {
+            boolean ok = granted.length > 0
+                    && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            Toast.makeText(this, ok ? "好了，小鱼现在能自由看手机里的文件了" : "没给权限，只能看自己的文件区",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (req == REQ_GALLERY_PERM) {
+            final java.io.File f = pendingGalleryFile;
+            final String name = pendingGalleryName;
+            pendingGalleryFile = null;
+            pendingGalleryName = null;
+            boolean ok = granted.length > 0
+                    && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            if (!ok) {
+                Toast.makeText(this, "没给存储权限，存不进相册；可以改用「保存到手机本地」自己选文件夹", Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (f != null) saveImageToGallery(f, name);
+            return;
+        }
         if (req != REQ_CAMERA_PERM) return;
         if (granted.length > 0 && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             takePhoto();
@@ -2652,6 +2688,45 @@ public class LocalChatActivity extends Activity {
         hideSoftKeyboardNow();
     }
 
+    /**
+     * 【1.1.9 加·弹窗请主人给「所有文件访问权限」】
+     *
+     * 小鱼要读/找/整理/清理手机共享存储里的文件时，没权限就调这里：
+     *   · Android 11+：弹窗说明用途 → 点「去开启」跳系统「所有文件访问权限」页面
+     *     （ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION，个别 ROM 不认就退回通用设置页）；
+     *   · Android 10 及以下：直接拉起系统运行时权限弹窗申请 WRITE_EXTERNAL_STORAGE。
+     * 可被工具线程调用，内部统一抛回主线程。
+     */
+    private void askAllFilesAccess() {
+        ui.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this)) return;
+            if (Build.VERSION.SDK_INT >= 30) {
+                new AlertDialog.Builder(this)
+                        .setTitle("让小鱼自由看手机里的文件")
+                        .setMessage("要在手机上找文件、整理或清理文件，需要在系统页面里给小鱼开「允许访问所有文件」。"
+                                + "开完回来就能用了。")
+                        .setNegativeButton("先不用", null)
+                        .setPositiveButton("去开启", (d, w) -> {
+                            try {
+                                Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                        android.net.Uri.parse("package:" + getPackageName()));
+                                startActivity(i);
+                            } catch (Exception e) {
+                                try {
+                                    startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                                } catch (Exception e2) {
+                                    Toast.makeText(this, "这台手机没有对应的权限页面，请到系统设置里手动开启", Toast.LENGTH_LONG).show();
+                                }
+                            }
+                        })
+                        .show();
+            } else {
+                requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE_PERM);
+            }
+        });
+    }
+
     /** 收起输入法（不改焦点归属，谁有焦点谁自己留着；清焦点在 onStop 里做）。 */
     private void hideSoftKeyboardNow() {
         try {
@@ -2717,6 +2792,11 @@ public class LocalChatActivity extends Activity {
     /** 浮层开着的时候，返回键先收浮层，别直接退出页面。 */
     @Override
     public void onBackPressed() {
+        // 【1.1.8】看图/预览层在最上面，返回键先收它
+        if (viewerOpen) {
+            closeViewer();
+            return;
+        }
         // 【0.9.54】先收最上面那层：面板 → 侧边栏 → 退出。反了就变成「按一次把两层全关了」
         if (sheetOpen) {
             closeSheet();
@@ -2878,15 +2958,17 @@ public class LocalChatActivity extends Activity {
                 iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 iv.setMaxWidth(maxW);
                 iv.setMaxHeight((int) (getResources().getDisplayMetrics().heightPixels * 0.45f));
-                iv.setContentDescription("消息里的图片，点一下保存");
+                iv.setContentDescription("消息里的图片，点一下放大，长按保存");
                 /* 圆角：跟气泡的 12dp 一致，图片边角不再硬切 */
                 iv.setBackground(Ui.round(Ui.LINE, 10, this));
                 iv.setClipToOutline(true);
-                /* 【2026-12-23 加】点一下弹出系统「保存到…」面板，存到主人选的文件夹（下载/相册目录都行） */
+                /* 【2026-12-23 1.1.8 改】点一下 → 全屏放大查看（可捏合/双击缩放）；长按 → 弹「保存到相册 / 保存到手机本地」菜单 */
                 final String imgPath = path;
-                iv.setOnClickListener(v -> {
-                    java.io.File f = new java.io.File(imgPath);
-                    exportImageFile(f, f.getName());
+                final String imgName = new java.io.File(path).getName();
+                iv.setOnClickListener(v -> openImageViewer(imgPath, imgName));
+                iv.setOnLongClickListener(v -> {
+                    showImageMenu(imgPath, imgName);
+                    return true;
                 });
                 loadImageInto(iv, path, maxW);
                 LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
@@ -3483,42 +3565,400 @@ public class LocalChatActivity extends Activity {
 
     /** 把当前这段记忆导出成 .txt，走系统「保存到」选择器。 */
     /**
-     * 【2026-11-23 新·她写好文件后交给主人】
+     * 【2026-11-23 新·她写好文件后交给主人】【2026-12-23 1.1.8 改】
      *
-     * 走的是跟「导出记忆」同一条路（ACTION_CREATE_DOCUMENT → REQ_MEMORY_EXPORT），
-     * 因为那个回调已经写好了「拿到 uri 就把 pendingExportText 写进去」，
-     * 再开一套只会多一份要维护的代码。这里只负责把文件内容读出来塞进去。
+     * 原来只认文本：读出来转 UTF-8、遇 NUL 就拒发，MIME 写死 text/plain。
+     * 文件区里现在也可能有图片 / PDF / Word（主人导入的），那样会被当成「不是文本」拒掉。
+     * 现在按扩展名定 MIME，原始字节原样写进去，跟导出图片共用同一套「系统保存到…」面板。
      *
-     * 为什么读成文本：这个文件区的定位就是文本（notes/todo/markdown/代码），
-     * 二进制（图片、压缩包）要发应该走「相册/拍照」，走这里反而会让主人拿到乱码。
+     * 文件区相对路径先过 MobileFiles.resolve（挡 ../ 越界），再走 exportLocalFile。
      */
     private void beginExportFromFiles(String path) {
-        byte[] bytes = null;
-        try {
-            bytes = com.xiaoyu.agent.mobile.files.MobileFiles.bytesForExport(this, path);
-        } catch (Exception ignored) {
-        }
-        if (bytes == null) {
-            Toast.makeText(this, "这个文件读不出来了", Toast.LENGTH_SHORT).show();
+        if (path != null && path.trim().startsWith("/")
+                && !com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this)) {
+            Toast.makeText(this, "还没给小鱼「所有文件访问权限」，先开启一下", Toast.LENGTH_LONG).show();
+            askAllFilesAccess();
             return;
         }
-        String text = new String(bytes, StandardCharsets.UTF_8);
-        if (text.indexOf('\0') >= 0) {
-            Toast.makeText(this, "这不是文本文件，没法这样发出去", Toast.LENGTH_SHORT).show();
+        java.io.File f = com.xiaoyu.agent.mobile.files.MobileFiles.resolve(this, path);
+        if (f == null || !f.isFile()) {
+            Toast.makeText(this, "这个文件找不到了", Toast.LENGTH_SHORT).show();
             return;
         }
-        String name = com.xiaoyu.agent.mobile.files.MobileFiles.exportName(path);
+        exportLocalFile(f);
+    }
+
+    /**
+     * 【2026-12-23 1.1.8 加】把任意本地文件原样交给系统「保存到…」面板。
+     *
+     * 为什么不再做「是不是文本」的判断：二进制（图片/PDF/docx）本来就不该按字符串写，
+     * 用字节落盘、按扩展名给 MIME，系统只拿它当文件类型提示，内容一个字节都不动。
+     *
+     * 【1.1.9 改】去掉 64MB 上限、也不再整个读进内存：把 File 记在 pendingExportFile 里，
+     * 主人选完保存位置后后台线程 64KB 缓冲流式拷过去，多大都行。
+     */
+    private void exportLocalFile(java.io.File f) {
+        if (f == null || !f.isFile()) {
+            Toast.makeText(this, "这个文件找不到了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String name = f.getName();
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("text/plain");
+        i.setType(mimeOfName(name));
         i.putExtra(Intent.EXTRA_TITLE, name);
-        pendingExportText = text;
+        pendingExportFile = f;
         try {
-            startActivityForResult(i, REQ_MEMORY_EXPORT);
+            startActivityForResult(i, REQ_FILE_EXPORT);
         } catch (Exception e) {
-            pendingExportText = null;
+            pendingExportFile = null;
             Toast.makeText(this, "这台手机没有可用的保存界面", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /** 【1.1.8 加】按扩展名猜 MIME（给系统保存面板 / 相册用，判错也只是类型提示不准，不影响字节）。 */
+    private static String mimeOfName(String name) {
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        int dot = lower.lastIndexOf('.');
+        String ext = dot >= 0 ? lower.substring(dot + 1) : "";
+        switch (ext) {
+            case "png": return "image/png";
+            case "jpg": case "jpeg": return "image/jpeg";
+            case "webp": return "image/webp";
+            case "gif": return "image/gif";
+            case "bmp": return "image/bmp";
+            case "pdf": return "application/pdf";
+            case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            case "doc": return "application/msword";
+            case "txt": case "md": case "log": case "csv": case "json": case "xml":
+            case "js": case "mjs": case "java": case "py": case "css": case "sh":
+                return "text/plain";
+            case "html": case "htm": return "text/html";
+            case "zip": return "application/zip";
+            case "mp3": return "audio/mpeg";
+            case "m4a": return "audio/mp4";
+            case "mp4": return "video/mp4";
+            case "apk": return "application/vnd.android.package-archive";
+            default: return "application/octet-stream";
+        }
+    }
+
+    /** 【1.1.8 加】是不是能当图看的扩展名。 */
+    private static boolean isImageFileName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp");
+    }
+
+    /**
+     * 【2026-12-23 1.1.8 加·全屏看图】
+     *
+     * 点聊天里的图 / 文件区里的图 → 挂一层全屏（近黑底）看，可双指捏合、双击放大、放大后拖动。
+     * 右上角 ⋮ 弹「保存到相册 / 保存到手机本地」，左上角 × 或返回键关掉。
+     */
+    private void openImageViewer(String path, String name) {
+        java.io.File f = new java.io.File(path);
+        if (!f.isFile()) {
+            Toast.makeText(this, "这张图找不到了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        closeSheet();
+        closeViewer();
+        viewerPath = path;
+        viewerName = TextUtils.isEmpty(name) ? f.getName() : name;
+
+        FrameLayout layer = new FrameLayout(this);
+        layer.setBackgroundColor(0xF2000000);
+        layer.setClickable(true);
+        layer.setFocusableInTouchMode(true);
+
+        ZoomImageView ziv = new ZoomImageView(this);
+        ziv.setContentDescription("全屏查看图片，双指缩放，双击放大或还原");
+        layer.addView(ziv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        loadImageInto(ziv, path, getResources().getDisplayMetrics().widthPixels);
+
+        int touch = Ui.dp(this, 12);
+        TextView close = Ui.text(this, "×", 24, 0xFFFFFFFF, false);
+        close.setContentDescription("关闭看图");
+        close.setGravity(Gravity.CENTER);
+        close.setPadding(touch, touch, touch, touch);
+        close.setOnClickListener(v -> closeViewer());
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        clp.topMargin = Ui.dp(this, 24);
+        clp.leftMargin = Ui.dp(this, 8);
+        layer.addView(close, clp);
+
+        TextView more = Ui.text(this, "⋮", 22, 0xFFFFFFFF, true);
+        more.setContentDescription("更多操作：保存到相册 / 保存到手机本地");
+        more.setGravity(Gravity.CENTER);
+        more.setPadding(touch, touch, touch, touch);
+        more.setOnClickListener(v -> showImageMenu(viewerPath, viewerName));
+        FrameLayout.LayoutParams mlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        mlp.topMargin = Ui.dp(this, 24);
+        mlp.rightMargin = Ui.dp(this, 8);
+        layer.addView(more, mlp);
+
+        TextView hint = Ui.text(this, "双指缩放 · 双击放大／还原 · 返回键关闭", 12, 0x99FFFFFF, false);
+        hint.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        hlp.bottomMargin = Ui.dp(this, 28);
+        layer.addView(hint, hlp);
+
+        viewer = layer;
+        viewerOpen = true;
+        root.addView(layer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /**
+     * 【2026-12-23 1.1.8 加·文件区文件点击预览】
+     *
+     * 图片直接进全屏看图；文本 / PDF / Word(.docx) 进一个整屏的文字预览页
+     * （后台线程用 readImportedAny 提取，跟导入文件同一套解析，不在 UI 线程碰 IO）。
+     * 预览页右上角 ⋮ 可以「保存到手机本地」。二进制或读不出来的给一句人话提示，
+     * 并提示可以从 ⋮ 存出去用别的应用开。
+     */
+    private void openFilePreview(java.io.File f) {
+        if (f == null || !f.isFile()) {
+            Toast.makeText(this, "这个文件找不到了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String name = f.getName();
+        if (isImageFileName(name)) {
+            openImageViewer(f.getAbsolutePath(), name);
+            return;
+        }
+        closeSheet();
+        closeViewer();
+        viewerPath = f.getAbsolutePath();
+        viewerName = name;
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setBackgroundColor(Ui.BG);
+        body.setClickable(true);
+
+        LinearLayout bar = Ui.row(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
+
+        TextView close = Ui.text(this, "‹", 28, Ui.TEXT, false);
+        close.setContentDescription("关闭预览");
+        close.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
+        close.setOnClickListener(v -> closeViewer());
+        bar.addView(close);
+
+        TextView title = Ui.text(this, name, 15, Ui.TEXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView more = Ui.text(this, "⋮", 22, Ui.TEXT, true);
+        more.setContentDescription("更多操作：保存到手机本地");
+        more.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        more.setOnClickListener(v -> showFileMenu(viewerPath, viewerName));
+        bar.addView(more);
+        body.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View line = new View(this);
+        line.setBackgroundColor(Ui.LINE);
+        body.addView(line, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+
+        final TextView content = Ui.text(this, "正在打开…", 14.5f, Ui.DIM, false);
+        content.setLineSpacing(Ui.dp(this, 4), 1f);
+        content.setTextIsSelectable(true);
+        int bp = Ui.dp(this, 18);
+        content.setPadding(bp, bp, bp, bp);
+        final ScrollView sc = new ScrollView(this);
+        sc.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(sc, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        FrameLayout layer = new FrameLayout(this);
+        layer.addView(body, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        viewer = layer;
+        viewerOpen = true;
+        root.addView(layer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final java.io.File src = f;
+        new Thread(() -> {
+            String text = null;
+            String err = null;
+            try (InputStream in = new java.io.FileInputStream(src)) {
+                text = readImportedAny(in, name, null, PREVIEW_TEXT_LIMIT);
+            } catch (Exception e) {
+                String msg = e instanceof java.nio.charset.CharacterCodingException
+                        ? "只支持 UTF-8 文本" : e.getMessage();
+                err = msg == null ? "这个文件读不出来" : msg;
+            }
+            final String t = text;
+            final String er = err;
+            ui.post(() -> {
+                if (viewer == null || !name.equals(viewerName) || isFinishing()) return;
+                if (t != null) {
+                    content.setTextColor(Ui.TEXT);
+                    content.setText(t);
+                } else {
+                    content.setTextColor(Ui.DIM);
+                    content.setText("打不开预览：" + er + "\n\n可以点右上角 ⋮ 把它保存到手机本地，再用别的应用打开。");
+                }
+                sc.scrollTo(0, 0);
+            });
+        }, "preview").start();
+    }
+
+    /** 【1.1.8 加】关掉看图 / 文件预览层。 */
+    private void closeViewer() {
+        if (viewer != null) {
+            try {
+                root.removeView(viewer);
+            } catch (Exception ignore) {
+            }
+            viewer = null;
+        }
+        viewerOpen = false;
+        viewerPath = null;
+        viewerName = null;
+    }
+
+    /** 【1.1.8 加】图片的菜单：保存到相册 / 保存到手机本地（长按气泡和看图页 ⋮ 共用）。 */
+    private void showImageMenu(final String path, final String name) {
+        if (TextUtils.isEmpty(path)) return;
+        final String label = TextUtils.isEmpty(name) ? new java.io.File(path).getName() : name;
+        new AlertDialog.Builder(this)
+                .setTitle(label)
+                .setItems(new String[]{"保存到相册", "保存到手机本地（选文件夹）"}, (d, which) -> {
+                    java.io.File f = new java.io.File(path);
+                    if (which == 0) saveImageToGallery(f, label);
+                    else exportImageFile(f, label);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 【1.1.8 加】文件预览页 ⋮ 的菜单：保存到手机本地（走系统「保存到…」）。 */
+    private void showFileMenu(final String path, final String name) {
+        if (TextUtils.isEmpty(path)) return;
+        final String label = TextUtils.isEmpty(name) ? new java.io.File(path).getName() : name;
+        new AlertDialog.Builder(this)
+                .setTitle(label)
+                .setItems(new String[]{"保存到手机本地（选文件夹）"}, (d, which) ->
+                        exportLocalFile(new java.io.File(path)))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /**
+     * 【2026-12-23 1.1.8 加·保存到相册】
+     *
+     * Android 10（API 29）起走 MediaStore 往 Pictures/小鱼Agent 插一张图：
+     * 分区存储下应用往自己的媒体集合写**不需要任何存储权限**，也不用让主人去选位置。
+     * Android 9 及以下才要 WRITE_EXTERNAL_STORAGE 运行时权限（清单里 maxSdkVersion=28 那条），
+     * 先申请、回来再续上；写完发媒体扫描让相册立刻能看到。
+     */
+    private void saveImageToGallery(java.io.File f, String name) {
+        if (f == null || !f.isFile() || f.length() == 0) {
+            Toast.makeText(this, "这张图找不到了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String safeName = TextUtils.isEmpty(name) ? f.getName() : name;
+        if (!isImageFileName(safeName)) {
+            Toast.makeText(this, "这不是图片，存不进相册", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT < 29) {
+            if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                pendingGalleryFile = f;
+                pendingGalleryName = safeName;
+                requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                        REQ_GALLERY_PERM);
+                return;
+            }
+        }
+        final java.io.File src = f;
+        final boolean legacy = Build.VERSION.SDK_INT < 29;
+        new Thread(() -> {
+            String err = null;
+            try {
+                if (legacy) writeToGalleryLegacy(src, safeName);
+                else writeToGalleryQ(src, safeName);
+            } catch (Exception e) {
+                err = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            }
+            final String error = err;
+            ui.post(() -> {
+                if (isFinishing()) return;
+                if (error == null) {
+                    Toast.makeText(this, "已保存到相册（Pictures/小鱼Agent）", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "没存进相册：" + error, Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "gallery").start();
+    }
+
+    /** API 29+：MediaStore 写 Pictures/小鱼Agent，先 IS_PENDING 再转正，失败把半截条目删掉。 */
+    private void writeToGalleryQ(java.io.File src, String displayName) throws Exception {
+        byte[] data = readAllBytes(src);
+        if (data == null || data.length == 0) throw new IOException("图片是空的");
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Images.Media.DISPLAY_NAME, displayName);
+        v.put(MediaStore.Images.Media.MIME_TYPE, mimeOfName(displayName));
+        v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/小鱼Agent");
+        v.put(MediaStore.Images.Media.IS_PENDING, 1);
+        android.net.Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+        if (uri == null) throw new IOException("相册没有接收这张图");
+        try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+            if (out == null) throw new IOException("打不开相册里的位置");
+            out.write(data);
+            out.flush();
+        } catch (Exception e) {
+            try {
+                getContentResolver().delete(uri, null, null);
+            } catch (Exception ignored) {
+            }
+            throw e;
+        }
+        ContentValues done = new ContentValues();
+        done.put(MediaStore.Images.Media.IS_PENDING, 0);
+        getContentResolver().update(uri, done, null, null);
+    }
+
+    /** API ≤28：直接写公共 Pictures/小鱼Agent，再让媒体扫描收进相册；重名自动加序号。 */
+    private void writeToGalleryLegacy(java.io.File src, String displayName) throws Exception {
+        byte[] data = readAllBytes(src);
+        if (data == null || data.length == 0) throw new IOException("图片是空的");
+        java.io.File dir = new java.io.File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "小鱼Agent");
+        if (!dir.exists() && !dir.mkdirs()) throw new IOException("建不出相册文件夹");
+        java.io.File dest = new java.io.File(dir, displayName);
+        int n = 1;
+        while (dest.exists()) {
+            int dot = displayName.lastIndexOf('.');
+            String base = dot > 0 ? displayName.substring(0, dot) : displayName;
+            String ext = dot > 0 ? displayName.substring(dot) : "";
+            dest = new java.io.File(dir, base + "-" + (n++) + ext);
+        }
+        try (OutputStream out = new java.io.FileOutputStream(dest)) {
+            out.write(data);
+            out.flush();
+        }
+        MediaScannerConnection.scanFile(this, new String[]{dest.getAbsolutePath()},
+                new String[]{mimeOfName(dest.getName())}, null);
     }
 
     /**
@@ -3806,11 +4246,22 @@ public class LocalChatActivity extends Activity {
         card.addView(head);
 
         TextView desc = Ui.text(this,
-                "她在手机上的专属文件夹。主人导入的文件也在这里，她能读、能写、能发给你。",
+                "她在手机上的专属文件夹。点一下打开看，长按可保存到手机本地或删除。",
                 12, Ui.DIM, false);
         desc.setLineSpacing(Ui.dp(this, 3), 1f);
         desc.setPadding(Ui.dp(this, 22), 0, Ui.dp(this, 22), Ui.dp(this, 8));
         card.addView(desc);
+
+        /* 【1.1.9 加】没拿到「所有文件访问权限」时给一个入口：点一下弹窗引导去系统页面开启 */
+        if (!com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this)) {
+            TextView grant = Ui.text(this,
+                    "🔒 点这里开启「所有文件访问权限」，小鱼就能自由浏览、整理、清理手机里的文件 ›",
+                    12.5f, Ui.ACCENT, true);
+            grant.setLineSpacing(Ui.dp(this, 3), 1f);
+            grant.setPadding(Ui.dp(this, 22), Ui.dp(this, 4), Ui.dp(this, 22), Ui.dp(this, 10));
+            grant.setOnClickListener(v -> askAllFilesAccess());
+            card.addView(grant);
+        }
 
         java.io.File root = com.xiaoyu.agent.mobile.files.MobileFiles.root(this);
         java.io.File[] kids = root.listFiles();
@@ -3830,23 +4281,22 @@ public class LocalChatActivity extends Activity {
                         Toast.makeText(this, "子目录里的文件让她自己列给你看", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    beginExportFromFiles(target.getName());
+                    /* 【1.1.8 改】原来是点一下直接弹保存面板；现在点一下先打开看，保存挪到长按/预览页 ⋮ */
+                    openFilePreview(target);
                 });
-                /* 长按删掉 —— 只给「删」这一个手势，避免误触 */
+                /* 【1.1.8 改】长按弹选项：保存到手机本地 / 删除（原来只有删除） */
                 row.setOnLongClickListener(v -> {
+                    if (target.isDirectory()) {
+                        Toast.makeText(this, "子目录先让小鱼自己整理吧", Toast.LENGTH_SHORT).show();
+                        return true;
+                    }
                     new AlertDialog.Builder(this)
-                            .setTitle("删掉 " + target.getName() + "？")
-                            .setMessage("这个文件会从文件区消失，删了找不回来。")
-                            .setNegativeButton("留着", null)
-                            .setPositiveButton("删掉", (d, w) -> {
-                                if (target.delete()) {
-                                    Toast.makeText(this, "删了", Toast.LENGTH_SHORT).show();
-                                } else {
-                                    Toast.makeText(this, "删不掉", Toast.LENGTH_SHORT).show();
-                                }
-                                closeSheet();
-                                showFileArea();
+                            .setTitle(target.getName())
+                            .setItems(new String[]{"保存到手机本地（选文件夹）", "删除"}, (d, which) -> {
+                                if (which == 0) beginExportFromFiles(target.getName());
+                                else confirmDeleteFile(target);
                             })
+                            .setNegativeButton("取消", null)
                             .show();
                     return true;
                 });
@@ -3867,6 +4317,24 @@ public class LocalChatActivity extends Activity {
         card.addView(cancel);
 
         showSheetLayer(card, true);
+    }
+
+    /** 【1.1.8 拆出来】文件区长按「删除」的确认框（跟改之前那套文案一致）。 */
+    private void confirmDeleteFile(final java.io.File target) {
+        new AlertDialog.Builder(this)
+                .setTitle("删掉 " + target.getName() + "？")
+                .setMessage("这个文件会从文件区消失，删了找不回来。")
+                .setNegativeButton("留着", null)
+                .setPositiveButton("删掉", (d, w) -> {
+                    if (target.delete()) {
+                        Toast.makeText(this, "删了", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "删不掉", Toast.LENGTH_SHORT).show();
+                    }
+                    closeSheet();
+                    showFileArea();
+                })
+                .show();
     }
 
     /**
@@ -5158,6 +5626,12 @@ public class LocalChatActivity extends Activity {
     private static final int REQ_MEMORY_EXPORT = 4307;
     /** 【2026-12-23 加】导出图片（点气泡保存 / send_file 发图，ACTION_CREATE_DOCUMENT） */
     private static final int REQ_IMAGE_EXPORT = 4311;
+    /** 【1.1.8 加】导出文件区/预览页的任意文件（按 MIME 原样写字节） */
+    private static final int REQ_FILE_EXPORT = 4312;
+    /** 【1.1.8 加】Android 9 及以下「保存到相册」申请写外存权限 */
+    private static final int REQ_GALLERY_PERM = 4313;
+    /** 【1.1.9 加】Android 10 及以下申请「所有文件访问权限」（写外存运行时权限） */
+    private static final int REQ_STORAGE_PERM = 4314;
     /** 【0.9.52】相册选图 */
     private static final int REQ_GALLERY = 4304;
     /** 【0.9.52】拍照（结果落在 LocalFileProvider 给的 content:// 上） */
@@ -5186,6 +5660,13 @@ public class LocalChatActivity extends Activity {
     private String pendingExportText;
     /** 【2026-12-23 加】待写出的图片字节（点气泡保存 / send_file 发图共用，由 REQ_IMAGE_EXPORT 消费） */
     private byte[] pendingImageBytes;
+    /** 【1.1.9 改】待写出的任意文件（流式拷贝，不再整文件进内存，由 REQ_FILE_EXPORT 消费） */
+    private java.io.File pendingExportFile;
+    /** 【1.1.8 加】Android 9 及以下申请写外存权限后要继续存相册的图 */
+    private java.io.File pendingGalleryFile;
+    private String pendingGalleryName;
+    /** 【1.1.8 加】文件预览页最多显示多少字（比导入的 128 KiB 宽松些，预览不该老被截断） */
+    private static final int PREVIEW_TEXT_LIMIT = 512 * 1024;
     private TextImport textImport;
     private static final int TEXT_IMPORT_TIMEOUT_MS = 20_000;
     private static final java.util.concurrent.ExecutorService TEXT_IMPORT_READERS =
@@ -5241,19 +5722,27 @@ public class LocalChatActivity extends Activity {
      * 上限：文本类 128 KiB；Word/PDF 原始文件 8 MB，提取出的正文再按 128K 字截断并注明。
      */
     static String readImportedAny(InputStream in, String displayName, String mime) throws IOException {
+        return readImportedAny(in, displayName, mime, IMPORT_LIMIT_BYTES);
+    }
+
+    /**
+     * 【1.1.8 加】带正文上限的重载：导入走 128 KiB，文件预览走 PREVIEW_TEXT_LIMIT（512 KiB）。
+     * 其余逻辑完全同一条路（PDF / docx 提取、zip 拒收、UTF-8 校验、截断提示）。
+     */
+    static String readImportedAny(InputStream in, String displayName, String mime, int textLimit) throws IOException {
         if (in == null) throw new IOException("文件无法打开");
         boolean word = com.xiaoyu.agent.mobile.net.DocText.isWord(displayName, mime);
         String lower = displayName == null ? "" : displayName.toLowerCase(java.util.Locale.ROOT);
         boolean pdfByName = lower.endsWith(".pdf");
         boolean binary = word || pdfByName;
-        int limit = binary ? IMPORT_RAW_LIMIT_BYTES : IMPORT_LIMIT_BYTES;
+        int limit = binary ? IMPORT_RAW_LIMIT_BYTES : textLimit;
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         byte[] chunk = new byte[8192];
         for (int count; (count = in.read(chunk)) != -1; ) {
             if (count > limit - bytes.size()) {
                 throw new IOException(binary
                         ? "文件太大，Word/PDF 最多 8 MB"
-                        : "文本文件太大，最多 128 KiB");
+                        : "文本文件太大，最多 " + (textLimit / 1024) + " KiB");
             }
             bytes.write(chunk, 0, count);
         }
@@ -5277,9 +5766,9 @@ public class LocalChatActivity extends Activity {
                 throw new IOException("这不是文本文件（目前支持文本 / PDF / Word .docx）");
             }
         }
-        if (text.length() > IMPORT_LIMIT_BYTES) {
-            text = text.substring(0, IMPORT_LIMIT_BYTES)
-                    + "\n\n…（文件太长了，后面还有 " + (text.length() - IMPORT_LIMIT_BYTES) + " 字没读进来）";
+        if (text.length() > textLimit) {
+            text = text.substring(0, textLimit)
+                    + "\n\n…（文件太长了，后面还有 " + (text.length() - textLimit) + " 字没读进来）";
         }
         if (text.trim().isEmpty()) throw new IOException("文件里没有文字");
         return text;
@@ -5520,6 +6009,38 @@ public class LocalChatActivity extends Activity {
             }
             return;
         }
+        /**
+         * 【1.1.8 加】导出文件区/预览页的任意文件：按 MIME 走系统保存面板，回来的 uri 原样写字节
+         * （跟导出图片同一个套路，只是 toast 文案一般化、不复用图片专用状态）。
+         */
+        if (req == REQ_FILE_EXPORT) {
+            final java.io.File src = pendingExportFile;
+            pendingExportFile = null;
+            if (res != RESULT_OK || data == null || data.getData() == null) return;
+            if (src == null) return;
+            final android.net.Uri outUri = data.getData();
+            /* 【1.1.9 改】后台线程 64KB 缓冲流式拷，多大文件都行，不占内存、不卡界面 */
+            new Thread(() -> {
+                String err = null;
+                try (InputStream in = new java.io.FileInputStream(src);
+                     OutputStream out = getContentResolver().openOutputStream(outUri)) {
+                    if (out == null) throw new IOException("打不开这个位置");
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                } catch (Exception e) {
+                    err = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                }
+                final String error = err;
+                ui.post(() -> {
+                    if (isFinishing()) return;
+                    if (error == null) Toast.makeText(this, "保存好了", Toast.LENGTH_SHORT).show();
+                    else Toast.makeText(this, "没存成：" + error, Toast.LENGTH_LONG).show();
+                });
+            }, "export").start();
+            return;
+        }
         if (req == REQ_MEMORY_EXPORT) {
             final String body = pendingExportText;
             pendingExportText = null;
@@ -5643,9 +6164,17 @@ public class LocalChatActivity extends Activity {
         }, "image-shrink").start();
     }
 
+    /** 【1.1.9 加】上一次 onResume 时有没有「所有文件访问权限」（从系统设置页回来时提示一下） */
+    private Boolean lastAllFilesAccess;
+
     @Override
     protected void onResume() {
         super.onResume();
+        boolean allAccessNow = com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this);
+        if (lastAllFilesAccess != null && !lastAllFilesAccess && allAccessNow) {
+            Toast.makeText(this, "权限到手了，小鱼现在能自由看手机里的文件了", Toast.LENGTH_SHORT).show();
+        }
+        lastAllFilesAccess = allAccessNow;
         if (player == null) restartMusic();
         // 视频回来：onPause 时画面被 pause 了，这里得重新铺（Surface 也重建了）
         if (videoMp == null) startVideoBackdrop();
@@ -5932,6 +6461,20 @@ public class LocalChatActivity extends Activity {
             if (!memory.isEmpty()) {
                 systemContext += (systemContext.isEmpty() ? "" : "\n\n") + "用户手动填写的本机记忆：\n" + memory;
             }
+            /**
+             * 【1.1.9 加·手机文件能力说明】让模型知道绝对路径能看整台手机、权限有没有拿到，
+             * 而不是只守着自己的文件区。
+             */
+            boolean allFilesNow = com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this);
+            String fileCap = "手机文件能力：你可以用 list_files / search_files / read_file / write_file / move_file / "
+                    + "make_dir / delete_file / download_file / send_file 操作手机文件。"
+                    + "手机共享存储根目录是 " + com.xiaoyu.agent.mobile.files.MobileFiles.sharedRoot().getAbsolutePath()
+                    + "（/sdcard 也认）。绝对路径指向手机上的真实文件，相对路径指向你的文件区。"
+                    + (allFilesNow
+                        ? "现在已经拿到「所有文件访问权限」，可以自由浏览、搜索、整理、清理、下载手机里的文件，没有文件大小限制；"
+                          + "删除之前先确认是主人要清理的东西，大范围删除/移动前先说一句要动哪些。"
+                        : "现在还没拿到「所有文件访问权限」：访问绝对路径时工具会请主人弹窗授权，主人点开后就能用了。");
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + fileCap;
             /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
@@ -6764,7 +7307,7 @@ public class LocalChatActivity extends Activity {
         reg.add(com.xiaoyu.agent.mobile.net.NetTools.fetchTool());
         /* 文件区：list / read / write / delete / send */
         for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t
-                : com.xiaoyu.agent.mobile.files.MobileFiles.tools(this)) {
+                : com.xiaoyu.agent.mobile.files.MobileFiles.tools(this, this::askAllFilesAccess)) {
             reg.add("send_file".equals(t.name()) ? wrapSendFile(t) : t);
         }
         /* 内置浏览器：8 个工具，没 attach 成功就不给（给了也会全失败，不如不给） */

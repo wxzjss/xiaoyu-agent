@@ -451,10 +451,14 @@ public final class ToolLoop {
             if ("browser_videos".equals(name)) return "找页面上的视频";
             if ("browser_screenshot".equals(name)) return "看一眼页面";
             if ("browser_download".equals(name)) return "下载：" + args.optString("url", "");
-            if ("list_files".equals(name)) return "看文件区";
+            if ("list_files".equals(name)) return "看文件：" + args.optString("path", "我的文件区");
+            if ("search_files".equals(name)) return "找文件：" + args.optString("query", "");
             if ("read_file".equals(name)) return "读：" + args.optString("path", "");
             if ("write_file".equals(name)) return "写：" + args.optString("path", "");
             if ("delete_file".equals(name)) return "删：" + args.optString("path", "");
+            if ("move_file".equals(name)) return "移动：" + args.optString("src", "");
+            if ("make_dir".equals(name)) return "建文件夹：" + args.optString("path", "");
+            if ("download_file".equals(name)) return "下载：" + args.optString("url", "");
             if ("send_file".equals(name)) return "发给主人：" + args.optString("path", "");
             if ("generate_image".equals(name)) {
                 String p = args.optString("prompt", "").trim();

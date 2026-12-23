@@ -1,0 +1,132 @@
+# -*- coding: utf-8 -*-
+"""
+看图 / 文件预览 / 存相册 三项新交互的静态哨兵（2026-12-23 1.1.8 加）。
+
+守的是一条容易「改了一半」的链路：
+  A. 点聊天里的图 → 打开全屏查看器（不再是直接弹保存面板）；长按 → 弹菜单
+  B. 全屏查看器：有缩放控件、挂到 root、返回键先收它
+  C. 保存到相册：API29+ 走 MediaStore（Pictures/小鱼Agent，IS_PENDING），
+     API≤28 才申请 WRITE_EXTERNAL_STORAGE，旧路用 MediaScanner 收进相册
+  D. 文件区：点一下打开预览（不再直接导出），长按菜单里有「保存到手机本地」和「删除」
+  E. 文件导出按扩展名定 MIME、写原始字节（不再写死 text/plain / 拒二进制）
+断言一律先剥注释再看代码。
+"""
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent / "app/src/main/java/com/xiaoyu/agent/mobile"
+SRC = ROOT / "LocalChatActivity.java"
+ZOOM = ROOT / "ZoomImageView.java"
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def body_of(text: str, name: str) -> str:
+    # 要求返回类型/修饰符打头，绝不能只凭「前面有个词」——否则 `else writeToGalleryQ(...)`
+    # 这种调用点也会被当成定义（第一版就栽在 C2 上：抓到的是 saveImageToGallery 里那行调用）。
+    pattern = (r"(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized"
+               r"|abstract|native)\s+)*(?:void|boolean|int|long|float|double|String|[A-Z][\w.<>\[\],?]*)[ \t]+"
+               + re.escape(name) + r"[ \t]*\(")
+    m = re.search(pattern, text)
+    if not m:
+        raise SystemExit("源码里找不到方法定义 " + name)
+    i = m.end() - 1
+    depth = 0
+    while i < len(text):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    j = text.find("{", i)
+    if j < 0:
+        raise SystemExit("方法 " + name + " 没有函数体")
+    depth = 0
+    k = j
+    while k < len(text):
+        if text[k] == "{":
+            depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[j + 1:k]
+        k += 1
+    raise SystemExit("方法 " + name + " 的大括号不配平")
+
+
+raw = SRC.read_text(encoding="utf-8")
+src = strip_comments(raw)
+results = []
+
+
+def check(tag, cond, ok_msg, bad_msg):
+    results.append(bool(cond))
+    print(("OK   " if cond else "FAIL ") + tag + " " + (ok_msg if cond else bad_msg))
+
+
+# A. 气泡图片：点一下放大，长按弹菜单
+bubble = body_of(raw, "addBubble") if False else raw
+check("A1", re.search(r"iv\s*\.setOnClickListener\s*\(\s*v\s*->\s*openImageViewer\s*\(\s*imgPath", src),
+      "图片气泡点一下进入全屏查看器", "图片气泡点一下没有调用 openImageViewer")
+check("A2", re.search(r"showImageMenu\s*\(\s*imgPath\s*,\s*imgName\s*\)", src),
+      "图片气泡长按会弹保存菜单", "图片气泡长按没有弹 showImageMenu")
+
+# B. 查看器
+viewer = body_of(raw, "openImageViewer")
+check("B1", "ZoomImageView" in viewer and "loadImageInto" in viewer,
+      "全屏查看器用 ZoomImageView 载入原图", "查看器没用缩放控件或没载图")
+check("B2", re.search(r"root\s*\.\s*addView\s*\(\s*layer", viewer),
+      "查看器挂在 root 上", "查看器没有挂到 root")
+check("B3", ZOOM.is_file() and "ScaleGestureDetector" in strip_comments(ZOOM.read_text(encoding="utf-8"))
+      and "onDoubleTap" in strip_comments(ZOOM.read_text(encoding="utf-8")),
+      "缩放控件支持双指捏合 + 双击", "ZoomImageView 缺失或不支持缩放")
+back = body_of(raw, "onBackPressed")
+idx_viewer = back.find("viewerOpen")
+idx_sheet = back.find("sheetOpen")
+check("B4", idx_viewer >= 0 and idx_sheet >= 0 and idx_viewer < idx_sheet,
+      "返回键先关查看器再关面板", "返回键顺序不对（查看器没优先收）")
+
+# C. 保存到相册
+gal = body_of(raw, "saveImageToGallery")
+check("C1", "REQ_GALLERY_PERM" in gal and "WRITE_EXTERNAL_STORAGE" in gal,
+      "旧系统才申请写外存权限", "保存到相册没有处理旧系统权限")
+q = body_of(raw, "writeToGalleryQ")
+check("C2", "MediaStore.Images.Media.RELATIVE_PATH" in q and "IS_PENDING" in q
+      and "DIRECTORY_PICTURES" in q and "小鱼Agent" in q,
+      "API29+ 走 MediaStore 写 Pictures/小鱼Agent", "MediaStore 分支不对")
+legacy = body_of(raw, "writeToGalleryLegacy")
+check("C3", "MediaScannerConnection.scanFile" in legacy and "DIRECTORY_PICTURES" in legacy,
+      "API≤28 写公共目录并通知媒体扫描", "旧系统保存路径不对")
+perm = body_of(raw, "onRequestPermissionsResult")
+check("C4", "REQ_GALLERY_PERM" in perm,
+      "权限回调里续上保存到相册", "onRequestPermissionsResult 没接 REQ_GALLERY_PERM")
+
+# D. 文件区
+fa = body_of(raw, "showFileArea")
+check("D1", "openFilePreview(target)" in fa and "beginExportFromFiles(target.getName())" in fa,
+      "文件行点一下打开预览，长按菜单里才有导出", "文件区点击/长按绑定不对")
+check("D2", "保存到手机本地" in fa and "confirmDeleteFile" in fa,
+      "长按菜单含保存到手机本地 + 删除", "长按菜单缺项")
+prev = body_of(raw, "openFilePreview")
+check("D3", "readImportedAny(in, name, null, PREVIEW_TEXT_LIMIT)" in prev and "isImageFileName" in prev,
+      "预览分流：图片进查看器、文本/PDF/Word 走提取", "文件预览分流不对")
+
+# E. 导出按 MIME 写字节
+exp = body_of(raw, "exportLocalFile")
+check("E1", "mimeOfName(name)" in exp and "pendingExportFile" in exp and '"text/plain"' not in exp,
+      "导出按扩展名定 MIME、流式拷文件", "导出还在写死 text/plain 或没接文件")
+res = body_of(raw, "onActivityResult")
+check("E2", "REQ_FILE_EXPORT" in res and "pendingExportFile" in res,
+      "保存面板回来流式拷 pendingExportFile", "onActivityResult 没接 REQ_FILE_EXPORT")
+
+failed = results.count(False)
+print("结果: %d 过 / %d 败" % (len(results) - failed, failed))
+sys.exit(1 if failed else 0)

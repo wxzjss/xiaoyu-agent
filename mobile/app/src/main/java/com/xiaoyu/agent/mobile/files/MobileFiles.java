@@ -174,7 +174,8 @@ public final class MobileFiles {
             public org.json.JSONObject definition() {
                 return com.xiaoyu.agent.mobile.net.ToolRegistry.define("send_file",
                         "把文件区里的一个文件交给主人（会在手机上弹出保存面板，"
-                                + "主人自己选存到哪儿）。写完东西想让主人拿到，就用它。",
+                                + "主人自己选存到哪儿）；也可以传聊天图片的文件名（如 gen-xxx.png、img-xxx.jpg），"
+                                + "把聊天里生成/收到的图片发给主人保存。写完东西想让主人拿到，就用它。",
                         com.xiaoyu.agent.mobile.net.ToolRegistry.props(
                                 "path", com.xiaoyu.agent.mobile.net.ToolRegistry.str(
                                         "文件区里的相对路径")),

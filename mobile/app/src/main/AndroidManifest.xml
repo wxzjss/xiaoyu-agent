@@ -5,10 +5,18 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
-    <!-- 下载导出的会话文件到「下载」目录用（Android 10 以下要写外部存储） -->
+    <!-- 下载导出的会话文件到「下载」目录用（Android 10 及以下要写外部存储） -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
+        android:maxSdkVersion="29" />
+    <!--
+        【1.1.9 加·自由浏览手机文件】
+        主人明确要求小鱼能清理、整理、下载、查找手机文件，需要访问共享存储上的所有文件。
+        Android 11+ 用 MANAGE_EXTERNAL_STORAGE（运行时由主人去系统「所有文件访问权限」页面开启）；
+        Android 10 及以下用上面的 WRITE_EXTERNAL_STORAGE + 下面的 requestLegacyExternalStorage。
+        这份包是旁装（GitHub Release），不走 Google Play 的该权限审核。
+    -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <!--
         【2026-11-23 加·自动更新】装自己下下来的 APK 必须要这个权限。
         注意它只是"允许发起安装请求"，实际安装还是要用户在系统弹窗里点确认 ——
@@ -42,6 +50,7 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="false"
+        android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="true"
         android:theme="@style/AppTheme">
 

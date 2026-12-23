@@ -1,5 +1,12 @@
 # 变更记录
 
+## 1.1.17（2026-12-25）
+
+- **手机版：彻底重写全屏看图的缩放（双指还是抖动 → 换成 ImageView 原生图像矩阵）**
+  - 上一版把缩放做在 View 自身的 `scaleX/scaleY + translationX/Y` 上。一旦 View 变形，系统会把触摸事件**反变换**到 View 局部坐标再交给 `onTouchEvent`，`ScaleGestureDetector` 拿到的焦点/span 会跟着我们自己刚改的 scale 一起变 → 下一帧算出的 `scaleFactor` 又被带偏，来回振荡，越捏越抖、不跟手。
+  - 现在 View 本身不动，全部变换放进 ImageView 自带的图像矩阵：`setScaleType(MATRIX)` + `setImageMatrix`。触摸坐标始终是屏幕坐标，焦点稳定；`matrix.postScale(k, k, focusX, focusY)` 以两指中点为不动点缩放；双击以点按位置为焦点在 1x/2.5x 间切换；单指拖动 `postTranslate` 后由 `fixBounds` 夹在视口内（图小时居中）。
+  - 捏合期间仍屏蔽 `onScroll` 拖动，忽略非法 `scaleFactor`；`check_ui116.py` 扩为 18 项（E2/E3/E4 改为钉住 MATRIX 方案，并断言不再出现 `setScaleX/setTranslationX`），`run.sh` 13 步全绿。
+
 ## 1.1.16（2026-12-25）
 
 - **手机版：会话 → 加号 → 人设页输入框下面一大块空区域**：原来多行框被塞进写死 42% 屏高、深色底的 `ScrollView`，内容只有五行时下面空出一大块没填充的深色区域。现在改成 `WRAP_CONTENT` + `onMeasure` 上限 42% 屏（与加号面板同一套路），内容少时框跟着内容收，内容多时才出现滚动；设置页的全局人设页同步修改。

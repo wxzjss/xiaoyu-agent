@@ -148,12 +148,20 @@ check("D5", "offsetInList(box) - Ui.dp(this, 60)" in src
 check("E1", "e2.getPointerCount() > 1" in zoom and "activePointers > 1" in zoom
       and "scaling" in zoom,
       "双指捏合期间屏蔽 onScroll 拖动（不再与 onScale 同帧互抢）", "捏合期间仍会触发拖动")
-check("E2", "d.getFocusX() - cx" in zoom and "d.getFocusY() - cy" in zoom
-      and "1f - k" in zoom,
-      "onScale 按捏合焦点补偿 translation（手指下那点留在原地）", "缩放仍固定绕图片中心，焦点漂移")
-check("E3", "onScaleBegin" in zoom and "onScaleEnd" in zoom
-      and "Float.isFinite(factor)" in zoom and "ACTION_POINTER_DOWN" in zoom,
-      "缩放开始/结束与多指计数都有状态跟踪，非法 scaleFactor 被忽略", "缩放状态跟踪不完整")
+check("E2", "setScaleType(ScaleType.MATRIX)" in zoom
+      and "setImageMatrix(matrix)" in zoom
+      and "setScaleX(" not in zoom and "setScaleY(" not in zoom
+      and "setTranslationX(" not in zoom and "setTranslationY(" not in zoom,
+      "改用 ImageView 原生图像矩阵（MATRIX + setImageMatrix），View 本身不再变形（触摸坐标不再被反变换）",
+      "仍在用 View 的 scaleX/translation 做缩放，触摸坐标会被反变换导致抖动")
+check("E3", "matrix.postScale(k, k, d.getFocusX(), d.getFocusY())" in zoom
+      and "matrix.postTranslate(dx, dy)" in zoom and "fixBounds()" in zoom,
+      "onScale 以捏合焦点为不动点 postScale，拖动走 postTranslate 并由 fixBounds 夹在视口内",
+      "缩放焦点/边界约束不完整")
+check("E4", "onScaleBegin" in zoom and "onScaleEnd" in zoom
+      and "Float.isFinite(factor)" in zoom and "ACTION_POINTER_DOWN" in zoom
+      and "onDown(MotionEvent e)" in zoom,
+      "缩放开始/结束、多指计数、onDown 都有状态跟踪，非法 scaleFactor 被忽略", "缩放状态跟踪不完整")
 
 print("\n结果：%d 过 / %d 败" % (passed, failed))
 sys.exit(1 if failed else 0)

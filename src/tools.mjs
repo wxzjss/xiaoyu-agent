@@ -57,6 +57,7 @@ import { sayTool } from './tools-say.mjs';
 import { qqSendTool } from './tools-qq-send.mjs';
 import { browserTools } from './tools-browser.mjs';
 import { videoTools } from './tools-video.mjs';
+import { lifeTools } from './tools-life.mjs';
 import { screenTools } from './tools-screen.mjs';
 import { uiToolDefs } from './tools-ui.mjs';
 /* 【2026-11-18 加】run_command 的命令级危险识别 + 审批（见 cmd-guard.mjs 文件头）。
@@ -2330,6 +2331,7 @@ export const tools = [
   },
   ...browserTools,
   ...videoTools,
+  ...lifeTools,
   ...screenTools,
   /* 【2026-11-17 删·make_image 随「画图」整档下线】原来这里是 makeImageTool，
    * 现在没有这一档了，工具也就不注册了（注册了但功能关着，只会白占提示词）。 */

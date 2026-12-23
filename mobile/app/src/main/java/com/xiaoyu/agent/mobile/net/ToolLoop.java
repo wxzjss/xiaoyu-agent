@@ -465,6 +465,9 @@ public final class ToolLoop {
             if ("video_frame".equals(name)) return "看视频画面：" + args.optString("path", "") + " @" + args.optString("time", "") + "s";
             if ("video_probe".equals(name)) return "量视频时间轴：" + args.optString("path", "");
             if ("download_hls".equals(name)) return "下载视频流：" + args.optString("url", "");
+            if ("get_time".equals(name)) return "看现在几点";
+            if ("get_weather".equals(name)) return "查天气：" + args.optString("city", "自动");
+            if ("get_location".equals(name)) return "看主人在哪";
             if ("generate_image".equals(name)) {
                 String p = args.optString("prompt", "").trim();
                 if (p.length() > 20) p = p.substring(0, 20) + "…";

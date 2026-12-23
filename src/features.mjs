@@ -56,6 +56,17 @@ export const FEATURES = [
     defaultOn: true,
   },
   {
+    /**
+     * 时间 / 天气 / 位置 —— 原先是她自写的 Python 小工具（tools.py），主人要求收编进安装包。
+     * 位置：手机版有位置权限时 GPS 米级（弹窗授权），电脑端按公网 IP 估城市级。
+     */
+    id: 'life',
+    name: '时间天气位置',
+    desc: '查现在几点、某城市实时天气、当前所在位置（手机版有位置权限时精确到米级 GPS，没权限会弹窗；电脑端按 IP 估城市级）。',
+    tools: ['get_time', 'get_weather', 'get_location'],
+    defaultOn: true,
+  },
+  {
     id: 'readFile',
     name: '读文件',
     desc: '读工作区里的文本文件。',

@@ -3055,6 +3055,37 @@ function sessionsFingerprint() {
  *
  * 顺序就是事件原本的顺序（tool 与文字交错也照实排）。
  */
+/* 【2026-12-25 主人报·两张一模一样的图堆在这轮回复最下面】去重的第二把尺：按文件内容。
+ * 旧的 key（outbox 文件名）来自 sha1(path:mtime) —— 两次 generate_image 产出相同字节、
+ * 却各落在自己时间戳的路径上（或同一张图另存了一份），key 就不同，两张卡并排留下来。
+ * 这里按内容 sha1 前 16 位再认一次：同一份字节只留最新一张。
+ * 只算 64MB 以内的普通文件；读不到 / 太大 → 返回 ''（退回按 key 去重，不误伤）。 */
+const _FILE_SIG_CACHE = new Map();
+function fileSigOf(p) {
+  const path = String(p || '');
+  if (!path) return '';
+  try {
+    const st = statSync(path);
+    if (!st.isFile() || st.size <= 0 || st.size > 64 * 1024 * 1024) return '';
+    const ck = path + '\n' + st.size + '\n' + st.mtimeMs;
+    const hit = _FILE_SIG_CACHE.get(ck);
+    if (hit !== undefined) return hit;
+    if (_FILE_SIG_CACHE.size > 1024) _FILE_SIG_CACHE.clear();
+    const sig = createHash('sha1').update(pvReadFileSync(path)).digest('hex').slice(0, 16);
+    _FILE_SIG_CACHE.set(ck, sig);
+    return sig;
+  } catch { return ''; }
+}
+/** 两条「发出的文件」是不是同一份：outbox key 相同，或文件内容签名相同 */
+function sameSentFile(a, b) {
+  if (!a || !b) return false;
+  const ak = String(a.key || ''), bk = String(b.key || '');
+  if (ak && bk && ak === bk) return true;
+  const as = String(a.sig || '') || fileSigOf(a.path);
+  const bs = String(b.sig || '') || fileSigOf(b.path);
+  return !!(as && bs && as === bs);
+}
+
 /* 直播直接将每个原始事件投影到 items，不受 events 压薄影响。
  * 没有现成清单时才从 events 重放；两条入口共用此处的分段与条目更新规则。 */
 function appendLiveItem(items, ev) {
@@ -3286,14 +3317,20 @@ function appendLiveItem(items, ev) {
     for (const _f of _list) {
       if (!_f || (!String(_f.path || '') && !String(_f.key || ''))) continue;
       const _fk = String(_f.key || _f.path || '');
+      /* 【2026-12-25】同一份内容（字节相同）也算重复，见 fileSigOf */
+      const _fsig = String(_f.sig || '') || fileSigOf(_f.path);
       let _dup = null;
       for (let _i = items.length - 1; _i >= 0; _i--) {
-        if (items[_i].k === 'file' && items[_i].fkey === _fk) { _dup = items[_i]; break; }
+        const _cur = items[_i];
+        if (_cur.k !== 'file') continue;
+        if (_cur.fkey === _fk
+          || (_fsig && (_cur.fsig === _fsig || fileSigOf(_cur.path) === _fsig))) { _dup = _cur; break; }
       }
       if (_dup) { items.splice(items.indexOf(_dup), 1); }  /* 【2026-11-15 主人定】重复发同一文件 → 移走旧卡，只留最新一张 */
       items.push({
         k: 'file',
         fkey: _fk,
+        ...(_fsig ? { fsig: _fsig } : {}),
         name: String(_f.name || '文件'),
         size: Number(_f.size) || 0,
         kind: String(_f.kind || 'file'),
@@ -4339,8 +4376,11 @@ async function startPeerTurn(sessionId) {
               if (m2 && m2.role === 'assistant' && !m2.context) { ix = q; break; }
             }
             if (ix < 0) { ss.messages.push({ role: 'assistant', content: '', at: Date.now() }); ix = ss.messages.length - 1; }
-            const pv = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
-            if (!pv.some((x) => x && x.key && f.key && x.key === f.key)) {
+            const pvOld = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
+            /* 【2026-12-25】同一份（key 或内容相同）→ 移走旧条目，只留最新这张（放在末尾） */
+            if (f && f.path && !f.sig) { const _s = fileSigOf(f.path); if (_s) f.sig = _s; }
+            if (f) {
+              const pv = pvOld.filter((x) => x !== f && !sameSentFile(x, f));
               pv.push(f);
               ss.messages[ix]._out = pv;
               try { saveSession(ss); } catch {}
@@ -4717,8 +4757,11 @@ async function startQueuedTurn(sessionId, queue = null) {
               if (m2 && m2.role === 'assistant' && !m2.context) { ix = q; break; }
             }
             if (ix < 0) { ss.messages.push({ role: 'assistant', content: '', at: Date.now() }); ix = ss.messages.length - 1; }
-            const pv = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
-            if (!pv.some((x) => x && x.key && f.key && x.key === f.key)) {
+            const pvOld = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
+            /* 【2026-12-25】同一份（key 或内容相同）→ 移走旧条目，只留最新这张（放在末尾） */
+            if (f && f.path && !f.sig) { const _s = fileSigOf(f.path); if (_s) f.sig = _s; }
+            if (f) {
+              const pv = pvOld.filter((x) => x !== f && !sameSentFile(x, f));
               pv.push(f);
               ss.messages[ix]._out = pv;
               try { saveSession(ss); } catch {}
@@ -5508,8 +5551,11 @@ async function resumeInterruptedTurn(onlySessionId) {
               if (m2 && m2.role === 'assistant' && !m2.context) { ix = q; break; }
             }
             if (ix < 0) { ss.messages.push({ role: 'assistant', content: '', at: Date.now() }); ix = ss.messages.length - 1; }
-            const pv = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
-            if (!pv.some((x) => x && x.key && f.key && x.key === f.key)) {
+            const pvOld = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
+            /* 【2026-12-25】同一份（key 或内容相同）→ 移走旧条目，只留最新这张（放在末尾） */
+            if (f && f.path && !f.sig) { const _s = fileSigOf(f.path); if (_s) f.sig = _s; }
+            if (f) {
+              const pv = pvOld.filter((x) => x !== f && !sameSentFile(x, f));
               pv.push(f);
               ss.messages[ix]._out = pv;
               try { saveSession(ss); } catch {}
@@ -13997,8 +14043,11 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
               if (m2 && m2.role === 'assistant' && !m2.context) { ix = q; break; }
             }
             if (ix < 0) { ss.messages.push({ role: 'assistant', content: '', at: Date.now() }); ix = ss.messages.length - 1; }
-            const pv = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
-            if (!pv.some((x) => x && x.key && f.key && x.key === f.key)) {
+            const pvOld = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
+            /* 【2026-12-25】同一份（key 或内容相同）→ 移走旧条目，只留最新这张（放在末尾） */
+            if (f && f.path && !f.sig) { const _s = fileSigOf(f.path); if (_s) f.sig = _s; }
+            if (f) {
+              const pv = pvOld.filter((x) => x !== f && !sameSentFile(x, f));
               pv.push(f);
               ss.messages[ix]._out = pv;
               try { saveSession(ss); } catch {}
@@ -14664,19 +14713,39 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
            * 顺序：① 先算本次的 key 集合；② 把前面所有消息 _out 里的同 key 条目清掉；
            *       ③ 再用「上一批 + 本次」的干净合并写回本轮（同 key 已去重）。 */
           const _newKeys = new Set(sent.map((x) => String((x && x.key) || (x && x.path) || "")));
+          /* 【2026-12-25】内容签名也进集合：同一张图换了路径再发一份，旧卡同样清掉 */
+          for (const _x of sent) {
+            if (!_x) continue;
+            if (!_x.sig) { const _s = fileSigOf(_x.path); if (_s) _x.sig = _s; }
+          }
+          const _newSigs = new Set(sent.map((x) => String((x && x.sig) || "")).filter(Boolean));
+          const _dupOfSent = (x) => {
+            if (!x) return false;
+            if (_newKeys.has(String(x.key || x.path || ""))) return true;
+            const _xs = String(x.sig || "") || fileSigOf(x.path);
+            return !!(_xs && _newSigs.has(_xs));
+          };
           for (let _k = 0; _k < msgs.length; _k++) {
             if (_k === idx) continue;
             const _mo = msgs[_k]._out;
             if (!Array.isArray(_mo) || !_mo.length) continue;
-            const _kept = _mo.filter((x) => !(x && _newKeys.has(String(x.key || x.path || ""))));
+            const _kept = _mo.filter((x) => !_dupOfSent(x));
             if (_kept.length !== _mo.length) msgs[_k]._out = _kept;
           }
           const prev = Array.isArray(msgs[idx]._out) ? msgs[idx]._out : [];
-          const merged = prev.filter((x) => !(x && _newKeys.has(String(x.key || x.path || ""))));
+          const merged = prev.filter((x) => !_dupOfSent(x));
+          const _dedupSent = [];
           for (const it of sent) {
             if (!it) continue;
-            const dup = merged.some((x) => x && x.key && it && x.key === it.key);
-            if (!dup) merged.push(it);
+            /* 【2026-12-25】同一份（key 或内容相同）→ 丢掉先前那份、留最新的这张 */
+            const di = _dedupSent.findIndex((x) => sameSentFile(x, it));
+            if (di >= 0) {
+              const old = _dedupSent.splice(di, 1)[0];
+              const mi = merged.indexOf(old);
+              if (mi >= 0) merged.splice(mi, 1);
+            }
+            merged.push(it);
+            _dedupSent.push(it);
           }
           msgs[idx]._out = merged;
           // 顺手在会话记忆本子里记一笔：消息万一丢了，记忆里还留着
@@ -14688,7 +14757,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           } catch (e) {
             if (!e?.__skip) console.warn('[sendfile] 记忆本子没记上：', String(e?.message ?? e), 'sessionId =', sessionId);
           }
-          send({ type: 'files', items: sent, at: idx });
+          /* 【2026-12-25】推给前端的也换成去重后的那一份（同一张图发两份 → 只推一张） */
+          send({ type: 'files', items: _dedupSent, at: idx });
         }
       }
       // 带上这一轮用户消息的下标：前端据此给刚画出来的气泡补「↶ 回退」按钮

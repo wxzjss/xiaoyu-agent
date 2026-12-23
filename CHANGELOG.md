@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.1.14（2026-12-25）
+
+- **电脑版：修「她发两张一模一样的图时，两张卡都堆在这轮回复最下面」**：以前去重只认 outbox key（`sha1(path:mtime)` 前 10 位），同一份字节存成两个路径（两次生图各落一个时间戳文件、或同一张图另存了一份）key 就不同，直播清单 / 轮末落盘 / 前端渲染三处都当成两张，而且文件卡一律排在回复末尾（视觉上就是「堆在最下面」）。现在补了**按文件内容去重**的第二把尺：
+  - `server.mjs` 新增 `fileSigOf()`（64MB 以内普通文件取内容 sha1 前 16 位，带 `path+size+mtime` 缓存）与 `sameSentFile()`（key 相同 **或** 内容签名相同即同一份）；直播清单 `appendLiveItem` 的 `file` 分支按它判重，同内容移走旧卡只留最新一张，并在条目上带 `fsig`。
+  - 轮末落盘 / 即时落盘（`stashFile` 四处闭包 + 轮末 `_out` 合并）同步按 key 或内容签名清理旧条目、只保留最新那份（并按最新位置排在末尾）；前几轮里的同内容旧卡一并清掉；`files` 事件也改推去重后的那一条。
+  - 前端 `src-ui/items.js`：`turnToItems` / `liveToItems` 透传 `fsig`，`dedupeFileCards` 按 `fkey` 或 `fsig` 兜底去重；已重新构建 `public/ui/log.bundle.js`。
+  - 检查脚本：新增 `scripts/check-same-image-dedupe.mjs`（重放旧日志 / 直播 / 落盘回读 / 历史+直播合并 四组全过）；同步更新 `check-live-items-parity.mjs` 的抽函数夹具（注入真 fs/crypto）。
+
 ## 1.1.13（2026-12-24）
 
 - **手机版：修「运行过程中切后台到其他界面再切回来就停了」**（两层根因一起修）：

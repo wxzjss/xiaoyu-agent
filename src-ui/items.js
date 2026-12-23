@@ -270,6 +270,7 @@ function turnToItems(turn, abs, userChars) {
         fkind: String(f.kind || 'file'),
         path: String(f.path || ''),
         fkey: String(f.key || ''),
+        fsig: String(f.sig || ''),
         dir: 'out',
         isLive: false,
       });
@@ -502,6 +503,7 @@ function turnToItems(turn, abs, userChars) {
       fkind: String(f.kind || 'file'),
       path: String(f.path || ''),
       fkey: String(f.key || ''),
+      fsig: String(f.sig || ''),
       dir: 'out',
       isLive: false,
     });
@@ -805,6 +807,7 @@ function liveToItems(items, running, startedAt) {
         fkind: String(it.kind || 'file'),
         path: String(it.path || ''),
         fkey: String(it.fkey || ''),
+        fsig: String(it.fsig || ''),
         dir: String(it.dir || 'out'),
         isLive: true,
       });
@@ -994,13 +997,16 @@ function splitSteerAt(prev, steerItem, at) {
  * 历史卡是哪个轮落盘的都无所谓，屏幕上永远只剩最后一张。 */
 function dedupeFileCards(items) {
   const seen = new Set();
+  const seenSig = new Set();
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
     if (!it || it.kind !== 'file') continue;
     const fk = String(it.fkey || it.path || '');
-    if (!fk) continue;
-    if (seen.has(fk)) { items.splice(i, 1); continue; }
-    seen.add(fk);
+    /* 【2026-12-25】同一张图换了路径再发一份（内容字节相同，fsig 相同）→ 也只留最新一张 */
+    const fs = String(it.fsig || '');
+    if ((fk && seen.has(fk)) || (fs && seenSig.has(fs))) { items.splice(i, 1); continue; }
+    if (fk) seen.add(fk);
+    if (fs) seenSig.add(fs);
   }
   return items;
 }

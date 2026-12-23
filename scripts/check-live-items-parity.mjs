@@ -22,6 +22,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -47,10 +48,14 @@ function grab(src, name) {
   throw new Error(name + ' 大括号没配平');
 }
 
-const srv = new Function(
-  grab(SRV, 'appendLiveItem') + '\n' + grab(SRV, 'buildLiveItems')
+/* 【2026-12-25】appendLiveItem 现在按文件内容去重，用到了 fileSigOf / sameSentFile
+ * （以及模块顶上的缓存 Map）—— 抠出来一起注入，给真的 fs/crypto。 */
+const srv = new Function('statSync', 'pvReadFileSync', 'createHash',
+  'const _FILE_SIG_CACHE = new Map();\n'
+  + grab(SRV, 'fileSigOf') + '\n' + grab(SRV, 'sameSentFile') + '\n'
+  + grab(SRV, 'appendLiveItem') + '\n' + grab(SRV, 'buildLiveItems')
   + '\nreturn { appendLiveItem, buildLiveItems };',
-)();
+)(fs.statSync, fs.readFileSync, createHash);
 
 /* src-ui/items.js 是 React 那一侧唯一的算法。它只在函数体里读 window，
  * 所以给一个空 window 就能在 node 里直接跑 —— 不用起浏览器。 */

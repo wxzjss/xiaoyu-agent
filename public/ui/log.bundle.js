@@ -7934,6 +7934,7 @@
           fkind: String(f.kind || "file"),
           path: String(f.path || ""),
           fkey: String(f.key || ""),
+          fsig: String(f.sig || ""),
           dir: "out",
           isLive: false
         });
@@ -8052,6 +8053,7 @@
         fkind: String(f.kind || "file"),
         path: String(f.path || ""),
         fkey: String(f.key || ""),
+        fsig: String(f.sig || ""),
         dir: "out",
         isLive: false
       });
@@ -8216,6 +8218,7 @@
           fkind: String(it.kind || "file"),
           path: String(it.path || ""),
           fkey: String(it.fkey || ""),
+          fsig: String(it.fsig || ""),
           dir: String(it.dir || "out"),
           isLive: true
         });
@@ -8311,16 +8314,18 @@
   }
   function dedupeFileCards(items) {
     const seen = /* @__PURE__ */ new Set();
+    const seenSig = /* @__PURE__ */ new Set();
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i];
       if (!it || it.kind !== "file") continue;
       const fk = String(it.fkey || it.path || "");
-      if (!fk) continue;
-      if (seen.has(fk)) {
+      const fs = String(it.fsig || "");
+      if (fk && seen.has(fk) || fs && seenSig.has(fs)) {
         items.splice(i, 1);
         continue;
       }
-      seen.add(fk);
+      if (fk) seen.add(fk);
+      if (fs) seenSig.add(fs);
     }
     return items;
   }

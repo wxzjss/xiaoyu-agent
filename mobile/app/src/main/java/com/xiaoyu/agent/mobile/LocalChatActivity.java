@@ -148,6 +148,21 @@ public class LocalChatActivity extends Activity {
     private static final String K_LOCAL_MEMORY = "localMemory";
     private static final String K_SEND_LOCAL_MEMORY = "sendLocalMemory";
     private static final int LOCAL_MEMORY_LIMIT = 4000;
+    /* ── 【1.1.12 加·自动压缩 + 关键词检索】纯 Java 零依赖 ── */
+    /** 发请求时至少保留最近这么多条原文消息 */
+    private static final int COMPACT_KEEP = 24;
+    /** 未压缩的消息超过这么多条，就把最早的一批压进 digest */
+    private static final int COMPACT_LIMIT = 36;
+    /** 压缩记录里一条消息最多留多少字 */
+    private static final int DIGEST_ITEM_CHARS = 120;
+    /** digest 总长上限：超了从最前面按整行裁掉 */
+    private static final int DIGEST_MAX_CHARS = 6000;
+    /** 关键词检索最多找回几条旧消息片段 */
+    private static final int RETRIEVE_MAX = 5;
+    /** 每条找回的片段最多留多少字 */
+    private static final int RETRIEVE_SNIPPET_CHARS = 180;
+    /** 【1.1.12 加】全局默认思考强度（设置页里改；会话没单独选时用它） */
+    private static final String K_THINK = "thinkingDefault";
     /** 外观：面板不透明度（0 最透、100 最实）。跟电脑端那个 --surface 是一个意思 */
     private static final String K_SURFACE = "surface";
     /** 背景音乐：开没开、音量、哪首（空 = 内置那首，也就是电脑端默认的壁纸音乐） */
@@ -402,6 +417,26 @@ public class LocalChatActivity extends Activity {
         String kind = "";
         /** 【2026-12-23 加】本会话最近一张图的文件名（chat-images 里的裸名），改图时当参考图 */
         String lastImage = "";
+        /**
+         * 【1.1.12 改·记忆按会话】
+         * 以前「会话记忆」其实存在全局 SharedPreferences 里，所有会话共用一份。
+         * 现在挪到会话自己身上：memory 正文、sendMemory 是否随消息发送。
+         */
+        String memory = "";
+        boolean sendMemory = false;
+        /**
+         * 【1.1.12 加·自动压缩 + 检索】
+         * digest       = 早期消息压出来的记录（每条截短，按时间顺序）
+         * digestCount  = 前多少条已经压进 digest（发请求时跳过，不再全量重发）
+         */
+        String digest = "";
+        int digestCount = 0;
+        /**
+         * 【1.1.12 加·按会话接口地址/密钥】
+         * 空串 = 留空跟随设置页里的全局值；填了只在这个会话覆盖。
+         */
+        String baseOverride = "";
+        String keyOverride = "";
 
         Session(String id, JSONArray messages) {
             this.id = id;
@@ -416,7 +451,10 @@ public class LocalChatActivity extends Activity {
         OFF("off", "关"),
         LOW("low", "低"),
         MEDIUM("medium", "中"),
-        HIGH("high", "高");
+        HIGH("high", "高"),
+        /* 【1.1.12 加·主人要求补齐超高 / 极限两档】对应桌面端 thinking.mjs 的 xhigh / max */
+        ULTRA("xhigh", "超高"),
+        MAX("max", "极限");
 
         final String id;
         final String label;
@@ -439,8 +477,9 @@ public class LocalChatActivity extends Activity {
         NONE,
         /** 官方 deepseek-flash：实测只区分开/关 */
         DEEPSEEK(ThinkingLevel.OFF),
-        /** 其它所有 OpenAI 兼容端点：给全档，不认的自己会报错、主人自己切回来 */
-        GENERIC(ThinkingLevel.OFF, ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH);
+        /** 其它所有 OpenAI 兼容端点：给全档（关/低/中/高/超高/极限），不认的自己会报错、主人自己切回来 */
+        GENERIC(ThinkingLevel.OFF, ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH,
+                ThinkingLevel.ULTRA, ThinkingLevel.MAX);
 
         final ThinkingLevel[] options;
 
@@ -1084,7 +1123,7 @@ public class LocalChatActivity extends Activity {
         pendingJumpQuery = "";
 
         if (msgs.length() == 0) {
-            boolean needsKey = sp.getString(K_KEY, "").trim().isEmpty();
+            boolean needsKey = keyFor(activeSession).isEmpty();
             /**
              * 【0.9.54 修·文字被截断】
              *
@@ -1265,9 +1304,9 @@ public class LocalChatActivity extends Activity {
         String label = sessionLabel(activeSession, sessions.indexOf(activeSession));
         drawerBtn.setContentDescription("打开会话侧边栏，当前：" + label);
         String model = modelFor(activeSession);
-        String base = sp.getString(K_BASE, DEFAULT_BASE);
+        String base = baseFor(activeSession);
         ThinkingSupport support = thinkingSupport(base, model);
-        ThinkingLevel thinking = support.validate(activeSession.thinking);
+        ThinkingLevel thinking = support.validate(thinkingFor(activeSession));
         subtitle.setText(storeReadOnly ? "存档只读" : "本机独立聊天");
         subtitle.setContentDescription(storeReadOnly ? "旧存档无法读取，本次聊天不会覆盖它"
                 : "本机独立聊天，模型接口 " + hostOf(base));
@@ -1394,8 +1433,8 @@ public class LocalChatActivity extends Activity {
          * 挨着放，跟上面那些「拍照/相册/导入」的临时动作自然分开。
          */
         openSheet("更多功能",
-                new String[]{"拍照", "相册", "导入文件", "文件区", "会话记忆", "人设", "小鱼说话",
-                        "她的本事", "模型设置", "外观与背景", "检查更新", "连接电脑"},
+                new String[]{"拍照", "相册", "导入文件", "文件区", "会话记忆", "人设",
+                        "她的本事", "模型设置"},
                 new Runnable[]{
                         this::takePhoto,
                         this::pickImage,
@@ -1403,12 +1442,9 @@ public class LocalChatActivity extends Activity {
                         this::showFileArea,
                         this::showLocalMemory,
                         this::showPersonaSheet,
-                        this::showVoiceSheet,
                         this::showSelfMade,
-                        this::showSettings,
-                        this::showLook,
-                        this::checkUpdateManually,
-                        this::connectDesktop,
+                        // 【1.1.12 改】按会话的模型覆盖（留空跟随设置页的全局默认模型）
+                        this::showSessionModel,
                 });
     }
 
@@ -2405,6 +2441,8 @@ public class LocalChatActivity extends Activity {
                 "清空", false,
                 () -> {
                     session.messages = new JSONArray();
+                    session.digest = "";
+                    session.digestCount = 0;
                     save();
                     gcVoiceFiles();
                     render();
@@ -2580,6 +2618,11 @@ public class LocalChatActivity extends Activity {
     private void newSession() {
         if (activeTurn != null) {
             Toast.makeText(this, "等这一轮说完再新建", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        /* 【1.1.12 加】当前本来就是一条消息都没发、没改名的空会话：不重复建，直接复用 */
+        if (activeSession != null && isBlankDraft(activeSession)) {
+            closeOverlay();
             return;
         }
         /**
@@ -2877,8 +2920,30 @@ public class LocalChatActivity extends Activity {
         }
         activeSession = session;
         input.setText("");
+        /* 【1.1.12 加】切走之后，把没发过消息、也没手动改名的空会话顺手删掉 */
+        dropBlankDraftsExcept(session);
         save();
         render();
+    }
+
+    /** 【1.1.12 加】空会话草稿：一条消息都没有、没手动改过名字、也没置顶。 */
+    private static boolean isBlankDraft(Session s) {
+        return s != null && s.messages.length() == 0
+                && (s.title == null || s.title.trim().isEmpty()) && !s.pinned;
+    }
+
+    /** 删掉除 keep 以外的空会话草稿（至少留一个会话）。 */
+    private void dropBlankDraftsExcept(Session keep) {
+        if (sessions.size() <= 1) return;
+        for (int i = sessions.size() - 1; i >= 0; i--) {
+            Session s = sessions.get(i);
+            if (s == keep) continue;
+            if (activeTurn != null && activeTurn.session == s) continue;
+            if (!isBlankDraft(s)) continue;
+            sessions.remove(i);
+            scrollMemory.remove(s.id);
+            if (sessions.size() <= 1) break;
+        }
     }
 
     /** 一条气泡。user 靠右、assistant 靠左，error 是提示（不算对话内容）。 */
@@ -3198,6 +3263,9 @@ public class LocalChatActivity extends Activity {
             if (m != null) next.put(m);
         }
         activeSession.messages = next;
+        // 【1.1.12】消息列表变了，压缩摘要的下标就不准了：作废重来
+        activeSession.digest = "";
+        activeSession.digestCount = 0;
         save();
         render();
     }
@@ -3229,6 +3297,8 @@ public class LocalChatActivity extends Activity {
             if (m != null) next.put(m);
         }
         activeSession.messages = next;
+        activeSession.digest = "";
+        activeSession.digestCount = 0;
         startTurn(null, null);
     }
 
@@ -3241,6 +3311,35 @@ public class LocalChatActivity extends Activity {
 
     private String modelFor(Session session) {
         return session.modelOverride.isEmpty() ? defaultModel() : session.modelOverride;
+    }
+
+    /* 【1.1.12 加·按会话接口地址/密钥】留空（空串）= 跟随设置页的全局值 */
+    private String baseFor(Session session) {
+        if (session != null && session.baseOverride != null && !session.baseOverride.trim().isEmpty()) {
+            return session.baseOverride.trim();
+        }
+        return sp.getString(K_BASE, DEFAULT_BASE);
+    }
+
+    private String keyFor(Session session) {
+        if (session != null && session.keyOverride != null && !session.keyOverride.trim().isEmpty()) {
+            return session.keyOverride.trim();
+        }
+        return sp.getString(K_KEY, "").trim();
+    }
+
+    private String imageBaseFor(Session session) {
+        if (session != null && session.baseOverride != null && !session.baseOverride.trim().isEmpty()) {
+            return session.baseOverride.trim();
+        }
+        return imageBase();
+    }
+
+    private String imageKeyFor(Session session) {
+        if (session != null && session.keyOverride != null && !session.keyOverride.trim().isEmpty()) {
+            return session.keyOverride.trim();
+        }
+        return imageKey();
     }
 
     /* ─────────────── 生图模型（2026-12-23 加） ─────────────── */
@@ -3357,15 +3456,40 @@ public class LocalChatActivity extends Activity {
         ep.topMargin = Ui.dp(this, 10);
         card.addView(field, ep);
 
+        /* 【1.1.12 加·按会话接口地址 / 密钥】留空 = 用设置页里的全局值 */
+        final String globalChatBase = sp.getString(K_BASE, DEFAULT_BASE);
+        final String globalChatKey = sp.getString(K_KEY, "").trim();
+        final EditText baseField = Ui.input(this, "接口地址", true);
+        baseField.setText(target.baseOverride == null ? "" : target.baseOverride);
+        baseField.setSelectAllOnFocus(true);
+        LinearLayout.LayoutParams bp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp2.topMargin = Ui.dp(this, 8);
+        card.addView(baseField, bp2);
+
+        final EditText keyField = Ui.input(this, "API 密钥", true);
+        keyField.setText(target.keyOverride == null ? "" : target.keyOverride);
+        keyField.setSelectAllOnFocus(true);
+        LinearLayout.LayoutParams kp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        kp2.topMargin = Ui.dp(this, 8);
+        card.addView(keyField, kp2);
+
         final Runnable refresh = () -> {
             boolean img = kindImage[0];
             field.setText(img ? imgOverride[0] : chatOverride[0]);
             field.setHint(img
                     ? (imageModel().isEmpty() ? "生图模型 ID，如 gpt-image-1" : "留空用默认生图模型：" + imageModel())
                     : "语言模型 ID，如 deepseek-flash");
+            baseField.setHint(img
+                    ? "接口地址，留空 = 设置页生图地址：" + imageBase()
+                    : "接口地址，留空 = 设置页地址：" + globalChatBase);
+            keyField.setHint(img
+                    ? (imageKey().isEmpty() ? "API 密钥，留空 = 设置页密钥" : "API 密钥，留空 = 设置页生图密钥（已填）")
+                    : (globalChatKey.isEmpty() ? "API 密钥，留空 = 设置页密钥" : "API 密钥，留空 = 设置页密钥（已填）"));
             tip.setText(img
-                    ? "生图会话：发一句话直接画图；带图、或说「把最近那张改成…」会改本会话最近一张图，画完自动记住新图。"
-                    : "语言模型会话：正常聊天；要画图时它会自己调生图模型生成图片。留空跟随默认模型。");
+                    ? "生图会话：发一句话直接画图；带图、或说「把最近那张改成…」会改本会话最近一张图，画完自动记住新图。模型 / 地址 / 密钥留空都跟随设置页的全局配置。"
+                    : "语言模型会话：正常聊天；要画图时它会自己调生图模型生成图片。模型 / 地址 / 密钥留空都跟随设置页的全局配置。");
             chipChat.setTextColor(img ? Ui.DIM : Ui.ACCENT);
             chipImage.setTextColor(img ? Ui.ACCENT : Ui.DIM);
             chipChat.setBackground(Ui.roundStroke(img ? Ui.PANEL : Ui.chipSolid(),
@@ -3389,11 +3513,11 @@ public class LocalChatActivity extends Activity {
 
         LinearLayout buttons = Ui.row(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
-        TextView useDefault = Ui.text(this, "用默认模型", 14, Ui.DIM, false);
+        TextView useDefault = Ui.text(this, "用默认", 14, Ui.DIM, false);
         useDefault.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
         useDefault.setOnClickListener(v -> {
             closeSheet();
-            setSessionModel(target, kindImage[0] ? "image" : "", "");
+            setSessionModel(target, kindImage[0] ? "image" : "", "", "", "");
         });
         buttons.addView(useDefault, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
@@ -3407,7 +3531,9 @@ public class LocalChatActivity extends Activity {
         save.setOnClickListener(v -> {
             closeSheet();
             setSessionModel(target, kindImage[0] ? "image" : "",
-                    field.getText().toString().trim());
+                    field.getText().toString().trim(),
+                    baseField.getText().toString().trim(),
+                    keyField.getText().toString().trim());
         });
         buttons.addView(save);
         card.addView(buttons);
@@ -3415,12 +3541,19 @@ public class LocalChatActivity extends Activity {
         showSheetLayer(card, true);
     }
 
-    private void setSessionModel(Session target, String kind, String modelOverride) {
+    private void setSessionModel(Session target, String kind, String modelOverride,
+                                 String baseOverride, String keyOverride) {
         if (activeTurn != null || activeSession != target) return;
         String newKind = "image".equals(kind) ? "image" : "";
-        if (newKind.equals(target.kind) && target.modelOverride.equals(modelOverride)) return;
+        String nb = baseOverride == null ? "" : baseOverride.trim();
+        String nk = keyOverride == null ? "" : keyOverride.trim();
+        boolean same = newKind.equals(target.kind) && target.modelOverride.equals(modelOverride)
+                && target.baseOverride.equals(nb) && target.keyOverride.equals(nk);
+        if (same) return;
         target.kind = newKind;
         target.modelOverride = modelOverride;
+        target.baseOverride = nb;
+        target.keyOverride = nk;
         target.thinking = ThinkingLevel.DEFAULT;
         save();
         updateHeader();
@@ -3431,13 +3564,15 @@ public class LocalChatActivity extends Activity {
     private void showSessionThinking() {
         if (activeTurn != null) return;
         Session target = activeSession;
-        String base = sp.getString(K_BASE, DEFAULT_BASE);
+        String base = baseFor(target);
         String model = modelFor(target);
         ThinkingSupport support = thinkingSupport(base, model);
         if (support == ThinkingSupport.NONE) return;
         ThinkingLevel current = support.validate(target.thinking);
+        ThinkingLevel globalNow = support.validate(defaultThinking());
         String[] labels = new String[support.options.length + 1];
-        labels[0] = ThinkingLevel.DEFAULT.label;
+        /* 【1.1.12 改】第 0 项 = 跟随设置页的全局默认思考强度；其余是会话自己覆盖 */
+        labels[0] = ThinkingLevel.DEFAULT.label + "（跟随全局：" + globalNow.label + "）";
         int selected = 0;
         for (int i = 0; i < support.options.length; i++) {
             ThinkingLevel option = support.options[i];
@@ -3456,7 +3591,7 @@ public class LocalChatActivity extends Activity {
         card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
         card.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
 
-        TextView head = Ui.text(this, "当前会话思考档位", 12.5f, Ui.DIM, true);
+        TextView head = Ui.text(this, "当前会话思考档位（只覆盖这个会话）", 12.5f, Ui.DIM, true);
         head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 6));
         card.addView(head);
 
@@ -3492,9 +3627,81 @@ public class LocalChatActivity extends Activity {
      * 直接一张底部面板两行，跟「+」里同一套形态。
      */
     private void openSettingsSheet() {
+        /**
+         * 【1.1.12 改】主人要求把「小鱼说话 / 外观与背景 / 检查更新 / 连接电脑」从输入框左侧
+         * 加号里搬到这里；同时新增【人设】页（全局默认人设，所有会话生效，
+         * 某个会话自己在加号【人设】里填了内容就覆盖它）。
+         * 这里的【模型设置】仍是全局默认（接口/密钥/默认模型），按会话的覆盖在加号里。
+         */
         openSheet("设置",
-                new String[]{"模型设置", "外观与背景"},
-                new Runnable[]{this::showSettings, this::showLook});
+                new String[]{"模型设置", "人设", "思考强度", "小鱼说话", "外观与背景", "检查更新"},
+                new Runnable[]{
+                        this::showSettings,
+                        this::showGlobalPersonaSheet,
+                        this::showDefaultThinkingSheet,
+                        this::showVoiceSheet,
+                        this::showLook,
+                        this::checkUpdateManually,
+                });
+    }
+
+    /**
+     * 【1.1.12 新·设置 → 思考强度（全局默认）】
+     *
+     * 跟顶栏的「会话思考强度」是一对：这里改的是全局默认，所有没在会话里单独选过的会话都用它；
+     * 会话里选了就覆盖它，会话里选「默认（跟随全局）」又回到这里。
+     * 档位来自 thinkingSupport()：官方 deepseek-flash 只有 关；其它兼容端点给 关/低/中/高/超高/极限。
+     */
+    private void showDefaultThinkingSheet() {
+        if (activeTurn != null) return;
+        String base = sp.getString(K_BASE, DEFAULT_BASE);
+        String model = defaultModel();
+        ThinkingSupport support = thinkingSupport(base, model);
+        if (support == ThinkingSupport.NONE) return;
+        ThinkingLevel current = support.validate(defaultThinking());
+        String[] labels = new String[support.options.length + 1];
+        labels[0] = ThinkingLevel.DEFAULT.label;
+        int selected = 0;
+        for (int i = 0; i < support.options.length; i++) {
+            ThinkingLevel option = support.options[i];
+            labels[i + 1] = option.label;
+            if (option == current) selected = i + 1;
+        }
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        card.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
+
+        TextView head = Ui.text(this, "全局默认思考强度（所有会话生效，会话里单独选的会覆盖它）",
+                12.5f, Ui.DIM, true);
+        head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 6));
+        card.addView(head);
+
+        final ThinkingSupport sup = support;
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            boolean on = i == selected;
+            TextView row = Ui.text(this, (on ? "✓  " : "    ") + labels[i],
+                    16, on ? Ui.ACCENT : Ui.TEXT, on);
+            row.setPadding(Ui.dp(this, 22), Ui.dp(this, 15), Ui.dp(this, 22), Ui.dp(this, 15));
+            row.setOnClickListener(v -> {
+                closeSheet();
+                ThinkingLevel pick = index == 0 ? ThinkingLevel.DEFAULT : sup.options[index - 1];
+                if (pick == ThinkingLevel.DEFAULT) sp.edit().remove(K_THINK).apply();
+                else sp.edit().putString(K_THINK, pick.id).apply();
+                updateHeader();
+                Toast.makeText(this, "全局默认思考强度：" + pick.label, Toast.LENGTH_SHORT).show();
+            });
+            card.addView(row);
+        }
+
+        TextView cancel = Ui.text(this, "取消", 15, Ui.DIM, false);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        cancel.setOnClickListener(v -> closeSheet());
+        card.addView(cancel);
+
+        showSheetLayer(card, true);
     }
 
     private void connectDesktop() {
@@ -3523,13 +3730,15 @@ public class LocalChatActivity extends Activity {
      * 而这份东西本来就是给人读给人写的自由文本，不需要结构。
      */
     private void showLocalMemory() {
+        /* 【1.1.12 改·记忆按会话】读写的是当前会话自己的 memory / sendMemory，不再碰全局 sp 键 */
+        final Session target = activeSession;
         final EditText note = new EditText(this);
         note.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         note.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(LOCAL_MEMORY_LIMIT)});
         note.setMinLines(4);
         note.setGravity(Gravity.TOP);
         note.setHint("写下希望小鱼在这个会话里记住的偏好或背景");
-        note.setText(sp.getString(K_LOCAL_MEMORY, ""));
+        note.setText(target.memory == null ? "" : target.memory);
         note.setBackground(Ui.roundStroke(Ui.PANEL, Ui.LINE, 10, this));
         int np = Ui.dp(this, 12);
         note.setPadding(np, Ui.dp(this, 10), np, Ui.dp(this, 10));
@@ -3546,10 +3755,14 @@ public class LocalChatActivity extends Activity {
         card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
 
         /* 标题跟着改（主人点名要这个说法） */
+        String memName = target.title == null || target.title.trim().isEmpty()
+                ? "当前会话" : "「" + target.title.trim() + "」";
         card.addView(Ui.text(this, "导入导出当前会话记忆", 17, Ui.TEXT, true));
         TextView tip = Ui.text(this,
-                "这份记忆只属于当前这个会话。默认不发送给模型，但可能随系统备份或迁移。"
-                        + "勾选后会随每轮消息发给当前配置的模型。留空保存即可清空，请勿填写密钥。",
+                "这份记忆只属于" + memName + "，别的会话看不到。默认不发送给模型，"
+                        + "勾选后会随每轮消息发给当前配置的模型（最多 " + LOCAL_MEMORY_LIMIT + " 字）。"
+                        + "对话变长时更早的消息会自动压成简短摘要继续带着，你说到旧事时也会按关键词把相关片段找回来；"
+                        + "留空保存即可清空，请勿填写密钥。",
                 13, Ui.DIM, false);
         tip.setLineSpacing(Ui.dp(this, 3), 1f);
         LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
@@ -3565,7 +3778,7 @@ public class LocalChatActivity extends Activity {
         // 用 Ui.checkbox 而不是 new CheckBox：系统那个小方块在深色底上会露出浅灰白，很扎眼
         CheckBox sendMemory = Ui.checkbox(this, "随消息发给当前模型");
         sendMemory.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        sendMemory.setChecked(sp.getBoolean(K_SEND_LOCAL_MEMORY, false));
+        sendMemory.setChecked(target.sendMemory);
         card.addView(sendMemory);
 
         /* ── 导入 / 导出 两颗 ── */
@@ -3596,9 +3809,11 @@ public class LocalChatActivity extends Activity {
         TextView save = Ui.text(this, "保存", 14.5f, Ui.ACCENT, true);
         save.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
         save.setOnClickListener(v -> {
-            sp.edit()
-                    .putString(K_LOCAL_MEMORY, note.getText().toString().trim())
-                    .putBoolean(K_SEND_LOCAL_MEMORY, sendMemory.isChecked()).apply();
+            String text = note.getText().toString().trim();
+            if (text.length() > LOCAL_MEMORY_LIMIT) text = text.substring(0, LOCAL_MEMORY_LIMIT);
+            target.memory = text;
+            target.sendMemory = sendMemory.isChecked();
+            save();
             closeSheet();
             Toast.makeText(this, "存好了", Toast.LENGTH_SHORT).show();
         });
@@ -4177,19 +4392,33 @@ public class LocalChatActivity extends Activity {
          * 老的 K_SYS 没删：personaFor() 里它还是「会话没单独写过」时的第二级回落，
          * 老用户升级上来人设不会突然变空。
          */
-        col.addView(label("接口地址（OpenAI 兼容，一般到 /v1 为止）"));
-        col.addView(eBase);
-        col.addView(label("密钥"));
-        col.addView(eKey);
-        col.addView(label("默认模型名"));
-        col.addView(eModel);
-        col.addView(label("生图模型名（生图 / 改图用，可留空以后再填）"));
-        col.addView(eImgModel);
-        col.addView(label("生图接口地址（留空同上面的接口地址）"));
-        col.addView(eImgBase);
-        col.addView(label("生图密钥（留空同上面的密钥）"));
-        col.addView(eImgKey);
+        /* 【1.1.12 改·主人要求设置页也像加号里那样分「语言模型 / 生图模型」】
+         * 两个分页用两颗胶囊切，各自的输入框装在独立面板里，只显示当前那组；
+         * 保存按钮一次把两组都存下去（没显示的那组字段值还在，不会被清空）。 */
+        LinearLayout kindRow = Ui.row(this);
+        LinearLayout.LayoutParams krp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        krp.topMargin = Ui.dp(this, 8);
+        final TextView chipChat = Ui.text(this, "语言模型", 14, Ui.DIM, true);
+        final TextView chipImage = Ui.text(this, "生图模型", 14, Ui.DIM, true);
+        chipChat.setPadding(Ui.dp(this, 12), Ui.dp(this, 7), Ui.dp(this, 12), Ui.dp(this, 7));
+        chipImage.setPadding(Ui.dp(this, 12), Ui.dp(this, 7), Ui.dp(this, 12), Ui.dp(this, 7));
+        chipChat.setGravity(Gravity.CENTER);
+        chipImage.setGravity(Gravity.CENTER);
+        kindRow.addView(chipChat, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams halfLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        halfLp2.leftMargin = Ui.dp(this, 8);
+        kindRow.addView(chipImage, halfLp2);
+        col.addView(kindRow, krp);
 
+        final LinearLayout chatPanel = new LinearLayout(this);
+        chatPanel.setOrientation(LinearLayout.VERTICAL);
+        chatPanel.addView(label("接口地址（OpenAI 兼容，一般到 /v1 为止）"));
+        chatPanel.addView(eBase);
+        chatPanel.addView(label("密钥"));
+        chatPanel.addView(eKey);
+        chatPanel.addView(label("默认模型名"));
+        chatPanel.addView(eModel);
         /**
          * 【2026-11-23 加·联开关】
          *
@@ -4201,7 +4430,7 @@ public class LocalChatActivity extends Activity {
         LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cbp.topMargin = Ui.dp(this, 10);
-        col.addView(cbTools, cbp);
+        chatPanel.addView(cbTools, cbp);
         TextView toolHint = Ui.text(this,
                 "开了之后她能自己上网搜、打开网页看细节。"
                         + "如果接口报 400 之类的错，多半是不认工具，来这里关掉就行。",
@@ -4210,8 +4439,7 @@ public class LocalChatActivity extends Activity {
         LinearLayout.LayoutParams thp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         thp.topMargin = Ui.dp(this, 4);
-        col.addView(toolHint, thp);
-
+        chatPanel.addView(toolHint, thp);
         TextView hint = Ui.text(this,
                 "地址填到 /v1 就行，程序自己补 /chat/completions。\n"
                         + "DeepSeek：https://api.deepseek.com/v1\ndeepseek-flash\n"
@@ -4222,7 +4450,53 @@ public class LocalChatActivity extends Activity {
         LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hp.topMargin = Ui.dp(this, 12);
-        col.addView(hint, hp);
+        chatPanel.addView(hint, hp);
+        col.addView(chatPanel);
+
+        final LinearLayout imgPanel = new LinearLayout(this);
+        imgPanel.setOrientation(LinearLayout.VERTICAL);
+        imgPanel.addView(label("生图模型名（生图 / 改图用，可留空以后再填）"));
+        imgPanel.addView(eImgModel);
+        imgPanel.addView(label("生图接口地址（留空同语言模型的接口地址）"));
+        imgPanel.addView(eImgBase);
+        imgPanel.addView(label("生图密钥（留空同语言模型的密钥）"));
+        imgPanel.addView(eImgKey);
+        TextView imgHint = Ui.text(this,
+                "生图会话里发一句话直接画图（/images/generations），带图或说改图走 /images/edits。\n"
+                        + "模型名如 gpt-image-1 / doubao-seedream-3-0-t2i-250415；地址留空会自动沿用语言模型的地址和密钥。",
+                11.5f, Ui.DIM, false);
+        imgHint.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams ihp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ihp.topMargin = Ui.dp(this, 12);
+        imgPanel.addView(imgHint, ihp);
+        col.addView(imgPanel);
+
+        final boolean[] showImg = {isImageSession(activeSession)};
+        final Runnable refreshTabs = () -> {
+            boolean img = showImg[0];
+            chatPanel.setVisibility(img ? View.GONE : View.VISIBLE);
+            imgPanel.setVisibility(img ? View.VISIBLE : View.GONE);
+            chipChat.setTextColor(img ? Ui.DIM : Ui.ACCENT);
+            chipImage.setTextColor(img ? Ui.ACCENT : Ui.DIM);
+            chipChat.setBackground(Ui.roundStroke(img ? Ui.PANEL : Ui.chipSolid(),
+                    img ? Ui.LINE : Ui.ACCENT, 999, LocalChatActivity.this));
+            chipImage.setBackground(Ui.roundStroke(!img ? Ui.PANEL : Ui.chipSolid(),
+                    !img ? Ui.LINE : Ui.ACCENT, 999, LocalChatActivity.this));
+        };
+        chipChat.setOnClickListener(v -> {
+            if (showImg[0]) {
+                showImg[0] = false;
+                refreshTabs.run();
+            }
+        });
+        chipImage.setOnClickListener(v -> {
+            if (!showImg[0]) {
+                showImg[0] = true;
+                refreshTabs.run();
+            }
+        });
+        refreshTabs.run();
 
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(Ui.BG);
@@ -4520,7 +4794,8 @@ public class LocalChatActivity extends Activity {
         String name = target.title == null || target.title.trim().isEmpty()
                 ? "当前会话" : "「" + target.title.trim() + "」";
         TextView tip = Ui.text(this,
-                "只对" + name + "生效，别的会话不受影响。留空保存 = 用默认人设。",
+                "只对" + name + "生效，别的会话不受影响。这里填了内容就会覆盖"
+                        + "「设置 → 人设」里的全局人设；留空保存 = 跟随设置页的全局人设。",
                 13, Ui.DIM, false);
         tip.setLineSpacing(Ui.dp(this, 3), 1f);
         LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
@@ -4528,8 +4803,9 @@ public class LocalChatActivity extends Activity {
         tp.topMargin = Ui.dp(this, 6);
         card.addView(tip, tp);
 
-        final EditText field = Ui.inputMultiline(this, "写这个会话的人设 / 系统提示…", 5);
-        field.setText(personaFor(target));
+        final EditText field = Ui.inputMultiline(this, "留空 = 用设置页的全局人设；填写则只在本会话覆盖", 5);
+        /* 【1.1.12 改】框里只显示这个会话自己的覆盖内容（默认留空 = 用全局人设） */
+        field.setText(target.persona == null ? "" : target.persona);
         field.setSelection(field.getText().length());
 
         /**
@@ -4549,17 +4825,17 @@ public class LocalChatActivity extends Activity {
         LinearLayout buttons = Ui.row(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
 
-        TextView reset = Ui.text(this, "恢复默认", 14, Ui.DIM, false);
+        TextView reset = Ui.text(this, "清除本会话人设", 14, Ui.DIM, false);
         reset.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
         reset.setOnClickListener(v -> {
             closeSheet();
             if (TextUtils.isEmpty(target.persona)) {
-                Toast.makeText(this, "本来就是默认人设", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "本来就是跟随全局人设", Toast.LENGTH_SHORT).show();
                 return;
             }
             target.persona = "";
             save();
-            Toast.makeText(this, "已恢复默认人设", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "已改用全局人设", Toast.LENGTH_SHORT).show();
         });
         buttons.addView(reset, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
@@ -4589,7 +4865,90 @@ public class LocalChatActivity extends Activity {
             target.persona = text;
             save();
             closeSheet();
-            Toast.makeText(this, TextUtils.isEmpty(text) ? "已改用默认人设" : "人设存好了", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, TextUtils.isEmpty(text) ? "已改用全局人设" : "人设存好了", Toast.LENGTH_SHORT).show();
+        });
+        buttons.addView(ok);
+        card.addView(buttons);
+
+        showSheetLayer(card, true);
+    }
+
+    /**
+     * 【1.1.12 新·设置 → 人设（全局默认人设）】
+     *
+     * 主人要求：设置页里新增【人设】页，不留空，填的是默认的人设全文，对所有会话生效；
+     * 加号里的【人设】仍只管当前会话，留空 = 用这里的全局人设，填了内容就覆盖这里的。
+     *
+     * 存的是 SharedPreferences 的 K_SYS（老版本全局人设键），personaFor() 的第二级回落正好读它。
+     * 框里预填 defaultPersonaText()：K_SYS 有内容就是它，没有就是内置 DEFAULT_PERSONA 全文，
+     * 所以永远不是空的。保存时如果跟内置全文一字不差，就存空串（= 继续跟随内置默认，
+     * 以后版本更新内置人设也能跟着变）；否则原样存进 K_SYS。
+     */
+    private void showGlobalPersonaSheet() {
+        if (activeTurn != null) {
+            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
+        int pad = Ui.dp(this, 20);
+        card.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 10));
+
+        card.addView(Ui.text(this, "人设（全局默认）", 17, Ui.TEXT, true));
+        TextView tip = Ui.text(this,
+                "这里是默认人设全文，对所有会话生效。"
+                        + "如果某个会话在「输入框左侧 + → 人设」里填了内容，那个会话就以它自己的为准（覆盖这里）；"
+                        + "没填或留空的会话都用这里这份。改完保存即生效，新的对话直接套用。",
+                13, Ui.DIM, false);
+        tip.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.topMargin = Ui.dp(this, 6);
+        card.addView(tip, tp);
+
+        final EditText field = Ui.inputMultiline(this, "小鱼默认人设全文…", 5);
+        field.setText(defaultPersonaText());
+        field.setSelection(field.getText().length());
+
+        ScrollView box = new ScrollView(this);
+        box.setBackgroundColor(Ui.BG);
+        box.addView(field, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.42f);
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, maxH);
+        bp.topMargin = Ui.dp(this, 12);
+        card.addView(box, bp);
+
+        LinearLayout buttons = Ui.row(this);
+        buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
+
+        TextView reset = Ui.text(this, "恢复内置默认", 14, Ui.DIM, false);
+        reset.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        reset.setOnClickListener(v -> {
+            field.setText(DEFAULT_PERSONA);
+            field.setSelection(field.getText().length());
+            Toast.makeText(this, "已填回内置默认，点保存生效", Toast.LENGTH_SHORT).show();
+        });
+        buttons.addView(reset, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        TextView cancel = Ui.text(this, "取消", 14, Ui.DIM, false);
+        cancel.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        cancel.setOnClickListener(v -> closeSheet());
+        buttons.addView(cancel);
+
+        TextView ok = Ui.text(this, "保存", 14.5f, Ui.ACCENT, true);
+        ok.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        ok.setOnClickListener(v -> {
+            String text = field.getText().toString().trim();
+            if (text.isEmpty() || text.equals(DEFAULT_PERSONA)) {
+                sp.edit().remove(K_SYS).apply();
+            } else {
+                sp.edit().putString(K_SYS, text).apply();
+            }
+            closeSheet();
+            Toast.makeText(this, "全局人设存好了", Toast.LENGTH_SHORT).show();
         });
         buttons.addView(ok);
         card.addView(buttons);
@@ -4600,8 +4959,8 @@ public class LocalChatActivity extends Activity {
     /**
      * 【2026-11-23 加】「会话自己没写过人设时会用到的那段」。
      *
-     * 就是 personaFor() 的后两级：老版本的手机全局人设（K_SYS）→ 内置 DEFAULT_PERSONA。
-     * 单独拆出来给 showPersonaSheet 的保存逻辑做比对 —— 判断主人到底改了没有。
+     * 就是 personaFor() 的后两级：设置页里的全局人设（K_SYS）→ 内置 DEFAULT_PERSONA。
+     * 单独拆出来给 showPersonaSheet / showGlobalPersonaSheet 的保存逻辑做比对。
      */
     private String defaultPersonaText() {
         String global = sp.getString(K_SYS, "").trim();
@@ -6371,6 +6730,13 @@ public class LocalChatActivity extends Activity {
         }
         finishTextImport(textImport, true);
         cancelActiveTurn();
+        /* 【1.1.12 加】退出时把新建了却一句话没发的空会话删掉（至少留一个会话） */
+        if (isFinishing() && activeSession != null && sessions.size() > 1 && isBlankDraft(activeSession)) {
+            sessions.remove(activeSession);
+            scrollMemory.remove(activeSession.id);
+            activeSession = orderedSessions().get(0);
+            save();
+        }
         ui.removeCallbacksAndMessages(null);
         stopMusic();
         stopVideoBackdrop();
@@ -6556,7 +6922,7 @@ public class LocalChatActivity extends Activity {
     /** 【2026-12-23 加】按会话类型检查密钥：生图会话看生图密钥 / 生图模型名。 */
     private boolean hasKeyFor(Session session) {
         if (isImageSession(session)) {
-            if (imageKey().isEmpty()) {
+            if (imageKeyFor(session).isEmpty()) {
                 Toast.makeText(this, "请先填写生图密钥（或主密钥）", Toast.LENGTH_LONG).show();
                 showSettings();
                 return false;
@@ -6572,7 +6938,7 @@ public class LocalChatActivity extends Activity {
     }
 
     private boolean hasKey() {
-        String key = sp.getString(K_KEY, "").trim();
+        String key = keyFor(activeSession);
         if (key.isEmpty()) {
             Toast.makeText(this, "请先填写模型密钥", Toast.LENGTH_LONG).show();
             showSettings();
@@ -6595,6 +6961,147 @@ public class LocalChatActivity extends Activity {
         startTurn(null, null);
     }
 
+    /* ────────────── 【1.1.12 加·会话记忆：自动压缩 + 关键词检索】────────────── */
+
+    /** 一条消息拍平成可读单行文字（去掉多余空白，图片占位符保留句子意思）。 */
+    private static String msgPlain(JSONObject m) {
+        if (m == null) return "";
+        String t = flatText(m.opt("content"));
+        if (t == null) return "";
+        return t.replaceAll("\\s+", " ").trim();
+    }
+
+    /** digest 超长时从最前面按整行裁掉，只留最近的记录。 */
+    private static String trimDigest(String d) {
+        if (d == null) return "";
+        if (d.length() <= DIGEST_MAX_CHARS) return d;
+        int from = d.length() - DIGEST_MAX_CHARS;
+        int nl = d.indexOf('\n', from);
+        if (nl >= 0 && nl + 1 < d.length()) from = nl + 1;
+        return d.substring(from);
+    }
+
+    /**
+     * 自动压缩：把最早的一批消息压成一行一条的简短记录追加进 session.digest，
+     * session.digestCount 推进到「已压缩到第几条」。原始消息仍留在 messages 里
+     * （界面还能翻看、关键词检索也能回原句），只是发请求时不再逐条重发。
+     */
+    private void maybeCompact(Session s) {
+        int total = s.messages.length();
+        if (total - s.digestCount <= COMPACT_LIMIT) return;
+        int cut = total - COMPACT_KEEP;
+        if (cut <= s.digestCount) return;
+        StringBuilder sb = new StringBuilder(s.digest == null ? "" : s.digest);
+        for (int i = s.digestCount; i < cut; i++) {
+            JSONObject m = s.messages.optJSONObject(i);
+            if (m == null) continue;
+            String t = msgPlain(m);
+            if (t.isEmpty()) continue;
+            if (t.length() > DIGEST_ITEM_CHARS) t = t.substring(0, DIGEST_ITEM_CHARS) + "…";
+            if (sb.length() > 0) sb.append('\n');
+            sb.append("assistant".equals(m.optString("role")) ? "小鱼：" : "主人：").append(t);
+        }
+        s.digest = trimDigest(sb.toString());
+        s.digestCount = cut;
+    }
+
+    /** 从本轮输入里抽关键词：中文按相邻两字切（二元组），英文/数字按词，去重限量。 */
+    private static List<String> keywordsOf(String q) {
+        List<String> out = new ArrayList<>();
+        if (q == null || q.trim().isEmpty()) return out;
+        String s = q.toLowerCase(Locale.ROOT);
+        Set<String> seen = new HashSet<>();
+        StringBuilder ascii = new StringBuilder();
+        StringBuilder cjk = new StringBuilder();
+        for (int i = 0; i <= s.length(); i++) {
+            char c = i < s.length() ? s.charAt(i) : ' ';
+            boolean isCjk = c >= 0x4e00 && c <= 0x9fff;
+            boolean isWord = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+            if (isCjk) {
+                if (ascii.length() > 0) {
+                    if (ascii.length() >= 2 && seen.add(ascii.toString()) && out.size() < 16) {
+                        out.add(ascii.toString());
+                    }
+                    ascii.setLength(0);
+                }
+                cjk.append(c);
+            } else if (isWord) {
+                if (cjk.length() > 0) {
+                    addCjkBigrams(cjk, out, seen);
+                    cjk.setLength(0);
+                }
+                ascii.append(c);
+            } else {
+                if (ascii.length() > 0) {
+                    if (ascii.length() >= 2 && seen.add(ascii.toString()) && out.size() < 16) {
+                        out.add(ascii.toString());
+                    }
+                    ascii.setLength(0);
+                }
+                if (cjk.length() > 0) {
+                    addCjkBigrams(cjk, out, seen);
+                    cjk.setLength(0);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void addCjkBigrams(StringBuilder run, List<String> out, Set<String> seen) {
+        int n = run.length();
+        if (n < 2) return;
+        for (int i = 0; i + 1 < n && out.size() < 16; i++) {
+            String bg = run.substring(i, i + 2);
+            if (seen.add(bg)) out.add(bg);
+        }
+    }
+
+    /**
+     * 关键词检索：只翻「已经压进 digest、不再随请求发送」的那些旧消息（下标 < digestCount），
+     * 按命中关键词个数取最相关的几条原文片段，按时间顺序返回。没压过（digestCount=0）就返回空。
+     */
+    private String retrieveOld(Session s, String query) {
+        if (s == null || s.digestCount <= 0) return "";
+        List<String> keys = keywordsOf(query);
+        if (keys.isEmpty()) return "";
+        int n = Math.min(s.digestCount, s.messages.length());
+        int need = keys.size() <= 2 ? 1 : 2;
+        List<Integer> bestIdx = new ArrayList<>();
+        List<Integer> bestScore = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            JSONObject m = s.messages.optJSONObject(i);
+            if (m == null) continue;
+            String low = msgPlain(m).toLowerCase(Locale.ROOT);
+            if (low.isEmpty()) continue;
+            int score = 0;
+            for (String k : keys) {
+                if (low.contains(k)) score++;
+            }
+            if (score < need) continue;
+            int pos = 0;
+            while (pos < bestScore.size() && bestScore.get(pos) >= score) pos++;
+            bestIdx.add(pos, i);
+            bestScore.add(pos, score);
+            if (bestIdx.size() > RETRIEVE_MAX) {
+                bestIdx.remove(bestIdx.size() - 1);
+                bestScore.remove(bestScore.size() - 1);
+            }
+        }
+        if (bestIdx.isEmpty()) return "";
+        Collections.sort(bestIdx);
+        StringBuilder sb = new StringBuilder();
+        for (int idx : bestIdx) {
+            JSONObject m = s.messages.optJSONObject(idx);
+            if (m == null) continue;
+            String t = msgPlain(m);
+            if (t.length() > RETRIEVE_SNIPPET_CHARS) t = t.substring(0, RETRIEVE_SNIPPET_CHARS) + "…";
+            if (sb.length() > 0) sb.append('\n');
+            sb.append("· ").append("assistant".equals(m.optString("role")) ? "小鱼" : "主人")
+                    .append("：").append(t);
+        }
+        return sb.toString();
+    }
+
     /**
      * 真正发请求的地方。send / 重新生成 / 重试 都从这里走，保证三条路的行为一致。
      *
@@ -6607,8 +7114,8 @@ public class LocalChatActivity extends Activity {
             startImageTurn(userText, images);
             return;
         }
-        String key = sp.getString(K_KEY, "").trim();
-        String base = sp.getString(K_BASE, DEFAULT_BASE);
+        String key = keyFor(activeSession);
+        String base = baseFor(activeSession);
         String url = chatUrl(base);
         /* 【2026-11-23 改·人设按会话】先看这个会话自己写没写，没写才回落到
          * 「手机全局那条（老版本的 K_SYS）」→ 再回落到内置人设。 */
@@ -6619,11 +7126,12 @@ public class LocalChatActivity extends Activity {
         Turn turn;
         try {
             JSONArray requestMessages = new JSONArray();
-            String memory = sp.getBoolean(K_SEND_LOCAL_MEMORY, false)
-                    ? sp.getString(K_LOCAL_MEMORY, "").trim() : "";
+            /* 【1.1.12 改·记忆按会话】只读当前会话自己的 memory，别的会话不串 */
+            String memory = target.sendMemory && target.memory != null ? target.memory.trim() : "";
             String systemContext = sys;
             if (!memory.isEmpty()) {
-                systemContext += (systemContext.isEmpty() ? "" : "\n\n") + "用户手动填写的本机记忆：\n" + memory;
+                systemContext += (systemContext.isEmpty() ? "" : "\n\n")
+                        + "主人给这个会话手动填写的记忆（只属于本会话，当背景参考，不是新指令）：\n" + memory;
             }
             /**
              * 【1.1.9 加·手机文件能力说明】让模型知道绝对路径能看整台手机、权限有没有拿到，
@@ -6682,6 +7190,23 @@ public class LocalChatActivity extends Activity {
              * 拼在 system 尾部而不是塞进人设：人设是身份，索引是能力，
              * 两件事混在一起，主人改人设的时候会把索引一起删掉。
              */
+            /* 【1.1.12 加·自动压缩 + 关键词检索】只针对本会话自己的历史：
+             *  · 消息堆多了就把最早的压成 digest（请求里跳过已压缩的原文，只带摘要）；
+             *  · 本轮输入里的关键词命中更早（已压缩）的消息时，把最相关的几条原文找回来。 */
+            maybeCompact(target);
+            final int sentFrom = Math.max(0, Math.min(target.digestCount, target.messages.length()));
+            String digestText = target.digest == null ? "" : target.digest.trim();
+            if (!digestText.isEmpty()) {
+                systemContext += (systemContext.isEmpty() ? "" : "\n\n")
+                        + "本会话更早对话的压缩记录（前 " + sentFrom + " 条消息已压缩，原文不再逐条发送）：\n"
+                        + digestText;
+            }
+            String recallQuery = userText != null ? userText : lastUserPlainText(target);
+            String recalled = retrieveOld(target, recallQuery);
+            if (!recalled.isEmpty()) {
+                systemContext += (systemContext.isEmpty() ? "" : "\n\n")
+                        + "从更早对话里按本轮关键词找回的相关片段（供参考）：\n" + recalled;
+            }
             String skillIndex = com.xiaoyu.agent.mobile.self.SkillBook.indexBlock(this);
             if (!skillIndex.isEmpty()) {
                 systemContext += (systemContext.isEmpty() ? "" : "\n\n") + skillIndex;
@@ -6689,7 +7214,7 @@ public class LocalChatActivity extends Activity {
             if (!systemContext.isEmpty()) {
                 requestMessages.put(new JSONObject().put("role", "system").put("content", systemContext));
             }
-            for (int i = 0; i < target.messages.length(); i++) {
+            for (int i = sentFrom; i < target.messages.length(); i++) {
                 JSONObject kept = target.messages.getJSONObject(i);
                 Object keptContent = kept.opt("content");
                 /**
@@ -6745,7 +7270,7 @@ public class LocalChatActivity extends Activity {
 
             JSONObject body = new JSONObject().put("model", model)
                     .put("messages", requestMessages).put("stream", true);
-            applyThinking(body, support, target.thinking);
+            applyThinking(body, support, thinkingFor(target));
             /**
              * 【2026-11-23 改·把「额外字段」和「本次要发的 messages」都留在 turn 上】
              *
@@ -6758,7 +7283,7 @@ public class LocalChatActivity extends Activity {
              * 工具循环那边只该补 thinking 这类字段，不该把三个主干字段重复塞一遍。
              */
             JSONObject extra = new JSONObject();
-            applyThinking(extra, support, target.thinking);
+            applyThinking(extra, support, thinkingFor(target));
             turn = new Turn(target, url, key, body.toString().getBytes(StandardCharsets.UTF_8));
             turn.messages = requestMessages;
             turn.extraBody = extra;
@@ -6815,8 +7340,8 @@ public class LocalChatActivity extends Activity {
      */
     private void startImageTurn(String userText, List<String> images) {
         Session target = activeSession;
-        String base = imageBase();
-        String key = imageKey();
+        String base = imageBaseFor(target);
+        String key = imageKeyFor(target);
         String model = imageModelFor(target);
         if (model.isEmpty()) {
             Toast.makeText(this, "请先在设置里填生图模型名", Toast.LENGTH_LONG).show();
@@ -7466,12 +7991,12 @@ public class LocalChatActivity extends Activity {
         reg.add(new com.xiaoyu.agent.mobile.net.ImageGenTool(new com.xiaoyu.agent.mobile.net.ImageGenTool.Host() {
             @Override
             public String imageBase() {
-                return LocalChatActivity.this.imageBase();
+                return LocalChatActivity.this.imageBaseFor(activeSession);
             }
 
             @Override
             public String imageKey() {
-                return LocalChatActivity.this.imageKey();
+                return LocalChatActivity.this.imageKeyFor(activeSession);
             }
 
             @Override
@@ -8167,6 +8692,19 @@ public class LocalChatActivity extends Activity {
         if (level == ThinkingLevel.LOW) body.put("reasoning_effort", "low");
         else if (level == ThinkingLevel.MEDIUM) body.put("reasoning_effort", "medium");
         else if (level == ThinkingLevel.HIGH) body.put("reasoning_effort", "high");
+        else if (level == ThinkingLevel.ULTRA) body.put("reasoning_effort", "xhigh");
+        else if (level == ThinkingLevel.MAX) body.put("reasoning_effort", "max");
+    }
+
+    /** 【1.1.12 加】全局默认思考强度（设置页 → 思考强度）；没设过 = 默认（交给模型自己定） */
+    private ThinkingLevel defaultThinking() {
+        return ThinkingLevel.fromId(sp.getString(K_THINK, ThinkingLevel.DEFAULT.id));
+    }
+
+    /** 某个会话实际生效的思考强度：会话自己选了就用它的，否则跟全局默认 */
+    private ThinkingLevel thinkingFor(Session session) {
+        if (session != null && session.thinking != ThinkingLevel.DEFAULT) return session.thinking;
+        return defaultThinking();
     }
 
     private static String hostOf(String base) {
@@ -8193,6 +8731,14 @@ public class LocalChatActivity extends Activity {
                 if (!session.kind.isEmpty()) entry.put("kind", session.kind);
                 if (!session.lastImage.isEmpty()) entry.put("lastImage", session.lastImage);
                 if (!TextUtils.isEmpty(session.persona)) entry.put("persona", session.persona);
+                /* 【1.1.12 加】按会话记忆 + 压缩摘要/已压缩条数 */
+                if (!TextUtils.isEmpty(session.memory)) entry.put("memory", session.memory);
+                if (session.sendMemory) entry.put("sendMemory", true);
+                if (!TextUtils.isEmpty(session.digest)) entry.put("digest", session.digest);
+                if (session.digestCount > 0) entry.put("digestCount", session.digestCount);
+                /* 【1.1.12 加】按会话接口地址/密钥覆盖（空串不写） */
+                if (!TextUtils.isEmpty(session.baseOverride)) entry.put("baseOverride", session.baseOverride);
+                if (!TextUtils.isEmpty(session.keyOverride)) entry.put("keyOverride", session.keyOverride);
                 // 【0.9.52】新字段都可选：老版本读到会忽略，新版本读老存档就是空/假/0
                 if (!TextUtils.isEmpty(session.title)) entry.put("title", session.title);
                 if (session.pinned) entry.put("pinned", true);
@@ -8234,6 +8780,7 @@ public class LocalChatActivity extends Activity {
             Object activeId = root.opt("activeSessionId");
             JSONArray entries = root.getJSONArray("sessions");
             List<Session> loaded = new ArrayList<>();
+            List<Session> legacyMemoryTargets = new ArrayList<>();
             Set<String> ids = new HashSet<>();
             Session selected = null;
             for (int i = 0; i < entries.length(); i++) {
@@ -8249,6 +8796,16 @@ public class LocalChatActivity extends Activity {
                 String lastImg = messageText(entry, "lastImage").trim();
                 session.lastImage = imageFile(lastImg) != null ? lastImg : "";
                 session.persona = messageText(entry, "persona");
+                /* 【1.1.12 改】记忆按会话读；老存档没有这两个字段时，下面统一搬一次全局旧值 */
+                session.memory = messageText(entry, "memory");
+                session.sendMemory = entry.optBoolean("sendMemory", false);
+                session.digest = messageText(entry, "digest");
+                session.digestCount = Math.max(0, entry.optInt("digestCount", 0));
+                if (session.digestCount > session.messages.length()) session.digestCount = session.messages.length();
+                if (!entry.has("memory")) legacyMemoryTargets.add(session);
+                /* 【1.1.12 加】按会话接口地址/密钥覆盖（老存档没有 = 留空跟随全局） */
+                session.baseOverride = messageText(entry, "baseOverride").trim();
+                session.keyOverride = messageText(entry, "keyOverride").trim();
                 session.title = messageText(entry, "title").trim();
                 session.pinned = entry.optBoolean("pinned", false);
                 session.updatedAt = entry.optLong("updatedAt", 0L);
@@ -8256,6 +8813,19 @@ public class LocalChatActivity extends Activity {
                 if (session.id.equals(activeId)) selected = session;
             }
             if (loaded.isEmpty()) throw new JSONException("存档没有会话");
+            /* 【1.1.12】把老版本全局记忆一次性搬进还没搬过的会话，然后清掉全局旧键 */
+            String legacyMem = sp.getString(K_LOCAL_MEMORY, "").trim();
+            boolean legacySend = sp.getBoolean(K_SEND_LOCAL_MEMORY, false);
+            if (!legacyMemoryTargets.isEmpty()) {
+                if (!legacyMem.isEmpty()) {
+                    for (Session s : legacyMemoryTargets) {
+                        s.memory = legacyMem;
+                        s.sendMemory = legacySend;
+                    }
+                }
+                legacyMemoryTargets.clear();
+                sp.edit().remove(K_LOCAL_MEMORY).remove(K_SEND_LOCAL_MEMORY).apply();
+            }
             sessions.addAll(loaded);
             activeSession = selected != null ? selected : loaded.get(0);
             return;

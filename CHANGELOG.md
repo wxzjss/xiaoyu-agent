@@ -1,5 +1,17 @@
 # 变更记录
 
+## 1.1.10（2026-12-23）
+
+- **手机版：终于能「看视频」了（纯 Java / 零依赖 / 不引 ffmpeg）**：新增 `video/VideoTools.java`，全部用平台自带的 `android.media`（`MediaMetadataRetriever` / `MediaExtractor` / `MediaCodec`）+ `Bitmap/Canvas`，APK 不变大、不加任何权限：
+  - `video_info`：时长、分辨率（含旋转）、码率、文件大小、视频/音频轨编码、帧率、采样率、声道；
+  - `video_sheet`：按时间轴均匀抽帧（`getScaledFrameAtTime`，API 27+ 直接缩略防 OOM；老系统降级原图再缩），用 Canvas 拼成带秒数标注的网格图版（JPEG，默认 12 帧、最多 30 帧）存到文件区 `video/`，返回路径与每格时间表；支持 start/end 只看片段；
+  - `video_frame`：取某一秒的高清画面（`OPTION_CLOSEST`），支持 `crop="x,y,w,h"`（0~1 归一化）裁切放大读小字，存 JPEG；
+  - `video_probe`：每隔 N 秒取 48×27 灰度帧算相邻帧亮度差，输出运动强度（平均/最大帧差）、切点时刻（≥18 且 ≥均值×3）、冻结/静止段（连续 2 秒以上几乎不动）；再用 `MediaExtractor + MediaCodec` 把音轨解成 PCM，按 0.5 秒窗口算 dBFS，输出平均/最静响度与静音段（<-45 dBFS）。音轨解不了不拖累视频部分；
+  - `download_hls`：下载 HLS 视频流（`.m3u8`）—— master 清单按 BANDWIDTH 选最高码率子清单、解析 `EXT-X-KEY` / `EXT-X-MAP` / `EXT-X-MEDIA-SEQUENCE`、AES-128 解密（显式 IV 或分片序号大端 16 字节 IV，`javax.crypto` `AES/CBC/PKCS5Padding`）、顺序拉取分片拼成 `.ts`（MPEG-TS，不转码），默认存 `下载/小鱼Agent/`（有全盘权限）或文件区 `downloads/`；SAMPLE-AES/Widevine 明确拒绝并说明，超过 4000 段拒绝，直播清单注明只下了当前段。`download_file` 遇到 `.m3u8` 自动转走这套逻辑；
+  - 系统提示里写明看视频的步骤（先 `video_sheet` 看图版 → 再 `video_frame` 裁切细看 → 要给她主人看就 `send_file`）与边界（只能看画面帧、听不到声音内容，只能量响度/静音段）；`ToolLoop` 过程行加中文摘要；导出 MIME 补 `ts/mkv/webm/mov/m3u8`（`.ts` → `video/mp2t`）。
+- 离线检查新增 `check_video.py`（27 项：五个工具齐全、零第三方依赖/不跑命令行、抽帧拼版与 API 降级、取帧裁切、帧差切点冻结、PCM 解响度、HLS master/AES-128/MAP/序号 IV/拒非 AES-128、接线与权限未增加），`run.sh` 扩为 7 步。
+- 说明：无真机未实测，抽帧/拼版/音频解码/HLS 下载均为代码级 + 编译 + 离线哨兵验证；视频只能看画面帧，不能听内容也不能转文字；HLS 产物为 `.ts` 而非 mp4。
+
 ## 1.1.9（2026-12-23）
 
 - **手机版：点图片全屏放大看**：聊天里的图片点一下进全屏查看器（近黑底、整屏），双指捏合缩放（1~5 倍）、双击放大/还原、放大后单指拖动；左上角 × 或返回键关闭；右上角 ⋮ 可选「保存到相册 / 保存到手机本地」。新增零依赖 `ZoomImageView`（`ScaleGestureDetector` + `GestureDetector`）。

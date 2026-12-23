@@ -3638,6 +3638,11 @@ public class LocalChatActivity extends Activity {
             case "mp3": return "audio/mpeg";
             case "m4a": return "audio/mp4";
             case "mp4": return "video/mp4";
+            case "ts": return "video/mp2t";
+            case "mkv": return "video/x-matroska";
+            case "webm": return "video/webm";
+            case "mov": return "video/quicktime";
+            case "m3u8": return "application/vnd.apple.mpegurl";
             case "apk": return "application/vnd.android.package-archive";
             default: return "application/octet-stream";
         }
@@ -6476,6 +6481,19 @@ public class LocalChatActivity extends Activity {
                         : "现在还没拿到「所有文件访问权限」：访问绝对路径时工具会请主人弹窗授权，主人点开后就能用了。");
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + fileCap;
             /**
+             * 【1.1.10 加·手机看视频能力说明】她得知道自己有眼睛看视频，
+             * 不然主人问「这段视频讲了啥」只会说看不了。
+             */
+            String videoCap = "手机看视频能力：你可以用 video_info 看时长/分辨率/编码，"
+                    + "video_sheet 按时间轴抽帧拼成带秒数的图版（存文件区，用 send_file 发给主人看），"
+                    + "video_frame 取某一秒的高清画面并按 crop=\"x,y,w,h\" 裁切放大读小字，"
+                    + "video_probe 量运动强度/切点/冻结段/静音段（给数字时间轴），"
+                    + "download_hls 下载 .m3u8 分片流拼成 .ts 文件（download_file 遇到 .m3u8 也会自动走它）。"
+                    + "看视频的步骤：先 video_sheet 看图版知道大概发生了什么，需要细看某秒再用 video_frame 裁切放大；"
+                    + "要让主人看到图版/画面就 send_file 那个路径。你只能看画面帧，听不到声音内容，"
+                    + "最多用 video_probe 量出哪里有声音、哪里静音。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + videoCap;
+            /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
              * 渐进式披露：这里只放「有这么个东西、大概干什么」，几十字一条；
@@ -7310,6 +7328,8 @@ public class LocalChatActivity extends Activity {
                 : com.xiaoyu.agent.mobile.files.MobileFiles.tools(this, this::askAllFilesAccess)) {
             reg.add("send_file".equals(t.name()) ? wrapSendFile(t) : t);
         }
+        /* 【1.1.10 加】看视频 / HLS 下载：video_info / video_sheet / video_frame / video_probe / download_hls */
+        reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccess));
         /* 内置浏览器：8 个工具，没 attach 成功就不给（给了也会全失败，不如不给） */
         if (browser != null && browser.isReady()) {
             reg.addAll(browser.tools());

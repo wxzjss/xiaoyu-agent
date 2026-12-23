@@ -1,5 +1,12 @@
 # 变更记录
 
+## 1.1.7（2026-12-23）
+
+- **手机版：聊天图片点一下就能存到手机**：点图片气泡（她生成的图、主人发来的图都算）弹出系统「保存到…」面板，主人自选文件夹（下载 / 相册 / 指定目录），不用申请存储权限。
+- **手机版：`send_file` 也能发聊天里的图**：生成的/收到的图存在 `chat-images/`，此前不在文件区所以发不出来；现在 `send_file` 传图片文件名（如 `gen-xxx.png`）同样走系统保存面板。
+- **手机版：导入文件支持 PDF / Word(.docx)**：`+ → 导入文件`选择器放开了 `application/pdf`、`.docx`；新增纯手写 `net/DocText.java`（DOCX 取 `word/document.xml` 剥标签；PDF 解 FlateDecode 流抓 `Tj/TJ` 字符串），扫描件/加密/老式 `.doc` 给中文失败原因，不装成功。文本导入上限 32 KiB → 128 KiB，Word/PDF 原始文件上限 8 MB，提取正文超 128K 字自动截断并注明。
+- 离线检查新增 `CheckDocText`（DOCX 实体/制表/段落、普通 zip 拒绝、FlateDecode PDF 的 Tj/TJ、未压缩流、空 PDF 报错，5 项），并同步 `CheckImportedText` 新上限。
+
 ## 1.1.6（2026-12-23）
 
 - **手机版修「模型设置页切后台回来像背景图一样印在屏幕上」**：真因是切后台回来 `onResume` 重建背景层时，`installVeil()` 把压暗层追加到根层末尾又调 `page.bringToFront()`，把还挂着的设置面板（sheet）压到了压暗层和主页面底下 —— 主页面重新盖在最上面、设置面板被半透明压暗层蒙暗，看着就像印在屏幕上的背景图，且被主页面挡住点不到，只有重开设置面板才恢复。现在压暗层改为插在背景层正上方、不再抬高 page，后挂的面板/侧边栏始终保持在主页面之上。手机离线检查新增 `check_layers.py` 根层叠放顺序哨兵（3 项：禁止 `page.bringToFront()`、veil 必须带 index 插入、`installVeil` 内禁止 `bringToFront`）。

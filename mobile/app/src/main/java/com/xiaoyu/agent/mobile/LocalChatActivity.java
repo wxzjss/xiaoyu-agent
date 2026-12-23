@@ -2878,10 +2878,16 @@ public class LocalChatActivity extends Activity {
                 iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 iv.setMaxWidth(maxW);
                 iv.setMaxHeight((int) (getResources().getDisplayMetrics().heightPixels * 0.45f));
-                iv.setContentDescription("消息里的图片");
+                iv.setContentDescription("消息里的图片，点一下保存");
                 /* 圆角：跟气泡的 12dp 一致，图片边角不再硬切 */
                 iv.setBackground(Ui.round(Ui.LINE, 10, this));
                 iv.setClipToOutline(true);
+                /* 【2026-12-23 加】点一下弹出系统「保存到…」面板，存到主人选的文件夹（下载/相册目录都行） */
+                final String imgPath = path;
+                iv.setOnClickListener(v -> {
+                    java.io.File f = new java.io.File(imgPath);
+                    exportImageFile(f, f.getName());
+                });
                 loadImageInto(iv, path, maxW);
                 LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -3513,6 +3519,69 @@ public class LocalChatActivity extends Activity {
             pendingExportText = null;
             Toast.makeText(this, "这台手机没有可用的保存界面", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /**
+     * 【2026-12-23 加·把聊天里的图片存到手机】
+     *
+     * 主人以前只能截图 —— 图片气泡点不了、生成的图就在私有 chat-images 里也导不出来。
+     * 现在点图片（或她调 send_file 发图）都走这里：读原字节 → 弹系统「保存到…」面板
+     * （ACTION_CREATE_DOCUMENT），主人自己选文件夹（下载 / 相册 / 任意位置），
+     * 不用申请任何存储权限（SAF 本来就代替了写外存权限）。
+     */
+    private void exportImageFile(java.io.File f, String name) {
+        if (f == null || !f.isFile() || f.length() == 0) {
+            Toast.makeText(this, "这张图找不到了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        byte[] data;
+        try {
+            data = readAllBytes(f);
+        } catch (Exception e) {
+            data = null;
+        }
+        if (data == null || data.length == 0) {
+            Toast.makeText(this, "这张图读不出来了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String safeName = TextUtils.isEmpty(name) ? "xiaoyu-" + System.currentTimeMillis() + ".jpg" : name;
+        String lower = safeName.toLowerCase(java.util.Locale.ROOT);
+        String mime = lower.endsWith(".png") ? "image/png"
+                : lower.endsWith(".webp") ? "image/webp"
+                : lower.endsWith(".gif") ? "image/gif"
+                : "image/jpeg";
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(mime);
+        i.putExtra(Intent.EXTRA_TITLE, safeName);
+        pendingImageBytes = data;
+        try {
+            startActivityForResult(i, REQ_IMAGE_EXPORT);
+        } catch (Exception e) {
+            pendingImageBytes = null;
+            Toast.makeText(this, "这台手机没有可用的保存界面", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** 按裸文件名把 chat-images 里的图发出去（send_file 和点气泡共用）。 */
+    private void beginImageExportByName(String name) {
+        java.io.File f = imageFile(name);
+        if (f == null) {
+            Toast.makeText(this, "这张图找不到了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        exportImageFile(f, f.getName());
+    }
+
+    /** 是不是 chat-images 里的一张图（裸文件名，挡路径穿越）。 */
+    private boolean isChatImageName(String name) {
+        if (TextUtils.isEmpty(name)) return false;
+        String n = name.trim();
+        if (n.contains("/") || n.contains("\\") || n.contains("..")) return false;
+        String lower = n.toLowerCase(java.util.Locale.ROOT);
+        if (!(lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".webp") || lower.endsWith(".gif"))) return false;
+        return imageFile(n) != null;
     }
 
     private void exportMemory(String text) {
@@ -5087,12 +5156,20 @@ public class LocalChatActivity extends Activity {
     private static final int REQ_TEXT = 4303;
     /** 【0.9.54】导出记忆到用户选的位置（ACTION_CREATE_DOCUMENT） */
     private static final int REQ_MEMORY_EXPORT = 4307;
+    /** 【2026-12-23 加】导出图片（点气泡保存 / send_file 发图，ACTION_CREATE_DOCUMENT） */
+    private static final int REQ_IMAGE_EXPORT = 4311;
     /** 【0.9.52】相册选图 */
     private static final int REQ_GALLERY = 4304;
     /** 【0.9.52】拍照（结果落在 LocalFileProvider 给的 content:// 上） */
     private static final int REQ_CAMERA_SHOT = 4305;
     private static final int REQ_CAMERA_PERM = 4306;
-    private static final int IMPORT_LIMIT_BYTES = 32 * 1024;
+    /**
+     * 【2026-12-23 放宽】从 32 KiB 提到 128 KiB（文本类直接读 / Word、PDF 提取后的正文上限）。
+     * 手机聊天一条消息装 32 KiB 确实小了点；128 KiB 已能放下中篇文档，再大模型上下文也吃不消。
+     */
+    private static final int IMPORT_LIMIT_BYTES = 128 * 1024;
+    /** 【2026-12-23 加】Word / PDF 原始文件大小上限（提取前先整个读进来，8 MB 对齐文件区导入上限）。 */
+    private static final int IMPORT_RAW_LIMIT_BYTES = 8 * 1024 * 1024;
     private static final String STATE_TEXT_PICKER_SESSION = "textPickerSession";
     private Session textImportTarget;
     private boolean textPickerOpen;
@@ -5107,6 +5184,8 @@ public class LocalChatActivity extends Activity {
     private EditText memoryImportNote;
     /** 【0.9.54 加】待写出的记忆正文（用户选完保存位置后由 onActivityResult 消费） */
     private String pendingExportText;
+    /** 【2026-12-23 加】待写出的图片字节（点气泡保存 / send_file 发图共用，由 REQ_IMAGE_EXPORT 消费） */
+    private byte[] pendingImageBytes;
     private TextImport textImport;
     private static final int TEXT_IMPORT_TIMEOUT_MS = 20_000;
     private static final java.util.concurrent.ExecutorService TEXT_IMPORT_READERS =
@@ -5126,7 +5205,14 @@ public class LocalChatActivity extends Activity {
         }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("text/*");
+        /* 【2026-12-23 放宽】除了 text/*，也让人能选 PDF / Word（读文本提取，见 readImportedAny） */
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "text/*",
+                "application/pdf",
+                "application/msword",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        });
         textImportTarget = activeSession;
         textPickerOpen = true;
         try {
@@ -5139,16 +5225,63 @@ public class LocalChatActivity extends Activity {
     }
 
     static String readImportedText(InputStream in) throws IOException {
+        return readImportedAny(in, null, null);
+    }
+
+    /**
+     * 【2026-12-23 加·导入文件支持 Word / PDF】
+     *
+     * 分流逻辑：
+     *   · PDF（扩展名或 %PDF 魔数）→ DocText.extractPdf
+     *   · .docx → DocText.extractDocx（zip 里取 word/document.xml）
+     *   · 老式 .doc → 直接说读不了（二进制 OLE，纯手写不划算）
+     *   · 普通 zip → 说只支持文本 / PDF / Word
+     *   · 其余按 UTF-8 文本读（行为同旧版：遇 NUL 判不是文本）
+     *
+     * 上限：文本类 128 KiB；Word/PDF 原始文件 8 MB，提取出的正文再按 128K 字截断并注明。
+     */
+    static String readImportedAny(InputStream in, String displayName, String mime) throws IOException {
         if (in == null) throw new IOException("文件无法打开");
+        boolean word = com.xiaoyu.agent.mobile.net.DocText.isWord(displayName, mime);
+        String lower = displayName == null ? "" : displayName.toLowerCase(java.util.Locale.ROOT);
+        boolean pdfByName = lower.endsWith(".pdf");
+        boolean binary = word || pdfByName;
+        int limit = binary ? IMPORT_RAW_LIMIT_BYTES : IMPORT_LIMIT_BYTES;
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        byte[] chunk = new byte[4096];
+        byte[] chunk = new byte[8192];
         for (int count; (count = in.read(chunk)) != -1; ) {
-            if (count > IMPORT_LIMIT_BYTES - bytes.size()) throw new IOException("文件超过 32 KiB");
+            if (count > limit - bytes.size()) {
+                throw new IOException(binary
+                        ? "文件太大，Word/PDF 最多 8 MB"
+                        : "文本文件太大，最多 128 KiB");
+            }
             bytes.write(chunk, 0, count);
         }
-        String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes.toByteArray())).toString();
-        if (text.startsWith("\uFEFF")) text = text.substring(1);
-        if (text.indexOf('\0') >= 0 || text.trim().isEmpty()) throw new IOException("文件为空或不是有效文本");
+        byte[] raw = bytes.toByteArray();
+        if (raw.length == 0) throw new IOException("文件是空的");
+        boolean pdf = com.xiaoyu.agent.mobile.net.DocText.isPdf(raw, lower);
+        boolean zip = com.xiaoyu.agent.mobile.net.DocText.isZip(raw);
+        String text;
+        if (pdf) {
+            text = com.xiaoyu.agent.mobile.net.DocText.extractPdf(raw);
+        } else if (word && lower.endsWith(".doc")) {
+            throw new IOException("老式 .doc 暂时读不了，请另存为 .docx 或 .txt");
+        } else if (word || (zip && mime != null && mime.toLowerCase(java.util.Locale.ROOT).contains("wordprocessingml"))) {
+            text = com.xiaoyu.agent.mobile.net.DocText.extractDocx(raw);
+        } else if (zip) {
+            throw new IOException("压缩包读不了（目前支持文本 / PDF / Word .docx）");
+        } else {
+            text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(raw)).toString();
+            if (text.startsWith("\uFEFF")) text = text.substring(1);
+            if (text.indexOf('\0') >= 0) {
+                throw new IOException("这不是文本文件（目前支持文本 / PDF / Word .docx）");
+            }
+        }
+        if (text.length() > IMPORT_LIMIT_BYTES) {
+            text = text.substring(0, IMPORT_LIMIT_BYTES)
+                    + "\n\n…（文件太长了，后面还有 " + (text.length() - IMPORT_LIMIT_BYTES) + " 字没读进来）";
+        }
+        if (text.trim().isEmpty()) throw new IOException("文件里没有文字");
         return text;
     }
 
@@ -5201,17 +5334,25 @@ public class LocalChatActivity extends Activity {
             }
         };
         job.dialog = new AlertDialog.Builder(this)
-                .setTitle("正在读取文本")
+                .setTitle("正在读取文件")
                 .setNegativeButton("取消", (dialog, which) -> finishTextImport(job, true))
                 .setOnCancelListener(dialog -> finishTextImport(job, true))
                 .show();
         ui.postDelayed(job.timeout, TEXT_IMPORT_TIMEOUT_MS);
         android.content.ContentResolver resolver = getContentResolver();
+        final String displayName = queryDisplayName(uri);
+        String mimeType;
+        try {
+            mimeType = resolver.getType(uri);
+        } catch (Exception e) {
+            mimeType = null;
+        }
+        final String mime = mimeType;
         try {
             job.reader = TEXT_IMPORT_READERS.submit(() -> {
                 String text;
                 try (InputStream in = resolver.openInputStream(uri)) {
-                    text = readImportedText(in);
+                    text = readImportedAny(in, displayName, mime);
                 } catch (IOException | RuntimeException e) {
                     ui.post(() -> {
                         if (!finishTextImport(job, false) || isFinishing() || isDestroyed()
@@ -5360,6 +5501,25 @@ public class LocalChatActivity extends Activity {
          * 【0.9.54 加】导出记忆：ACTION_CREATE_DOCUMENT 回来的是「目标文件的 uri」，
          * 内容要我们自己写进去。取消（res != RESULT_OK）就把待写正文丢掉，别留着。
          */
+        /**
+         * 【2026-12-23 加】导出图片：点气泡 / send_file 发图之后，系统「保存到…」回目标 uri，
+         * 把 pendingImageBytes 原样写进去（字节不经过文本转码，图片不会坏）。
+         */
+        if (req == REQ_IMAGE_EXPORT) {
+            final byte[] payload = pendingImageBytes;
+            pendingImageBytes = null;
+            if (res != RESULT_OK || data == null || data.getData() == null) return;
+            if (payload == null) return;
+            try (java.io.OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                if (out == null) throw new IOException("打不开这个位置");
+                out.write(payload);
+                out.flush();
+                Toast.makeText(this, "图片保存好了", Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "图片没存成：" + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (req == REQ_MEMORY_EXPORT) {
             final String body = pendingExportText;
             pendingExportText = null;
@@ -6676,6 +6836,17 @@ public class LocalChatActivity extends Activity {
                 if (result != null && !result.startsWith("失败")) {
                     final String p = args.optString("path", "");
                     ui.post(() -> beginExportFromFiles(p));
+                    return result;
+                }
+                /**
+                 * 【2026-12-23 加】send_file 也认聊天里的图（chat-images 里的裸文件名）。
+                 * 她画出来的图、主人发来的图都存在那儿，以前不在文件区所以发不出去；
+                 * 现在转给 exportImageFile 走同一个系统「保存到…」面板。
+                 */
+                final String imgName = args.optString("path", "").trim();
+                if (isChatImageName(imgName)) {
+                    ui.post(() -> beginImageExportByName(imgName));
+                    return "已准备好发送：" + imgName + "（主人的屏幕上会弹出保存面板）";
                 }
                 return result;
             }

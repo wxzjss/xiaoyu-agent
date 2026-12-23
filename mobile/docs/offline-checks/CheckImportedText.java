@@ -7,10 +7,11 @@ class CheckImportedText {
         Method read = Class.forName("com.xiaoyu.agent.mobile.LocalChatActivity")
                 .getDeclaredMethod("readImportedText", InputStream.class);
         read.setAccessible(true);
-        byte[] text = new byte[32769];
+        // 2026-12-23：上限从 32 KiB 放宽到 128 KiB，这里跟着上限走，别再写死旧数
+        byte[] text = new byte[128 * 1024 + 1];
         Arrays.fill(text, (byte) 'a');
-        String exact = (String) read.invoke(null, new ByteArrayInputStream(text, 0, 32768));
-        if (exact.length() != 32768) throw new AssertionError("exact limit rejected or truncated");
+        String exact = (String) read.invoke(null, new ByteArrayInputStream(text, 0, 128 * 1024));
+        if (exact.length() != 128 * 1024) throw new AssertionError("exact limit rejected or truncated");
         try {
             read.invoke(null, new ByteArrayInputStream(text));
             throw new AssertionError("oversized valid UTF-8 accepted");

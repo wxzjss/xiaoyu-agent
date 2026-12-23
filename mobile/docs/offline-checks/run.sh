@@ -23,15 +23,20 @@ if [ ! -x "$JAVAC" ] && [ ! -f "$JAVAC.exe" ]; then
     exit 1
 fi
 
-echo "── 1/3 副本与源码一致性 ──"
+echo "── 1/4 副本与源码一致性 ──"
 python check_sync.py
 
 echo
-echo "── 2/3 根层叠放顺序哨兵 ──"
+echo "── 2/4 根层叠放顺序哨兵 ──"
 python check_layers.py
 
 echo
-echo "── 3/3 编译并真跑断言 ──"
+echo "── 3/4 编译并真跑断言 ──"
 rm -rf out
 "$JAVAC" -nowarn -encoding UTF-8 -d out org/json/*.java Pure.java CheckBootLogic.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckBootLogic
+
+echo
+echo "── 4/4 DocText（DOCX / PDF 提取） ──"
+"$JAVAC" -nowarn -encoding UTF-8 -d out ../../app/src/main/java/com/xiaoyu/agent/mobile/net/DocText.java CheckDocText.java
+"$JAVA" -Dfile.encoding=UTF-8 -cp out CheckDocText

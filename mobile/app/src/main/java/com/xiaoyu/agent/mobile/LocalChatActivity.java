@@ -4813,13 +4813,26 @@ public class LocalChatActivity extends Activity {
     }
 
     /**
-     * 【0.9.54 抽出】铺压暗层，并把 page 提回最前。
+     * 【0.9.54 抽出】铺压暗层。
      *
      * 图片背景和视频背景都要这一层，逻辑一模一样（视频版里原来就写在这儿），
      * 所以抽出来给两条路共用 —— 免得以后改一处忘一处，又出现「换图片之后暗度滑杆失灵」。
      *
-     * 直接 addView 就是加在最上面，所以加完必须把 page 提回最前：
-     * 顺序是 background(0) → veil(1) → page(2)。
+     * 【2026-12-23 修·切后台回来设置页像背景图一样印在屏幕上】
+     *
+     * 老写法是 `root.addView(veil)`（追加到最末尾）+ `page.bringToFront()`，
+     * 前提是「此刻根层只有 背景 → page」。可切后台回来时：
+     *   onPause 的 stopVideoBackdrop() 把背景层拆了 → onResume 的 startVideoBackdrop()
+     *   重建背景并调本方法 —— 可模型设置面板 sheet 此时**还挂在 root 末尾**。
+     * 这一加一提之后顺序变成 背景 → sheet → veil → page：
+     *   · page 被提到最前，把 sheet 整个盖住（肉眼看着就是「回到了主页面」）；
+     *   · veil 是半透明黑层，它压暗的是**它下面的 sheet** —— 设置页被蒙暗、
+     *     像一张印在屏幕上的背景图（page 自身底色透明，所以蒙暗的 sheet 透得出来）；
+     *   · sheet 被压在 page 底下摸不到点，只有重开设置面板
+     *     （showSheetLayer 先 closeSheet 摘旧、再把新 sheet 加到末尾）才恢复。
+     *
+     * 现在 veil 不再追加到末尾，而是插在背景层正上方；page 天生就在背景和 veil 之上，
+     * 不必再 bringToFront —— 这样 sheet、侧边栏这些后挂上去的层永远保持在 page 之上。
      */
     private void installVeil() {
         /* 【2026-11-23 修·残余叠层】老写法每次都 new 一个 veil 加进去，
@@ -4838,8 +4851,12 @@ public class LocalChatActivity extends Activity {
         veil.setBackgroundColor(Ui.bgAlpha(sp.getInt(K_VEIL, Ui.DEFAULT_VEIL)));
         veil.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        root.addView(veil);
-        page.bringToFront();
+        // 背景层固定在 index 0，veil 就插在它正上方；没有背景层（主动关了）就放最底下。
+        int idx = 0;
+        if (videoSurface != null && videoSurface.getParent() == root) {
+            idx = Math.max(0, root.indexOfChild(videoSurface) + 1);
+        }
+        root.addView(veil, idx);
         applySystemBarTone();
     }
 

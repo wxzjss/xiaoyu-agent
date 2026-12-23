@@ -489,6 +489,7 @@ console.log('\n── ⑥ 动态哨兵：扫结构找出「以会话为键」的
     ['src/selfwake.mjs', '自唤醒状态每次 startSelfwake 都按活会话重算，残留不影响语义'],
     ['src/team.mjs', 'forgetWorkerTrace 已进统一入口（见上表清单）'],
     ['src/tools.mjs', 'forgetToolOut 已进统一入口（见上表清单）'],
+    ['src/tools-image.mjs', '最近一张图存在会话记录自身的 _lastImage 字段（sessions-core 的会话文件删掉就一起没了），工具自己不再按会话存盘；这里的 resolve(sid) 只是解析主人给的参考图路径'],
     ['src/workspace.mjs', '工作区目录是主人要留的，删会话不删文件（MEMORY 35 条同款）'],
   ]);
   const missingPerFile = perFileModules

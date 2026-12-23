@@ -252,6 +252,19 @@ public final class Ui {
     }
 
     /**
+     * 【1.1.15 加】可选中、但不抢外层滚动的手势（见 SelTextView）。
+     * 放在 ScrollView 里的正文一律用它：长按还能选字，竖向拖动照样能滚。
+     */
+    public static TextView selectable(Context c, String s, float sp, int color, boolean bold) {
+        TextView t = new com.xiaoyu.agent.mobile.SelTextView(c);
+        t.setText(s);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        return t;
+    }
+
+    /**
      * 通用按钮。
      *
      * 【0.9.54·primary=false 那条分支别再用在普通按钮上】

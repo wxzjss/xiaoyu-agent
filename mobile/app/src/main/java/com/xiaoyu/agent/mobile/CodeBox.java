@@ -103,12 +103,12 @@ final class CodeBox {
         HorizontalScrollView hs = new HorizontalScrollView(c);
         hs.setHorizontalScrollBarEnabled(true);
         hs.setFillViewport(true);
-        TextView tv = new TextView(c);
+        /* 【1.1.15 改】SelTextView：可选中但不抢外层滚动（上下滚 MaxScrollView / 左右滚 HS） */
+        TextView tv = new SelTextView(c);
         tv.setText(body);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tv.setTextColor(CODE_FG);
         tv.setTypeface(Typeface.MONOSPACE);
-        tv.setTextIsSelectable(true);
         tv.setLineSpacing(Ui.dp(c, 2), 1f);
         int tp = Ui.dp(c, 11);
         tv.setPadding(tp, Ui.dp(c, 9), tp, Ui.dp(c, 10));
@@ -200,12 +200,11 @@ final class CodeBox {
 
         ScrollView vs = new ScrollView(ctx);
         HorizontalScrollView hs = new HorizontalScrollView(ctx);
-        TextView tv = new TextView(ctx);
+        TextView tv = new SelTextView(ctx);
         tv.setText(code == null ? "" : code);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         tv.setTextColor(CODE_FG);
         tv.setTypeface(Typeface.MONOSPACE);
-        tv.setTextIsSelectable(true);
         tv.setLineSpacing(Ui.dp(ctx, 3), 1f);
         int p = Ui.dp(ctx, 14);
         tv.setPadding(p, p, p, p);

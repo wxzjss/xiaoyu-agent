@@ -3008,11 +3008,10 @@ public class LocalChatActivity extends Activity {
             } else {
                 String t = blk.text.trim();
                 if (t.isEmpty()) continue;
-                TextView tv = new TextView(this);
+                TextView tv = new SelTextView(this);
                 tv.setText(ChatMd.render(t));
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
                 tv.setTextColor(Ui.TEXT);
-                tv.setTextIsSelectable(true);
                 tv.setLineSpacing(Ui.dp(this, 3), 1f);
                 tv.setMaxWidth(maxW);
                 tv.setTag("codeSeg");
@@ -3073,16 +3072,21 @@ public class LocalChatActivity extends Activity {
                     : Ui.roundStroke(err ? Ui.ERR_BG : Ui.PANEL, err ? Ui.ERR_LINE : Ui.LINE, 12, this));
         }
 
-        TextView b = new TextView(this);
+        /* 【1.1.15 改】用 SelTextView：可选中，但手指落在文字上拖动时把滚动让给外层
+         * ScrollView（以前 selectable TextView 抢走拦截权，字下面的话很难滑得到） */
+        TextView b = new SelTextView(this);
         /* 【1.1.10 加】助手消息把 `**字**` 渲染成真加粗（以前原样打出星号）；用户/错误气泡不动 */
         b.setText(me || err ? content : ChatMd.render(content));
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         b.setTextColor(me ? 0xFFffffff : (err ? Ui.ERR_TEXT : Ui.TEXT));
-        b.setTextIsSelectable(true);
         b.setLineSpacing(Ui.dp(this, 3), 1f);
         // 最宽占屏幕八成，再长就自己换行（TextView 自己的上限，不用外面套壳）
         int bubbleMax = (int) (getResources().getDisplayMetrics().widthPixels * 0.82f);
         b.setMaxWidth(bubbleMax);
+        /* 【1.1.15 钉住·超长句也不许冲出气泡】明确关掉横向滚动 + 任意长串（URL、无空格英文）
+         * 超出行宽时在框内折行，不会顶宽气泡或横着溢出屏幕。 */
+        b.setHorizontallyScrolling(false);
+        b.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_HIGH_QUALITY);
         /**
          * 【0.9.54 修·「小鱼？」两个字竖着排】
          *
@@ -4119,9 +4123,8 @@ public class LocalChatActivity extends Activity {
         body.addView(line, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
 
-        final TextView content = Ui.text(this, "正在打开…", 14.5f, Ui.DIM, false);
+        final TextView content = Ui.selectable(this, "正在打开…", 14.5f, Ui.DIM, false);
         content.setLineSpacing(Ui.dp(this, 4), 1f);
-        content.setTextIsSelectable(true);
         int bp = Ui.dp(this, 18);
         content.setPadding(bp, bp, bp, bp);
         final ScrollView sc = new ScrollView(this);
@@ -6431,11 +6434,10 @@ public class LocalChatActivity extends Activity {
          * 跟着「导入文本 → 导入文件」一起改，不然一个功能两个叫法。 */
         card.addView(Ui.text(this, "导入文件预览", 17, Ui.TEXT, true));
 
-        TextView body = Ui.text(this,
+        TextView body = Ui.selectable(this,
                 text.substring(0, end) + (end < text.length() ? "\n…（仅显示开头）" : ""),
                 13.5f, Ui.TEXT, false);
         body.setLineSpacing(Ui.dp(this, 3), 1f);
-        body.setTextIsSelectable(true);
         ScrollView sv = new ScrollView(this);
         sv.addView(body);
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
@@ -7779,8 +7781,21 @@ public class LocalChatActivity extends Activity {
                 }
                 final Bitmap done = bmp;
                 ui.post(() -> {
-                    if (done != null && !isFinishing()) iv.setImageBitmap(done);
-                    else iv.setVisibility(View.GONE);
+                    if (done == null || isFinishing()) {
+                        iv.setVisibility(View.GONE);
+                        return;
+                    }
+                    /* 【1.1.15 修·主人报「她发一张图后说的话显示不全，很艰难才滑动看到下面的话」】
+                     * 图是后台线程解码完才塞进来的，比气泡文字晚一截。气泡高度在 setImageBitmap
+                     * 之后才长出来：原来 scroll 早在 render() 那一刻就按「没图时的高度」滚到底了，
+                     * 图一落位，下面的文字就被顶出视口 —— 屏幕就停在那半截话上。
+                     * 这里在塞图之前先记下「主人当时是不是贴着底」：是 → 图落位、布局变高后再贴一次底；
+                     * 已经往上翻看旧消息的（不贴底）绝不抢滚动。 */
+                    boolean stickBottom = scroll != null && list != null && (
+                            !scroll.canScrollVertically(1)
+                            || list.getHeight() - scroll.getHeight() - scroll.getScrollY() <= 160);
+                    iv.setImageBitmap(done);
+                    if (stickBottom) scrollToBottomReliably();
                 });
             }, "thumb").start();
         });
@@ -7922,11 +7937,26 @@ public class LocalChatActivity extends Activity {
             public void onLayoutChange(View v, int l, int t, int r, int b,
                                        int ol, int ot, int orr, int ob) {
                 list.removeOnLayoutChangeListener(this);
-                scroll.post(() -> scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight())));
+                scroll.post(() -> {
+                    if (scroll != null && list != null && !isFinishing()) {
+                        scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                    }
+                });
             }
         });
         /* 已经布局完、不会再有变化的那种情况，直接滚 */
-        scroll.post(() -> scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight())));
+        scroll.post(() -> {
+            if (scroll != null && list != null && !isFinishing()) {
+                scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+            }
+        });
+        /* 【1.1.15 加】图片落位 / 多行重排会连着改两三帧高度：再补一帧，
+         * 只听第一次 layout 的话最后一截文字还是会留在屏幕下面 */
+        scroll.postDelayed(() -> {
+            if (scroll != null && list != null && !isFinishing()) {
+                scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+            }
+        }, 90);
     }
 
     private void removeReplyBubble(Turn turn) {
@@ -7982,9 +8012,8 @@ public class LocalChatActivity extends Activity {
         box.addView(head);
         box.setMinimumWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.55f));
 
-        TextView body = Ui.text(this, "", 13f, Ui.DIM, false);
+        TextView body = Ui.selectable(this, "", 13f, Ui.DIM, false);
         body.setLineSpacing(Ui.dp(this, 2), 1f);
-        body.setTextIsSelectable(true);
         body.setVisibility(View.GONE);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -8747,8 +8776,7 @@ public class LocalChatActivity extends Activity {
         box.setPadding(p, Ui.dp(this, 9), p, Ui.dp(this, 9));
         box.setBackground(Ui.roundStroke(Ui.ERR_BG, Ui.ERR_LINE, 12, this));
 
-        TextView b = Ui.text(this, text, 15, Ui.ERR_TEXT, false);
-        b.setTextIsSelectable(true);
+        TextView b = Ui.selectable(this, text, 15, Ui.ERR_TEXT, false);
         b.setLineSpacing(Ui.dp(this, 3), 1f);
         b.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
         box.addView(b);

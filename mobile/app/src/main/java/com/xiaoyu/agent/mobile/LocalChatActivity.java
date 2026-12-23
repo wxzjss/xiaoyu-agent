@@ -778,6 +778,30 @@ public class LocalChatActivity extends Activity {
         }
     }
 
+    /**
+     * 【2026-12-23 加·切后台时把输入框焦点摘掉、键盘收掉】
+     *
+     * 不这么做的话，面板里那个 EditText 会一直攥着焦点；切后台再回来，系统
+     * 看到「前台窗口里有个带焦点的输入框」就自动重新弹出键盘 —— 主人根本没点它，
+     * 而且键盘一弹 root 被压矮，设置面板跟主页面叠在一起（见 showSettings 的说明）。
+     * 文本本身还在 EditText 里，只是丢掉焦点和光标。
+     */
+    @Override
+    protected void onStop() {
+        super.onStop();
+        try {
+            View focus = getCurrentFocus();
+            if (focus instanceof EditText) {
+                EditText e = (EditText) focus;
+                e.clearFocus();
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) imm.hideSoftInputFromWindow(e.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     // ────────────────────────────── 界面 ──────────────────────────────
 
     private void buildUi() {
@@ -934,46 +958,9 @@ public class LocalChatActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         bar2.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        /**
-         * 【2026-11-23 加·按住说话】
-         *
-         * 放在输入框和发送之间：主人打字打烦了，手指往右挪一格就能按住说话，
-         * 不用先去找「+」菜单。尺寸跟发送按钮一致，两个都是 50dp 高，
-         * 一排三个控件底边齐平。
-         *
-         * 为什么不做成「输入框左边一个麦克风图标」：那样它会被当成「语音输入」
-         * （把说话变成文字填进输入框）。主人要的是**发语音消息**——
-         * 语音本身就是一条消息，跟打字发出去是并列的两种形态。
-         * 所以它得站在「发送」的位置上，而不是「输入」的位置上。
-         */
-        voiceBtn = Ui.button(this, "说话", false);
-        voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        voiceBtn.setMinHeight(Ui.dp(this, 50));
-        voiceBtn.setMinWidth(Ui.dp(this, 58));
-        voiceBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 14, this));
-        voiceBtn.setContentDescription("按住说话，松手发送，上滑取消");
-        voiceBtnIdleText = "说话";
-        com.xiaoyu.agent.mobile.voice.VoiceBubble.attachPress(
-                this, voiceBtn, new com.xiaoyu.agent.mobile.voice.VoiceBubble.PressHandler() {
-                    @Override
-                    public void onPressStart() {
-                        beginRecording();
-                    }
-
-                    @Override
-                    public void onPressMove(boolean willCancel) {
-                        if (recOverlay != null && recActive) recOverlay.setCancelHint(willCancel);
-                    }
-
-                    @Override
-                    public void onPressEnd(boolean cancelled) {
-                        finishRecording(cancelled);
-                    }
-                });
-        LinearLayout.LayoutParams vbp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
-        vbp.leftMargin = Ui.dp(this, 8);
-        bar2.addView(voiceBtn, vbp);
+        /* 【2026-12-23 删·主人要求去掉「说话」按钮】
+         * 它常驻在输入框和发送之间，把输入框挤窄了一大截；语音功能本身不带按钮了，
+         * 输入框要把宽度让回来。录语音那套方法留着（以后想换个入口还能用）。 */
 
         sendBtn = Ui.button(this, "发送", true);
         sendBtn.setMinHeight(Ui.dp(this, 50));
@@ -2653,6 +2640,29 @@ public class LocalChatActivity extends Activity {
         root.addView(sheet, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         sheetOpen = true;
+        /**
+         * 【2026-12-23 修·弹层打开时别让输入法自己冒出来】
+         *
+         * 把焦点收在面板这层（非输入框），再把已经弹着的键盘收掉：
+         * 不然表单里的 EditText 会攥着焦点，切后台回来系统自动重新弹键盘，
+         * 把 root 压矮、面板被挤变形（见 showSettings 里的说明）。
+         */
+        sheet.setFocusableInTouchMode(true);
+        sheet.requestFocus();
+        hideSoftKeyboardNow();
+    }
+
+    /** 收起输入法（不改焦点归属，谁有焦点谁自己留着；清焦点在 onStop 里做）。 */
+    private void hideSoftKeyboardNow() {
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm == null) return;
+            View focus = getCurrentFocus();
+            if (focus != null) imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+            else if (root != null) imm.hideSoftInputFromWindow(root.getWindowToken(), 0);
+        } catch (Exception ignored) {
+        }
     }
 
     /** 只收临时面板，侧边栏原样留着。 */
@@ -3629,8 +3639,32 @@ public class LocalChatActivity extends Activity {
          * 表单整个消失，只剩标题和按钮。这里用屏幕高度的上限兜住，内容超高自己滚。
          */
         int maxFormH = (int) (getResources().getDisplayMetrics().heightPixels * 0.52f);
-        card.addView(sv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, maxFormH));
+        final LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, maxFormH);
+        card.addView(sv, svLp);
+        /**
+         * 【2026-12-23 修·切后台回来「模型设置页跟主页面叠在一起」】
+         *
+         * 根因：卡片的表单区写死了 0.52×屏高，卡片总高 ≈ 0.6×屏高。切后台再回来时
+         * 系统会把焦点还给输入框、重新弹出键盘，root 被压矮到只剩键盘上面那截；
+         * 卡片还按原来的高度从底部往上顶，顶部超出可用区域被裁掉 —— 看到的就是
+         * 上半截主页面 + 下半截设置页叠在一起，点一下「模型设置」重开才恢复。
+         *
+         * 修法：每次布局后按父容器**当前**可用高度重算表单区高度（标题 + 按钮那些
+         * 固定开销扣掉，剩下的给列表滚）。键盘弹起来就缩、收起来就长回去。
+         */
+        card.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
+            View parent = (View) v.getParent();
+            if (!(parent instanceof FrameLayout)) return;
+            int avail = parent.getHeight();
+            if (avail <= 0) return;
+            int chrome = (b - t) - svLp.height;
+            int want = Math.min(maxFormH, Math.max(Ui.dp(this, 120), avail - chrome));
+            if (svLp.height != want) {
+                svLp.height = want;
+                sv.setLayoutParams(svLp);
+            }
+        });
 
         LinearLayout buttons = Ui.row(this);
         buttons.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 12));

@@ -2,6 +2,7 @@ package com.xiaoyu.agent.mobile.self;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -65,12 +66,28 @@ public final class OfficeWriter {
         public String title = "";
         public List<String> bullets = new ArrayList<>();
 
+        /** 这一页要嵌进去的图片文件路径（可选，1 张或多张；不存在/格式不识别的会被跳过）。 */
+        public java.util.List<String> images = new ArrayList<>();
+
         public Slide() {
         }
 
         public Slide(String title, List<String> bullets) {
             this.title = title == null ? "" : title;
             if (bullets != null) this.bullets.addAll(bullets);
+        }
+    }
+
+    /** 一张已经读进内存、算好像素尺寸的幻灯片图片（内部用）。 */
+    private static final class SlideImg {
+        final String rid;
+        final int pxW;
+        final int pxH;
+
+        SlideImg(String rid, int pxW, int pxH) {
+            this.rid = rid;
+            this.pxW = pxW;
+            this.pxH = pxH;
         }
     }
 
@@ -568,6 +585,11 @@ public final class OfficeWriter {
                 + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
                 + "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
                 + "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                + "<Default Extension=\"png\" ContentType=\"image/png\"/>"
+                + "<Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>"
+                + "<Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>"
+                + "<Default Extension=\"gif\" ContentType=\"image/gif\"/>"
+                + "<Default Extension=\"bmp\" ContentType=\"image/bmp\"/>"
                 + "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>"
                 + "<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>"
                 + "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>"
@@ -650,14 +672,126 @@ public final class OfficeWriter {
         z.put("ppt/viewProps.xml", utf8(viewProps));
         z.put("ppt/tableStyles.xml", utf8(tableStyles));
 
+        /* 【1.1.21 加·幻灯片嵌图】每页的 images 读进 ppt/media/，建立 slide 的图片关系，
+         * 再交给 slideXml 画 <p:pic>（等比缩放，不会变形）。 */
+        int mediaSeq = 0;
         for (int i = 0; i < n; i++) {
-            z.put("ppt/slides/slide" + (i + 1) + ".xml", utf8(slideXml(slides.get(i), W, H, i == 0)));
-            z.put("ppt/slides/_rels/slide" + (i + 1) + ".xml.rels", utf8(slideRels));
+            Slide sl = slides.get(i);
+            List<SlideImg> simgs = new ArrayList<>();
+            StringBuilder rels = new StringBuilder();
+            if (sl.images != null) {
+                for (String p : sl.images) {
+                    if (p == null || p.trim().isEmpty()) continue;
+                    File f = new File(p.trim());
+                    if (!f.isFile() || f.length() <= 0 || f.length() > 20L * 1024 * 1024) continue;
+                    String ext = extOf(f.getName());
+                    if (!(ext.equals("png") || ext.equals("jpeg") || ext.equals("jpg")
+                            || ext.equals("gif") || ext.equals("bmp"))) continue;
+                    byte[] data;
+                    try {
+                        data = readAll(f);
+                    } catch (Exception e) {
+                        continue;
+                    }
+                    int[] wh = imageSize(data, ext);
+                    if (wh == null || wh[0] <= 0 || wh[1] <= 0) continue;
+                    mediaSeq++;
+                    String mediaName = "image" + mediaSeq + "." + ext;
+                    z.put("ppt/media/" + mediaName, data);
+                    String rid = "rId" + (2 + simgs.size());
+                    rels.append("<Relationship Id=\"").append(rid)
+                            .append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/")
+                            .append(mediaName).append("\"/>");
+                    simgs.add(new SlideImg(rid, wh[0], wh[1]));
+                }
+            }
+            z.put("ppt/slides/slide" + (i + 1) + ".xml", utf8(slideXml(sl, W, H, i == 0, simgs)));
+            z.put("ppt/slides/_rels/slide" + (i + 1) + ".xml.rels", utf8(
+                    slideRels.replace("</Relationships>", rels + "</Relationships>")));
         }
         zipTo(out, z);
     }
 
-    private static String slideXml(Slide s, long W, long H, boolean cover) {
+    private static String extOf(String name) {
+        int dot = name == null ? -1 : name.lastIndexOf('.');
+        return dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
+    }
+
+    private static byte[] readAll(File f) throws IOException {
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        }
+    }
+
+    /** 读图片像素尺寸：PNG / JPEG / GIF / BMP；读不出返回 null（该图跳过，不破坏整份 pptx）。 */
+    private static int[] imageSize(byte[] b, String ext) {
+        try {
+            if ("png".equals(ext)) {
+                if (b.length < 24) return null;
+                if ((b[0] & 0xff) != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G') return null;
+                return new int[]{be32(b, 16), be32(b, 20)};
+            }
+            if ("gif".equals(ext)) {
+                if (b.length < 10) return null;
+                if (b[0] != 'G' || b[1] != 'I' || b[2] != 'F') return null;
+                return new int[]{le16(b, 6), le16(b, 8)};
+            }
+            if ("bmp".equals(ext)) {
+                if (b.length < 26) return null;
+                if (b[0] != 'B' || b[1] != 'M') return null;
+                return new int[]{le32(b, 18), Math.abs(le32(b, 22))};
+            }
+            if ("jpg".equals(ext) || "jpeg".equals(ext)) {
+                if (b.length < 4 || (b[0] & 0xff) != 0xFF || (b[1] & 0xff) != 0xD8) return null;
+                int i = 2;
+                while (i + 9 < b.length) {
+                    if ((b[i] & 0xff) != 0xFF) {
+                        i++;
+                        continue;
+                    }
+                    int m = b[i + 1] & 0xff;
+                    if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {
+                        i += 2;
+                        continue;
+                    }
+                    if (m == 0xD9 || m == 0xDA) break;
+                    int len = ((b[i + 2] & 0xff) << 8) | (b[i + 3] & 0xff);
+                    if (len < 2) break;
+                    /* SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15 */
+                    if ((m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7)
+                            || (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF)) {
+                        int h = ((b[i + 5] & 0xff) << 8) | (b[i + 6] & 0xff);
+                        int w = ((b[i + 7] & 0xff) << 8) | (b[i + 8] & 0xff);
+                        return new int[]{w, h};
+                    }
+                    i += 2 + len;
+                }
+                return null;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static int be32(byte[] b, int off) {
+        return ((b[off] & 0xff) << 24) | ((b[off + 1] & 0xff) << 16)
+                | ((b[off + 2] & 0xff) << 8) | (b[off + 3] & 0xff);
+    }
+
+    private static int le16(byte[] b, int off) {
+        return (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8);
+    }
+
+    private static int le32(byte[] b, int off) {
+        return (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8)
+                | ((b[off + 2] & 0xff) << 16) | ((b[off + 3] & 0xff) << 24);
+    }
+
+    private static String slideXml(Slide s, long W, long H, boolean cover, List<SlideImg> imgs) {
         StringBuilder sb = new StringBuilder();
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
         sb.append("<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"");
@@ -686,12 +820,14 @@ public final class OfficeWriter {
                 .append("<a:t>").append(esc(s.title)).append("</a:t></a:r></a:p></p:txBody></p:sp>");
 
         /* 正文要点 */
+        boolean hasImg = imgs != null && !imgs.isEmpty();
+        long bodyW = hasImg ? 5300000L : 10515600L;
         if (!s.bullets.isEmpty()) {
             long bodyY = cover ? 3500000L : 1800000L;
             long bodyH = H - bodyY - 500000L;
             sb.append("<p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"Body\"/>")
                     .append("<p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr>")
-                    .append("<p:spPr><a:xfrm><a:off x=\"838200\" y=\"").append(bodyY).append("\"/><a:ext cx=\"10515600\" cy=\"").append(bodyH).append("\"/></a:xfrm>")
+                    .append("<p:spPr><a:xfrm><a:off x=\"838200\" y=\"").append(bodyY).append("\"/><a:ext cx=\"").append(bodyW).append("\" cy=\"").append(bodyH).append("\"/></a:xfrm>")
                     .append("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr>")
                     .append("<p:txBody><a:bodyPr wrap=\"square\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\"><a:normAutofit/></a:bodyPr><a:lstStyle/>");
             for (String b : s.bullets) {
@@ -712,6 +848,52 @@ public final class OfficeWriter {
                         .append("<a:t>").append(esc(text)).append("</a:t></a:r></a:p>");
             }
             sb.append("</p:txBody></p:sp>");
+        }
+        /**
+         * 【1.1.21 加·真正的图文并排】有图片就往页面里放 <p:pic>（不是只写「配图说明」）：
+         *   · 有要点的页：要点在左半，图片在右半；
+         *   · 没要点的页：图片占满标题下面整块，多张图按网格排，每张等比缩放、居中。
+         */
+        if (hasImg) {
+            boolean side = !s.bullets.isEmpty();
+            long areaX = side ? 6450000L : 838200L;
+            long areaW = side ? 5320000L : 10515600L;
+            long areaY = cover ? 3500000L : 1800000L;
+            long areaH = H - areaY - 480000L;
+            if (areaH < 800000L) areaH = 800000L;
+            int cnt = imgs.size();
+            int cols = side ? 1 : (cnt <= 1 ? 1 : (cnt <= 4 ? 2 : 3));
+            int rows = (cnt + cols - 1) / cols;
+            long gap = 120000L;
+            long cellW = (areaW - gap * (cols - 1)) / cols;
+            long cellH = (areaH - gap * (rows - 1)) / rows;
+            for (int k = 0; k < cnt; k++) {
+                SlideImg im = imgs.get(k);
+                int r = k / cols;
+                int c = k % cols;
+                long cx0 = areaX + c * (cellW + gap);
+                long cy0 = areaY + r * (cellH + gap);
+                double ar = (double) im.pxW / (double) im.pxH;
+                long cw;
+                long ch;
+                if ((double) cellW / (double) cellH > ar) {
+                    ch = cellH;
+                    cw = (long) (cellH * ar);
+                } else {
+                    cw = cellW;
+                    ch = (long) (cellW / ar);
+                }
+                long ox = cx0 + (cellW - cw) / 2;
+                long oy = cy0 + (cellH - ch) / 2;
+                sb.append("<p:pic><p:nvPicPr><p:cNvPr id=\"").append(10 + k)
+                        .append("\" name=\"Picture ").append(10 + k).append("\"/>")
+                        .append("<p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>")
+                        .append("<p:blipFill><a:blip r:embed=\"").append(im.rid)
+                        .append("\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>")
+                        .append("<p:spPr><a:xfrm><a:off x=\"").append(ox).append("\" y=\"").append(oy)
+                        .append("\"/><a:ext cx=\"").append(cw).append("\" cy=\"").append(ch).append("\"/></a:xfrm>")
+                        .append("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>");
+            }
         }
         sb.append("</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>");
         return sb.toString();

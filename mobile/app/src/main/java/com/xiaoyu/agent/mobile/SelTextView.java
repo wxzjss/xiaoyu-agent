@@ -30,7 +30,11 @@ public final class SelTextView extends TextView {
     public boolean onTouchEvent(MotionEvent e) {
         boolean r = super.onTouchEvent(e);
         final int a = e.getActionMasked();
-        if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE) {
+        /* 【1.1.21 补】所有动作（含 UP / CANCEL）处理完都把拦截权还给父容器：
+         * 某些系统版本上 TextView 会在 MOVE 或 UP 时再次抢回去，只让 DOWN/MOVE 放行不够；
+         * 长按不动照样能选字/弹菜单，竖向拖动一律归外层 ScrollView 滚动。 */
+        if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE
+                || a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             ViewParent p = getParent();
             if (p != null) p.requestDisallowInterceptTouchEvent(false);
         }

@@ -114,12 +114,18 @@ public final class OfficeTools {
                 JSONObject slideSchema = ToolRegistry.obj("一页幻灯片",
                         ToolRegistry.props(
                                 "title", ToolRegistry.str("页标题"),
-                                "bullets", ToolRegistry.arr("要点列表", ToolRegistry.str("一条要点"))),
+                                "bullets", ToolRegistry.arr("要点列表", ToolRegistry.str("一条要点")),
+                                "images", ToolRegistry.arr("可选：这一页要嵌的图片（文件路径，或聊天图片的裸文件名）",
+                                        ToolRegistry.str("图片路径，如 gen-xxx.png 或 pics/封面.png")),
+                                "image", ToolRegistry.str("可选：只嵌一张图时的简写，等同 images:[这一张]")),
                         "title");
                 return ToolRegistry.define("make_pptx",
                         "生成一份真正的 PowerPoint 演示文稿（.pptx，16:9，Word/WPS/PowerPoint 都能打开）。"
-                                + "两种用法任选：① 传 slides 数组（每项 {title, bullets:[...]}）；"
+                                + "两种用法任选：① 传 slides 数组（每项 {title, bullets:[...], images:[...]}）；"
                                 + "② 传 markdown（# 开头的一级标题会开新一页，- 开头的是要点）。"
+                                + "每页可带 images（1 张或多张图片路径，也可以写 generate_image 生成的裸文件名）："
+                                + "会真正嵌进 pptx 并等比缩放——有要点的页图片在右半边，没要点的页大图铺满；"
+                                + "所以「图文并排」的 PPT 直接用一个工具就能做，不用把图另外发。"
                                 + "生成后返回路径，用 send_file 发给主人。",
                         ToolRegistry.props(
                                 "path", ToolRegistry.str("输出 pptx 路径，如 slides/汇报.pptx"),
@@ -139,6 +145,7 @@ public final class OfficeTools {
                 String title = args.optString("title", "");
 
                 List<OfficeWriter.Slide> slides = new ArrayList<>();
+                int embedded = 0;
                 JSONArray arr = args.optJSONArray("slides");
                 if (arr != null && arr.length() > 0) {
                     for (int i = 0; i < arr.length(); i++) {
@@ -158,7 +165,26 @@ public final class OfficeTools {
                                 if (v != null && !v.trim().isEmpty()) bullets.add(v);
                             }
                         }
-                        slides.add(new OfficeWriter.Slide(st, bullets));
+                        OfficeWriter.Slide sd = new OfficeWriter.Slide(st, bullets);
+                        /* 【1.1.21 加】每页可嵌图：images 数组，或单张的 image 简写 */
+                        JSONArray ia = so.optJSONArray("images");
+                        if (ia != null) {
+                            for (int k = 0; k < ia.length(); k++) {
+                                File img = resolveImage(ctx, String.valueOf(ia.opt(k)));
+                                if (img != null) {
+                                    sd.images.add(img.getAbsolutePath());
+                                    embedded++;
+                                }
+                            }
+                        }
+                        if (sd.images.isEmpty()) {
+                            File img = resolveImage(ctx, so.optString("image", ""));
+                            if (img != null) {
+                                sd.images.add(img.getAbsolutePath());
+                                embedded++;
+                            }
+                        }
+                        slides.add(sd);
                     }
                 }
                 if (slides.isEmpty()) {
@@ -169,7 +195,9 @@ public final class OfficeTools {
                     slides = OfficeWriter.slidesFromMarkdown(md, title);
                 }
                 OfficeWriter.writePptx(f, title, slides);
-                return "做好了 PPT：" + f.getAbsolutePath() + "（" + slides.size() + " 页，" + DevKit.human(f.length())
+                return "做好了 PPT：" + f.getAbsolutePath() + "（" + slides.size() + " 页"
+                        + (embedded > 0 ? "，嵌入了 " + embedded + " 张图" : "")
+                        + "，" + DevKit.human(f.length())
                         + "）。用 send_file 发给主人。";
             }
         });
@@ -250,6 +278,25 @@ public final class OfficeTools {
         return out;
     }
 
+    /**
+     * 【1.1.21 加】把幻灯片里写的图片路径解析成真实文件：
+     *   · 文件区相对路径 / 绝对路径（需全文件权限）→ MobileFiles.resolve；
+     *   · 聊天图片的裸文件名（generate_image 画出来的 gen-xxx.png）→ files/chat-images/<名字>。
+     * 认不到就返回 null（这张图跳过，不算失败）。
+     */
+    private static File resolveImage(Context c, String p) {
+        if (p == null) return null;
+        String s = p.trim();
+        if (s.isEmpty()) return null;
+        File f = MobileFiles.resolve(c, s);
+        if (f != null && f.isFile()) return f;
+        if (!s.contains("/") && !s.contains("\\") && !s.contains("..")) {
+            File chat = new File(new File(c.getFilesDir(), "chat-images"), s);
+            if (chat.isFile()) return chat;
+        }
+        return null;
+    }
+
     /** 输出路径解析：和 MobileFiles 同一条规则（相对 → 文件区；绝对 → 需所有文件权限）。 */
     private static File resolveOut(Context c, String path) {
         File f = MobileFiles.resolve(c, path);
@@ -291,16 +338,21 @@ public final class OfficeTools {
                     + "- 单独一行 `---` 强制分页（PDF 换页 / Word 插入分页符）\n"
                     + "- 行内 `**加粗**`、反引号会被清掉成纯文本；`[文字](链接)` 会写成 `文字（链接）`\n\n"
                     + "## PPT 两种写法\n"
-                    + "1) 传 `slides` 数组，每项 `{title, bullets:[...]}`；bullets 里以 `>` 开头或前面加空格的条目算二级要点。\n"
+                    + "1) 传 `slides` 数组，每项 `{title, bullets:[...], images:[...]}`；bullets 里以 `>` 开头或前面加空格的条目算二级要点。\n"
+                    + "   images 是图片路径（文件区相对路径/绝对路径）或聊天生图的裸文件名（如 gen-xxx.png）；\n"
+                    + "   会把图真正嵌进幻灯片并等比缩放：有要点的页图在右半边，没要点的页图铺满标题下面。\n"
                     + "2) 传 `markdown`：`# 标题` 开新一页，`- 要点` 作为该页 bullet，`---` 结束当前页。\n"
-                    + "一页不要塞太满（建议 ≤ 6 条要点、每条 ≤ 30 字），多了就拆页。\n\n"
+                    + "一页不要塞太满（建议 ≤ 6 条要点、每条 ≤ 30 字），多了就拆页。要做图文并排就把图放进对应页的 images，\n"
+                    + "**不要**把图单独发给主人再配文字，也不要说「只能排文字」。\n\n"
                     + "## Excel 写法\n"
                     + "`sheets=[{name:'Sheet1', rows:[['名称','数量'],['苹果','3'],['香蕉','5']]}]`，可传多个工作表；"
                     + "第一行通常是表头，单元格统一按文本写入（数字也以文本存，若主人要公式可先说明）。\n\n"
                     + "## 约定\n"
                     + "- 先想清楚结构再一次写好正文，别把整篇文章塞进一个 bullet。\n"
                     + "- 文件名用中文没问题（`周报.pdf`），别带 `:` `*` `?` `<` `>` `|` 这类非法字符。\n"
-                    + "- 生成后**一定**用 send_file 把文件发给主人，并把路径说清楚。\n"
+                    + "- 生成后用 send_file 把文件发给主人：文件会直接存进手机「下载/小鱼Agent/」，"
+                    + "回复里告诉主人「已保存到 下载/小鱼Agent/文件名」即可。\n"
+                    + "- 生成过程中用不上的临时文件/草稿（比如中间版本的 md、试排的废稿）用 delete_file 清掉，成品保留。\n"
                     + "- 做不了的情况只有：路径不合法（没权限写绝对路径）、内容为空、参数形状不对——报错信息里会写清楚，照提示改。\n\n"
                     + "## 例子\n"
                     + "```\n"

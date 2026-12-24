@@ -16,6 +16,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.InputType;
@@ -1145,6 +1146,10 @@ public class LocalChatActivity extends Activity {
 
     /** 切换会话时重画历史，流式回复只更新自己的气泡。 */
     private void render() {
+        /* 【1.1.21 加·工作目录按会话】界面层（文件区面板 / 导出）跟着当前会话走；
+         * 工具回合线程由 runTurn 里 enterSession 单独管，互不干扰。 */
+        com.xiaoyu.agent.mobile.files.MobileFiles.setSession(
+                activeSession == null ? "" : activeSession.id);
         list.removeAllViews();
         JSONArray msgs = activeSession.messages;
         /**
@@ -7409,11 +7414,18 @@ public class LocalChatActivity extends Activity {
             String fileCap = "手机文件能力：你可以用 list_files / search_files / read_file / write_file / move_file / "
                     + "make_dir / delete_file / download_file / send_file 操作手机文件。"
                     + "手机共享存储根目录是 " + com.xiaoyu.agent.mobile.files.MobileFiles.sharedRoot().getAbsolutePath()
-                    + "（/sdcard 也认）。绝对路径指向手机上的真实文件，相对路径指向你的文件区。"
+                    + "（/sdcard 也认）。绝对路径指向手机上的真实文件，相对路径指向**本会话自己的工作目录**"
+                    + "（每个会话一份，互不干扰：A 会话的相对路径文件 B 会话看不到，同名文件也不会互相覆盖）。"
+                    + "用 send_file 交给主人的文件会**直接存进手机公共的「下载/小鱼Agent/」文件夹**，不用主人再手动点保存，"
+                    + "返回里会写明保存后的路径 —— 交给主人后直接在回复里告诉主人「已保存到 下载/小鱼Agent/文件名」就行。"
                     + (allFilesNow
                         ? "现在已经拿到「所有文件访问权限」，可以自由浏览、搜索、整理、清理、下载手机里的文件，没有文件大小限制；"
                           + "删除之前先确认是主人要清理的东西，大范围删除/移动前先说一句要动哪些。"
-                        : "现在还没拿到「所有文件访问权限」：访问绝对路径时工具会请主人弹窗授权，主人点开后就能用了。");
+                        : "现在还没拿到「所有文件访问权限」：访问绝对路径时工具会请主人弹窗授权，主人点开后就能用了。")
+                    + " 【临时文件自己收拾】每次任务做完，记得用 list_files 看一眼自己的工作目录，"
+                    + "把这次用不上的中间文件/草稿/临时截图/临时脚本/试编译的中间产物用 delete_file 删掉，"
+                    + "只保留有用的成品和主人可能还要继续用的文件；拿不准要不要留的先留着别删。"
+                    + "这是你自己的清理习惯，不用等主人提醒，也不用大张旗鼓地说，清理完一句话带过即可。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + fileCap;
             /**
              * 【1.1.10 加·手机看视频能力说明】她得知道自己有眼睛看视频，
@@ -7469,10 +7481,14 @@ public class LocalChatActivity extends Activity {
             String officeCap = "手机端 Office 文档能力（能做，别再说做不了）："
                     + "① make_pdf(path, markdown, title?) 生成 A4 PDF —— 系统排版引擎，中文正常显示，不用自己嵌字体；"
                     + "② make_docx(path, markdown, title?) 生成 Word 文档（.docx），Word/WPS 都能打开；"
-                    + "③ make_pptx(path, slides|markdown, title?) 生成 PowerPoint（.pptx，16:9），slides 是 [{title, bullets:[...]}]，"
-                    + "也可传 markdown（# 标题开新页、- 是要点）；④ make_xlsx(path, sheets) 生成 Excel（.xlsx），"
+                    + "③ make_pptx(path, slides|markdown, title?) 生成 PowerPoint（.pptx，16:9），slides 是 "
+                    + "[{title, bullets:[...], images:[图片路径或生图裸文件名]}]，也可传 markdown（# 标题开新页、- 是要点）；"
+                    + "**每页能直接嵌图**（images/image 字段，会等比缩放进幻灯片：有要点图在右半边，没要点大图铺满），"
+                    + "主人生成 PPT 时直接把生图放进对应页，不要再说「只能排文字、图片只能单独发」；"
+                    + "④ make_xlsx(path, sheets) 生成 Excel（.xlsx），"
                     + "sheets=[{name, rows:[[\"列1\",\"列2\"],[\"值1\",\"值2\"]]}]。"
-                    + "它们都真的写出文件到文件区（或绝对路径，需所有文件权限），返回路径后用 send_file 发给主人。"
+                    + "它们都真的写出文件到本会话工作目录（或绝对路径，需所有文件权限），返回路径后用 send_file 发给主人；"
+                    + "send_file 会直接存进手机「下载/小鱼Agent/」并告诉你保存位置，你回复里写一句存哪儿了就行。"
                     + "正文统一用 Markdown 子集：标题/段落/列表/代码块/表格(| a | b |)/--- 分页。"
                     + "所以主人要 PPT/PDF/Word/Excel 时，直接用这些工具做出来，再 send_file。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + officeCap;
@@ -7619,7 +7635,8 @@ public class LocalChatActivity extends Activity {
             /* 拿不到父容器就退化成「没有思考框的老样子」，别让整轮对话挂在这儿 */
             turn.thinkBox = null;
         }
-        new Thread(() -> runTurn(turn), "local-chat").start();
+        /* 【1.1.21 改·工作目录按会话】runTurnInSession 进入本会话工作目录作用域，跑完在 finally 里清掉 */
+        new Thread(() -> runTurnInSession(turn), "local-chat").start();
     }
 
     /**
@@ -8099,6 +8116,54 @@ public class LocalChatActivity extends Activity {
                 scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
             }
         }, 90);
+        /* 【1.1.21 修·主人报「图片与文字一起发，后面的内容没显示出来」又出现了】
+         * 原因：三张图是三个线程各自解码完才 setImageBitmap 的。第 1 张落位后高度变高、滚动还没
+         * 跟上的那一瞬间，第 2/3 张的 stickBottom 判断会看到「底部还差好几百像素」→ 以为是
+         * 主人往上翻了 → 不再贴底。结果屏幕停在「图片 + 前半段文字」，后面的文字被顶到下面，
+         * 滚动范围又是按旧高度算的，怎么滑都看不到最后几行。
+         * 现在在贴底后的一个短窗口里（默认 900ms，渲染带图消息时给 2.5 秒），
+         * 只要主人没碰屏幕（touchSeq 不变）且 list 高度一变，就继续贴底；
+         * 主人手指一按（哪怕是往上翻）立刻停手，不抢滚动。 */
+        pinToBottomFor(900);
+    }
+
+    /** 手指按屏幕就 ++；用来让「图片晚到自动贴底」在主人手动翻看时立刻让位。 */
+    private int touchSeq = 0;
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (ev != null && ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) touchSeq++;
+        return super.dispatchTouchEvent(ev);
+    }
+
+    /**
+     * 【1.1.21 加】在 ms 毫秒内持续贴底：
+     * 每次消息列表高度变化（图片解码落位、文字多行重排）都滚到新的底部。
+     * 主人一碰屏幕（touchSeq 变化）或超时就自动退场，绝不和手动滑动抢。
+     */
+    private void pinToBottomFor(final long ms) {
+        if (scroll == null || list == null) return;
+        final int seq = touchSeq;
+        final long deadline = SystemClock.uptimeMillis() + ms;
+        final View.OnLayoutChangeListener l = new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                       int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                if (touchSeq != seq || SystemClock.uptimeMillis() > deadline || isFinishing()) {
+                    list.removeOnLayoutChangeListener(this);
+                    return;
+                }
+                scroll.post(() -> {
+                    if (scroll != null && list != null && touchSeq == seq && !isFinishing()) {
+                        scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                    }
+                });
+            }
+        };
+        list.addOnLayoutChangeListener(l);
+        scroll.postDelayed(() -> {
+            if (list != null) list.removeOnLayoutChangeListener(l);
+        }, ms + 320);
     }
 
     private void removeReplyBubble(Turn turn) {
@@ -8267,6 +8332,21 @@ public class LocalChatActivity extends Activity {
             turn.finalError = error;
             turn.netDone = true;
         });
+    }
+
+    /**
+     * 【1.1.21 加·工作目录按会话】回合线程进入本会话的工作目录（ThreadLocal），
+     * 工具的相对路径、devkit 工程、生成的文件全部落在 files/xiaoyu-files/sessions/<会话号>/。
+     * 放 finally 里清，normal return / 异常 / 取消都不会把作用域串到下一个回合。
+     */
+    private void runTurnInSession(Turn turn) {
+        com.xiaoyu.agent.mobile.files.MobileFiles.enterSession(
+                turn.session == null ? null : turn.session.id);
+        try {
+            runTurn(turn);
+        } finally {
+            com.xiaoyu.agent.mobile.files.MobileFiles.leaveSession();
+        }
     }
 
     private void runTurn(Turn turn) {
@@ -8538,24 +8618,142 @@ public class LocalChatActivity extends Activity {
             @Override
             public String run(org.json.JSONObject args) throws Exception {
                 String result = inner.run(args);
+                final String p = args.optString("path", "");
                 if (result != null && !result.startsWith("失败")) {
-                    final String p = args.optString("path", "");
+                    /* 【1.1.21 改·主人要「保存文件别再跳系统面板、还得手动点保存」】
+                     * 直接写进公共「下载/小鱼Agent/」：MediaStore（Android 10+，不需任何权限）
+                     * 或直接写公共下载目录（Android 7–9，要写外存权限，前面 inner.run 已经拦过）。
+                     * 文件在工具线程里就 resolve 好（带着本回合的会话作用域），主线程只收结果。 */
+                    final java.io.File f = com.xiaoyu.agent.mobile.files.MobileFiles.resolve(
+                            LocalChatActivity.this, p);
+                    if (f != null && f.isFile()) {
+                        String saved = saveSentFileToDownloads(f);
+                        if (saved != null) return saved;
+                    }
+                    /* 写公共下载失败（个别 ROM 限得怪）：退回老的系统保存面板，总比发不出去强 */
                     ui.post(() -> beginExportFromFiles(p));
                     return result;
                 }
                 /**
                  * 【2026-12-23 加】send_file 也认聊天里的图（chat-images 里的裸文件名）。
-                 * 她画出来的图、主人发来的图都存在那儿，以前不在文件区所以发不出去；
-                 * 现在转给 exportImageFile 走同一个系统「保存到…」面板。
+                 * 【1.1.21 改】同样直接存进「下载/小鱼Agent/」，不再弹保存面板。
                  */
-                final String imgName = args.optString("path", "").trim();
+                final String imgName = p.trim();
                 if (isChatImageName(imgName)) {
+                    java.io.File f = imageFile(imgName);
+                    if (f != null && f.isFile()) {
+                        String saved = saveSentFileToDownloads(f);
+                        if (saved != null) return saved;
+                    }
                     ui.post(() -> beginImageExportByName(imgName));
                     return "已准备好发送：" + imgName + "（主人的屏幕上会弹出保存面板）";
                 }
                 return result;
             }
         };
+    }
+
+    /**
+     * 【1.1.21 加·send_file 自动落盘】
+     *
+     * 把要交给主人的文件直接存到公共的「下载/小鱼Agent/」，全过程不弹任何系统界面：
+     *   · Android 10+（API 29+）：MediaStore.Downloads + RELATIVE_PATH，不需要存储权限，
+     *     也不受分区存储限制；先 IS_PENDING=1 写完再置 0，别的 App 不会看到半截文件；
+     *   · Android 9 及以下（API 24–28）：直接写公共下载目录（要 WRITE_EXTERNAL_STORAGE，
+     *     调用之前 send_file 已确认过权限），写完 MediaScanner 扫一下让文件管理器能看到。
+     * 同名文件由 MediaStore / 本方法自动改名成「名字 (1).ext」，不会互相覆盖，也不覆盖主人的旧文件。
+     *
+     * @return 成功时返回给模型看的结果（带保存位置）；失败返回 null（调用方会回退系统保存面板）
+     */
+    private String saveSentFileToDownloads(final java.io.File src) {
+        if (src == null || !src.isFile()) return null;
+        try {
+            final String where = copyToPublicDownloads(src);
+            final String msg = "已保存到手机「" + where + "」：" + src.getName()
+                    + "（" + fmtBytes(src.length()) + "）。主人不用再手动点保存，文件在系统「文件管理 → 下载 → 小鱼Agent」里。";
+            ui.post(() -> Toast.makeText(this, "已保存到「" + where + "」", Toast.LENGTH_LONG).show());
+            return msg;
+        } catch (Throwable t) {
+            final String err = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            ui.post(() -> Toast.makeText(this, "直接保存没成：" + err + "，改用保存面板", Toast.LENGTH_LONG).show());
+            return null;
+        }
+    }
+
+    /** 真正的复制动作：返回「下载/小鱼Agent/实际文件名」。 */
+    private String copyToPublicDownloads(java.io.File src) throws Exception {
+        final String display = src.getName();
+        final String sub = "小鱼Agent";
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, display);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, mimeOfName(display));
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + sub);
+            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            android.net.Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) throw new IOException("系统没有给出保存位置");
+            try (InputStream in = new java.io.FileInputStream(src);
+                 OutputStream os = getContentResolver().openOutputStream(uri)) {
+                if (os == null) throw new IOException("写不进下载目录");
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                os.flush();
+            } catch (Exception e) {
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (Exception ignored) {
+                }
+                throw e;
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            String shown = display;
+            try (android.database.Cursor cur = getContentResolver().query(uri,
+                    new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+                if (cur != null && cur.moveToFirst()) {
+                    String dn = cur.getString(0);
+                    if (dn != null && !dn.isEmpty()) shown = dn;
+                }
+            } catch (Exception ignored) {
+            }
+            return Environment.DIRECTORY_DOWNLOADS + "/" + sub + "/" + shown;
+        }
+        java.io.File dir = new java.io.File(Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS), sub);
+        if (!dir.exists() && !dir.mkdirs()) throw new IOException("建不了下载目录");
+        java.io.File dst = uniqueDownloadFile(dir, display);
+        try (InputStream in = new java.io.FileInputStream(src);
+             OutputStream os = new java.io.FileOutputStream(dst)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        }
+        MediaScannerConnection.scanFile(this, new String[]{dst.getAbsolutePath()},
+                new String[]{mimeOfName(dst.getName())}, null);
+        return Environment.DIRECTORY_DOWNLOADS + "/" + sub + "/" + dst.getName();
+    }
+
+    /** 同名不覆盖：name.ext → name (1).ext → name (2).ext …（Android 9 及以下用；10+ 由 MediaStore 自动改名）。 */
+    private static java.io.File uniqueDownloadFile(java.io.File dir, String name) {
+        java.io.File f = new java.io.File(dir, name);
+        if (!f.exists()) return f;
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i < 1000; i++) {
+            java.io.File c = new java.io.File(dir, stem + " (" + i + ")" + ext);
+            if (!c.exists()) return c;
+        }
+        return new java.io.File(dir, stem + "-" + System.currentTimeMillis() + ext);
+    }
+
+    /** 【1.1.21 加】大小给人看的写法（与工具里的 human 同口径）。 */
+    private static String fmtBytes(long n) {
+        if (n < 1024) return n + " B";
+        if (n < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KB", n / 1024.0);
+        return String.format(Locale.ROOT, "%.1f MB", n / (1024.0 * 1024.0));
     }
 
     /** 「正在搜：xxx」那种过程行 —— 挂在思考框和正文气泡之间，一看就知道她在干什么。 */
@@ -8766,7 +8964,12 @@ public class LocalChatActivity extends Activity {
             /* 【1.1.16】重画前明确「这次要到底」，别让 render() 去读 scrollMemory 旧坐标 */
             scrollToBottomNext = true;
             render();
-            if (atBottom) scrollToBottomReliably();
+            if (atBottom) {
+                scrollToBottomReliably();
+                /* 【1.1.21 修】重画后每张图都是另开线程解码的，2.5 秒内持续贴底，
+                 * 免得第 2/3 张图落位时把最后几行字顶到屏幕外（主人碰屏幕就停）。 */
+                pinToBottomFor(2500);
+            }
             return;
         }
         /**

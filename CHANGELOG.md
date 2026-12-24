@@ -1,5 +1,16 @@
 # 变更记录
 
+## 1.1.21（2026-12-24）
+
+- **手机版：文件直存下载、工作目录按会话隔离、她自己收拾临时文件、发图文字截断回归修复、PPT 真正嵌图**
+  - 主人反馈四问（保存文件为何弹系统面板要手动点、是否自己工作目录、是否按会话分、临时文件会不会删）+ 截图问题（她发的是几张图而不是 pptx、图片和文字一起发时后面内容显示不全）一次处理。
+  - **send_file 不再弹系统保存面板**：直接存进手机公共「下载/小鱼Agent/」。Android 10+ 用 `MediaStore.Downloads` + `RELATIVE_PATH`（`IS_PENDING` 写完再置 0，不需要任何存储权限）；Android 7–9 直接写公共下载目录 + `MediaScannerConnection` 扫描。同名文件自动改成「名字 (1).ext」不覆盖；全部失败才回退旧保存面板。工具返回改为「已保存到手机「下载/小鱼Agent/xxx」…」，她回复里会直接告诉主人存哪儿了。
+  - **工作目录按会话隔离**：`MobileFiles` 加会话作用域（回合线程 `ThreadLocal` via `enterSession/leaveSession`，界面主线程 `setSession` 跟随 `render()`），相对路径落点从 `files/xiaoyu-files/` 改为 `files/xiaoyu-files/sessions/<会话号>/`，各会话互不可见、同名不互相覆盖；升级后第一次进新会话会把老文件区的旧文件搬进该会话目录（不丢旧文件）。`resolve / root / delete / move / list / download / devkit 工程目录 / Office 输出` 自动跟着走。
+  - **临时文件让她自己记得删**：systemContext 的 fileCap 增加「临时文件自己收拾」——每次任务后用 `list_files` 看一眼工作目录，把没用的中间文件/草稿/临时截图/脚本用 `delete_file` 删掉，只留有用成品和主人可能还要用的；不定时自动清理（主人要求她自己记着）。office-docs 配方也加了同样提醒。
+  - **修「图片与文字一起发，后面的内容没显示出来，得长按选中拖动才能看到」回归**：根因是 3 张图三个线程各自解码完才 `setImageBitmap`，第 1 张落位后高度变大、滚动还没跟上的窗口里，后两张的 `stickBottom` 判断误判成「主人往上翻了」，不再贴底，屏幕停在图片+前半段文字且滚动范围按旧高度算。新增 `touchSeq` + `dispatchTouchEvent` 与 `pinToBottomFor(ms)`：贴底后短窗口内（常规 900ms、带图消息重画 2.5s）只要高度变化就继续贴底，主人手指一按立刻停止不抢滚动；`SelTextView` 在 DOWN/MOVE/UP/CANCEL 都把拦截权还给父容器。
+  - **make_pptx 真正嵌图**（回应「为什么发的是几张图片而不是 pptx、PPT 只能排文字」）：`slides` 每页新增 `images`（或 `image`）字段，接受文件路径或生图裸文件名（`chat-images/<name>`）；`OfficeWriter` 把图片写进 `ppt/media/imageN.ext`、生成 slide 的 image 关系、在 slide XML 里画 `<p:pic>` 并按原图比例等比缩放（有要点时要点在左、图在右；没要点时大图/网格铺满标题下方），`[Content_Types].xml` 补 png/jpeg/gif/bmp Default；PNG/JPEG/GIF/BMP 尺寸都能解析。
+  - 哨兵：新增 `check_ui120.py`（38 项：会话隔离/直存 MediaStore/自清理文案/贴底修复源码/PPT 嵌图源码 + **真跑** 生成带图 pptx 校验 media、rels、`r:embed` 对齐、等比缩放、XML 合法），`run.sh` 扩为 17 步全绿。
+
 ## 1.1.20（2026-12-25）
 
 - **手机版：补上 Office 文档生成能力（PDF / Word / PPT / Excel），把小鱼的「做不了」变成「能做」**

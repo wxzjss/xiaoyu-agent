@@ -1,5 +1,23 @@
 # 变更记录
 
+## 1.1.19（2026-12-25）
+
+- **手机版：给小鱼配齐设备内「真编 APK」的开发/编译/打包签名环境（DevKit）**
+  - 主人要求手机端也能开发、编译、打包、签名，不依赖电脑。手机没有 JDK/SDK 也没有 shell，于是把一套精简到最小的 Android 构建链**打进 APK**，在设备上用 `dalvikvm` 跑：
+    - `aapt2`（AndroidIDE aarch64 静态二进制，放 `jniLibs/arm64-v8a/libaapt2.so`）
+    - `zipalign`（同上 `libzipalign.so`）
+    - `ecj.jar`（Eclipse 编译器 3.33.0，dex 化后 `dalvikvm -cp` 跑）
+    - `d8.jar`（build-tools 34 的 D8，dex 化后跑，出 `classes.dex`）
+    - `android.jar`（API 34，编译时的 bootclasspath）
+    - `ApkSigner`（**自写纯 Java APK Signature Scheme v2 签名器**，进程内直接跑，不依赖 apksigner/BC；v2 是 Android 7.0 引入的，正好等于本 App 的 minSdk 24）
+  - 新增 `self/DevKit.java`：`devkit_status`（看环境/已有工程）、`devkit_new_project`（建最小工程骨架：AndroidManifest + strings.xml + MainActivity.java）、`devkit_build_apk`（aapt2 compile/link → ecj → d8 → 打包（resources.arsc 不压缩）→ zipalign -p 4 → v2 签名 → `devkit-out/<名>.apk`，可选直接拉起安装器）、`devkit_install_apk`。工程目录在文件区 `devkit-projects/<名>/`，她/主人用文件工具就能改源码。
+  - 新增 `self/ApkSigner.java`：v2 签名（SHA-256 分块摘要 + SHA256withRSA + 内置自签调试证书 `debug.key.der/debug.cert.der`）。已用官方 `apksigner verify --min-sdk-version 24` 对照验证通过（v2=true），签名后 `zipalign -c -p 4` 仍成立（本地实测约 60ms）。
+  - 接线：`buildRegistry` 挂上 `DevKit.tools`；`startTurn` 的 systemContext 增加「手机端开发/编译/打包签名能力」说明；`onCreate` 首次启动把配方技能 `devkit-build-apk` 写进技能本（`SkillBook`），教她整条流水线、语法限制（Java 1.8、无 gradle/Kotlin/第三方库）和报错定位。
+  - **Manifest 加 `android:extractNativeLibs="true"`**：`libaapt2.so/libzipalign.so` 要被解到 `nativeLibraryDir` 才有真实文件路径可 exec（默认 false 时只留在 APK 里）。
+  - 工具链来源（可复现）：aapt2/zipalign ← `AndroidIDEOfficial/androidide-tools` v34.0.4 aarch64；ecj ← Maven Central 3.33.0；d8 ← build-tools 34.0.0；android.jar ← platform 34。
+  - 哨兵：新增 `check_ui118.py`（35 项：静态接线 + 资产/ABI + **真跑** `ApkSigner` 并 `apksigner verify` / `zipalign -c`），`run.sh` 扩为 15 步全绿。
+  - 注意：真机上 `dalvikvm`/`app_process` 各 ROM 行为不完全一致，aapt2 是 arm64 静态二进制只支持 arm64-v8a 设备；如遇个别机型跑不起来，日志里有每步退出码可定位。
+
 ## 1.1.18（2026-12-25）
 
 - **手机版：人设页、模型设置页等面板「手指滑一下页面就消失」**

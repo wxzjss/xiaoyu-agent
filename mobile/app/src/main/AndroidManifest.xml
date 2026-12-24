@@ -62,7 +62,14 @@
         android:supportsRtl="false"
         android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="true"
-        android:theme="@style/AppTheme">
+        android:theme="@style/AppTheme"
+        android:extractNativeLibs="true">
+        <!--
+            【1.1.19 加·DevKit】extractNativeLibs 必须为 true（默认值随 AGP 变 false）：
+            libaapt2.so / libzipalign.so 是 DevKit 要 exec 的可执行文件，要被解压到
+            nativeLibraryDir 才拿得到真实文件路径 —— extractNativeLibs=false 时它们只留在
+            APK 里，getApplicationInfo().nativeLibraryDir 是空的，aapt2 跑不起来。
+        -->
 
         <!--
             只为把图片临时交给系统相机用。没有它，API 24+ 直接传 file:// 会

@@ -632,6 +632,9 @@ public class LocalChatActivity extends Activity {
          */
         Ui.applyTheme(sp.getBoolean(K_DARK, false));
 
+        /* 【1.1.19】首次启动把「设备端真编 APK」的配方写进技能本（已有就不动） */
+        com.xiaoyu.agent.mobile.self.DevKit.seedRecipe(this);
+
         Window w = getWindow();
         /**
          * 【2026-11-11 加】安全区（跟 MainActivity 同一套）：
@@ -7444,6 +7447,19 @@ public class LocalChatActivity extends Activity {
                     + "超过约两三千字或者需要保存成文件的，直接生成文件用 send_file 发给主人，别在聊天里刷一大屏。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + fmtCap;
             /**
+             * 【1.1.19 加·DevKit 手机端开发能力】主人明确要求给手机端配齐开发/编译/打包签名环境。
+             * 工具本身挂在注册表里，这里只把「能干到哪一步、怎么干」说清楚，
+             * 免得她以为手机上只能写代码不能编 APK。
+             */
+            String devCap = "手机端开发/编译/打包签名能力（DevKit，设备内真编 APK）：这台手机自己就能把 Java 安卓工程编成可安装的 APK，"
+                    + "不依赖电脑。工具：devkit_status 看环境/已有工程；devkit_new_project(name, package, app_name) 新建最小安卓工程骨架；"
+                    + "devkit_build_apk(project, out_name, install) 真编（aapt2 compile/link → ecj 编译 Java → d8 出 classes.dex → "
+                    + "zipalign 对齐 → v2 签名）；devkit_install_apk(path) 拉起系统安装界面。"
+                    + "工程放在文件区 devkit-projects/<名>/（AndroidManifest.xml + src/**/*.java + res/），产物在 devkit-out/<名>.apk。"
+                    + "只能用 Android 框架自带的 android.* / java.*，Java 1.8 语法，没有 gradle/Kotlin/第三方库。"
+                    + "更细的流程和踩坑看技能 devkit-build-apk（use_skill 翻正文）。主人要「在手机上做个 App/小程序/APK」时，先 devkit_status，再按这套做。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + devCap;
+            /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
              * 渐进式披露：这里只放「有这么个东西、大概干什么」，几十字一条；
@@ -8445,6 +8461,12 @@ public class LocalChatActivity extends Activity {
          */
         reg.addAll(com.xiaoyu.agent.mobile.self.SkillBook.tools(this));
         reg.addAll(com.xiaoyu.agent.mobile.self.ToolForge.forgeTools(this));
+        /* 【1.1.19 加·手机端 DevKit】设备内真编 APK：status / new_project / build_apk / install_apk */
+        try {
+            reg.addAll(com.xiaoyu.agent.mobile.self.DevKit.tools(this));
+        } catch (Throwable ignored) {
+            /* DevKit 挂不上不能影响整轮对话 */
+        }
         try {
             for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t
                     : com.xiaoyu.agent.mobile.self.ToolForge.tools(this)) {

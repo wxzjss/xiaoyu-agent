@@ -4358,6 +4358,81 @@
   user-select: none;
 }
 .bubble.md .mdcode.haslang .mdcopy { right: 58px; }
+/* 【1.1.11 加·代码框三件套】右上角：复制 / 放大 / 预览，横排不打架 */
+.bubble.md .mdactions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 4px;
+  z-index: 2;
+}
+.bubble.md .mdcode.haslang .mdactions { right: 58px; }
+.bubble.md .mdactions .mdcopy { position: static; right: auto; }
+.bubble.md .mdactions button {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(127, 127, 127, .35);
+  background: rgba(127, 127, 127, .12);
+  color: inherit;
+  cursor: pointer;
+  opacity: .75;
+  line-height: 1.5;
+}
+.bubble.md .mdactions button:hover { opacity: 1; }
+/* 全屏代码 / 预览弹层 */
+.mdmodal {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  background: rgba(0, 0, 0, .72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.mdmodal-box {
+  width: min(1100px, 94vw);
+  height: min(86vh, 900px);
+  background: #1b1f27;
+  color: #e6edf3;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, .5);
+}
+.mdmodal-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+  background: #232a35;
+  flex: 0 0 auto;
+}
+.mdmodal-bar .mdmodal-title { flex: 1; font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdmodal-bar button {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, .22);
+  background: rgba(255, 255, 255, .08);
+  color: #e6edf3;
+  cursor: pointer;
+}
+.mdmodal-bar button:hover { background: rgba(255, 255, 255, .18); }
+.mdmodal-body { flex: 1; min-height: 0; overflow: auto; }
+.mdmodal-body pre {
+  margin: 0;
+  padding: 14px;
+  font-family: ui-monospace, Consolas, "Courier New", monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre;
+  color: #e6edf3;
+}
+.mdmodal-body iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+.mdmodal-body .mdmodal-note { padding: 16px; color: #9aa6b5; font-size: 13px; }
 /* 【2026-11-11 加·md 补齐四类】删除线 / 引用块 / 任务列表勾选框（只读） */
 .bubble.md del { opacity: .62; }
 .bubble.md blockquote {
@@ -6122,7 +6197,7 @@
           <!-- 【2026-11-28 加·主动拍一张】跟「最近看过」不是一回事：那个是回看她
                以前看过的帧，这个是主人让她现在看一眼，拍完直接挂成附件。 -->
           <button type="button" role="menuitem" id="pickScreen" title="让她看一眼你现在的屏幕，拍下来的图会挂到这条消息上">
-            <span class="ico">📷</span><span>拍一张屏幕</span><span class="sub">给她看</span>
+            <span class="ico">📷</span><span>拍屏</span><span class="sub">给她看</span>
           </button>
           <button type="button" role="menuitem" id="logDownload" class="logItem" title="把这个会话的原始记录和附件打成一个压缩包下载">
             <span class="ico">📦</span><span>下载日志</span><span class="sub">.zip</span>
@@ -7627,6 +7702,87 @@ function stripThinkingTags(input) {
   return s;
 }
 
+/**
+ * 【1.1.11 加·桌面端代码框】放大全屏看代码 / 预览运行。
+ * 预览只支持浏览器能跑的：HTML / SVG / JS / CSS 用 sandbox iframe（allow-scripts，不放开同源），
+ * JSON 只做格式校验；Python/Java 等桌面上也没法在气泡里直接跑，老实提示。
+ */
+function __mdModal(title, bodyEl, onClose) {
+  const mask = document.createElement('div');
+  mask.className = 'mdmodal';
+  const box = document.createElement('div');
+  box.className = 'mdmodal-box';
+  const bar = document.createElement('div');
+  bar.className = 'mdmodal-bar';
+  const tt = document.createElement('div');
+  tt.className = 'mdmodal-title';
+  tt.textContent = title;
+  bar.appendChild(tt);
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.textContent = '✕ 关闭';
+  const doClose = () => { try { mask.remove(); } catch {} try { onClose && onClose(); } catch {} };
+  close.onclick = doClose;
+  bar.appendChild(close);
+  box.appendChild(bar);
+  const body = document.createElement('div');
+  body.className = 'mdmodal-body';
+  body.appendChild(bodyEl);
+  box.appendChild(body);
+  mask.appendChild(box);
+  mask.addEventListener('mousedown', (e) => { if (e.target === mask) doClose(); });
+  document.body.appendChild(mask);
+  return mask;
+}
+function showCodeModal(lang, code) {
+  const wrap = document.createElement('div');
+  const pre = document.createElement('pre');
+  pre.textContent = code || '';
+  wrap.appendChild(pre);
+  __mdModal('代码' + (lang ? ' · ' + lang : ''), wrap);
+}
+function __previewDoc(lang, code) {
+  const l = String(lang || '').toLowerCase().replace(/^\./, '');
+  const esc = (s) => String(s).replace(/<\/script/gi, '<\\/script');
+  if (l === 'html' || l === 'htm' || l === 'xhtml') return { html: code };
+  if (l === 'svg') return { html: '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#fff}</style></head><body>' + code + '</body></html>' };
+  if (l === 'css') return { html: '<!doctype html><html><head><meta charset="utf-8"><style>' + code + '</style></head><body style="margin:16px;font-family:sans-serif"><h1>标题示例 Heading</h1><p>这是一段示例文字，<a href="#">链接</a> <b>粗体</b></p><button>按钮 Button</button> <input placeholder="输入框"><ul><li>列表项一</li><li>列表项二</li></ul></body></html>' };
+  if (l === 'js' || l === 'javascript' || l === 'mjs' || l === 'node') {
+    return { html: '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#1b1f27;color:#e6edf3;font:13px/1.6 ui-monospace,Consolas,monospace}#out{white-space:pre-wrap;word-break:break-word;padding:12px;min-height:40vh}.err{color:#ff8a80}.ok{color:#7ee787}</style></head><body><div id="out"></div><script>\nvar __o=document.getElementById("out");\nfunction __p(s,cls){var d=document.createElement("div");if(cls)d.className=cls;d.textContent=s;__o.appendChild(d);}\nfunction __fmt(a){return Array.prototype.map.call(a,function(x){try{return typeof x==="object"?JSON.stringify(x):String(x);}catch(e){return String(x);}}).join(" ");}\nconsole.log=function(){__p(__fmt(arguments));};\nconsole.info=function(){__p(__fmt(arguments));};\nconsole.warn=function(){__p("⚠ "+__fmt(arguments),"err");};\nconsole.error=function(){__p("✗ "+__fmt(arguments),"err");};\nwindow.onerror=function(m,s,l){__p("✗ "+m+"（第 "+l+" 行）","err");return true;};\ntry{\n' + esc(code) + '\n}catch(e){__p("✗ "+(e&&e.stack?e.stack:e),"err");}\n__p("—— 运行结束 ——","ok");\n<\/script></body></html>' };
+  }
+  return null;
+}
+function previewCodeBlock(lang, code) {
+  const l = String(lang || '').toLowerCase().replace(/^\./, '');
+  if (l === 'json') {
+    let out;
+    try { out = 'JSON 格式正确 ✓\n\n' + JSON.stringify(JSON.parse(code), null, 2); }
+    catch (e) { out = 'JSON 解析失败 ✗\n' + (e && e.message ? e.message : e); }
+    const wrap = document.createElement('div');
+    const pre = document.createElement('pre');
+    pre.textContent = out;
+    wrap.appendChild(pre);
+    __mdModal('JSON 检查', wrap);
+    return;
+  }
+  if (!l || l === 'md' || l === 'markdown' || l === 'txt' || l === 'text' || l === 'plaintext') {
+    if (typeof window.TOOL_HUB_TOAST === 'function') window.TOOL_HUB_TOAST('这段是文本内容，点「放大」可以全屏看');
+    else alert('这段是文本内容，点「放大」可以全屏看');
+    return;
+  }
+  const doc = __previewDoc(lang, code);
+  if (!doc) {
+    const msg = '「' + lang + '」代码没法在气泡里直接运行。可以点「复制」，到对应环境里跑。';
+    if (typeof window.TOOL_HUB_TOAST === 'function') window.TOOL_HUB_TOAST(msg);
+    else alert(msg);
+    return;
+  }
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('sandbox', 'allow-scripts');
+  iframe.srcdoc = doc.html;
+  __mdModal('预览 · ' + (lang || 'HTML'), iframe, () => { try { iframe.srcdoc = ''; } catch {} });
+}
+
 function mdInto(el, rawText) {
   if (!el) return;
   /**
@@ -7753,7 +7909,26 @@ function emitMdBlocks(target, lines) {
         catch { cp.textContent = '失败'; }
         setTimeout(() => { cp.textContent = '复制'; }, 1200);
       };
-      box.appendChild(cp);
+      /* 【1.1.11 改】右上角改成「复制 / 放大 / 预览」三件套（复制保持 .mdcopy 方便老样式/测试认） */
+      const codeText = buf.join('\n');
+      const acts = document.createElement('div');
+      acts.className = 'mdactions';
+      acts.appendChild(cp);
+      const big = document.createElement('button');
+      big.type = 'button';
+      big.className = 'mdzoom';
+      big.textContent = '放大';
+      big.title = '全屏看这段代码';
+      big.onclick = () => showCodeModal(lang, codeText);
+      acts.appendChild(big);
+      const run = document.createElement('button');
+      run.type = 'button';
+      run.className = 'mdrun';
+      run.textContent = '▶ 预览';
+      run.title = '运行查看这段代码的结果';
+      run.onclick = () => previewCodeBlock(lang, codeText);
+      acts.appendChild(run);
+      box.appendChild(acts);
       box.appendChild(pre);
       target.appendChild(box);
       continue;
@@ -21365,19 +21540,16 @@ function openCfgMenu(which) {
       nm.style.overflow = 'hidden';
       nm.style.textOverflow = 'ellipsis';
       b.appendChild(nm);
-      b.onclick = () => setSessionCfg({ modelId: m.id === cfgState.modelId && cfgState.isModelCustom ? '' : m.id });
+      b.onclick = () => {
+        /* 已自定义到它 → 再点一下回默认；没自定义且点的就是当前默认模型 → 关掉菜单就行（不改配置） */
+        if (cfgState.isModelCustom) setSessionCfg({ modelId: m.id === cfgState.modelId ? '' : m.id });
+        else if (m.active) closeCfgMenu();
+        else setSessionCfg({ modelId: m.id });
+      };
       cfgMenuList.appendChild(b);
     }
-    // 回默认
-    const back = document.createElement('button');
-    back.type = 'button';
-    back.className = 'cfgMenuItem';
-    back.innerHTML = '<span class="ck">' + (cfgState.isModelCustom ? '' : '✓') + '</span>';
-    const t = document.createElement('span');
-    t.textContent = '默认（跟右上角一致）';
-    back.appendChild(t);
-    back.onclick = () => setSessionCfg({ modelId: '' });
-    cfgMenuList.appendChild(back);
+    /* 【2026-12-24 删·主人】不再单列「默认（跟右上角一致）」：默认时列表里那个
+     * 同名模型已经打了勾，再挂一个「默认」就两个勾并排。点那个模型本身就是回默认。 */
   } else {
     cfgMenuHead.textContent = '换思考强度（只影响这个会话）';
     const levels = cfgState.sessionId === sessionId ? (cfgState.levels || []) : [];
@@ -24545,6 +24717,19 @@ setInterval(async () => {
  */
 const skinState = { on: false, settings: { surface: .2, veil: .14, playbackRate: 1 }, hasVideo: false, allowMobileVideo: false };
 
+/* 【2026-12-24 加·预设统一】面板暗度 / 蒙版 / 音乐三件套的预设值只在这里写一份：
+ * 右下角小面板与【外观 → 背景】共用同一套（主人 12-24 钦点的新数值）。 */
+const SKIN_PRESETS = {
+  native: { surface: .95, veil: .95, musicVolume: 0 },
+  balanced: { surface: .45, veil: .20, musicVolume: .15 },
+  clear: { surface: 0, veil: 0, musicVolume: .15 },
+  default: { surface: .20, veil: .14, musicVolume: .15 },
+};
+const skinSubs = new Set();
+function notifySkin() {
+  for (const f of Array.from(skinSubs)) { try { f(); } catch {} }
+}
+
 const skinVideoEl = document.getElementById('bgVideo');
 const skinKnobEl = document.getElementById('skinKnob');
 const skinPanelEl = document.getElementById('skinPanel');
@@ -24562,7 +24747,65 @@ function applySkinVars() {
   if (out) {
     out.textContent = `暗色 面板 ${Math.round((Number.isFinite(s) ? s : .2) * 100)}% · 蒙版 ${Math.round((Number.isFinite(v) ? v : .14) * 100)}%`;
   }
+  try { notifySkin(); } catch {}
 }
+
+/* 【2026-12-24 加】套用一套预设：面板暗度 / 蒙版 / 音乐三样一起改、一起存 */
+function applySkinPreset(name) {
+  const p = SKIN_PRESETS[name];
+  if (!p) return;
+  skinState.settings.surface = p.surface;
+  skinState.settings.veil = p.veil;
+  skinState.settings.musicVolume = p.musicVolume;
+  applySkinVars();
+  try {
+    musState.volume = p.musicVolume;
+    if (musicEl) musicEl.volume = p.musicVolume;
+    paintMusicUI();
+    if (musState.on && musState.bound && musState.hasMusic) musicStart(); else musicStop();
+  } catch {}
+  try {
+    fetch('/api/skin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ surface: p.surface, veil: p.veil, musicVolume: p.musicVolume }),
+    }).then((x) => x.json())
+      .then((r) => { if (r && !r.error && r.settings) skinState.settings = { ...skinState.settings, ...r.settings }; })
+      .catch(() => {});
+  } catch {}
+  try { notifySkin(); } catch {}
+}
+
+/* 【2026-12-24 加·外观中心（模块脚本）用的小桥】模块拿不到这里的变量，
+ * 这里把读/写/套预设挂到 window 上；外观里的「背景」页就调这几个。 */
+window.__xySkin = {
+  state() {
+    const s = Number(skinState.settings.surface);
+    const v = Number(skinState.settings.veil);
+    let mv = 0;
+    try { mv = Number(musState.volume); } catch {}
+    if (!Number.isFinite(mv)) mv = 0;
+    return {
+      surface: Number.isFinite(s) ? s : .2,
+      veil: Number.isFinite(v) ? v : .14,
+      music: Number.isFinite(mv) ? mv : 0,
+    };
+  },
+  set(key, v, persist) {
+    const x = Math.max(0, Math.min(1, Number(v) || 0));
+    if (key === 'surface' || key === 'veil') {
+      pushSkinSettings({ [key]: x }, !!persist);
+    } else if (key === 'music') {
+      if (persist) pushMusic({ musicVolume: x });
+      else {
+        try { musState.volume = x; if (musicEl) musicEl.volume = x; paintMusicUI(); } catch {}
+      }
+    }
+    try { notifySkin(); } catch {}
+  },
+  preset(name) { applySkinPreset(name); },
+  on(fn) { if (typeof fn === 'function') skinSubs.add(fn); },
+};
 
 function teardownSkin() {
   skinState.on = false;
@@ -24711,14 +24954,11 @@ if (skinPanelEl) {
   skinPanelEl.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-pre]');
     if (b) {
-      const pre = b.dataset.pre;
-      const presets = { native: { surface: .85, veil: .5 }, balanced: { surface: .2, veil: .14 }, clear: { surface: 0, veil: 0 } };
-      if (presets[pre]) pushSkinSettings(presets[pre], true);
+      applySkinPreset(b.dataset.pre);
       return;
     }
     if (e.target.closest('#skReset')) {
-      const d = { surface: .2, veil: .14 };
-      pushSkinSettings(d, true);
+      applySkinPreset('default');
     }
   });
   // Esc 收起；点面板外面也收起
@@ -24774,6 +25014,7 @@ function paintMusicUI() {
   }
   const sk = document.getElementById('skMusic');
   if (sk) sk.value = String(Math.round((musState.volume || 0) * 100));
+  try { notifySkin(); } catch {}
 }
 
 /** 真要出声：设音量、设源、开播。被拦就把「等交互」的旗子插上。 */
@@ -24838,6 +25079,10 @@ async function refreshMusic() {
 
 async function pushMusic(patch) {
   Object.assign(musState, patch);
+  /* 【2026-12-24 补】pushSkinSettings 会把整份 skinState.settings 写回；音乐音量在这里也记一份，
+   * 免得拖完音乐再拖面板暗度时，把刚调好的音乐音量用旧值覆盖掉。 */
+  if (patch && 'musicVolume' in patch) skinState.settings.musicVolume = patch.musicVolume;
+  if (patch && 'musicOn' in patch) skinState.settings.musicOn = patch.musicOn;
   paintMusicUI();
   if (musState.on && musState.bound && musState.hasMusic) musicStart();
   else musicStop();

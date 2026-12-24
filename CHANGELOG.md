@@ -1,5 +1,181 @@
 # 变更记录
 
+## 1.1.25（2026-12-24）
+
+- **手机版：工具详情框内可滚可收起 + 新气泡清掉「正在等待回复…」+ 做完工作必须汇报 + 会话里 AI 能看到【上下文长度 / 上下文总长度】**
+  - **工具调用详情框**：`buildToolRow` 展开后的内容装进一个圆角底框（`Ui.chipBg()`），外面包一层限高 `ScrollView`（最高 42% 屏高、`AT_MOST`、`fillViewport=false`、显示竖向滚动条），文字不再限长度、超出就在框内上下滑；点摘要行切换 `▸/▾`，**点框里内容本身或空白处也能再收起**（`detail/sc` 的点击都走同一个 `toggle`），展开时照旧自动滚到可见位置。
+  - **清掉残留的「正在等待回复…」**：新增 `WAIT_TEXT` + `clearWaitingPlaceholder(seg)` / `clearWaitingPlaceholders(turn)`——把占位气泡置空、`GONE` 并同步 `bubbleShown`；`beginUiSeg`（新段建占位前）、`renderLiveSeg`（`i>0` 新气泡出现前）、`syncToolLines`（工具行出现时）三处触发；被隐藏的占位气泡重新写词前恢复 `VISIBLE`。原来那句 `addBubble("assistant", "正在等待回复…")` 字面保留。
+  - **做完工作必须汇报**：`startTurn` 的 systemContext 在 `bubbleCap` 后新增 `reportCap`——只要调了工具或做了多步操作，结束必须用正文向主人汇报做了什么/结果/文件存哪了，失败也要如实说，不许只调工具不说话、也不许拿「知道了/好的/收到」裸回执收尾。
+  - **会话上下文实况（AI 可见）**：新增纯 Java `ContextMeter`（零 android 依赖，离机可测）——
+    - 窗口表 65 条与桌面端 `src/rates.mjs`（`RATES[*].win` 优先、`WINDOWS` 其次）逐条对齐，匹配规则也是精确 → 不分大小写 → 最长键前缀/包含；认不出来的模型按 128,000 保守估并**明写「不是真值，别当真」**。
+    - `estimateTokens / charCount / thousands / liveBlock`：每轮在 `startTurn` 末尾调 `ContextMeter.liveBlock(...)`，把「【上下文实况 · 每轮自动刷新，只给你自己看，界面上不显示】」拼在 system 消息最末尾：本会话真实落盘的条数 / 这次进上下文的条数（含已压进摘要条数与摘要字数）/ 整串约多少字 ≈ 多少 token（本地估算）/ 上次网关回报的真实 `prompt_tokens`（有就报真数，没有明写「还没有」）/ 这个模型的真实窗口（或认不出来的保守估）/ 已用占窗口百分比。
+    - `ToolLoop`：请求体加 `stream_options: {include_usage: true}`；流式 SSE 事件帧与非流式 JSON 都调 `reportUsage(event)`，`Listener` 新增默认 `onUsage(prompt, completion, total)`，同时记 `lastPromptTokens()`。
+    - `Turn.usagePromptTokens` 收回执 → `runTurn` 末尾落进 `Session.lastPromptTokens / lastPromptAt` 并 `save()`（存档新增可选字段 `lastPromptTokens / lastPromptAt`，即时保存、重启后还在真数）；清空/重来/删回到更早消息时把这两个字段归零，不会拿旧会话真数充数。
+  - 哨兵：新增 `check_ui125.py`（静态接线 26 项 + **真跑** javac 编译 `org/json` 桩 + `ContextMeter` 跑 27 组窗口/估算/`liveBlock` 用例 + 桌面窗口表逐条比对），`run.sh` 扩为 22 步；`check_ui123.py` / `check_ui124.py` 版本断言同步到 1.1.25 / 63。
+
+- **电脑版：【外观】新增「背景」页（面板暗度 / 蒙版 / 音乐 + 四套预设）+ 模型菜单删掉「默认」+ 加号里「拍一张屏幕」改名「拍屏」**
+  - **外观 → 背景**：外观弹窗加第三个标签「背景」，里面是三条滑块（面板暗度 / 蒙版 / 音乐，0~100%）和四套预设按钮——**原色 95 / 95 / 0、均衡 45 / 20 / 15、透明 0 / 0 / 15、默认 20 / 14 / 15**。预设表 `SKIN_PRESETS` 只在 `public/index.html` 写一份，右下角小面板和外观弹窗共用同一套（`applySkinPreset`），主脚本把读/写/套预设挂到 `window.__xySkin` 给模块脚本用；外观页订阅它的变化，右下角改了值滑块立刻回填，反之亦然。
+  - **原色 95% 蒙版原来会被服务端夹成 80%**：`src/skin.mjs` 两处 `clampNum(veil, 0, 0.8, …)` 上限放宽到 1（`readSkin` / `writeSkin` 都改了），`--veil` 真能到 0.95。
+  - **音乐音量不再被覆盖**：`pushMusic` 把 `musicVolume / musicOn` 同步记回 `skinState.settings`，拖完音乐再拖面板暗度时，`pushSkinSettings` 整包写回不会拿旧值把音量盖掉。
+  - **左上角模型菜单删掉「默认（跟右上角一致）」**：默认时列表里同名模型本身就打了勾，再挂一个「默认」会两个勾并排；现在点当前默认模型只关菜单、不改配置（`isModelCustom` 仍为 false），点别的模型才设成会话自定义，自定义后再点它自己即回默认。
+  - **加号菜单**「拍一张屏幕」→「拍屏」（只改文案，功能不动；门禁 `check-frontend-candidate-a` 断言同步）。
+  - 门禁：`scripts/check-appearance.mjs` 新增 23 项（预设数值逐项、蒙版 clamp、背景页接线与订阅、模型菜单无「默认」项等），43/43 全过；隔离实例真浏览器 QA 35 项全过。
+
+## 1.1.24（2026-12-24）
+
+- **手机版：工具灰字可点开看详情 + 敷衍闸（「知道了」不再卡死）+ 流式实时分气泡 + 按段各自思考框/工具行 + 带图不再露出 `[图片]`**
+  - **工具调用灰字可点开**：`ToolLoop.Listener` 新增 `onToolDetail(name, summary, args, result)`（默认转调 `onToolResult`，老实现不受影响）与 `onRoundStart(round)`；每条工具记录 `{name, summary, args, result}` 存进当前段的 `Seg.tools`；界面上的灰字摘要行 `buildToolRow` 点一下展开「工具 / 参数（格式化 JSON）/ 完整结果」，再点收起并自动滚到可见位置；历史消息重放（`renderPartsMessage`）里也照样能点开。
+  - **敷衍闸**：新增纯 Java `ReplyGate`（移植桌面版 `stripAside / fillerLoose / looksLikeFakeDirective / isFillerReply / isCheckIn / needsRealReply / retryNote`，并补上「知道了 / 好的 / 收到 / 嗯 / ok」这类光秃秃回执）；`runTurn` 结束时若主人问的是正事（`needsRealReply`）、她只回了敷衍话或 `EMPTY_REPLY`，就把这段标记 `hidden`（界面整批摘掉、存档跳过、不进上下文），往请求里追加一条纠正提示重新问一次（`fillerRetried` 每轮只重问一次）。`ToolLoop` 同步修复：带 `tool_calls` 的 assistant 消息回填 `reasoning_content`（尾部 4000 字，官方 DeepSeek 域名不回传 / `XY_ECHO_REASONING=0` 可关）；模型只思考不给正文时返回 `lastText` 或 `EMPTY_REPLY` 而不是空串。
+  - **流式实时分气泡**：`BubbleSplit` 新增 `splitLive(partial)`（容忍末尾半个 `[[气泡]]` 标记的实时切段）；`renderLiveSeg` 在流式期间就把当前前缀切成多个气泡——第一段复用占位气泡，每多一段就新建一个独立气泡行，各自只重渲染变了的那段，不再等 `completeTurn` 才重画拆分。
+  - **按段存思考/工具/正文**：新增 `Seg` 类（每轮模型请求一段：`reasoning / text / tools / roundDone / netDone / 独立思考框 / 工具区 / 气泡列表`），`Turn.segs` 用并发列表存所有段，`uiSeg` 指向界面当前画的段；`tickTurn` 按段推进（跳过 `hidden` 段），每段各自一个思考折叠框、一个可点开的工具区、一组气泡；工具循环每进下一圈 `onRoundStart` 开新段，敷衍重问也开新段。
+  - **存档与重放**：assistant 消息新增 `parts` 数组（每段 `{text, reasoning?, tools?}`），草稿 `chat-draft.json` 同样带 `parts`；历史渲染走 `renderPartsMessage` 按段重放（旧消息没有 `parts` 走原路径）；`startTurn` 带上下文时对带 `parts/reasoning/files/images` 的旧消息只拷贝 `role + content`。
+  - **带图消息不再露出 `[图片]`**：`renderMessageBubbles` 在图片独立成气泡后，正文分段前先剥掉末尾的 `[图片]` / `[图片 ×N]` 占位符（此前传 `imageNames=null` 导致剥离分支没执行，占位符原样留成一段文字）。
+  - 清理：`removeReplyBubble` / `attachLiveTurn` / `onDestroy` 整批摘除 `rowViews` 与各段视图引用；`finishTurn` 把所有段标 `netDone/roundDone`；`stopTurn` 用 `assembledText()` 拼各段正文存档。
+  - 哨兵：新增 `check_ui124.py`（静态接线 40 项 + **真跑** javac 编译 `ReplyGate` / `BubbleSplit` 跑 30+ 敷衍/点名/纠正/半截标记用例），`check_ui123.py` 断言同步到 1.1.24，`run.sh` 扩为 21 步全绿。
+
+## 1.1.23（2026-12-24）
+
+- **手机版：分气泡由她自己决定（[[气泡]]）+ 每张图/每个文件独立气泡 + 停止/清后台不再失忆**
+  - 分气泡：新增 `BubbleSplit`（纯 Java）——她在正文里写 `[[气泡]]` 就切成两个独立聊天气泡（单独一行或行内都认，标记本身不显示；连续/首尾标记不产生空气泡）。流式期间标记先换成换行显示；`completeTurn` 收尾统一重画，把一条 assistant 消息拆成多个气泡显示（存档里仍是一条消息，上下文不变）。不再按空行自动拆段，分不分由她决定。
+  - 说话节奏：systemContext 增加 `bubbleCap`——日常闲聊每段不超过 15 个字并且要拆成多个气泡；工作/汇报/技术回答不受 15 字限制，分不分多个气泡由她自己决定。
+  - 图片/文件各自气泡：`renderMessageBubbles` 把每条消息画成多个独立气泡——每张图一个图片气泡（`addImageBubble`），每段文字一个文字气泡，每个文件一个文件卡片气泡（`addFileBubble`，显示文件名 + 已存到 下载/小鱼Agent/ + 大小，点击提示位置）。`send_file` 成功时把文件记进 `turn.producedFiles`（去重），随 assistant 消息存成 `files` 数组，重开会话也照样显示。
+  - **停止不再失忆**：旧实现点「停止」直接删占位气泡，已说出的字、思考、图/文件全丢。现在 `stopTurn` 先把已产生的部分（`replyTarget` / 图 / 文件）append 成一条 assistant 消息并保存，再重画。
+  - **清后台被杀不再失忆**：流式/工具期间每隔约 800ms 把当前回合草稿（sessionId/text/reasoning/images/files）单线程原子写入 `files/chat-draft.json`；完成/失败/取消/停止清草稿；启动 `loadHistory` 后若无在途回合（`sLiveTurn==null`）且该会话最后一条仍是 user，就把草稿恢复成带 `interrupted` 标记的 assistant 消息并保存、弹提示「上次没说完的回复已保留在聊天里」。
+  - 哨兵：新增 `check_ui123.py`（静态接线 + **真跑** javac 编译 `BubbleSplit` 13 个切分/流式去标记用例），`run.sh` 扩为 20 步全绿。
+
+## 1.1.22（2026-12-24）
+
+- **手机版：修「发送消息后上下文会快速滚动一下，然后才正常」**
+  - 两个叠加原因：① 发送时 `render()` 整列重画 + 挂占位气泡改高度，而三个贴底回调（`scrollToBottomReliably` / `pinToBottomFor` / `followBottom`）都在 `onLayoutChange` 里再 `scroll.post` 一轮才滚 —— 这一帧先按旧 scrollY 画出来、下一帧再跳到底，肉眼就是「快速滚动一下」；② 整列重画时历史图的缩略图每次重新开线程解码，回来前高度 0、回来后一截截长高，几百毫秒里贴底跟着一截截跳。
+  - 修法：三个贴底回调在布局回调里**直接同步 `scroll.scrollTo`**（布局回调时 `list.getHeight()` 已是新高度，当帧落位，没有中间画面）；新增气泡缩略图 24MB LRU 内存缓存（键 = `路径|目标宽度`，不 recycle 位图防「正在显示的图被回收」），`loadImageInto` 命中缓存直接 `setImageBitmap` 返回，重画第一帧就是最终高度；首次解码完成后在 `ui.post` 之前写进缓存。
+  - 主人 2026-12-24 更新手机版**全局默认人设**（`DEFAULT_PERSONA` 整份照原文替换，人设行加「说话带旁白，旁白写在括号里。」）；保留上一版原文 `OLD_DEFAULT_PERSONA` 仅用于升级迁移：全局 K_SYS 或会话 persona 只是旧内置人设原样副本时清掉让新默认生效，主人自己改过的不动。版本号按主人要求不变（仍 1.1.22）。
+  - 哨兵：新增 `check_ui121.py`（14 项：三个回调同步滚、旧 1.1.16 约束未破、缓存上限/挤出/不 recycle/命中先于异步/解码入缓存），`run.sh` 扩为 18 步全绿。
+
+## 1.1.21（2026-12-24）
+
+- **手机版：文件直存下载、工作目录按会话隔离、她自己收拾临时文件、发图文字截断回归修复、PPT 真正嵌图**
+  - 主人反馈四问（保存文件为何弹系统面板要手动点、是否自己工作目录、是否按会话分、临时文件会不会删）+ 截图问题（她发的是几张图而不是 pptx、图片和文字一起发时后面内容显示不全）一次处理。
+  - **send_file 不再弹系统保存面板**：直接存进手机公共「下载/小鱼Agent/」。Android 10+ 用 `MediaStore.Downloads` + `RELATIVE_PATH`（`IS_PENDING` 写完再置 0，不需要任何存储权限）；Android 7–9 直接写公共下载目录 + `MediaScannerConnection` 扫描。同名文件自动改成「名字 (1).ext」不覆盖；全部失败才回退旧保存面板。工具返回改为「已保存到手机「下载/小鱼Agent/xxx」…」，她回复里会直接告诉主人存哪儿了。
+  - **工作目录按会话隔离**：`MobileFiles` 加会话作用域（回合线程 `ThreadLocal` via `enterSession/leaveSession`，界面主线程 `setSession` 跟随 `render()`），相对路径落点从 `files/xiaoyu-files/` 改为 `files/xiaoyu-files/sessions/<会话号>/`，各会话互不可见、同名不互相覆盖；升级后第一次进新会话会把老文件区的旧文件搬进该会话目录（不丢旧文件）。`resolve / root / delete / move / list / download / devkit 工程目录 / Office 输出` 自动跟着走。
+  - **临时文件让她自己记得删**：systemContext 的 fileCap 增加「临时文件自己收拾」——每次任务后用 `list_files` 看一眼工作目录，把没用的中间文件/草稿/临时截图/脚本用 `delete_file` 删掉，只留有用成品和主人可能还要用的；不定时自动清理（主人要求她自己记着）。office-docs 配方也加了同样提醒。
+  - **修「图片与文字一起发，后面的内容没显示出来，得长按选中拖动才能看到」回归**：根因是 3 张图三个线程各自解码完才 `setImageBitmap`，第 1 张落位后高度变大、滚动还没跟上的窗口里，后两张的 `stickBottom` 判断误判成「主人往上翻了」，不再贴底，屏幕停在图片+前半段文字且滚动范围按旧高度算。新增 `touchSeq` + `dispatchTouchEvent` 与 `pinToBottomFor(ms)`：贴底后短窗口内（常规 900ms、带图消息重画 2.5s）只要高度变化就继续贴底，主人手指一按立刻停止不抢滚动；`SelTextView` 在 DOWN/MOVE/UP/CANCEL 都把拦截权还给父容器。
+  - **make_pptx 真正嵌图**（回应「为什么发的是几张图片而不是 pptx、PPT 只能排文字」）：`slides` 每页新增 `images`（或 `image`）字段，接受文件路径或生图裸文件名（`chat-images/<name>`）；`OfficeWriter` 把图片写进 `ppt/media/imageN.ext`、生成 slide 的 image 关系、在 slide XML 里画 `<p:pic>` 并按原图比例等比缩放（有要点时要点在左、图在右；没要点时大图/网格铺满标题下方），`[Content_Types].xml` 补 png/jpeg/gif/bmp Default；PNG/JPEG/GIF/BMP 尺寸都能解析。
+  - 哨兵：新增 `check_ui120.py`（38 项：会话隔离/直存 MediaStore/自清理文案/贴底修复源码/PPT 嵌图源码 + **真跑** 生成带图 pptx 校验 media、rels、`r:embed` 对齐、等比缩放、XML 合法），`run.sh` 扩为 17 步全绿。
+
+## 1.1.20（2026-12-25）
+
+- **手机版：补上 Office 文档生成能力（PDF / Word / PPT / Excel），把小鱼的「做不了」变成「能做」**
+  - 起因：主人发来会话截图，小鱼回答「PPTX 是二进制 zip 文件，无法直接制作」「PDF 显示中文需要嵌字体，超出文本生成范围，所以真做不了」——这是**能力缺口**不是事实。现在手机端本地就能生成这四种文件并发出去。
+  - 新增 `self/OfficeWriter.java`（纯 Java、零 `android.*`，离机可编译可跑）：极简 OOXML 写出——DOCX 7 部件（`word/document.xml` + 样式/关系/属性，标题 1–3/段落/项目符号/编号/代码块/表格/分页符）、PPTX 18 部件（16:9，母版/版式/主题/每页 slide，标题 + 一级/二级要点，封面与内页配色）、XLSX 9 部件（多工作表，`inlineStr` + `xml:space="preserve"`，列名 A–Z/AA…）。所有 ZipEntry 时间置 0，XML 过滤非法控制字符并转义。Markdown 子集解析（`#/##/###`、`-`/`1.`、``` 代码块、`| a | b |` 表格 + `|---|` 分隔行、`---` 分页），另有 `slidesFromMarkdown` 把 `# 标题` 切页。
+  - 新增 `self/PdfMaker.java`：**用系统 `android.graphics.pdf.PdfDocument` + `Canvas` 直接排版**成 A4（595×842pt，边距 50/56，页脚「第 N 页」），中文走手机自带字体（`Typeface.DEFAULT`/`DEFAULT_BOLD`/`MONOSPACE`），不再靠「手写 PDF 嵌字体」那条死路；`Paint.breakText` 按宽度折行（中文无空格也能切），支持标题/段落/列表/代码块/表格/分页。
+  - 新增 `self/OfficeTools.java`：四个工具——`make_pdf(path, markdown, title?)`、`make_docx(path, markdown, title?)`、`make_pptx(path, slides|markdown, title?)`、`make_xlsx(path, sheets)`。path 走 `MobileFiles.resolve`（文件区相对路径或绝对路径需全文件权限），扩展名可省自动补；返回绝对路径后提示用 `send_file` 发给主人。
+  - 接线：`buildRegistry` 挂 `OfficeTools.tools`；`startTurn` 的 systemContext 增加「手机端 Office 文档能力（能做，别再说做不了）」明确点名四个工具与 Markdown 子集；`onCreate` 播种配方技能 `office-docs`（含语法、PPT 两种写法、Excel 形状、常见错误）。
+  - 哨兵：新增 `check_ui119.py`（静态接线 + **真跑** javac 编译 `OfficeWriter` 生成 docx/pptx/xlsx/md-pptx 并用 Python `zipfile`+`xml.etree` 校验必需部件齐全、全部 XML 合法、中文/表格/分页/多工作表和 Markdown 切页正确；`PdfMaker` 因依赖 `android.graphics` 只验源码接线），`run.sh` 扩为 16 步全绿（顺手把旧的 `/8` 步号统一回 `/16`）。
+
+## 1.1.19（2026-12-25）
+
+- **手机版：给小鱼配齐设备内「真编 APK」的开发/编译/打包签名环境（DevKit）**
+  - 主人要求手机端也能开发、编译、打包、签名，不依赖电脑。手机没有 JDK/SDK 也没有 shell，于是把一套精简到最小的 Android 构建链**打进 APK**，在设备上用 `dalvikvm` 跑：
+    - `aapt2`（AndroidIDE aarch64 静态二进制，放 `jniLibs/arm64-v8a/libaapt2.so`）
+    - `zipalign`（同上 `libzipalign.so`）
+    - `ecj.jar`（Eclipse 编译器 3.33.0，dex 化后 `dalvikvm -cp` 跑）
+    - `d8.jar`（build-tools 34 的 D8，dex 化后跑，出 `classes.dex`）
+    - `android.jar`（API 34，编译时的 bootclasspath）
+    - `ApkSigner`（**自写纯 Java APK Signature Scheme v2 签名器**，进程内直接跑，不依赖 apksigner/BC；v2 是 Android 7.0 引入的，正好等于本 App 的 minSdk 24）
+  - 新增 `self/DevKit.java`：`devkit_status`（看环境/已有工程）、`devkit_new_project`（建最小工程骨架：AndroidManifest + strings.xml + MainActivity.java）、`devkit_build_apk`（aapt2 compile/link → ecj → d8 → 打包（resources.arsc 不压缩）→ zipalign -p 4 → v2 签名 → `devkit-out/<名>.apk`，可选直接拉起安装器）、`devkit_install_apk`。工程目录在文件区 `devkit-projects/<名>/`，她/主人用文件工具就能改源码。
+  - 新增 `self/ApkSigner.java`：v2 签名（SHA-256 分块摘要 + SHA256withRSA + 内置自签调试证书 `debug.key.der/debug.cert.der`）。已用官方 `apksigner verify --min-sdk-version 24` 对照验证通过（v2=true），签名后 `zipalign -c -p 4` 仍成立（本地实测约 60ms）。
+  - 接线：`buildRegistry` 挂上 `DevKit.tools`；`startTurn` 的 systemContext 增加「手机端开发/编译/打包签名能力」说明；`onCreate` 首次启动把配方技能 `devkit-build-apk` 写进技能本（`SkillBook`），教她整条流水线、语法限制（Java 1.8、无 gradle/Kotlin/第三方库）和报错定位。
+  - **Manifest 加 `android:extractNativeLibs="true"`**：`libaapt2.so/libzipalign.so` 要被解到 `nativeLibraryDir` 才有真实文件路径可 exec（默认 false 时只留在 APK 里）。
+  - 工具链来源（可复现）：aapt2/zipalign ← `AndroidIDEOfficial/androidide-tools` v34.0.4 aarch64；ecj ← Maven Central 3.33.0；d8 ← build-tools 34.0.0；android.jar ← platform 34。
+  - 哨兵：新增 `check_ui118.py`（42 项：静态接线 + 资产/ABI + **真跑** `ApkSigner` 并 `apksigner verify` / `zipalign -c`），`run.sh` 扩为 16 步全绿。
+  - 注意：真机上 `dalvikvm`/`app_process` 各 ROM 行为不完全一致，aapt2 是 arm64 静态二进制只支持 arm64-v8a 设备；如遇个别机型跑不起来，日志里有每步退出码可定位。
+
+## 1.1.18（2026-12-25）
+
+- **手机版：人设页、模型设置页等面板「手指滑一下页面就消失」**
+  - 根因：面板本体（`LinearLayout`）没设 `clickable`，手指落在文字/空白处时不消费触摸，事件穿透到下面全屏遮罩；遮罩只挂了 `setOnClickListener`，而点击判定只看「抬起时还在不在范围内」，于是轻轻一滑就被当成点遮罩 → 关闭。
+  - 修法：① `showOverlay` / `showSheetLayer` 里 `card.setClickable(true)`，落在面板上的触摸由面板自己吃掉；② 遮罩改走 `bindMaskTapToClose()`：按下记坐标，移动超过 `touchSlop` 就标记 `moved`，只有「按下→抬起几乎没动」才关闭。面板内滑动、遮罩上滑动都不会再误关。
+- **手机版：浅色模式加号 / 模型名 / 思考强度胶囊底色改成与输入框一样的白**
+  - `Ui` 新增 `fieldSolid()`：浅色返回 `PANEL`（与输入框同色白），深色仍返回 `chipSolid()` 保持原样；输入框左侧 `plusBtn`、顶栏左侧 `modelBtn`、顶栏右侧 `thinkingBtn` 三处背景改用它。
+- 哨兵：新增 `check_ui117.py`（7 项：F1–F3 面板滑动误关、G1–G4 浅色胶囊改白），`run.sh` 扩为 14 步全绿。
+
+## 1.1.17（2026-12-25）
+
+- **手机版：彻底重写全屏看图的缩放（双指还是抖动 → 换成 ImageView 原生图像矩阵）**
+  - 上一版把缩放做在 View 自身的 `scaleX/scaleY + translationX/Y` 上。一旦 View 变形，系统会把触摸事件**反变换**到 View 局部坐标再交给 `onTouchEvent`，`ScaleGestureDetector` 拿到的焦点/span 会跟着我们自己刚改的 scale 一起变 → 下一帧算出的 `scaleFactor` 又被带偏，来回振荡，越捏越抖、不跟手。
+  - 现在 View 本身不动，全部变换放进 ImageView 自带的图像矩阵：`setScaleType(MATRIX)` + `setImageMatrix`。触摸坐标始终是屏幕坐标，焦点稳定；`matrix.postScale(k, k, focusX, focusY)` 以两指中点为不动点缩放；双击以点按位置为焦点在 1x/2.5x 间切换；单指拖动 `postTranslate` 后由 `fixBounds` 夹在视口内（图小时居中）。
+  - 捏合期间仍屏蔽 `onScroll` 拖动，忽略非法 `scaleFactor`；`check_ui116.py` 扩为 18 项（E2/E3/E4 改为钉住 MATRIX 方案，并断言不再出现 `setScaleX/setTranslationX`），`run.sh` 13 步全绿。
+
+## 1.1.16（2026-12-25）
+
+- **手机版：会话 → 加号 → 人设页输入框下面一大块空区域**：原来多行框被塞进写死 42% 屏高、深色底的 `ScrollView`，内容只有五行时下面空出一大块没填充的深色区域。现在改成 `WRAP_CONTENT` + `onMeasure` 上限 42% 屏（与加号面板同一套路），内容少时框跟着内容收，内容多时才出现滚动；设置页的全局人设页同步修改。
+- **手机版：发消息过程中点不动加号、点不动左上角侧边栏按钮**：
+  - `setBusy()` 不再禁用 `drawerBtn`，回复期间也能打开侧边栏查看/搜索；真正会冲突的动作（切到别的会话、新建、删除）在入口拦住并提示「等这一轮说完再…」，会话行点击也不再误关抽屉。
+  - `openPlusSheet()` 去掉 `activeTurn` 早退：加号面板回复期间照常打开；其中相册/拍照/导入/人设/她的本事/模型设置各自在入口提示，只读的文件区、会话记忆照常可用；顶栏模型/思考设置也从静默无反应改为明确提示。
+- **手机版：设置 → 模型设置默认打开生图页**：设置里的「模型设置」是**全局默认**（语言模型 + 生图模型两组配置），会话顶栏的「模型」才是**按会话覆盖**。以前设置页用 `isImageSession(activeSession)` 决定默认分页，会话切了生图再进设置就跟着停在生图页，看着像全局也被改了。现在固定从「语言模型」页打开。
+- **手机版：发消息后上下文滚到以前消息位置**：
+  - 吐字长高超过 120px 的一帧会被 `followBottom` 的「主人是否离开底部」判据误判成主动上翻，监听自摘后整轮不再跟随，画面停在长高前的位置。现在该判据改用**长高前的旧高度**（`ob - ot`）计算；`tickTurn` / `completeTurn` / `finishImageTurn` / `finalizeFailedTurn` 统一改用带 120px 容差的 `isNearBottom()`。
+  - 出图收尾重画前明确 `scrollToBottomNext = true`，不再去读 `scrollMemory` 旧坐标；气泡折叠「收起」由局部坐标 `box.getTop()` 改为 `offsetInList(box)`，不会再把画面拽回列表顶部。
+- **手机版：双指放大缩小图片时剧烈抖动**：`ZoomImageView` 在双指捏合期间屏蔽 `GestureDetector` 的拖动（手指移动不再被误判成 onScroll 与 onScale 同帧互抢）；`onScale` 按捏合焦点补偿 translation，让两指中间那点留在原地；新增 `onScaleBegin/onScaleEnd` 与多指计数状态，非法 `scaleFactor` 直接忽略。
+- 离线哨兵：新增 `check_ui116.py`（17 项），`run.sh` 扩为 13 步，全绿。
+
+## 1.1.15（2026-12-25）
+
+- **手机版：修「她给我发一张图后说的话显示不全，很艰难才滑动看到下面的话」**（两处根因一起修）：
+  - **根因一：图片是后台线程解码完才落位的，比气泡文字晚一截。** `render()` 那一刻按「还没图」的高度滚到底，图一 `setImageBitmap`，气泡变高，下面的话就被顶出视口，屏幕停在那半截话上。现在 `loadImageInto` 塞图前先记 `stickBottom`（是否贴着底），图落位后再贴底一次；已经往上翻看旧消息的绝不抢滚动；`scrollToBottomReliably()` 再补一帧（90ms）并守住界面已销毁，多帧重排也能滚到位。
+  - **根因二：可选中 TextView 抢走了滚动拦截权。** 气泡正文 `setTextIsSelectable(true)` 后，手指落在文字上 `TextView` 会对父容器 `requestDisallowInterceptTouchEvent(true)`，外层 ScrollView 接不到拖动 —— 字上拖不动，只能拿图片或气泡缝隙当「把手」，所以「很艰难才滑得动」。新增 `SelTextView`：super 处理完立刻把拦截权还给父容器（滚动优先，长按/双击选字仍保留）；气泡、多段正文、CodeBox（框内 + 全屏）、思考正文、看图/读文件全屏正文、错误气泡、导入预览全部改用它（`Ui.selectable()` 统一构造）。
+  - **超长句不越框**：气泡固定 `maxWidth = 82% 屏宽` + `setHorizontallyScrolling(false)` + `BREAK_STRATEGY_HIGH_QUALITY`，URL / 无空格长串也在气泡内折行，不会顶宽气泡或横向溢出；超过 600 字的回复仍折叠成 12 行 +「展开全文」；代码块走独立 CodeBox（最高 340dp，可横竖滚动、复制、放大、预览）。
+- 离线哨兵：新增 `check_ui115.py`（12 项：SelTextView 让出拦截权 / 气泡与 CodeBox 等全部替换 / 图片落位后补贴底 / 超长句折行与长文折叠），`run.sh` 扩为 12 步，全绿。
+
+## 1.1.14（2026-12-25）
+
+- **电脑版：修「她发两张一模一样的图时，两张卡都堆在这轮回复最下面」**：以前去重只认 outbox key（`sha1(path:mtime)` 前 10 位），同一份字节存成两个路径（两次生图各落一个时间戳文件、或同一张图另存了一份）key 就不同，直播清单 / 轮末落盘 / 前端渲染三处都当成两张，而且文件卡一律排在回复末尾（视觉上就是「堆在最下面」）。现在补了**按文件内容去重**的第二把尺：
+  - `server.mjs` 新增 `fileSigOf()`（64MB 以内普通文件取内容 sha1 前 16 位，带 `path+size+mtime` 缓存）与 `sameSentFile()`（key 相同 **或** 内容签名相同即同一份）；直播清单 `appendLiveItem` 的 `file` 分支按它判重，同内容移走旧卡只留最新一张，并在条目上带 `fsig`。
+  - 轮末落盘 / 即时落盘（`stashFile` 四处闭包 + 轮末 `_out` 合并）同步按 key 或内容签名清理旧条目、只保留最新那份（并按最新位置排在末尾）；前几轮里的同内容旧卡一并清掉；`files` 事件也改推去重后的那一条。
+  - 前端 `src-ui/items.js`：`turnToItems` / `liveToItems` 透传 `fsig`，`dedupeFileCards` 按 `fkey` 或 `fsig` 兜底去重；已重新构建 `public/ui/log.bundle.js`。
+  - 检查脚本：新增 `scripts/check-same-image-dedupe.mjs`（重放旧日志 / 直播 / 落盘回读 / 历史+直播合并 四组全过）；同步更新 `check-live-items-parity.mjs` 的抽函数夹具（注入真 fs/crypto）。
+
+## 1.1.13（2026-12-24）
+
+- **手机版：修「运行过程中切后台到其他界面再切回来就停了」**（两层根因一起修）：
+  - **根因一：在途回合只挂在 Activity 实例上，Activity 被系统回收重建就没了。** 原来 `onDestroy()` 无条件 `cancelActiveTurn()`（置 `cancelled`、断开连接、清掉吐字 Handler），低内存 / 厂商省电 / 「不保留活动」时一切后台就永远停在半截。现在 `onDestroy()` 只在 `isFinishing()`（真退出）时取消；非退出时把这一轮留在进程级 `sLiveTurn` 里，只摘掉旧视图引用，网络线程和吐字水位线不动。
+  - **回来自动接上**：`onCreate` 里 `attachLiveTurn()` 按会话 id 把在途回合认回新界面 —— 已收到的部分立刻显示、气泡与思考框重建、水位线追平后继续吐字；若界面不在时网络已经收完，直接把回复补进历史并落定（不重播吐字动画），失败/生图结果同样能补记。
+  - **根因二：切后台的进程可能被冻结或杀掉。** 新增 `net/TurnService`：每一轮开始（聊天 / 生图 / 工具循环）时挂成 `dataSync` 前台服务（常驻通知「小鱼正在回复… · 切到别的界面也会继续写完」，点通知回聊天页），并持一个 10 分钟兜底的 `PARTIAL_WAKE_LOCK` 防止锁屏后 CPU 休眠断流；这一轮完成 / 失败 / 取消时立刻收掉服务与通知。Manifest 增加 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、`WAKE_LOCK` 权限与 `<service>` 声明。
+  - **回调不再绑死旧 Activity**：`runTurn()` / `runImageTurn()` 里网络线程往界面投的回调改走静态入口（`postPump / postToolLine / postClearToolLine / postTurnResult / postImageResult`），每次都找当前活着的界面 `sCurrent`；它不在或还没挂上这一轮，就把结果留在 `Turn` 上等 `attachLiveTurn()` 落定。`isCurrentTurn()` 增加 `!destroyed`，旧界面回调自动收手。
+  - 顺带：`removeReplyBubble()` 容忍没有气泡；`appendAssistantReply()` / `finalizeFailedTurn()` 从 `finishTurn()` 抽出复用；`recreate()`（换主题等）触发重建时也不会再中断在途回复。
+- 离线哨兵：新增 `check_ui113.py`（17 项：onDestroy 仅退出时取消 / 旧视图摘引用 / 保留服务、进程级在途字段与 `attachLiveTurn` 接回、静态投递兜底、TurnService 前台保活与 Manifest 声明），`run.sh` 扩为 11 步，全绿。
+
+## 1.1.12（2026-12-23）
+
+- **手机版：会话记忆真正按会话存 + 自动压缩 + 关键词检索**（纯 Java 零依赖，没有引任何第三方库）：
+  - **按会话记忆**：`Session` 新增 `memory` / `sendMemory` / `digest` / `digestCount`，随会话存档落盘读取；`showLocalMemory()` 读写当前会话自己那份（标题写清会话名，保存即生效），发请求只带当前会话勾选了「随消息发给当前模型」的记忆。老版本存在全局 `SharedPreferences` 的那份记忆在首次加载时一次性迁进尚未迁移的会话，然后清掉旧键，老用户内容不丢。
+  - **自动压缩**：未压缩消息超过 36 条时，`maybeCompact()` 把最早一批（保留最近 24 条原文）压成一行一条的「主人：… / 小鱼：…」简短记录（每条最多 120 字、总长上限 6000 字、超了按整行从前面裁），存进 `session.digest` 并推进 `digestCount`；发请求时跳过已压缩原文，只把压缩记录放进系统提示。原始消息仍保留在会话里可翻看；删除/重生成/清空消息时摘要作废重来，避免下标错位。
+  - **关键词检索**：本轮输入按中文二元组 + 英文/数字词抽关键词（去重、上限 16 个），`retrieveOld()` 只在已压缩的旧消息里按命中数打分，取最相关的至多 5 条原文片段（每条 180 字内）按时间顺序附进系统提示，解决「压完就忘」。
+  - 会话记忆面板提示同步改写：说明只属于当前会话、上限 4000 字、会自动压缩并按关键词找回旧片段。
+- **手机版：人设 / 模型设置分层（全局默认 + 按会话覆盖）**：
+  - **设置页新增【人设】**（`showGlobalPersonaSheet`）：预填默认人设全文（内置 `DEFAULT_PERSONA` 或已保存的全局人设），保存写全局 `K_SYS`，对所有会话生效；「恢复内置默认」可填回内置全文。留空或与内置全文一致时存空（继续跟随内置默认）。
+  - **加号里的【人设】保留且默认留空**：框里只显示当前会话自己的覆盖内容（`session.persona`），留空保存 = 跟随设置页的全局人设；填了内容就覆盖全局；「清除本会话人设」一键回到全局。生效顺序：会话覆盖 → 全局（K_SYS）→ 内置。
+  - **【模型设置】同理分层**：设置页里是全局默认（接口/密钥/默认模型/生图配置），并且按主人要求也分成「语言模型 / 生图模型」两页切换；加号里的【模型设置】改接按会话的 `showSessionModel()`：除了语言/生图切换与模型 ID，还新增了**接口地址**与 **API 密钥**输入框，**留空就跟随设置页里的全局值**（`Session.baseOverride/keyOverride` 随会话落盘，聊天请求走 `baseFor/keyFor`，生图走 `imageBaseFor/imageKeyFor`，「用默认」一键清空本会话全部覆盖）。空状态屏幕上的【模型设置】按钮仍连设置页的全局那份。
+  - **按钮搬家**：【小鱼说话】【外观与背景】【检查更新】从加号面板移到【设置】页；【连接电脑】只保留在侧边栏底部，不重复放进设置页，加号里的已删除。加号现在只剩：拍照、相册、导入文件、文件区、会话记忆、人设、她的本事、模型设置。
+- **手机版：设置页新增【思考强度】（全局默认）+ 补齐【超高】【极限】两档**：
+  - `ThinkingLevel` 新增 `ULTRA("xhigh", "超高")`、`MAX("max", "极限")`，非官方端点档位扩为 关/低/中/高/超高/极限，`applyThinking()` 对应发 `reasoning_effort` 的 `xhigh` / `max`。
+  - 设置页【思考强度】写全局默认键 `K_THINK`；顶栏的【思考强度】是**按会话**的覆盖（第一项为「默认（跟随全局：X）」，选了会话档就覆盖全局，选回第一项又跟随全局）；实际上发请求用 `thinkingFor(session)`：会话自己选的优先，否则用全局默认。顶栏胶囊只显示当前档位（不加「（全局）」字样，跟随全局的说明留在点开的面板里）。
+- **手机版：空会话自动清理**：新建会话但一条消息没发、也没手动改标题（且未置顶）的空草稿 —— 切到别的会话时由 `dropBlankDraftsExcept()` 自动删掉；退出应用时 `onDestroy`（`isFinishing()`）也删掉并切回其它会话保存；新建会话时如果当前已经是空草稿就直接复用，不再叠出一堆空会话（始终至少保留一个会话）。
+- 离线哨兵：新增 `check_ui112.py`（24 项：按会话记忆/迁移、压缩与检索、结构变更作废摘要、设置页与加号搬家、设置页模型分语言/生图两页、按会话接口地址/密钥、全局人设页与会话人设留空、空状态模型设置入口、超高与极限档位及 reasoning_effort 映射、全局思考强度与顶栏无「（全局）」字样、空草稿识别/切换清理/新建复用/退出清理），`run.sh` 扩为 10 步，全绿。
+
+## 1.1.11（2026-12-23）
+
+- **手机版：聊天里的代码框（复制 / 放大 / 预览）**：`ChatMd.parse()` 按 ``` 围栏把回复切成正文段与代码段；助手气泡（历史重画与本轮收尾）里每段代码渲染成独立 `CodeBox.java`（深色圆角、等宽字体、限高 340dp 可滚、可选中），右上角三个按钮：
+  - `⧉` 复制：一键把这框代码整段写进剪贴板并提示「代码已复制」；
+  - `⤢` 放大：全屏弹层看代码（顶栏有复制/关闭，正文可选中、横竖滚动）；
+  - `▶ 预览`：能离线跑的直接跑 —— HTML / SVG / CSS 用系统 WebView 渲染，JS 包一层页面接住 `console.log` / 报错并显示运行结果（「—— 运行结束 ——」），JSON 校验并格式化；Python/Java/C 等手机上跑不了的老实提示「没法直接运行，复制到对应环境里跑」。
+  - 系统提示加「输出格式」段：发代码必须用 ```语言 围栏并标对语言；长文本按类型进对应围栏，超过约两三千字或要保存的直接 `send_file` 发文件。
+- **电脑端同步**：`public/index.html` 的 `mdInto` 代码块右上角在「复制」旁加「放大」（全屏弹层）与「▶ 预览」（HTML/SVG/CSS/JS 走 `sandbox="allow-scripts"` iframe，JSON 只校验，其他语言提示）；`src/persona.mjs` 加 `FORMAT_BLOCK` 同样的输出格式规矩。
+- **手机版：文件区文件夹能点开了**：原来点文件夹只弹一句「子目录里的文件让她自己列给你看」。现在点 📁 进入该文件夹逐层浏览（文件夹排前、带 `›`），顶部有「↑ 返回上一级」+ 当前相对路径；只允许在文件区根目录以内下钻；子文件照样点击预览、长按保存/删除，删除后刷新当前目录。
+- **手机版：自动更新去开「允许安装未知应用」返回后接着装**：`Updater` 在没权限跳设置页前记住待装 APK（`pendingInstallApk`），`onResume` 发现权限已给就调 `resumePendingInstall()` 直接续上拉起系统安装器；若还没开则提示「还没允许…打开开关后再返回」。重进应用时 `checkUpdateSilently` 先用 `existingApk()` 复用已下好的同版本 APK 直接询问，不再重复下载。
+- **小鱼人设更新（主人 2026-12-23 给的新版）**：手机内置 `DEFAULT_PERSONA` 与电脑 `persona/xiaoyu.md` 同步替换 —— 去掉了姐妹关系那几句，口令行逐行分拆，长相描述合并成整段；其余规则与颜文字库按原文保留。
+- **离线哨兵**：`check_media.py` D 段改查带参 `showFileArea(java.io.File)` 并新增 D4（文件夹下钻 + 返回上一级）；`check_fullaccess.py` F4 改查授权入口关键片段；新增 `check_ui111.py`（20 项）覆盖代码框三按钮 / WebView 预览 / JS console / JSON / 气泡接入 / 输出格式提示 / 桌面代码块按钮 / 更新续装 / 文件夹浏览 / 新版人设；`run.sh` 扩到 9 步，全绿（21+28+27+28+20）。
+
 ## 1.1.10（2026-12-23）
 
 - **手机版：终于能「看视频」了（纯 Java / 零依赖 / 不引 ffmpeg）**：新增 `video/VideoTools.java`，全部用平台自带的 `android.media`（`MediaMetadataRetriever` / `MediaExtractor` / `MediaCodec`）+ `Bitmap/Canvas`，APK 不变大、不加任何权限：

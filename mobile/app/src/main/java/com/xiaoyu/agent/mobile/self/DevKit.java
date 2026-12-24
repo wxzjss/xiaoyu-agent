@@ -1,0 +1,966 @@
+package com.xiaoyu.agent.mobile.self;
+
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.Settings;
+import android.text.TextUtils;
+
+import com.xiaoyu.agent.mobile.LocalFileProvider;
+import com.xiaoyu.agent.mobile.files.MobileFiles;
+import com.xiaoyu.agent.mobile.net.ToolRegistry;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * 【1.1.19 加·手机端 DevKit：在手机上真编 APK】
+ *
+ * 主人要求：给手机端的小鱼 Agent 配齐「开发环境、编译环境、打包签名环境和各种工具」。
+ * 手机上没有桌面那套 JDK/Android SDK，也没有 shell，所以把一套**精简到最小**的
+ * Android 构建工具链直接打进 APK 里，用手机自己就能把一个 Java 安卓工程编成能装的 APK：
+ *
+ *   资源   aapt2      （AndroidIDE 的 aarch64 静态二进制，放在 jniLibs，安装后从 nativeLibraryDir 执行）
+ *   编译   ecj.jar    （Eclipse 编译器，dex 化后用 dalvikvm 跑）
+ *   转 dex d8.jar     （R8/D8，同上）
+ *   对齐   zipalign   （aarch64 静态二进制）
+ *   签名   ApkSigner  （纯 Java v2 签名，进程内直接跑，见 ApkSigner.java）
+ *   平台   android.jar（API 34，编译时的 classpath / bootclasspath）
+ *
+ * 工具链来源：
+ *   - aapt2 / zipalign：AndroidIDEOfficial/androidide-tools v34.0.4 的 aarch64 版（自带依赖、静态链接）
+ *   - ecj：Eclipse ECJ 3.33.0（Maven Central）
+ *   - d8：Android build-tools 34.0.0 lib/d8.jar
+ *   - android.jar：Android SDK platform 34
+ *   - 调试签名密钥：随机生成的自签 RSA 2048（android/debug 口令那套约定，但**不是**公共 debug key，
+ *     每个安装的 App 用的是同一对内置的密钥 —— 这是给主人自用、旁装的，不进商店）
+ *
+ * 放在 assets/devkit/ 下，首次需要时解压到 filesDir/devkit/（不占重复空间）。
+ * 工作目录：filesDir/devkit/，工程目录在文件区（主人/她可以用文件工具直接读写源码）。
+ */
+public final class DevKit {
+
+    private static final String TOOL_DIR = "devkit";
+    private static final String VER = "1";
+    /**
+     * assets/devkit 下要解出来的文件。
+     * 注意 libaapt2.so / libzipalign.so 不在这里 —— 它们在 jniLibs，安装时系统解到
+     * nativeLibraryDir，那里才允许 exec（Android 10+ 禁止执行 data 目录里的文件）。
+     */
+    private static final String[] ASSET_FILES = {
+            "android.jar", "ecj.jar", "d8.jar", "debug.key.der", "debug.cert.der"
+    };
+
+    private DevKit() {
+    }
+
+    /* ─────────────────────── 目录与工具链 ─────────────────────── */
+
+    public static File baseDir(Context c) {
+        File d = new File(c.getFilesDir(), TOOL_DIR);
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private static File binDir(Context c) {
+        File d = new File(baseDir(c), "bin");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    /** 工程根目录：文件区下的 devkit-projects（她可以用相对路径直接写源码）。 */
+    public static File projectsDir(Context c) {
+        File d = new File(MobileFiles.root(c), "devkit-projects");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    /** 编译产物输出目录：文件区下的 devkit-out。 */
+    public static File outDir(Context c) {
+        File d = new File(MobileFiles.root(c), "devkit-out");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    /** 临时构建目录。 */
+    private static File workDir(Context c) {
+        File d = new File(baseDir(c), "work");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private static File assetTarget(Context c, String name) {
+        return new File(baseDir(c), name);
+    }
+
+    /** 工具链是否全部就位（assets 里那几个都解出来了）。 */
+    public static boolean installed(Context c) {
+        for (String n : ASSET_FILES) {
+            File f = assetTarget(c, n);
+            if (!f.isFile() || f.length() <= 0) return false;
+        }
+        File marker = new File(baseDir(c), ".ver");
+        if (!marker.isFile()) return false;
+        try {
+            return VER.equals(readText(marker).trim());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 把 assets/devkit 解到 filesDir/devkit（只在缺失或版本变化时覆盖）。 */
+    public static String ensureToolchain(Context c) throws Exception {
+        if (installed(c)) return "工具链已就位";
+        baseDir(c);
+        for (String n : ASSET_FILES) {
+            File dst = assetTarget(c, n);
+            long assetSize = -1;
+            try (InputStream probe = c.getAssets().open("devkit/" + n)) {
+                /* 解一遍就知道大小；比直接可用性更可靠的是解完看长度 */
+                copyStream(probe, dst);
+            }
+            if (dst.length() <= 0) throw new IOException("解压 " + n + " 失败");
+        }
+        File ver = new File(baseDir(c), ".ver");
+        try (FileOutputStream o = new FileOutputStream(ver)) {
+            o.write(VER.getBytes("UTF-8"));
+        }
+        return "工具链已解压到 " + baseDir(c).getAbsolutePath();
+    }
+
+    /** 拿 nativeLibraryDir 里的可执行文件（libaapt2.so / libzipalign.so）。 */
+    static File nativeBin(Context c, String name) {
+        File dir = new File(c.getApplicationInfo().nativeLibraryDir);
+        File f = new File(dir, "lib" + name + ".so");
+        if (f.isFile()) {
+            if (!f.canExecute()) f.setExecutable(true, false);
+            return f;
+        }
+        /* 个别机型会把 .so 解到别处，兜底再找一遍 bin 目录（如果有手动放的） */
+        File alt = new File(binDir(c), name);
+        if (alt.isFile()) {
+            if (!alt.canExecute()) alt.setExecutable(true, false);
+            return alt;
+        }
+        return null;
+    }
+
+    /* ─────────────────────── 子进程执行 ─────────────────────── */
+
+    public static final class Proc {
+        public int code = -1;
+        public String out = "";
+        public String err = "";
+    }
+
+    /**
+     * 跑一个外部命令，返回退出码与合并的输出（stdout+stderr）。
+     *
+     * 不碰 Runtime.exec(String)（空格分词不可控），统一 ProcessBuilder + 数组参数。
+     */
+    public static Proc exec(File cwd, List<String> cmd, long timeoutMs) {
+        Proc p = new Proc();
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            if (cwd != null && cwd.isDirectory()) pb.directory(cwd);
+            pb.redirectErrorStream(true);
+            Process proc = pb.start();
+            /* 关掉 stdin，否则有些程序会等输入 */
+            try {
+                proc.getOutputStream().close();
+            } catch (Throwable ignored) {
+            }
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            final InputStream in = proc.getInputStream();
+            /* 【1.1.19 修】必须用独立线程读管道：子进程（aapt2/d8）写满 64KB 管道缓冲后
+             * 会阻塞在 write 上，而这里若也等着它退出，就互相等死。所以读和等分开。 */
+            final boolean[] capped = {false};
+            Thread reader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    byte[] b = new byte[4096];
+                    try {
+                        int n;
+                        while ((n = in.read(b)) >= 0) {
+                            synchronized (buf) {
+                                if (buf.size() < 512 * 1024) {
+                                    buf.write(b, 0, n);
+                                } else {
+                                    capped[0] = true;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        in.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, "devkit-proc-read");
+            reader.setDaemon(true);
+            reader.start();
+            long deadline = System.currentTimeMillis() + Math.max(5000, timeoutMs);
+            boolean timedOut = false;
+            /* waitFor(timeout) 是 API 26+ 才有的，minSdk 24 所以自己轮询 */
+            while (true) {
+                try {
+                    p.code = proc.exitValue();
+                    break;
+                } catch (IllegalThreadStateException still) {
+                    if (System.currentTimeMillis() > deadline) {
+                        timedOut = true;
+                        proc.destroy();
+                        break;
+                    }
+                    try {
+                        Thread.sleep(30);
+                    } catch (InterruptedException ie) {
+                        timedOut = true;
+                        proc.destroy();
+                        break;
+                    }
+                }
+            }
+            if (!timedOut) {
+                try {
+                    reader.join(1500);
+                } catch (InterruptedException ignored) {
+                }
+            }
+            if (timedOut) {
+                synchronized (buf) {
+                    buf.write("\n[超时]".getBytes("UTF-8"));
+                }
+                p.code = -9;
+            }
+            synchronized (buf) {
+                p.out = new String(buf.toByteArray(), "UTF-8");
+            }
+            if (capped[0]) p.out += "\n…（输出过长已截断）";
+        } catch (Exception e) {
+            p.out = "无法启动进程：" + e;
+            p.code = -1;
+        }
+        return p;
+    }
+
+    /**
+     * 用 dalvikvm 跑一个 dex 化的 jar（ecj / d8）。
+     *
+     * 优先 /system/bin/dalvikvm -cp <jar> <main>；不行再退回 app_process -cp <jar>。
+     * 两个入口在不同 ROM 上都有缺失的案例，所以试两遍。
+     */
+    public static Proc runJava(Context c, File jar, String mainClass, List<String> args, File cwd, long timeoutMs) {
+        List<String> base = new ArrayList<>();
+        base.add(jar.getAbsolutePath());
+        base.add(mainClass);
+        base.addAll(args);
+
+        File tmp = new File(baseDir(c), "tmp");
+        if (!tmp.exists()) tmp.mkdirs();
+
+        List<String> cmd = new ArrayList<>(Arrays.asList(
+                "/system/bin/dalvikvm", "-Xmx512m",
+                "-Djava.io.tmpdir=" + tmp.getAbsolutePath(),
+                "-cp"));
+        cmd.addAll(base);
+        Proc p = exec(cwd, cmd, timeoutMs);
+        if (p.code == -1 && p.out.startsWith("无法启动进程")) {
+            List<String> cmd2 = new ArrayList<>(Arrays.asList(
+                    "/system/bin/app_process", "-Xmx512m",
+                    "-Djava.io.tmpdir=" + tmp.getAbsolutePath(),
+                    "-cp"));
+            cmd2.addAll(base);
+            Proc p2 = exec(cwd, cmd2, timeoutMs);
+            if (p2.code != -1 || !p2.out.startsWith("无法启动进程")) return p2;
+        }
+        return p;
+    }
+
+    /* ─────────────────────── 状态 ─────────────────────── */
+
+    public static String status(Context c) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("DevKit（手机端设备内编译环境）\n");
+        sb.append("ABI: ").append(Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0
+                ? Build.SUPPORTED_ABIS[0] : "?").append("  SDK: ").append(Build.VERSION.SDK_INT).append('\n');
+        sb.append("工具链: ").append(installed(c) ? "已就位" : "未解压（首次构建时自动解压）").append('\n');
+        sb.append("工具链目录: ").append(baseDir(c).getAbsolutePath()).append('\n');
+        File aapt2 = nativeBin(c, "aapt2");
+        File zipalign = nativeBin(c, "zipalign");
+        sb.append("aapt2: ").append(aapt2 == null ? "缺失" : aapt2.getAbsolutePath()).append('\n');
+        sb.append("zipalign: ").append(zipalign == null ? "缺失" : zipalign.getAbsolutePath()).append('\n');
+        sb.append("工程目录（文件区相对路径）: devkit-projects/\n");
+        sb.append("输出目录: devkit-out/\n");
+        File[] projs = projectsDir(c).listFiles();
+        if (projs != null && projs.length > 0) {
+            sb.append("已有工程: ");
+            for (File f : projs) if (f.isDirectory()) sb.append(f.getName()).append(' ');
+            sb.append('\n');
+        }
+        sb.append("可用工具: devkit_new_project / devkit_build_apk / devkit_install_apk / devkit_status\n");
+        sb.append("流程: devkit_new_project 或自己 write_file 写工程 → devkit_build_apk(dir=\"devkit-projects/xxx\") → 自动 aapt2 compile/link → ecj 编译 → d8 出 classes.dex → zipalign → v2 签名 → 输出 devkit-out/xxx.apk；install=true 时直接拉起安装器。");
+        return sb.toString();
+    }
+
+    /* ─────────────────────── 建工程骨架 ─────────────────────── */
+
+    /**
+     * 建一个最小可编译的安卓工程：AndroidManifest.xml + MainActivity.java + res/values/strings.xml。
+     * 不覆盖已有文件（防把她自己改的源码冲掉）。
+     */
+    public static String newProject(Context c, String name, String pkg, String appName, String label) throws Exception {
+        String safe = safeName(name);
+        if (safe.isEmpty()) return "失败：工程名只能用字母数字下划线横线，比如 demo";
+        String p = safePackage(pkg);
+        if (p.isEmpty()) return "失败：包名形如 com.example.demo（小写字母数字点，至少两段）";
+        String shown = TextUtils.isEmpty(label) ? safe : label.trim();
+
+        File dir = new File(projectsDir(c), safe);
+        File srcDir = new File(dir, "src");
+        if (srcDir.exists()) {
+            return "工程已存在: " + dir.getAbsolutePath()
+                    + "（不覆盖；要重写请先用 write_file 改源码，或换个工程名）";
+        }
+        srcDir.mkdirs();
+        new File(dir, "res/values").mkdirs();
+
+        /* AndroidManifest.xml —— 注意 aapt2 要求 package 属性在 manifest 根上 */
+        String manifest = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                + "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
+                + "    package=\"" + p + "\">\n\n"
+                + "    <application\n"
+                + "        android:label=\"@string/app_name\"\n"
+                + "        android:allowBackup=\"true\">\n"
+                + "        <activity android:name=\".MainActivity\" android:exported=\"true\">\n"
+                + "            <intent-filter>\n"
+                + "                <action android:name=\"android.intent.action.MAIN\" />\n"
+                + "                <category android:name=\"android.intent.category.LAUNCHER\" />\n"
+                + "            </intent-filter>\n"
+                + "        </activity>\n"
+                + "    </application>\n"
+                + "</manifest>\n";
+        writeText(new File(dir, "AndroidManifest.xml"), manifest);
+
+        String strings = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                + "<resources>\n"
+                + "    <string name=\"app_name\">" + xmlEscape(shown) + "</string>\n"
+                + "</resources>\n";
+        writeText(new File(dir, "res/values/strings.xml"), strings);
+
+        File javaDir = new File(srcDir, p.replace('.', '/'));
+        javaDir.mkdirs();
+        String main = "package " + p + ";\n\n"
+                + "import android.app.Activity;\n"
+                + "import android.os.Bundle;\n"
+                + "import android.view.Gravity;\n"
+                + "import android.widget.TextView;\n\n"
+                + "public class MainActivity extends Activity {\n"
+                + "    @Override\n"
+                + "    protected void onCreate(Bundle savedInstanceState) {\n"
+                + "        super.onCreate(savedInstanceState);\n"
+                + "        TextView tv = new TextView(this);\n"
+                + "        tv.setText(R.string.app_name);\n"
+                + "        tv.setTextSize(24);\n"
+                + "        tv.setGravity(Gravity.CENTER);\n"
+                + "        setContentView(tv);\n"
+                + "    }\n"
+                + "}\n";
+        writeText(new File(javaDir, "MainActivity.java"), main);
+
+        /* 给工程里放一份 README，写着「源码该放哪、怎么构建」——她/主人以后翻到就懂 */
+        String readme = "# " + shown + "\n\n"
+                + "- 包名：`" + p + "`\n"
+                + "- 源码根：`src/`（java 文件按包名放子目录，比如 `src/" + p.replace('.', '/') + "/MainActivity.java`）\n"
+                + "- 资源：`res/`（values/strings.xml 等）\n"
+                + "- 清单：`AndroidManifest.xml`\n\n"
+                + "构建：调用工具 `devkit_build_apk`，参数 `project` = `devkit-projects/" + safe + "`。\n"
+                + "产物在 `devkit-out/" + safe + ".apk`。\n";
+        writeText(new File(dir, "README.md"), readme);
+
+        return "建好了工程 " + shown + "\n"
+                + "路径（文件区相对）: devkit-projects/" + safe + "\n"
+                + "包名: " + p + "\n"
+                + "源码: devkit-projects/" + safe + "/src/" + p.replace('.', '/') + "/MainActivity.java\n"
+                + "清单: devkit-projects/" + safe + "/AndroidManifest.xml\n"
+                + "要改界面就直接 write_file 改 MainActivity.java，然后调 devkit_build_apk。";
+    }
+
+    /* ─────────────────────── 构建 APK ─────────────────────── */
+
+    /**
+     * 构建一个工程并签名。
+     *
+     * @param projectArg  工程路径（文件区相对路径，如 devkit-projects/demo，或绝对路径）
+     * @param outName     输出文件名（可空，默认 <工程名>.apk）
+     * @param install     构建完是否直接拉起系统安装器
+     */
+    public static String buildApk(Context c, String projectArg, String outName, boolean install) throws Exception {
+        if (TextUtils.isEmpty(projectArg)) return "失败：没给工程路径（比如 devkit-projects/demo）。";
+        File proj = resolveProject(c, projectArg);
+        if (proj == null || !proj.isDirectory()) {
+            File base = projectsDir(c);
+            StringBuilder have = new StringBuilder();
+            File[] kids = base.listFiles();
+            if (kids != null) for (File k : kids) if (k.isDirectory()) have.append(k.getName()).append(' ');
+            return "失败：找不到工程目录 " + projectArg
+                    + (have.length() > 0 ? "（已有工程: " + have + "）" : "（还没有工程，先 devkit_new_project 建一个）");
+        }
+
+        File manifest = new File(proj, "AndroidManifest.xml");
+        if (!manifest.isFile()) return "失败：工程里缺 AndroidManifest.xml（" + proj.getAbsolutePath() + "）";
+
+        /* 工具链没解就解（第一次可能要等几秒） */
+        ensureToolchain(c);
+
+        File aapt2 = nativeBin(c, "aapt2");
+        File zipalign = nativeBin(c, "zipalign");
+        if (aapt2 == null || !aapt2.isFile()) {
+            return "失败：找不到 aapt2（nativeLibraryDir 里没有 libaapt2.so）—— 这台设备的 ABI 可能不是 arm64-v8a，DevKit 的 aapt2/zipalign 只带了 arm64。";
+        }
+        if (zipalign == null || !zipalign.isFile()) {
+            return "失败：找不到 zipalign（nativeLibraryDir 里没有 libzipalign.so）。";
+        }
+
+        File androidJar = assetTarget(c, "android.jar");
+        File ecjJar = assetTarget(c, "ecj.jar");
+        File d8Jar = assetTarget(c, "d8.jar");
+        File keyDer = assetTarget(c, "debug.key.der");
+        File certDer = assetTarget(c, "debug.cert.der");
+
+        long t0 = System.currentTimeMillis();
+        File tmp = new File(workDir(c), "b" + t0);
+        File resZip = new File(tmp, "res.zip");
+        File baseApk = new File(tmp, "base.apk");
+        File genDir = new File(tmp, "gen");
+        File classesDir = new File(tmp, "classes");
+        File dexDir = new File(tmp, "dex");
+        File unsignedApk = new File(tmp, "unsigned.apk");
+        File alignedApk = new File(tmp, "aligned.apk");
+        tmp.mkdirs();
+        genDir.mkdirs();
+        classesDir.mkdirs();
+        dexDir.mkdirs();
+
+        StringBuilder log = new StringBuilder();
+        try {
+            /* ── 1. aapt2 compile（资源） ── */
+            File resDir = new File(proj, "res");
+            boolean hasRes = resDir.isDirectory() && resDir.listFiles() != null && resDir.listFiles().length > 0;
+            if (hasRes) {
+                Proc p = exec(proj, Arrays.asList(aapt2.getAbsolutePath(), "compile", "--dir", resDir.getAbsolutePath(), "-o", resZip.getAbsolutePath()), 120000);
+                log.append("[aapt2 compile] exit=").append(p.code).append('\n');
+                if (p.code != 0) return fail("aapt2 compile", p.out, log);
+            }
+
+            /* ── 2. aapt2 link（清单 + 资源 + R.java + 基础 APK） ── */
+            List<String> link = new ArrayList<>(Arrays.asList(
+                    aapt2.getAbsolutePath(), "link",
+                    "-o", baseApk.getAbsolutePath(),
+                    "-I", androidJar.getAbsolutePath(),
+                    "--manifest", manifest.getAbsolutePath(),
+                    "--java", genDir.getAbsolutePath(),
+                    "--min-sdk-version", "24",
+                    "--target-sdk-version", "34",
+                    "--auto-add-overlay"));
+            if (hasRes) link.add(resZip.getAbsolutePath());
+            Proc lp = exec(proj, link, 120000);
+            log.append("[aapt2 link] exit=").append(lp.code).append('\n');
+            if (lp.code != 0 || !baseApk.isFile()) return fail("aapt2 link", lp.out, log);
+
+            /* ── 3. 收集 java 源文件（工程 src 下所有 .java + 生成的 R.java） ── */
+            List<File> javaFiles = new ArrayList<>();
+            collectJava(new File(proj, "src"), javaFiles);
+            collectJava(genDir, javaFiles);
+            if (javaFiles.isEmpty()) {
+                return "失败：工程里没有任何 .java 源码（应在 " + new File(proj, "src").getAbsolutePath() + " 下）。";
+            }
+            if (javaFiles.size() > 400) {
+                return "失败：源文件太多（" + javaFiles.size() + " 个），真机上单次构建请控制在 400 个 .java 以内。";
+            }
+
+            /* ── 4. ecj 编译（用 dalvikvm 跑 dex 化的 ecj.jar） ── */
+            List<String> ecjArgs = new ArrayList<>(Arrays.asList(
+                    "-source", "1.8", "-target", "1.8",
+                    "-proc:none", "-nowarn", "-encoding", "UTF-8",
+                    "-bootclasspath", androidJar.getAbsolutePath(),
+                    "-d", classesDir.getAbsolutePath()));
+            for (File f : javaFiles) ecjArgs.add(f.getAbsolutePath());
+            Proc cp = runJava(c, ecjJar, "org.eclipse.jdt.internal.compiler.batch.Main", ecjArgs, proj, 240000);
+            log.append("[ecj] exit=").append(cp.code).append('\n').append(tail(cp.out, 3000)).append('\n');
+            if (cp.code != 0) return fail("ecj 编译", cp.out, log);
+
+            /* ── 5. d8 → classes.dex ── */
+            List<String> d8Args = new ArrayList<>(Arrays.asList(
+                    "--release", "--min-api", "24",
+                    "--lib", androidJar.getAbsolutePath(),
+                    "--output", dexDir.getAbsolutePath(),
+                    classesDir.getAbsolutePath()));
+            Proc dp = runJava(c, d8Jar, "com.android.tools.r8.D8", d8Args, proj, 300000);
+            log.append("[d8] exit=").append(dp.code).append('\n').append(tail(dp.out, 3000)).append('\n');
+            File dex = new File(dexDir, "classes.dex");
+            if (dp.code != 0 || !dex.isFile()) {
+                return fail("d8 转 dex", dp.out, log);
+            }
+
+            /* ── 6. 打包：base.apk 的条目 + classes.dex ── */
+            assembleApk(baseApk, dex, unsignedApk);
+
+            /* ── 7. zipalign -p 4 ── */
+            Proc zp = exec(proj, Arrays.asList(zipalign.getAbsolutePath(), "-f", "-p", "4",
+                    unsignedApk.getAbsolutePath(), alignedApk.getAbsolutePath()), 120000);
+            log.append("[zipalign] exit=").append(zp.code).append('\n');
+            if (zp.code != 0 || !alignedApk.isFile()) return fail("zipalign", zp.out, log);
+
+            /* ── 8. v2 签名（进程内纯 Java） ── */
+            PrivateKey key = ApkSigner.loadPrivateKey(keyDer);
+            X509Certificate cert = ApkSigner.loadCert(certDer);
+
+            String outFile = TextUtils.isEmpty(outName) ? (proj.getName() + ".apk") : safeApkName(outName);
+            if (outFile.isEmpty()) outFile = proj.getName() + ".apk";
+            File finalApk = new File(outDir(c), outFile);
+            File tmpSigned = new File(tmp, "signed.apk");
+            ApkSigner.signV2(alignedApk, tmpSigned, key, cert, 24);
+            copyFile(tmpSigned, finalApk);
+
+            /* 如果要求安装：再往 update 目录放一份（LocalFileProvider 只认 update 目录的 APK） */
+            String installNote = "";
+            if (install) {
+                File upd = LocalFileProvider.updateDir(c);
+                File ins = new File(upd, "devkit-" + finalApk.getName());
+                copyFile(finalApk, ins);
+                installNote = "\n" + launchInstaller(c, ins);
+            }
+
+            long ms = System.currentTimeMillis() - t0;
+            return "构建成功 ✅\n"
+                    + "工程: " + proj.getName() + "\n"
+                    + "源码: " + javaFiles.size() + " 个 .java\n"
+                    + "APK: " + finalApk.getAbsolutePath() + "（" + human(finalApk.length()) + "）\n"
+                    + "文件区相对路径: devkit-out/" + finalApk.getName() + "\n"
+                    + "耗时: " + ms + " ms\n"
+                    + "签名: v2（内置自签调试证书，同一份证书签的包可以直接覆盖安装）"
+                    + installNote
+                    + "\n\n构建日志:\n" + tail(log.toString(), 1200);
+        } catch (Exception e) {
+            return "构建失败：" + e + "\n\n" + tail(log.toString(), 1500);
+        } finally {
+            /* 清掉临时构建目录（产物已经拷到 devkit-out） */
+            try {
+                deleteTree(tmp);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static String fail(String stage, String detail, StringBuilder log) {
+        return "构建失败（" + stage + "）：\n" + tail(detail, 2500) + "\n\n前序日志:\n" + tail(log.toString(), 800);
+    }
+
+    private static void assembleApk(File baseApk, File dexFile, File out) throws IOException {
+        try (ZipInputStream zin = new ZipInputStream(new FileInputStream(baseApk));
+             ZipOutputStream zout = new ZipOutputStream(new FileOutputStream(out))) {
+            ZipEntry e;
+            byte[] buf = new byte[65536];
+            while ((e = zin.getNextEntry()) != null) {
+                if (e.isDirectory()) continue;
+                String name = e.getName();
+                if ("classes.dex".equals(name)) continue;
+                byte[] data = readAll(in -> {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    int n;
+                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                    return bo.toByteArray();
+                }, zin);
+                ZipEntry ne = new ZipEntry(name);
+                ne.setTime(e.getTime() > 0 ? e.getTime() : 0L);
+                if ("resources.arsc".equals(name) || name.endsWith(".arsc") || name.endsWith(".so")) {
+                    /* resources.arsc 必须不压缩（targetSdk 30+ 的硬要求，zipalign 也会往 4 字节对齐） */
+                    ne.setMethod(ZipEntry.STORED);
+                    ne.setSize(data.length);
+                    ne.setCompressedSize(data.length);
+                    CRC32 crc = new CRC32();
+                    crc.update(data);
+                    ne.setCrc(crc.getValue());
+                } else {
+                    ne.setMethod(ZipEntry.DEFLATED);
+                }
+                zout.putNextEntry(ne);
+                zout.write(data);
+                zout.closeEntry();
+            }
+            /* 加 classes.dex */
+            byte[] dexBytes = readFile(dexFile);
+            ZipEntry de = new ZipEntry("classes.dex");
+            de.setMethod(ZipEntry.DEFLATED);
+            de.setTime(0L);
+            zout.putNextEntry(de);
+            zout.write(dexBytes);
+            zout.closeEntry();
+        }
+    }
+
+    private interface Reader {
+        byte[] read(InputStream in) throws IOException;
+    }
+
+    private static byte[] readAll(Reader fn, InputStream in) throws IOException {
+        return fn.read(in);
+    }
+
+    /* ─────────────────────── 安装 APK ─────────────────────── */
+
+    public static String installApk(Context c, String pathArg) {
+        if (TextUtils.isEmpty(pathArg)) return "失败：没给 APK 路径（比如 devkit-out/demo.apk）。";
+        File apk;
+        try {
+            apk = MobileFiles.resolve(c, pathArg);
+        } catch (Throwable t) {
+            apk = new File(pathArg);
+        }
+        if (apk == null || !apk.isFile()) return "失败：找不到 APK " + pathArg;
+        File upd = LocalFileProvider.updateDir(c);
+        File dst = new File(upd, "devkit-" + apk.getName());
+        try {
+            copyFile(apk, dst);
+        } catch (Exception e) {
+            return "失败：拷到安装目录出错：" + e;
+        }
+        return launchInstaller(c, dst);
+    }
+
+    private static String launchInstaller(Context c, File apk) {
+        if (Build.VERSION.SDK_INT >= 26 && !c.getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + c.getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                c.startActivity(i);
+            } catch (Throwable ignored) {
+            }
+            return "已打开「允许安装未知应用」设置页：请先打开权限，再调一次 devkit_install_apk（或再构建一次）即可拉起安装界面。";
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            Uri uri = LocalFileProvider.uriForApk(apk);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(i);
+            return "已拉起系统安装界面：" + apk.getName() + "（在手机上点「安装」确认即可）。";
+        } catch (Throwable e) {
+            return "失败：拉不起安装界面（" + e + "）。";
+        }
+    }
+
+    /* ─────────────────────── 路径与杂项 ─────────────────────── */
+
+    /** 工程路径解析：允许「文件区相对路径」或绝对路径。 */
+    private static File resolveProject(Context c, String arg) {
+        String s = arg.trim().replace('\\', '/');
+        File direct = new File(s);
+        if (direct.isAbsolute()) return direct;
+        /* 常见写法归一：devkit-projects/xxx、devkit-projects\xxx、projects/xxx、xxx */
+        if (s.startsWith("devkit-projects/")) {
+            return new File(projectsDir(c), s.substring("devkit-projects/".length()));
+        }
+        if (s.startsWith("projects/")) {
+            return new File(projectsDir(c), s.substring("projects/".length()));
+        }
+        File inProj = new File(projectsDir(c), s);
+        if (inProj.isDirectory()) return inProj;
+        File inRoot = new File(MobileFiles.root(c), s);
+        if (inRoot.isDirectory()) return inRoot;
+        return inProj;
+    }
+
+    private static void collectJava(File dir, List<File> out) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        Arrays.sort(kids, (a, b) -> a.getName().compareTo(b.getName()));
+        for (File f : kids) {
+            if (f.isDirectory()) {
+                collectJava(f, out);
+            } else if (f.getName().endsWith(".java")) {
+                out.add(f);
+            }
+        }
+    }
+
+    private static String safeName(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        return s.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,39}") ? s : "";
+    }
+
+    private static String safePackage(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (!s.matches("[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+")) return "";
+        return s;
+    }
+
+    private static String safeApkName(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (!s.toLowerCase(Locale.ROOT).endsWith(".apk")) s = s + ".apk";
+        return s.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,60}\\.apk") ? s : "";
+    }
+
+    private static String xmlEscape(String s) {
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+    }
+
+    static void writeText(File f, String text) throws IOException {
+        File p = f.getParentFile();
+        if (p != null && !p.exists()) p.mkdirs();
+        try (FileOutputStream o = new FileOutputStream(f)) {
+            o.write(text.getBytes("UTF-8"));
+        }
+    }
+
+    static String readText(File f) throws IOException {
+        return new String(readFile(f), "UTF-8");
+    }
+
+    static byte[] readFile(File f) throws IOException {
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] b = new byte[65536];
+            int n;
+            while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+            return bo.toByteArray();
+        }
+    }
+
+    static void copyStream(InputStream in, File dst) throws IOException {
+        File p = dst.getParentFile();
+        if (p != null && !p.exists()) p.mkdirs();
+        try (FileOutputStream o = new FileOutputStream(dst)) {
+            byte[] b = new byte[65536];
+            int n;
+            while ((n = in.read(b)) > 0) o.write(b, 0, n);
+        }
+    }
+
+    static void copyFile(File src, File dst) throws IOException {
+        File p = dst.getParentFile();
+        if (p != null && !p.exists()) p.mkdirs();
+        try (InputStream in = new FileInputStream(src); OutputStream o = new FileOutputStream(dst)) {
+            byte[] b = new byte[65536];
+            int n;
+            while ((n = in.read(b)) > 0) o.write(b, 0, n);
+        }
+    }
+
+    static void deleteTree(File f) {
+        if (f == null) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteTree(k);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
+    static String human(long n) {
+        if (n < 1024) return n + " B";
+        if (n < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KB", n / 1024.0);
+        return String.format(Locale.ROOT, "%.2f MB", n / 1048576.0);
+    }
+
+    static String tail(String s, int max) {
+        if (s == null) return "";
+        s = s.trim();
+        if (s.length() <= max) return s;
+        return "…" + s.substring(s.length() - max);
+    }
+
+    /* ─────────────────────── 给模型的工具 ─────────────────────── */
+
+    public static List<ToolRegistry.Tool> tools(final Context ctx) {
+        List<ToolRegistry.Tool> out = new ArrayList<>();
+
+        out.add(new ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return "devkit_status";
+            }
+
+            @Override
+            public JSONObject definition() {
+                return ToolRegistry.define("devkit_status",
+                        "查看手机端 DevKit 编译环境的状态：工具有没有就位、工程目录、已有工程、可用工具和构建流程。",
+                        new JSONObject());
+            }
+
+            @Override
+            public String run(JSONObject args) {
+                return status(ctx);
+            }
+        });
+
+        out.add(new ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return "devkit_new_project";
+            }
+
+            @Override
+            public JSONObject definition() {
+                JSONObject props = new JSONObject();
+                try {
+                    props.put("name", ToolRegistry.str("工程名（英文，字母数字下划线，比如 demo）"));
+                    props.put("package", ToolRegistry.str("包名（小写，形如 com.example.demo）"));
+                    props.put("app_name", ToolRegistry.str("应用显示名（可以中文）"));
+                } catch (Exception ignored) {
+                }
+                return ToolRegistry.define("devkit_new_project",
+                        "在手机文件区的 devkit-projects/ 下新建一个最小安卓工程骨架（AndroidManifest.xml、res/values/strings.xml、"
+                                + "src/<包名>/MainActivity.java）。之后可以用 read_file/write_file 改源码，再用 devkit_build_apk 真编成 APK。",
+                        props, "name", "package", "app_name");
+            }
+
+            @Override
+            public String run(JSONObject args) throws Exception {
+                return newProject(ctx,
+                        args.optString("name"),
+                        args.optString("package"),
+                        args.optString("app_name"),
+                        args.optString("app_name"));
+            }
+        });
+
+        out.add(new ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return "devkit_build_apk";
+            }
+
+            @Override
+            public JSONObject definition() {
+                JSONObject props = new JSONObject();
+                try {
+                    props.put("project", ToolRegistry.str("工程目录（文件区相对路径，如 devkit-projects/demo）"));
+                    props.put("out_name", ToolRegistry.str("输出 APK 文件名（可选，默认 <工程名>.apk）"));
+                    props.put("install", ToolRegistry.bool("构建成功后是否立刻拉起系统安装界面（默认 false）"));
+                } catch (Exception ignored) {
+                }
+                return ToolRegistry.define("devkit_build_apk",
+                        "在手机上真编译并打包签名一个安卓工程：aapt2 compile/link 处理资源和清单 → ecj 编译 Java → d8 转 classes.dex → "
+                                + "zipalign 对齐 → v2 签名，输出到文件区 devkit-out/。工程里必须有 AndroidManifest.xml 和 src/ 下的 .java 源码"
+                                + "（可先用 devkit_new_project 建骨架）。按 { \"devkit-projects/<名>\": ... } 的相对路径传 project。",
+                        props, "project");
+            }
+
+            @Override
+            public String run(JSONObject args) throws Exception {
+                return buildApk(ctx, args.optString("project"), args.optString("out_name"),
+                        args.optBoolean("install", false));
+            }
+        });
+
+        out.add(new ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return "devkit_install_apk";
+            }
+
+            @Override
+            public JSONObject definition() {
+                JSONObject props = new JSONObject();
+                try {
+                    props.put("path", ToolRegistry.str("APK 路径（文件区相对路径如 devkit-out/demo.apk，或绝对路径）"));
+                } catch (Exception ignored) {
+                }
+                return ToolRegistry.define("devkit_install_apk",
+                        "把已经构建好的 APK 拉起系统安装界面（会先请求「安装未知应用」权限；主人在手机上点确认才会安装）。",
+                        props, "path");
+            }
+
+            @Override
+            public String run(JSONObject args) {
+                return installApk(ctx, args.optString("path"));
+            }
+        });
+
+        return out;
+    }
+
+    /* ─────────────────────── 配方技能 ─────────────────────── */
+
+    private static final String RECIPE_DIR = "devkit-build-apk";
+
+    /**
+     * 【1.1.19】把「设备端真编 APK 的配方」写进技能本（只在不存在时写）。
+     * 这样小鱼在手机上做开发任务时，技能索引里有一条「怎么在手机上编 APK」。
+     */
+    public static void seedRecipe(Context c) {
+        try {
+            File d = new File(SkillBook.dir(c), RECIPE_DIR);
+            File f = new File(d, "SKILL.md");
+            if (f.isFile() && f.length() > 100) return;
+            String body = "## 什么时候用\n"
+                    + "主人让你在手机上做/改一个安卓 App，或者要一个能安装的 APK 时，用这一套。\n\n"
+                    + "## 工具\n"
+                    + "- `devkit_status`：看环境在不在、有哪些工程。\n"
+                    + "- `devkit_new_project(name, package, app_name)`：建最简工程骨架（文件区 `devkit-projects/<name>/`）。\n"
+                    + "- `devkit_build_apk(project, out_name, install)`：真编 APK。project 传 `devkit-projects/<name>`。\n"
+                    + "- `devkit_install_apk(path)`：把编好的 APK 拉起系统安装界面（主人点确认）。\n\n"
+                    + "## 工程结构（都在文件区里，用 read_file/write_file 改）\n"
+                    + "```\n"
+                    + "devkit-projects/<name>/\n"
+                    + "  AndroidManifest.xml        package 属性在 manifest 根上\n"
+                    + "  src/<包路径>/MainActivity.java ...   java 源码按包名放子目录\n"
+                    + "  res/values/strings.xml     以及其他资源\n"
+                    + "```\n"
+                    + "源码只能用 Android 框架自带的类（android.* / java.*）；工程没有 gradle，不引第三方库（没有 Kotlin，只有 Java）。\n\n"
+                    + "## 构建流水线（devkit_build_apk 自动跑）\n"
+                    + "1. `aapt2 compile --dir res -o res.zip`\n"
+                    + "2. `aapt2 link -o base.apk -I android.jar --manifest AndroidManifest.xml --java gen --min-sdk-version 24 --target-sdk-version 34 [res.zip] --auto-add-overlay`\n"
+                    + "3. `ecj`（Eclipse 编译器，dalvikvm 跑）编译 `src/**/*.java` + 生成的 `R.java`，classpath 是 android.jar（API 34）\n"
+                    + "4. `d8 --release --min-api 24 --lib android.jar` 把 classes 转成 `classes.dex`\n"
+                    + "5. 把 classes.dex 打进 aapt2 的 base.apk（resources.arsc 不压缩），`zipalign -f -p 4` 对齐\n"
+                    + "6. `ApkSigner.signV2`（纯 Java v2 签名，用内置自签调试证书）→ 输出到 `devkit-out/<name>.apk`\n\n"
+                    + "## 约定与坑\n"
+                    + "- 语言级别用 Java 1.8 语法（`-source 1.8 -target 1.8`），别用 Java 9+ 的 `var`、record、switch 表达式。\n"
+                    + "- android.jar 只是编译用的桩，**不会**打进 APK；能用的类以 compileSdk 34 为准（minSdk 24 也照 34 编）。\n"
+                    + "- 同一个调试证书，所以重编同名包 = 覆盖升级；包名不同 = 两个独立 App。\n"
+                    + "- 构建失败时看返回里的 `[aapt2 compile]`/`[aapt2 link]`/`[ecj]`/`[d8]` 日志定位：\n"
+                    + "  - aapt2：资源 XML 写错、AndroidManifest 里缺 package、`@string/xxx` 找不到；\n"
+                    + "  - ecj：Java 编译错误（看行号）、类不存在（得加 import 或用了不在 API 34 里的类）；\n"
+                    + "  - d8：类里引用了找不到的类型（通常是编译时没带上某个 jar）。\n"
+                    + "- 工程没有图标就用系统默认；`android:label=\"@string/app_name\"` 要在 strings.xml 里有。\n"
+                    + "- 想编「带图标的 App」可以在 `res/mipmap/` 或 `res/drawable/` 放 png，清单里写 `android:icon=\"@drawable/xxx\"`。\n\n"
+                    + "## 例子\n"
+                    + "```\n"
+                    + "devkit_new_project(name=\"demo\", package=\"com.example.demo\", app_name=\"演示\")\n"
+                    + "write_file 改 devkit-projects/demo/src/com/example/demo/MainActivity.java\n"
+                    + "devkit_build_apk(project=\"devkit-projects/demo\", install=true)\n"
+                    + "```\n";
+            SkillBook.save(c, RECIPE_DIR, "在手机上真编 APK（DevKit）",
+                    "在手机本地编译、打包、签名一个安卓 App（aapt2+ecj+d8+zipalign+自签 v2）并安装",
+                    "主人让你在手机上做/改安卓 App 或要 APK 时，用 devkit_* 工具，按这套流水线做",
+                    body);
+        } catch (Throwable ignored) {
+            /* 配方写不进去不影响工具本身 */
+        }
+    }
+}

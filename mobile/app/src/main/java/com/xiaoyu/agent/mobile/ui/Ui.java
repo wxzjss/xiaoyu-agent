@@ -188,6 +188,14 @@ public final class Ui {
         return dark ? 0xFF262C34 : 0xFFEEF2F7;
     }
 
+    /**
+     * 【1.1.18 加·主人要求】浅色模式下加号、顶栏「模型」「思考强度」这几个胶囊
+     * 的底色要跟输入框一样白（PANEL），不再用 chipSolid 的淡灰蓝；深色模式保持原样。
+     */
+    public static int fieldSolid() {
+        return dark ? chipSolid() : PANEL;
+    }
+
     public static Drawable patternedBackground(Context c) {
         return new Drawable() {
             private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -244,6 +252,19 @@ public final class Ui {
 
     public static TextView text(Context c, String s, float sp, int color, boolean bold) {
         TextView t = new TextView(c);
+        t.setText(s);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        return t;
+    }
+
+    /**
+     * 【1.1.15 加】可选中、但不抢外层滚动的手势（见 SelTextView）。
+     * 放在 ScrollView 里的正文一律用它：长按还能选字，竖向拖动照样能滚。
+     */
+    public static TextView selectable(Context c, String s, float sp, int color, boolean bold) {
+        TextView t = new com.xiaoyu.agent.mobile.SelTextView(c);
         t.setText(s);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         t.setTextColor(color);

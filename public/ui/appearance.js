@@ -747,6 +747,22 @@ body.railOff #railBtn { color: var(--accent); opacity: .75; }
 }
 #appearanceDlg .apSwitch.on { background: rgba(79,140,255,.28); border-color: var(--accent); }
 #appearanceDlg .apSwitch.on i { transform: translateX(15px); background: var(--accent); }
+
+/* 背景页：面板暗度 / 蒙版 / 音乐 三条滑块 + 四套预设（跟右下角小面板同一套值） */
+#appearanceDlg .apSkinWrap { display: flex; flex-direction: column; gap: 16px; padding: 6px 2px 4px; }
+#appearanceDlg .apSkinPresets { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+#appearanceDlg .apSkinPre {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  color: var(--text); font: inherit; font-size: 12.5px; padding: 9px 10px; cursor: pointer;
+  text-align: left; line-height: 1.4;
+}
+#appearanceDlg .apSkinPre:hover { border-color: var(--dim); }
+#appearanceDlg .apSkinPre em { display: block; font-style: normal; font-size: 11px; color: var(--dim); margin-top: 2px; }
+#appearanceDlg .apSkinRow { display: flex; align-items: center; gap: 10px; }
+#appearanceDlg .apSkinRow label { flex: 0 0 76px; font-size: 12.5px; color: var(--text); }
+#appearanceDlg .apSkinRow input[type=range] { flex: 1 1 auto; accent-color: var(--accent); }
+#appearanceDlg .apSkinRow .apSkinVal { flex: 0 0 44px; text-align: right; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+#appearanceDlg .apSkinNote { font-size: 11.5px; color: var(--dim); line-height: 1.6; }
 `;
 
 function injectCss() {
@@ -869,6 +885,57 @@ function renderWallTab() {
   return `<div class="apGrid">${items.map(card).join('')}</div>`;
 }
 
+/* 【2026-12-24 加】背景页：三样滑块 + 四套预设。
+ * 主脚本（index.html）把能力挂在 window.__xySkin 上：state()/set()/preset()/on()。
+ * 这里不自己存一份值 —— 每次渲染都问它，才不会和右下角小面板各说各话。 */
+const SKIN_PRESETS_UI = [
+  { id: 'native', name: '原色', desc: '面板 95 · 蒙版 95 · 音乐 0' },
+  { id: 'balanced', name: '均衡', desc: '面板 45 · 蒙版 20 · 音乐 15' },
+  { id: 'clear', name: '透明', desc: '面板 0 · 蒙版 0 · 音乐 15' },
+  { id: 'default', name: '默认', desc: '面板 20 · 蒙版 14 · 音乐 15' },
+];
+
+function renderSkinTab() {
+  const st = (window.__xySkin && window.__xySkin.state) ? window.__xySkin.state() : { surface: .2, veil: .14, music: .15 };
+  const pct = (v) => Math.round((Number.isFinite(Number(v)) ? Number(v) : 0) * 100);
+  const row = (key, label) => `<div class="apSkinRow">
+      <label>${label}</label>
+      <input type="range" min="0" max="100" step="1" data-skin="${key}" value="${pct(st[key])}">
+      <span class="apSkinVal" data-skinval="${key}">${pct(st[key])}%</span>
+    </div>`;
+  return `<div class="apSkinWrap">
+    <div class="apSkinPresets">${SKIN_PRESETS_UI.map((p) => `<button class="apSkinPre" type="button" data-skinpre="${p.id}">${p.name}<em>${p.desc}</em></button>`).join('')}</div>
+    ${row('surface', '面板暗度')}
+    ${row('veil', '蒙版')}
+    ${row('music', '音乐')}
+    <div class="apSkinNote">面板暗度 / 蒙版是背景上的暗色压层，越高越暗；音乐是背景音乐音量。拖动即时生效、松手存档，跟右下角小面板共用同一份值。</div>
+  </div>`;
+}
+
+/* 右下角小面板动了值 → 外观页的滑块/数字跟着回填（同一份值，不能各说各话）。
+ * 只改 input.value 和旁边那个百分比，不整块重画 —— 正在拖的时候重画会把拖柄甩掉。 */
+function syncSkinInputs() {
+  if (state.tab !== 'skin') return;
+  if (!window.__xySkin || !window.__xySkin.state) return;
+  const st = window.__xySkin.state();
+  for (const inp of document.querySelectorAll('#apBody input[data-skin]')) {
+    const k = inp.dataset.skin;
+    const pct = Math.max(0, Math.min(100, Math.round(Number(st[k]) * 100)));
+    if (String(inp.value) !== String(pct)) inp.value = String(pct);
+    const out = document.querySelector(`#apBody .apSkinVal[data-skinval="${k}"]`);
+    if (out) out.textContent = pct + '%';
+  }
+}
+let skinSubBound = false;
+function bindSkinSub() {
+  if (skinSubBound) return;
+  if (!window.__xySkin || !window.__xySkin.on) return;
+  skinSubBound = true;
+  window.__xySkin.on(() => {
+    try { syncSkinInputs(); } catch {}
+  });
+}
+
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -876,8 +943,8 @@ function esc(s) {
 function renderBody() {
   const el = $('#apBody');
   if (!el) return;
-  if (state.tab !== 'wall') state.tab = 'theme';
-  el.innerHTML = state.tab === 'wall' ? renderWallTab() : renderThemeTab();
+  if (state.tab !== 'wall' && state.tab !== 'skin') state.tab = 'theme';
+  el.innerHTML = state.tab === 'wall' ? renderWallTab() : state.tab === 'skin' ? renderSkinTab() : renderThemeTab();
   for (const b of document.querySelectorAll('#appearanceDlg .apTabs button')) {
     b.classList.toggle('on', b.dataset.tab === state.tab);
   }
@@ -886,13 +953,16 @@ function renderBody() {
   if (foot) {
     foot.textContent = state.tab === 'wall'
       ? '铺在首页最底层，正文区不吃它'
-      : '选中即生效，整页跟着换';
+      : state.tab === 'skin'
+        ? '背景压层与音乐音量，跟右下角小面板同一个值'
+        : '选中即生效，整页跟着换';
   }
 }
 
 /* ============================ 面板：交互 ============================ */
 
 function bindPanel(dlg) {
+  bindSkinSub();
   dlg.addEventListener('click', async (ev) => {
     const tabBtn = ev.target.closest('.apTabs button');
     if (tabBtn) { state.tab = tabBtn.dataset.tab; renderBody(); return; }
@@ -916,7 +986,27 @@ function bindPanel(dlg) {
       save({ wallpaperId: id });
       return;
     }
+
+    const preBtn = ev.target.closest('.apSkinPre');
+    if (preBtn) {
+      if (window.__xySkin) window.__xySkin.preset(preBtn.dataset.skinpre);
+      renderBody();
+      return;
+    }
   });
+
+  // 滑块：拖动时只改外观不存盘（松手才存），数字旁边跟着实时变
+  const onRange = (ev, persist) => {
+    const inp = ev.target.closest('input[data-skin]');
+    if (!inp) return;
+    const key = inp.dataset.skin;
+    const v = Number(inp.value) / 100;
+    if (window.__xySkin) window.__xySkin.set(key, v, persist);
+    const out = document.querySelector(`#apBody .apSkinVal[data-skinval="${key}"]`);
+    if (out) out.textContent = Math.round(v * 100) + '%';
+  };
+  dlg.addEventListener('input', (ev) => onRange(ev, false));
+  dlg.addEventListener('change', (ev) => onRange(ev, true));
 }
 
 /* ============================ 对外：打开面板 ============================ */
@@ -937,6 +1027,7 @@ export async function openPanel(tab) {
       <div class="apTabs">
         <button data-tab="theme" type="button">主题</button>
         <button data-tab="wall" type="button">壁纸</button>
+        <button data-tab="skin" type="button">背景</button>
       </div>
       <div class="dlgBody" id="apBody"></div>
       <div class="dlgFoot">

@@ -27,6 +27,13 @@
     -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!--
+        【1.1.13 加·回复期间保活】切后台时不冻结/回收回复进程。
+        TurnService 是 dataSync 前台服务，Android 14 起要单独声明类型权限。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!--
         【2026-11-23 加·发语音】按住说话要录麦克风。
         运行时权限（API 23+），Manifest 里声明是前置条件，没这条连申请都弹不出来。
     -->
@@ -55,12 +62,25 @@
         android:supportsRtl="false"
         android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="true"
-        android:theme="@style/AppTheme">
+        android:theme="@style/AppTheme"
+        android:extractNativeLibs="true">
+        <!--
+            【1.1.19 加·DevKit】extractNativeLibs 必须为 true（默认值随 AGP 变 false）：
+            libaapt2.so / libzipalign.so 是 DevKit 要 exec 的可执行文件，要被解压到
+            nativeLibraryDir 才拿得到真实文件路径 —— extractNativeLibs=false 时它们只留在
+            APK 里，getApplicationInfo().nativeLibraryDir 是空的，aapt2 跑不起来。
+        -->
 
         <!--
             只为把图片临时交给系统相机用。没有它，API 24+ 直接传 file:// 会
             抛 FileUriExposedException，一调相机就崩。
         -->
+        <!-- 【1.1.13 加】回复期间的前台保活服务（只在这一轮进行中存在，不常驻） -->
+        <service
+            android:name=".net.TurnService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <provider
             android:name=".LocalFileProvider"
             android:authorities="com.xiaoyu.agent.mobile.files"

@@ -45,6 +45,8 @@ public final class ToolLoop {
     private static final int MAX_CALLS = 3;
     /** 单个工具结果回填给模型时的字数上限 */
     private static final int TOOL_RESULT_LIMIT = 4000;
+    /** 模型只思考不吐正文时的兜底回复（不是最终答案，调用方会再问一次） */
+    public static final String EMPTY_REPLY = "（模型这次只想了想，没有说出回复。可以再发一次试试。）";
 
     /** 流式正文回调。跟原来 askModel 的 Consumer<CharSequence> 同一个语义：给的是**累积全文**。 */
     public interface Progress {
@@ -64,8 +66,31 @@ public final class ToolLoop {
         /** 工具执行完了，result 是回填给模型的那段（已经截断） */
         void onToolResult(String name, String result);
 
+        /**
+         * 【1.1.24 加·灰字点开能看完整内容】带原始参数的工具结束事件。
+         * 默认转调老的 preview 版本，子 Agent 那条老实现不用改。
+         */
+        default void onToolDetail(String name, String summary, String args, String result) {
+            onToolResult(name, result);
+        }
+
         /** 这一轮结束了（可能后面还有下一轮） */
         void onRoundDone(int round);
+
+        /**
+         * 【1.1.24 加·思考/工具按段绑定】新一轮请求开始了。
+         * round == 0 表示一次新的对话请求（首次、或者敷衍重问），>0 表示工具循环的下一轮。
+         * 界面按它切「段」：每轮各自有思考框、工具行、正文气泡，不再全堆在第一条上。
+         */
+        default void onRoundStart(int round) {
+        }
+
+        /**
+         * 【1.1.25 加·上下文长度真数】网关回执里的 usage（prompt_tokens 等）—— 每轮请求都会回报。
+         * 默认空实现，老调用方不用改。
+         */
+        default void onUsage(int promptTokens, int completionTokens, int totalTokens) {
+        }
 
         /**
          * 【2026-11-23 加】她写好一个文件、要交给主人。
@@ -89,6 +114,23 @@ public final class ToolLoop {
     private final Progress progress;
     private final Thinking thinking;
     private final Listener listener;
+    /**
+     * 【1.1.24 加·思考/工具按段绑定】当前是第几轮（0 = 首次请求；工具循环每转一圈 +1；
+     * 敷衍重问会开新的一次 run，从 0 重新数）。界面层靠 onRoundStart 回调切「段」。
+     */
+    private int round = 0;
+    /** 【1.1.25 加】上一轮请求网关回执的真实 prompt_tokens（0 = 还没拿到） */
+    private int lastPromptTokens = 0;
+
+    /** 【1.1.25 加】上一次请求网关回报的真实 prompt_tokens（0 = 这一轮还没拿到回执）。 */
+    public int lastPromptTokens() {
+        return lastPromptTokens;
+    }
+
+    /** 当前轮次（界面层分段/绑定思考与工具用）。 */
+    public int currentRound() {
+        return round;
+    }
     /** 所有可用工具。为 null 就只给联网那两件（老行为）。 */
     private final ToolRegistry registry;
 
@@ -153,13 +195,26 @@ public final class ToolLoop {
         String lastText = "";
         for (int round = 0; round < MAX_ROUNDS; round++) {
             if (cancel.cancelled()) throw new CancelledException();
+            this.round = round;
+            if (listener != null) listener.onRoundStart(round);
 
             JSONArray toolCalls = new JSONArray();
-            String text = askOnce(round == 0, toolCalls);
+            StringBuilder thought = new StringBuilder();
+            String text = askOnce(round == 0, toolCalls, thought);
 
             if (toolCalls.length() == 0) {
                 /* 没有工具调用 = 这轮就是结论。 */
                 if (listener != null) listener.onRoundDone(round);
+                /**
+                 * 【1.1.24 修·空回复别把气泡停成空白】
+                 * 模型偶尔会只吐思考不吐正文（content 全空）。老代码直接 return ""，
+                 * 界面就挂在一个空气泡上、看上去像「说完知道了然后自己停了」。
+                 * 空的话：有上一段过程正文就用它兜底；连过程正文都没有就给一句人话，
+                 * 再交给调用方的敷衍重问闸门决定要不要再问一次。
+                 */
+                if (text == null || text.trim().isEmpty()) {
+                    return lastText.isEmpty() ? EMPTY_REPLY : lastText;
+                }
                 return text;
             }
 
@@ -171,6 +226,19 @@ public final class ToolLoop {
                     .put("role", "assistant")
                     .put("content", text.isEmpty() ? JSONObject.NULL : text)
                     .put("tool_calls", toolCalls);
+            /**
+             * 【1.1.24 修·「知道了」后又思考一大串然后停】
+             *
+             * 关键的 assistant(tool_calls) 消息回填时没带上这一轮的思考（reasoning_content），
+             * 模型下一轮根本看不到自己上一轮想过什么 —— 它只能从头再想一遍（「又思考一大段」），
+             * 还经常想到一半就把话收了。桌面端（src/agent.mjs / src/llm.mjs）早就在做这件事，
+             * 还带一道域名门控（官方 api.deepseek.com 不回传，可用环境变量关掉）。
+             * 这里照桌面端一条条对上：尾部 4000 字、只有允许的域名才挂。
+             */
+            if (thought.length() > 0 && shouldEchoReasoning()) {
+                String tn = thought.toString();
+                assistant.put("reasoning_content", tn.length() > 4000 ? tn.substring(tn.length() - 4000) : tn);
+            }
             messages.put(assistant);
 
             int executed = 0;
@@ -195,7 +263,8 @@ public final class ToolLoop {
 
                 if (listener != null) listener.onTool(name, summarize(name, rawArgs));
                 String result = execute(name, rawArgs);
-                if (listener != null) listener.onToolResult(name, preview(result));
+                /* 【1.1.24 改】给界面带原始参数 + 完整结果（灰字点开能看内容） */
+                if (listener != null) listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, result);
 
                 messages.put(new JSONObject()
                         .put("role", "tool")
@@ -213,6 +282,31 @@ public final class ToolLoop {
                 : lastText;
     }
 
+    /**
+     * 【1.1.24 加】思考链要不要随 assistant(tool_calls) 回传给模型。
+     * 与桌面端 src/llm.mjs echoReasoningAllowed 同一口径：
+     *   · 官方 api.deepseek.com 不回传（官方不建议往请求里塞 reasoning_content）；
+     *   · 环境变量 XY_ECHO_REASONING=0 可关掉。
+     */
+    static boolean echoReasoning() {
+        String env = System.getenv("XY_ECHO_REASONING");
+        if (env != null && "0".equals(env.trim())) return false;
+        return true;
+    }
+
+    /** 请求体里要不要回传 reasoning_content：先看开关，再看是不是官方 DeepSeek 域名。 */
+    private boolean shouldEchoReasoning() {
+        if (!echoReasoning()) return false;
+        try {
+            String host = new URL(url == null ? "" : url).getHost();
+            if (host != null && (host.equals("api.deepseek.com") || host.endsWith(".api.deepseek.com"))) {
+                return false;
+            }
+        } catch (Exception ignored) {
+        }
+        return true;
+    }
+
     /** 把注册表里的工具拼成 tools 数组发给模型。 */
     private JSONArray allTools() {
         if (registry != null) return registry.definitions();
@@ -221,11 +315,12 @@ public final class ToolLoop {
     }
 
     /** 一次请求：连带工具定义发出去，解析 SSE，把工具调用攒进 outCalls。 */
-    private String askOnce(boolean firstRound, JSONArray outCalls) throws Exception {
+    private String askOnce(boolean firstRound, JSONArray outCalls, StringBuilder outThought) throws Exception {
         JSONObject body = new JSONObject()
                 .put("model", model)
                 .put("messages", messages)
-                .put("stream", true);
+                .put("stream", true)
+                .put("stream_options", new JSONObject().put("include_usage", true));
         if (enableTools) body.put("tools", allTools());
         if (extraBody != null) {
             /* 调用方塞进来的额外字段（思考档位等）原样带上 —— 不在这里重新实现一遍，
@@ -268,7 +363,7 @@ public final class ToolLoop {
                 }
                 throw new Exception("HTTP " + code + (brief.isEmpty() ? "" : "：" + brief.trim()));
             }
-            return readStream(c.getInputStream(), outCalls);
+            return readStream(c.getInputStream(), outCalls, outThought);
         } finally {
             try {
                 c.disconnect();
@@ -278,7 +373,7 @@ public final class ToolLoop {
         }
     }
 
-    private String readStream(InputStream in, JSONArray outCalls) throws Exception {
+    private String readStream(InputStream in, JSONArray outCalls, StringBuilder outThought) throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
         StringBuilder content = new StringBuilder();
         StringBuilder data = new StringBuilder();
@@ -294,10 +389,16 @@ public final class ToolLoop {
             StringBuilder json = new StringBuilder(line);
             while ((line = reader.readLine()) != null) json.append('\n').append(line);
             JSONObject whole = new JSONObject(json.toString());
+            reportUsage(whole);
             JSONObject choice = firstChoice(whole);
             if (choice != null) {
                 JSONObject msg = choice.optJSONObject("message");
                 String text = msg == null ? "" : textOf(msg, "content");
+                String thought = msg == null ? "" : textOf(msg, "reasoning_content");
+                if (!thought.isEmpty()) {
+                    if (outThought != null) outThought.append(thought);
+                    if (thinking != null) thinking.onThought(thought);
+                }
                 JSONArray tc = msg == null ? null : msg.optJSONArray("tool_calls");
                 if (tc != null) for (int i = 0; i < tc.length(); i++) outCalls.put(tc.optJSONObject(i));
                 if (!text.isEmpty()) progress.onText(text);
@@ -314,11 +415,15 @@ public final class ToolLoop {
                     data.setLength(0);
                     if ("[DONE]".equals(raw)) break;
                     JSONObject event = new JSONObject(raw);
+                    reportUsage(event);
                     JSONObject choice = firstChoice(event);
                     if (choice != null) {
                         JSONObject delta = choice.optJSONObject("delta");
                         String thought = textOf(delta, "reasoning_content");
-                        if (!thought.isEmpty() && thinking != null) thinking.onThought(thought);
+                        if (!thought.isEmpty()) {
+                            if (outThought != null) outThought.append(thought);
+                            if (thinking != null) thinking.onThought(thought);
+                        }
 
                         String part = textOf(delta, "content");
                         if (!part.isEmpty()) {
@@ -385,6 +490,27 @@ public final class ToolLoop {
             if (!name.isEmpty()) fn.put("name", name);
             String args = fnShard.optString("arguments", "");
             if (!args.isEmpty()) fn.put("arguments", fn.optString("arguments", "") + args);
+        }
+    }
+
+    /**
+     * 【1.1.25 加】读网关回执的 usage（流式最后一帧 / 非流式响应体里都有）。
+     * 拿到了先存到 lastPromptTokens，再通知界面/调用方。
+     */
+    private void reportUsage(JSONObject event) {
+        if (event == null) return;
+        JSONObject u = event.optJSONObject("usage");
+        if (u == null) return;
+        int pt = u.optInt("prompt_tokens", 0);
+        int ct = u.optInt("completion_tokens", 0);
+        int tt = u.optInt("total_tokens", 0);
+        if (pt <= 0 && ct <= 0 && tt <= 0) return;
+        if (pt > 0) lastPromptTokens = pt;
+        if (listener != null) {
+            try {
+                listener.onUsage(pt, ct, tt);
+            } catch (Exception ignored) {
+            }
         }
     }
 

@@ -65,13 +65,112 @@ public final class MobileFiles {
     private MobileFiles() {
     }
 
-    /** 文件区根目录，不存在就建。 */
-    public static File root(Context c) {
+    /* ─────────────────────── 【1.1.21 加·工作目录按会话隔离】 ─────────────────────── */
+
+    /**
+     * 以前整个 App 只有一个文件区（files/xiaoyu-files/），所有会话共用：
+     * 两个会话都写 report.pdf 会互相覆盖，A 会话的草稿 B 会话也看得见。
+     * 现在相对路径都落在**本会话自己的目录**：
+     *   files/xiaoyu-files/sessions/<会话号>/
+     * 绝对路径仍然指向手机共享存储上的真实文件（需所有文件权限，跨会话通用）。
+     *
+     * 作用域有两个来源：
+     *   · 回合线程（工具执行时）：runTurn 里 enterSession(会话号) / leaveSession()，用 ThreadLocal，
+     *     不同会话的回合哪怕同时在跑也不会串；
+     *   · 界面主线程：render() 里 setSession(当前会话号)，文件区面板、长按导出都按当前会话看。
+     * 两个都为空时（极早期启动）回落到老的共享根，保持向后兼容。
+     */
+    private static volatile String uiSession = "";
+    private static final ThreadLocal<String> turnSession = new ThreadLocal<>();
+
+    /** 界面层（主线程）当前会话：文件区面板按它显示。 */
+    public static void setSession(String sessionId) {
+        uiSession = safeSession(sessionId);
+    }
+
+    /** 工具回合线程进入某个会话的工作目录（runTurn 开头调）。 */
+    public static void enterSession(String sessionId) {
+        turnSession.set(safeSession(sessionId));
+    }
+
+    /** 工具回合结束时清掉线程作用域（runTurn finally 调）。 */
+    public static void leaveSession() {
+        turnSession.remove();
+    }
+
+    /** 当前生效的会话号：回合线程优先，其次界面层；空串 = 没有作用域（回落老共享根）。 */
+    public static String currentSession() {
+        String t = turnSession.get();
+        if (t != null && !t.isEmpty()) return t;
+        return uiSession;
+    }
+
+    /** 会话号只留字母数字下划线横线（正常是 UUID），截到 48 字符；空/非法返回空串。 */
+    private static String safeSession(String id) {
+        if (id == null) return "";
+        String s = id.trim().replaceAll("[^A-Za-z0-9_-]", "");
+        if (s.length() > 48) s = s.substring(0, 48);
+        return s;
+    }
+
+    /** 没有任何会话作用域时的老共享根（升级兼容兜底）。 */
+    private static File baseRoot(Context c) {
         File dir = new File(c.getFilesDir(), DIR_NAME);
-        if (!dir.exists() && !dir.mkdirs()) {
-            return c.getFilesDir();
+        if (!dir.exists() && !dir.mkdirs()) return c.getFilesDir();
+        return dir;
+    }
+
+    /**
+     * 取某个会话自己的工作目录：files/xiaoyu-files/sessions/<会话号>/。
+     * 传空串回落老共享根。第一次建目录时顺手把升级前留在老根下的文件搬进来（不丢旧文件）。
+     */
+    public static File sessionRoot(Context c, String sessionId) {
+        String sid = safeSession(sessionId);
+        if (sid.isEmpty()) return baseRoot(c);
+        File base = baseRoot(c);
+        File dir = new File(new File(base, "sessions"), sid);
+        synchronized (MobileFiles.class) {
+            if (!dir.exists()) {
+                if (!dir.mkdirs()) return base;
+                adoptLegacyFiles(base, dir);
+            }
         }
         return dir;
+    }
+
+    /**
+     * 升级兼容：以前所有文件都堆在 xiaoyu-files/ 根下（除 sessions/ 外）。
+     * 第一个用到的新会话把老文件搬进自己的目录 —— 主人升级后文件还在，不会「凭空消失」。
+     */
+    private static void adoptLegacyFiles(File base, File sessionDir) {
+        File[] kids = base.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if ("sessions".equals(k.getName())) continue;
+            File dst = new File(sessionDir, k.getName());
+            if (dst.exists()) continue;
+            if (!k.renameTo(dst)) {
+                try {
+                    copyTree(k, dst);
+                    int[] st = new int[]{0, 0};
+                    List<String> failed = new ArrayList<>();
+                    deleteTree(k, st, failed);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /** 按指定会话取工作目录（界面层想显式查某个会话时用；空串回落到当前作用域）。 */
+    public static File rootOf(Context c, String sessionId) {
+        String sid = safeSession(sessionId);
+        if (sid.isEmpty()) sid = currentSession();
+        return sessionRoot(c, sid);
+    }
+
+    /** 文件区根目录（当前会话的工作目录），不存在就建。 */
+    public static File root(Context c) {
+        return sessionRoot(c, currentSession());
     }
 
     /** 手机共享存储根目录（通常是 /storage/emulated/0）。 */
@@ -374,8 +473,9 @@ public final class MobileFiles {
 
             public JSONObject definition() {
                 return com.xiaoyu.agent.mobile.net.ToolRegistry.define("send_file",
-                        "把手机上的一个文件交给主人（会在手机上弹出保存面板，主人自己选存到哪儿）；"
-                                + "可以是绝对路径（手机存储任意位置，需所有文件权限）、文件区相对路径，"
+                        "把手机上的一个文件交给主人：文件会直接保存到手机公共的「下载/小鱼Agent/」文件夹（不用主人再手动点保存），"
+                                + "返回里会给出保存后的位置；"
+                                + "可以是绝对路径（手机存储任意位置，需所有文件权限）、本会话工作目录的相对路径，"
                                 + "也可以传聊天图片的文件名（如 gen-xxx.png）或手机里找到的图片/文件绝对路径。"
                                 + "写好东西、下载完、帮主人找到文件之后，就用它交给主人。",
                         com.xiaoyu.agent.mobile.net.ToolRegistry.props(
@@ -394,7 +494,7 @@ public final class MobileFiles {
                 if (f == null) return "失败：路径不合法（用绝对路径或文件区相对路径）";
                 if (!f.exists()) return "失败：没有这个文件：" + path;
                 if (f.isDirectory()) return "失败：这是目录，不是文件";
-                return "已准备好发送：" + path + "（主人的屏幕上会弹出保存面板）";
+                return "已准备好发送：" + path + "（会直接存进手机「下载/小鱼Agent/」文件夹）";
             }
         });
 

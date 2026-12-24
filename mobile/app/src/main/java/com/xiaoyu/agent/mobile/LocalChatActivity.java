@@ -7897,12 +7897,62 @@ public class LocalChatActivity extends Activity {
     }
 
     /**
+     * 【1.1.22 加·气泡图片缩略图内存缓存】
+     *
+     * 发送消息 / 切会话 / 每次收到回复都会整列重画一次气泡；历史消息里的图以前每画一次
+     * 就重新开线程解码一次，图没回来之前高度是 0，回来后一截截长高 —— 屏幕就跟着一截截
+     * 往下跳，主人看到的就是「发送后上下文快速滚动一下，然后才正常」。
+     * 这里按「路径 + 目标宽度」把解码好的缩略图记在内存里（LRU，上限 24MB，不 recycle，
+     * 被移出缓存的旧图交给 GC，绝不会出现「正在显示的位图被回收」崩溃）。
+     * 命中缓存时 loadImageInto 当场同步填图，列表第一帧就是最终高度，不存在异步补高。
+     */
+    private static final long THUMB_CACHE_MAX_BYTES = 24L * 1024 * 1024;
+    private final java.util.LinkedHashMap<String, Bitmap> thumbCache =
+            new java.util.LinkedHashMap<String, Bitmap>(16, 0.75f, true);
+    private long thumbCacheBytes = 0;
+
+    private Bitmap thumbCacheGet(String key) {
+        synchronized (thumbCache) {
+            return thumbCache.get(key);
+        }
+    }
+
+    private void thumbCachePut(String key, Bitmap bmp) {
+        if (bmp == null || key == null) return;
+        long size = bmp.getByteCount();
+        if (size <= 0 || size > THUMB_CACHE_MAX_BYTES) return;
+        synchronized (thumbCache) {
+            Bitmap old = thumbCache.put(key, bmp);
+            if (old != null) thumbCacheBytes -= old.getByteCount();
+            thumbCacheBytes += size;
+            while (thumbCacheBytes > THUMB_CACHE_MAX_BYTES && thumbCache.size() > 1) {
+                java.util.Iterator<java.util.Map.Entry<String, Bitmap>> it = thumbCache.entrySet().iterator();
+                java.util.Map.Entry<String, Bitmap> e = it.next();
+                if (e.getValue() == bmp) {
+                    if (!it.hasNext()) break;
+                    e = it.next();
+                }
+                thumbCacheBytes -= e.getValue().getByteCount();
+                it.remove();
+            }
+        }
+    }
+
+    /**
      * 后台解码一张图塞进 ImageView，按目标宽度降采样。
      *
      * 为什么不用 Glide/Picasso：这个项目一个第三方依赖都没加（APK 才 2.2 MB），
      * 为了几张聊天截图引一个图片库不值当。inSampleSize 这十几行就够用了。
      */
     private void loadImageInto(ImageView iv, String path, int targetW) {
+        /* 【1.1.22 加】缓存命中：主线程当场填上（调用方 addBubble 也在主线程），
+         * 这一帧测量就带图高 —— 发送时整列重画不再一截截往下跳。 */
+        final String cacheKey = path + "|" + targetW;
+        Bitmap cached = thumbCacheGet(cacheKey);
+        if (cached != null && !cached.isRecycled()) {
+            iv.setImageBitmap(cached);
+            return;
+        }
         iv.post(() -> {
             int w = Math.max(1, iv.getWidth() > 0 ? iv.getWidth() : targetW);
             new Thread(() -> {
@@ -7920,6 +7970,7 @@ public class LocalChatActivity extends Activity {
                     bmp = null;
                 }
                 final Bitmap done = bmp;
+                if (done != null) thumbCachePut(cacheKey, done);
                 ui.post(() -> {
                     if (done == null || isFinishing()) {
                         iv.setVisibility(View.GONE);
@@ -8062,11 +8113,13 @@ public class LocalChatActivity extends Activity {
                     turn.followPending = false;
                     return;
                 }
-                scroll.post(() -> {
-                    if (scroll != null && list != null && !isFinishing()) {
-                        scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
-                    }
-                });
+                /* 【1.1.22 修·发送后「快速滚动一下」】原来这里 scroll.post 等下一轮消息循环才滚，
+                 * 这一帧会先按旧 scrollY 画出来、下一帧再跳 —— 看起来就是闪一下/滚一下。
+                 * onLayoutChange 已经在本次 layout 里、子列表 getHeight() 已是新高度，直接同步滚，
+                 * 同一帧落位，没有任何中间画面。 */
+                if (scroll != null && list != null && !isFinishing()) {
+                    scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                }
             }
         };
         list.addOnLayoutChangeListener(listener);
@@ -8096,11 +8149,11 @@ public class LocalChatActivity extends Activity {
             public void onLayoutChange(View v, int l, int t, int r, int b,
                                        int ol, int ot, int orr, int ob) {
                 list.removeOnLayoutChangeListener(this);
-                scroll.post(() -> {
-                    if (scroll != null && list != null && !isFinishing()) {
-                        scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
-                    }
-                });
+                /* 【1.1.22 修·发送后「快速滚动一下」】不再 scroll.post：布局回调时 list 已是新高度，
+                 * 当场滚到底，跟这一帧的布局一起画出来；晚一轮就出现「先旧位置、再跳到底」的闪动。 */
+                if (scroll != null && list != null && !isFinishing()) {
+                    scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                }
             }
         });
         /* 已经布局完、不会再有变化的那种情况，直接滚 */
@@ -8153,11 +8206,10 @@ public class LocalChatActivity extends Activity {
                     list.removeOnLayoutChangeListener(this);
                     return;
                 }
-                scroll.post(() -> {
-                    if (scroll != null && list != null && touchSeq == seq && !isFinishing()) {
-                        scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
-                    }
-                });
+                /* 【1.1.22 修】同样改成同步 rollTo：高度刚变就在这一帧贴底，不再晚一轮跳一下 */
+                if (scroll != null && list != null && touchSeq == seq && !isFinishing()) {
+                    scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                }
             }
         };
         list.addOnLayoutChangeListener(l);

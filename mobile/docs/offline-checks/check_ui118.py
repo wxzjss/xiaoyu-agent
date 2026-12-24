@@ -129,14 +129,45 @@ def main():
     ok("Manifest 里 extractNativeLibs=true（否则 .so 不被解到 nativeLibraryDir，aapt2 exec 不了）",
        'android:extractNativeLibs="true"' in manifest)
 
+    # dex 化的工具 jar：classes.dex 要在，且 ecj 的语法表 .rsc 资源不能丢
+    import zipfile
+    zj = zipfile.ZipFile(ASSETS / "ecj.jar")
+    names = zj.namelist()
+    ok("ecj.jar 含 classes.dex（dex 化，供 dalvikvm 跑）", "classes.dex" in names)
+    ok("ecj.jar 保留 89 个 .rsc 语法表资源（丢了会 Unknown source file 解析失败）",
+       sum(1 for n in names if n.endswith(".rsc")) >= 80, str(sum(1 for n in names if n.endswith(".rsc"))))
+    zd = zipfile.ZipFile(ASSETS / "d8.jar")
+    dn = zd.namelist()
+    ok("d8.jar 含 classes.dex", "classes.dex" in dn)
+    ok("d8.jar 保留 new_api_database.ser 资源", any(n.endswith("new_api_database.ser") for n in dn))
+    # 用 dexdump 验证 classes.dex 确实是合法 dex
+    dexdump = Path(os.environ.get("ANDROID_HOME", "D:/AndroidSdk")) / "build-tools/34.0.0" / ("dexdump.exe" if os.name == "nt" else "dexdump")
+    if dexdump.is_file():
+        for jar in (ASSETS / "ecj.jar", ASSETS / "d8.jar"):
+            with zipfile.ZipFile(jar) as z:
+                raw = z.read("classes.dex")
+            ok(jar.name + " 的 classes.dex 魔数是 dex（035/037 都算合法）",
+               raw[:8] in (b"dex\n035\x00", b"dex\n037\x00"), repr(raw[:8]))
+        tmpd = Path(tempfile.mkdtemp(prefix="dkdex"))
+        try:
+            with zipfile.ZipFile(ASSETS / "ecj.jar") as z:
+                (tmpd / "e.dex").write_bytes(z.read("classes.dex"))
+            d = subprocess.run([str(dexdump), "-f", str(tmpd / "e.dex")], capture_output=True, text=True)
+            ok("dexdump 能读出 ecj 的 classes.dex（确认真的是 dex）",
+               d.returncode == 0 and "DEX file header" in ((d.stdout or "") + (d.stderr or "")) and "DEX version" in ((d.stdout or "") + (d.stderr or "")),
+               ((d.stdout or "") + (d.stderr or ""))[:200])
+        finally:
+            shutil.rmtree(tmpd, ignore_errors=True)
+    else:
+        print("  SKIP  找不到 dexdump，跳过 dex 魔数校验")
+
     print("== 三、真跑 ApkSigner（javac + apksigner verify） ==")
     java_home = os.environ.get("JAVA_HOME", r"D:/jdk21/jdk-21.0.12.1+1")
     javac = Path(java_home) / "bin/javac.exe" if os.name == "nt" else Path(java_home) / "bin/javac"
     if not javac.is_file():
         javac = Path(java_home) / "bin/javac"
     java = javac.with_name("java.exe" if os.name == "nt" else "java")
-    android_home = os.environ.get("ANDROID_HOME", "D:/AndroidSdk")
-    bt = Path(android_home) / "build-tools/34.0.0"
+    bt = Path(os.environ.get("ANDROID_HOME", "D:/AndroidSdk")) / "build-tools/34.0.0"
     apksigner = bt / ("apksigner.bat" if os.name == "nt" else "apksigner")
     zipalign = bt / ("zipalign.exe" if os.name == "nt" else "zipalign")
 

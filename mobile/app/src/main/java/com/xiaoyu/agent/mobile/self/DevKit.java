@@ -190,46 +190,73 @@ public final class DevKit {
             } catch (Throwable ignored) {
             }
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
-            InputStream in = proc.getInputStream();
-            byte[] b = new byte[4096];
-            long deadline = System.currentTimeMillis() + Math.max(5000, timeoutMs);
-            boolean finished = false;
-            while (true) {
-                while (in.available() > 0) {
-                    int n = in.read(b);
-                    if (n < 0) break;
-                    buf.write(b, 0, n);
-                    if (buf.size() > 512 * 1024) break;
+            final InputStream in = proc.getInputStream();
+            /* 【1.1.19 修】必须用独立线程读管道：子进程（aapt2/d8）写满 64KB 管道缓冲后
+             * 会阻塞在 write 上，而这里若也等着它退出，就互相等死。所以读和等分开。 */
+            final boolean[] capped = {false};
+            Thread reader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    byte[] b = new byte[4096];
+                    try {
+                        int n;
+                        while ((n = in.read(b)) >= 0) {
+                            synchronized (buf) {
+                                if (buf.size() < 512 * 1024) {
+                                    buf.write(b, 0, n);
+                                } else {
+                                    capped[0] = true;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        in.close();
+                    } catch (Throwable ignored) {
+                    }
                 }
+            }, "devkit-proc-read");
+            reader.setDaemon(true);
+            reader.start();
+            long deadline = System.currentTimeMillis() + Math.max(5000, timeoutMs);
+            boolean timedOut = false;
+            /* waitFor(timeout) 是 API 26+ 才有的，minSdk 24 所以自己轮询 */
+            while (true) {
                 try {
                     p.code = proc.exitValue();
-                    finished = true;
                     break;
                 } catch (IllegalThreadStateException still) {
                     if (System.currentTimeMillis() > deadline) {
+                        timedOut = true;
                         proc.destroy();
-                        buf.write("\n[超时]".getBytes("UTF-8"));
-                        p.code = -9;
-                        finished = true;
                         break;
                     }
                     try {
                         Thread.sleep(30);
-                    } catch (InterruptedException ignored) {
+                    } catch (InterruptedException ie) {
+                        timedOut = true;
+                        proc.destroy();
                         break;
                     }
                 }
             }
-            try {
-                /* 收尾：把残余输出读干净 */
-                while (in.available() > 0) {
-                    int n = in.read(b);
-                    if (n < 0) break;
-                    buf.write(b, 0, n);
+            if (!timedOut) {
+                try {
+                    reader.join(1500);
+                } catch (InterruptedException ignored) {
                 }
-            } catch (Throwable ignored) {
             }
-            p.out = new String(buf.toByteArray(), "UTF-8");
+            if (timedOut) {
+                synchronized (buf) {
+                    buf.write("\n[超时]".getBytes("UTF-8"));
+                }
+                p.code = -9;
+            }
+            synchronized (buf) {
+                p.out = new String(buf.toByteArray(), "UTF-8");
+            }
+            if (capped[0]) p.out += "\n…（输出过长已截断）";
         } catch (Exception e) {
             p.out = "无法启动进程：" + e;
             p.code = -1;

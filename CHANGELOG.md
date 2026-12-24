@@ -1,5 +1,19 @@
 # 变更记录
 
+## 1.1.18（2026-12-25）
+
+- **手机版：人设页、模型设置页等面板「手指滑一下页面就消失」**
+  - 根因：面板本体（`LinearLayout`）没设 `clickable`，手指落在文字/空白处时不消费触摸，事件穿透到下面全屏遮罩；遮罩只挂了 `setOnClickListener`，而点击判定只看「抬起时还在不在范围内」，于是轻轻一滑就被当成点遮罩 → 关闭。
+  - 修法：① `showOverlay` / `showSheetLayer` 里 `card.setClickable(true)`，落在面板上的触摸由面板自己吃掉；② 遮罩改走 `bindMaskTapToClose()`：按下记坐标，移动超过 `touchSlop` 就标记 `moved`，只有「按下→抬起几乎没动」才关闭。面板内滑动、遮罩上滑动都不会再误关。
+- **手机版：浅色模式加号 / 模型名 / 思考强度胶囊底色改成与输入框一样的白**
+  - `Ui` 新增 `fieldSolid()`：浅色返回 `PANEL`（与输入框同色白），深色仍返回 `chipSolid()` 保持原样；输入框左侧 `plusBtn`、顶栏左侧 `modelBtn`、顶栏右侧 `thinkingBtn` 三处背景改用它。
+- **桌面端：把本机开发环境挂进上下文（「给她相关的环境」）**
+  - 新增 `src/devenv.mjs`：探测本机 JDK 21、Android SDK（`ANDROID_HOME` / `mobile/local.properties` / 常见路径）、Gradle（wrapper 分发二进制）、Node 版本，拼成【本机开发环境】块（含「编手机版 / 离线哨兵 / 打包桌面端」三条现成命令）；探不到的不写、不编路径；并提示环境变量 `JAVA_HOME` 若指向非 JDK 21 时必须显式 `export`。
+  - 该块 10 分钟缓存一次，挂在恒定块区（`_docs` 之后、记忆本之前），不会因写记忆而废缓存。
+- **思考必须用中文（加硬）**
+  - `REASONING_LANGUAGE_RULE` 改成硬性要求：思考过程从头到尾全部中文，整段英文思考视为违规；同时在 system 身份锚里压一句兜底（规矩仍走 user 副本）。
+- 哨兵：新增 `check_ui117.py`（7 项：F1–F3 面板滑动误关、G1–G4 浅色胶囊改白），`run.sh` 扩为 14 步全绿；`check-prompt-sections.mjs` 补登记 `FORMAT_BLOCK`。
+
 ## 1.1.17（2026-12-25）
 
 - **手机版：彻底重写全屏看图的缩放（双指还是抖动 → 换成 ImageView 原生图像矩阵）**

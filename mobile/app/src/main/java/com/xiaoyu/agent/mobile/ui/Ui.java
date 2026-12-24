@@ -188,6 +188,14 @@ public final class Ui {
         return dark ? 0xFF262C34 : 0xFFEEF2F7;
     }
 
+    /**
+     * 【1.1.18 加·主人要求】浅色模式下加号、顶栏「模型」「思考强度」这几个胶囊
+     * 的底色要跟输入框一样白（PANEL），不再用 chipSolid 的淡灰蓝；深色模式保持原样。
+     */
+    public static int fieldSolid() {
+        return dark ? chipSolid() : PANEL;
+    }
+
     public static Drawable patternedBackground(Context c) {
         return new Drawable() {
             private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);

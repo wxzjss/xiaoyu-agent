@@ -949,7 +949,7 @@ public class LocalChatActivity extends Activity {
         modelBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         /* 【2026-11-23】跟加号同一个病、同一处修：chipBg() 在浅色下是「背景色盖背景」，
          * 压在网格底上等于没画。改实心淡底 + 细描边，跟输入框一个语言。 */
-        modelBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 999, this));
+        modelBtn.setBackground(Ui.roundStroke(Ui.fieldSolid(), Ui.LINE, 999, this));
         modelBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
         modelBtn.setOnClickListener(v -> showSessionModel());
         /**
@@ -967,7 +967,7 @@ public class LocalChatActivity extends Activity {
 
         thinkingBtn = compactButton("思考");
         /* 【2026-11-23】同 modelBtn：实心淡底 + 细描边 */
-        thinkingBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 999, this));
+        thinkingBtn.setBackground(Ui.roundStroke(Ui.fieldSolid(), Ui.LINE, 999, this));
         thinkingBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
         thinkingBtn.setOnClickListener(v -> showSessionThinking());
         thinkingBtn.setContentDescription("选择当前模型支持的思考强度");
@@ -1024,7 +1024,7 @@ public class LocalChatActivity extends Activity {
         // 老写法 chipBg() 在浅色下是「BG@78%」= 拿背景色盖背景，压在网格底上等于没画，
         // 只剩一块被压暗的灰白；右边输入框却是实白 + 描边，反差全落在它身上。
         // 现在改成实心淡底 + 一圈细描边，跟输入框是同一套语言（淡一档、有边、不抢戏）。
-        plusBtn.setBackground(Ui.roundStroke(Ui.chipSolid(), Ui.LINE, 14, this));
+        plusBtn.setBackground(Ui.roundStroke(Ui.fieldSolid(), Ui.LINE, 14, this));
         plusBtn.setContentDescription("更多功能：导入文件、会话记忆、设置");
         plusBtn.setOnClickListener(v -> openPlusSheet());
         LinearLayout.LayoutParams plusParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2712,10 +2712,47 @@ public class LocalChatActivity extends Activity {
     }
 
     /**
-     * 把侧边栏挂到 root 最上面。
+     * 【1.1.18 修·主人报「人设页、模型设置页等打开后手指在页面上滑动一下，页面就消失」】
      *
-     * @param bottom true = 从底部弹出的面板（铺满宽、只圆上边），false = 左侧抽屉
+     * 根因：面板本体（LinearLayout）没设 clickable，手指落在文字/空白处时它不消费
+     * 触摸事件，事件穿透到下面那层全屏遮罩上；遮罩只挂了 setOnClickListener ——
+     * View 的点击判定只看「抬起时手指还在不在自己范围内」，全屏遮罩当然在，
+     * 于是轻轻滑一下也会被当成点遮罩 → closeSheet()。
      *
+     * 两件事一起修：
+     *   ① 面板本体 setClickable(true)，落在面板上的触摸由它自己吃掉，不再穿透；
+     *   ② 遮罩改成「按下与抬起位移不超过 touchSlop 才算点击」—— 在遮罩上滑动也不关面板。
+     */
+    private void bindMaskTapToClose(View mask, Runnable close) {
+        final int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        mask.setOnTouchListener(new View.OnTouchListener() {
+            float downX;
+            float downY;
+            boolean moved;
+
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        downX = e.getX();
+                        downY = e.getY();
+                        moved = false;
+                        return true;
+                    case android.view.MotionEvent.ACTION_MOVE:
+                        if (Math.abs(e.getX() - downX) > slop
+                                || Math.abs(e.getY() - downY) > slop) moved = true;
+                        return true;
+                    case android.view.MotionEvent.ACTION_UP:
+                        if (!moved) close.run();
+                        return true;
+                    default:
+                        return true;
+                }
+            }
+        });
+    }
+
+    /**
      * 【0.9.54】这个方法现在**只服务侧边栏**。临时面板走 showSheetLayer()，
      * 否则「抽屉里点 ⋯」会把抽屉自己拆了（见 sheet 字段旁边那段说明）。
      */
@@ -2734,7 +2771,7 @@ public class LocalChatActivity extends Activity {
         overlay = new FrameLayout(this);
         View mask = new View(this);
         mask.setBackgroundColor(0x66000000);
-        mask.setOnClickListener(v -> closeOverlay());
+        bindMaskTapToClose(mask, this::closeOverlay);
         overlay.addView(mask, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -2746,6 +2783,7 @@ public class LocalChatActivity extends Activity {
             int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.86f);
             lp = new FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START);
         }
+        card.setClickable(true);
         overlay.addView(card, lp);
         root.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -2764,7 +2802,7 @@ public class LocalChatActivity extends Activity {
         View mask = new View(this);
         // 比侧边栏那层淡一点，让人看得出「这是一层临时面板压在上面」
         mask.setBackgroundColor(0x40000000);
-        mask.setOnClickListener(v -> closeSheet());
+        bindMaskTapToClose(mask, this::closeSheet);
         sheet.addView(mask, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -2776,6 +2814,7 @@ public class LocalChatActivity extends Activity {
             int w = (int) (getResources().getDisplayMetrics().widthPixels * 0.86f);
             lp = new FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         }
+        card.setClickable(true);
         sheet.addView(card, lp);
         root.addView(sheet, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

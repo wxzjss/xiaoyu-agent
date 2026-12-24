@@ -86,6 +86,13 @@ public final class ToolLoop {
         }
 
         /**
+         * 【1.1.25 加·上下文长度真数】网关回执里的 usage（prompt_tokens 等）—— 每轮请求都会回报。
+         * 默认空实现，老调用方不用改。
+         */
+        default void onUsage(int promptTokens, int completionTokens, int totalTokens) {
+        }
+
+        /**
          * 【2026-11-23 加】她写好一个文件、要交给主人。
          *
          * 为什么不在 ToolLoop 里直接导：导出必须走系统的「保存到…」面板，
@@ -112,6 +119,13 @@ public final class ToolLoop {
      * 敷衍重问会开新的一次 run，从 0 重新数）。界面层靠 onRoundStart 回调切「段」。
      */
     private int round = 0;
+    /** 【1.1.25 加】上一轮请求网关回执的真实 prompt_tokens（0 = 还没拿到） */
+    private int lastPromptTokens = 0;
+
+    /** 【1.1.25 加】上一次请求网关回报的真实 prompt_tokens（0 = 这一轮还没拿到回执）。 */
+    public int lastPromptTokens() {
+        return lastPromptTokens;
+    }
 
     /** 当前轮次（界面层分段/绑定思考与工具用）。 */
     public int currentRound() {
@@ -305,7 +319,8 @@ public final class ToolLoop {
         JSONObject body = new JSONObject()
                 .put("model", model)
                 .put("messages", messages)
-                .put("stream", true);
+                .put("stream", true)
+                .put("stream_options", new JSONObject().put("include_usage", true));
         if (enableTools) body.put("tools", allTools());
         if (extraBody != null) {
             /* 调用方塞进来的额外字段（思考档位等）原样带上 —— 不在这里重新实现一遍，
@@ -374,6 +389,7 @@ public final class ToolLoop {
             StringBuilder json = new StringBuilder(line);
             while ((line = reader.readLine()) != null) json.append('\n').append(line);
             JSONObject whole = new JSONObject(json.toString());
+            reportUsage(whole);
             JSONObject choice = firstChoice(whole);
             if (choice != null) {
                 JSONObject msg = choice.optJSONObject("message");
@@ -399,6 +415,7 @@ public final class ToolLoop {
                     data.setLength(0);
                     if ("[DONE]".equals(raw)) break;
                     JSONObject event = new JSONObject(raw);
+                    reportUsage(event);
                     JSONObject choice = firstChoice(event);
                     if (choice != null) {
                         JSONObject delta = choice.optJSONObject("delta");
@@ -473,6 +490,27 @@ public final class ToolLoop {
             if (!name.isEmpty()) fn.put("name", name);
             String args = fnShard.optString("arguments", "");
             if (!args.isEmpty()) fn.put("arguments", fn.optString("arguments", "") + args);
+        }
+    }
+
+    /**
+     * 【1.1.25 加】读网关回执的 usage（流式最后一帧 / 非流式响应体里都有）。
+     * 拿到了先存到 lastPromptTokens，再通知界面/调用方。
+     */
+    private void reportUsage(JSONObject event) {
+        if (event == null) return;
+        JSONObject u = event.optJSONObject("usage");
+        if (u == null) return;
+        int pt = u.optInt("prompt_tokens", 0);
+        int ct = u.optInt("completion_tokens", 0);
+        int tt = u.optInt("total_tokens", 0);
+        if (pt <= 0 && ct <= 0 && tt <= 0) return;
+        if (pt > 0) lastPromptTokens = pt;
+        if (listener != null) {
+            try {
+                listener.onUsage(pt, ct, tt);
+            } catch (Exception ignored) {
+            }
         }
     }
 

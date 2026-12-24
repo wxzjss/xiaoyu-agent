@@ -1,5 +1,18 @@
 # 变更记录
 
+## 1.1.25（2026-12-24）
+
+- **手机版：工具详情框内可滚可收起 + 新气泡清掉「正在等待回复…」+ 做完工作必须汇报 + 会话里 AI 能看到【上下文长度 / 上下文总长度】**
+  - **工具调用详情框**：`buildToolRow` 展开后的内容装进一个圆角底框（`Ui.chipBg()`），外面包一层限高 `ScrollView`（最高 42% 屏高、`AT_MOST`、`fillViewport=false`、显示竖向滚动条），文字不再限长度、超出就在框内上下滑；点摘要行切换 `▸/▾`，**点框里内容本身或空白处也能再收起**（`detail/sc` 的点击都走同一个 `toggle`），展开时照旧自动滚到可见位置。
+  - **清掉残留的「正在等待回复…」**：新增 `WAIT_TEXT` + `clearWaitingPlaceholder(seg)` / `clearWaitingPlaceholders(turn)`——把占位气泡置空、`GONE` 并同步 `bubbleShown`；`beginUiSeg`（新段建占位前）、`renderLiveSeg`（`i>0` 新气泡出现前）、`syncToolLines`（工具行出现时）三处触发；被隐藏的占位气泡重新写词前恢复 `VISIBLE`。原来那句 `addBubble("assistant", "正在等待回复…")` 字面保留。
+  - **做完工作必须汇报**：`startTurn` 的 systemContext 在 `bubbleCap` 后新增 `reportCap`——只要调了工具或做了多步操作，结束必须用正文向主人汇报做了什么/结果/文件存哪了，失败也要如实说，不许只调工具不说话、也不许拿「知道了/好的/收到」裸回执收尾。
+  - **会话上下文实况（AI 可见）**：新增纯 Java `ContextMeter`（零 android 依赖，离机可测）——
+    - 窗口表 65 条与桌面端 `src/rates.mjs`（`RATES[*].win` 优先、`WINDOWS` 其次）逐条对齐，匹配规则也是精确 → 不分大小写 → 最长键前缀/包含；认不出来的模型按 128,000 保守估并**明写「不是真值，别当真」**。
+    - `estimateTokens / charCount / thousands / liveBlock`：每轮在 `startTurn` 末尾调 `ContextMeter.liveBlock(...)`，把「【上下文实况 · 每轮自动刷新，只给你自己看，界面上不显示】」拼在 system 消息最末尾：本会话真实落盘的条数 / 这次进上下文的条数（含已压进摘要条数与摘要字数）/ 整串约多少字 ≈ 多少 token（本地估算）/ 上次网关回报的真实 `prompt_tokens`（有就报真数，没有明写「还没有」）/ 这个模型的真实窗口（或认不出来的保守估）/ 已用占窗口百分比。
+    - `ToolLoop`：请求体加 `stream_options: {include_usage: true}`；流式 SSE 事件帧与非流式 JSON 都调 `reportUsage(event)`，`Listener` 新增默认 `onUsage(prompt, completion, total)`，同时记 `lastPromptTokens()`。
+    - `Turn.usagePromptTokens` 收回执 → `runTurn` 末尾落进 `Session.lastPromptTokens / lastPromptAt` 并 `save()`（存档新增可选字段 `lastPromptTokens / lastPromptAt`，即时保存、重启后还在真数）；清空/重来/删回到更早消息时把这两个字段归零，不会拿旧会话真数充数。
+  - 哨兵：新增 `check_ui125.py`（静态接线 26 项 + **真跑** javac 编译 `org/json` 桩 + `ContextMeter` 跑 27 组窗口/估算/`liveBlock` 用例 + 桌面窗口表逐条比对），`run.sh` 扩为 22 步；`check_ui123.py` / `check_ui124.py` 版本断言同步到 1.1.25 / 63。
+
 ## 1.1.24（2026-12-24）
 
 - **手机版：工具灰字可点开看详情 + 敷衍闸（「知道了」不再卡死）+ 流式实时分气泡 + 按段各自思考框/工具行 + 带图不再露出 `[图片]`**

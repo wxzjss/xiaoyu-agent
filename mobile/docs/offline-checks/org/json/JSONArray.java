@@ -20,6 +20,12 @@ public class JSONArray {
         return this;
     }
 
+    public JSONArray put(int index, Object value) {
+        while (list.size() <= index) list.add(JSONObject.NULL);
+        list.set(index, value == null ? JSONObject.NULL : value);
+        return this;
+    }
+
     public int length() { return list.size(); }
 
     public Object opt(int i) {

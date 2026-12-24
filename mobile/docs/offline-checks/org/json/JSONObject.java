@@ -72,6 +72,11 @@ public class JSONObject {
         return v instanceof Boolean ? (Boolean) v : fallback;
     }
 
+    public int optInt(String key, int fallback) {
+        long v = optLong(key, fallback);
+        return (int) v;
+    }
+
     public long optLong(String key, long fallback) {
         Object v = opt(key);
         if (v instanceof Number) return ((Number) v).longValue();

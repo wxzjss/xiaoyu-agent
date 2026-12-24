@@ -465,6 +465,10 @@ public class LocalChatActivity extends Activity {
          */
         String baseOverride = "";
         String keyOverride = "";
+        /** 【1.1.25 加·上下文长度真数】上一次网关回执的真实 prompt_tokens（0 = 还没有） */
+        int lastPromptTokens = 0;
+        /** 【1.1.25 加】这个真数是什么时候拿到的（毫秒） */
+        long lastPromptAt = 0L;
 
         Session(String id, JSONArray messages) {
             this.id = id;
@@ -534,6 +538,9 @@ public class LocalChatActivity extends Activity {
      * 都会新起一段 —— 思考框和工具行就挂在**这一段自己的气泡**上，不再全堆在第一条上。
      * 网络线程只往 reasoning/text/tools 里写；界面线程只读。
      */
+    /** 【1.1.25 加】还没收到正文时的占位文案（新气泡一出现就把上一个气泡里的它清掉） */
+    private static final String WAIT_TEXT = "\u6b63\u5728\u7b49\u5f85\u56de\u590d\u2026";
+
     private static final class Seg {
         final StringBuilder reasoning = new StringBuilder();
         /** 这一段的正文（网络线程整体赋值，界面线程只读 —— 用 volatile String 避免读到写一半） */
@@ -708,7 +715,9 @@ public class LocalChatActivity extends Activity {
         boolean thinkClosed;
         /** 当前段（uiSeg）的思考链是不是已经自动展开过一次 */
         boolean thinkOpened;
-        /** 【1.1.24 加】本回合在列表里加过的整行（每段一行；失败/停止时整批摘掉） */
+        /** 【1.1.25 加】本回合最近一次网关回执的 prompt_tokens（0 = 还没拿到） */
+        volatile int usagePromptTokens = 0;
+        /** 【1.1.25 加】本回合在列表里加过的整行（每段一行；失败/停止时整批摘掉） */
         final List<View> rowViews = new ArrayList<>();
         /** pump 是否在跑，防止重复挂 */
         boolean ticking;
@@ -2678,6 +2687,8 @@ public class LocalChatActivity extends Activity {
                     session.messages = new JSONArray();
                     session.digest = "";
                     session.digestCount = 0;
+                    session.lastPromptTokens = 0;
+                    session.lastPromptAt = 0L;
                     save();
                     gcVoiceFiles();
                     render();
@@ -3781,6 +3792,8 @@ public class LocalChatActivity extends Activity {
         // 【1.1.12】消息列表变了，压缩摘要的下标就不准了：作废重来
         activeSession.digest = "";
         activeSession.digestCount = 0;
+        activeSession.lastPromptTokens = 0;
+        activeSession.lastPromptAt = 0L;
         save();
         render();
     }
@@ -3814,6 +3827,8 @@ public class LocalChatActivity extends Activity {
         activeSession.messages = next;
         activeSession.digest = "";
         activeSession.digestCount = 0;
+        activeSession.lastPromptTokens = 0;
+        activeSession.lastPromptAt = 0L;
         startTurn(null, null);
     }
 
@@ -7970,6 +7985,17 @@ public class LocalChatActivity extends Activity {
                     + "[[气泡]] 只用来切文字，图片和文件会自动各自成气泡，不用给它写标记。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + bubbleCap;
             /**
+             * 【1.1.25 加·做完工作后必须汇报】主人要求：
+             * 每次干完活（尤其调了工具/绕了几轮之后），必须用正文主动汇报结果，
+             * 不能只调工具不说话、也不能只丢一句「知道了」就完事。
+             */
+            String reportCap = "做完工作后汇报（重要）：只要你为这件事调用了工具、或者做了多步操作，"
+                    + "结束时必须用正文主动向主人汇报——做了什么、结果怎么样、文件存哪了/发到哪儿了。"
+                    + "简明扼要、说人话，分不分气泡你自己决定；"
+                    + "如果中途失败了或者只做成了一部分，也要如实说清楚卡在哪、还差什么，别装没这回事。"
+                    + "不能只调用工具却一句话不说，也不能用「知道了/好的/收到」这种裸回执收尾。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + reportCap;
+            /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
              * 渐进式披露：这里只放「有这么个东西、大概干什么」，几十字一条；
@@ -8064,8 +8090,29 @@ public class LocalChatActivity extends Activity {
                 target.updatedAt = System.currentTimeMillis();
             }
 
+            /**
+             * 【1.1.25 加·上下文实况】主人要求：会话里的 AI 能看到这个会话的
+             * 【上下文长度 / 上下文总长度】——总长度是这个模型的真实上下文窗口
+             * （ContextMeter 的窗口表与桌面端 src/rates.mjs 逐条对齐），长度是本会话
+             * 真实落盘、真正进上下文的消息量（有网关回执优先报真数，没有就明写是本地估算）。
+             * 拼在 system 最末尾（每轮都变，放前面会顶掉人设/记忆的缓存）。
+             */
+            {
+                long realAtMs = target.lastPromptAt;
+                String ctxText = ContextMeter.liveBlock(model, target.messages.length(),
+                        requestMessages.length(), target.digestCount,
+                        target.digest == null ? 0 : target.digest.length(), requestMessages,
+                        target.lastPromptTokens, realAtMs, System.currentTimeMillis());
+                JSONObject sysMsg = requestMessages.optJSONObject(0);
+                if (sysMsg != null && "system".equals(sysMsg.optString("role"))) {
+                    sysMsg.put("content", systemContext + (systemContext.isEmpty() ? "" : "\n\n") + ctxText);
+                } else {
+                    requestMessages.put(0, new JSONObject().put("role", "system").put("content", ctxText));
+                }
+            }
             JSONObject body = new JSONObject().put("model", model)
-                    .put("messages", requestMessages).put("stream", true);
+                    .put("messages", requestMessages).put("stream", true)
+                    .put("stream_options", new JSONObject().put("include_usage", true));
             applyThinking(body, support, thinkingFor(target));
             /**
              * 【2026-11-23 改·把「额外字段」和「本次要发的 messages」都留在 turn 上】
@@ -8974,6 +9021,12 @@ public class LocalChatActivity extends Activity {
                             },
                             new ToolLoop.Listener() {
                                 @Override
+                                public void onUsage(int promptTokens, int completionTokens, int totalTokens) {
+                                    /* 【1.1.25 加·上下文长度真数】网关回执的真实 prompt_tokens */
+                                    if (promptTokens > 0) turn.usagePromptTokens = promptTokens;
+                                }
+
+                                @Override
                                 public void onRoundStart(int round) {
                                     /* 工具循环进入下一轮：新起一段（round==0 是首轮/重问首轮，段已建好） */
                                     if (round > 0) turn.beginSeg();
@@ -9057,6 +9110,16 @@ public class LocalChatActivity extends Activity {
             /* 各段正文按 [[气泡]] 拼成最终回复（存档/界面重画用） */
             String all = turn.assembledText();
             if (!all.isEmpty()) reply = all;
+            /* 【1.1.25 加】把本回合网关回执的真实 prompt_tokens 记到会话上（界面/上下文实况用） */
+            if (turn.usagePromptTokens > 0 && turn.session != null) {
+                turn.session.lastPromptTokens = turn.usagePromptTokens;
+                turn.session.lastPromptAt = System.currentTimeMillis();
+                /* runTurn 在后台线程跑：save() 会遍历 sessions 并弹 Toast，必须回主线程 */
+                MAIN.post(() -> {
+                    LocalChatActivity host = sCurrent;
+                    if (host != null && !host.destroyed) host.save();
+                });
+            }
         } catch (ToolLoop.CancelledException e) {
             return;                                  // 点了停止，不算错误
         } catch (Exception e) {
@@ -9419,6 +9482,31 @@ public class LocalChatActivity extends Activity {
      * （挂在思考框和正文之间），每个工具一条：上面一行灰字（摘要），点一下展开
      * 工具名、原始参数和完整结果，再点收起。
      */
+    /**
+     * 【1.1.25 加·清掉上一个气泡里的「正在等待回复…」】
+     * 新气泡一出现，上一段/上一个气泡还挂着「正在等待回复…」就把它藏掉，
+     * 别让一屏里同时挂好几个「正在等待回复…」。只清还停在占位文案的那种气泡。
+     */
+    private void clearWaitingPlaceholder(Seg seg) {
+        if (seg == null) return;
+        for (int i = 0; i < seg.bubbles.size(); i++) {
+            TextView b = seg.bubbles.get(i);
+            if (b == null) continue;
+            String t = b.getText() == null ? "" : b.getText().toString();
+            if (WAIT_TEXT.equals(t) || "\u601d\u8003\u4e2d\u2026".equals(t)) {
+                b.setText("");
+                b.setVisibility(View.GONE);
+                if (i < seg.bubbleShown.size()) seg.bubbleShown.set(i, "");
+            }
+        }
+    }
+
+    /** 清掉本回合里所有还挂着占位文案的气泡（新气泡出现时整回合扫一遍）。 */
+    private void clearWaitingPlaceholders(Turn turn) {
+        if (turn == null) return;
+        for (Seg seg : turn.segs) clearWaitingPlaceholder(seg);
+    }
+
     private void showToolLine(Turn turn, String text) {
         try {
             syncToolLines(turn);
@@ -9444,6 +9532,7 @@ public class LocalChatActivity extends Activity {
         if (seg.toolSynced == count && Objects.equals(seg.toolSyncedPending, pending)) return false;
         boolean changed = false;
         try {
+            if (!pending.isEmpty() || count > 0) clearWaitingPlaceholder(seg);
             if (seg.toolLine == null) {
                 LinearLayout box = (LinearLayout) seg.bubbles.get(0).getParent();
                 seg.toolLine = new LinearLayout(this);
@@ -9508,20 +9597,49 @@ public class LocalChatActivity extends Activity {
         head.setClickable(true);
         head.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
         head.setContentDescription("点一下看这个工具的详细内容");
+        /* 【1.1.25 改·展开后的内容放进框里、限高可上下滑，点内容本身也能收起】
+         * 不再限制文字长度（全文都在框里），框最高 42% 屏高，超出就在框内上下滚；
+         * 点框里内容一下 = 收起（跟点摘要那一行同效），不抢外层列表的竖向滚动。 */
         final TextView detail = Ui.selectable(this, toolDetailText(rec), 12f, Ui.DIM, false);
         detail.setLineSpacing(Ui.dp(this, 2), 1f);
-        detail.setVisibility(View.GONE);
-        detail.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        detail.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
         detail.setBackground(Ui.round(Ui.chipBg(), 8, this));
+        final int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.42f);
+        final ScrollView sc = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                super.onMeasure(widthSpec,
+                        View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+            }
+        };
+        sc.setVerticalScrollBarEnabled(true);
+        sc.setVisibility(View.GONE);
+        sc.setFillViewport(false);
+        sc.addView(detail, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         final boolean[] open = {false};
-        head.setOnClickListener(v -> {
-            open[0] = !open[0];
-            detail.setVisibility(open[0] ? View.VISIBLE : View.GONE);
-            head.setText(headText + (open[0] ? " ▾" : " ▸"));
-            if (open[0]) revealExpanded(wrap);
+        final Runnable toggle = new Runnable() {
+            @Override
+            public void run() {
+                open[0] = !open[0];
+                sc.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+                head.setText(headText + (open[0] ? " ▾" : " ▸"));
+                if (open[0]) revealExpanded(wrap);
+            }
+        };
+        head.setOnClickListener(v -> toggle.run());
+        /* 点内容本身收起：给 detail 挂点击（SelTextView 普通点击照常触发监听） */
+        detail.setContentDescription("点一下收起这个工具的详细内容");
+        detail.setOnClickListener(v -> {
+            if (open[0]) toggle.run();
         });
+        /* 兜底：点框里空白处（没落到文字上）也能收起 */
+        sc.setOnClickListener(v -> {
+            if (open[0]) toggle.run();
+        });
+        sc.setContentDescription("点一下收起这个工具的详细内容");
         wrap.addView(head);
-        wrap.addView(detail);
+        wrap.addView(sc);
         return wrap;
     }
 
@@ -9733,6 +9851,7 @@ public class LocalChatActivity extends Activity {
         if (seg == null || seg.uiBuilt) return;
         seg.uiBuilt = true;
         turn.buildingSeg = seg;
+        clearWaitingPlaceholders(turn);
         TextView b = addBubble("assistant", "正在等待回复…");
         if (b == null) return;
         seg.bubbles.clear();
@@ -9796,6 +9915,8 @@ public class LocalChatActivity extends Activity {
             for (int i = 0; i < parts.size(); i++) {
                 String part = parts.get(i);
                 while (cur.bubbles.size() <= i) {
+                    /* 新气泡出现：上一个气泡里若还挂着「正在等待回复…」先清掉 */
+                    if (i > 0) clearWaitingPlaceholder(cur);
                     TextView nb = addBubble("assistant", " ");
                     if (nb == null) break;
                     cur.bubbles.add(nb);
@@ -9811,6 +9932,9 @@ public class LocalChatActivity extends Activity {
                 if (i >= cur.bubbles.size()) break;
                 if (!part.equals(cur.bubbleShown.get(i))) {
                     cur.bubbleShown.set(i, part);
+                    if (cur.bubbles.get(i).getVisibility() != View.VISIBLE) {
+                        cur.bubbles.get(i).setVisibility(View.VISIBLE);
+                    }
                     cur.bubbles.get(i).setText(i == 0
                             ? ChatMd.render(BubbleSplit.stripForStream(part))
                             : ChatMd.render(part));
@@ -10185,7 +10309,9 @@ public class LocalChatActivity extends Activity {
         if (line.trim().startsWith("{")) {
             StringBuilder json = new StringBuilder(line);
             while ((line = readReplyLine(turn, reader)) != null) json.append('\n').append(line);
-            JSONObject choice = firstChoice(new JSONObject(json.toString()));
+            JSONObject whole = new JSONObject(json.toString());
+            reportUsageFrom(turn, whole);
+            JSONObject choice = firstChoice(whole);
             JSONObject message = choice == null ? null : choice.optJSONObject("message");
             String content = messageText(message, "content");
             return requireReply(content.isEmpty() ? messageText(message, "reasoning_content") : content);
@@ -10209,7 +10335,9 @@ public class LocalChatActivity extends Activity {
             if (line == null || line.isEmpty()) {
                 if (data.length() > 0) {
                     if ("[DONE]".equals(data.toString().trim())) break;
-                    JSONObject choice = firstChoice(new JSONObject(data.toString()));
+                    JSONObject evt = new JSONObject(data.toString());
+                    reportUsageFrom(turn, evt);
+                    JSONObject choice = firstChoice(evt);
                     if (choice != null) {
                         JSONObject delta = choice.optJSONObject("delta");
                         String part = messageText(delta, "content");
@@ -10255,6 +10383,15 @@ public class LocalChatActivity extends Activity {
     private static String readReplyLine(Turn turn, BufferedReader reader) throws IOException {
         turn.throwIfCancelled();
         return reader.readLine();
+    }
+
+    /** 【1.1.25 加】无工具直连那条路也收网关回执的真实 prompt_tokens（流式最后一帧/非流式 JSON） */
+    private static void reportUsageFrom(Turn turn, JSONObject event) {
+        if (turn == null || event == null) return;
+        JSONObject usage = event.optJSONObject("usage");
+        if (usage == null) return;
+        int pt = usage.optInt("prompt_tokens", 0);
+        if (pt > 0) turn.usagePromptTokens = pt;
     }
 
     private static JSONObject firstChoice(JSONObject event) throws IOException {
@@ -10520,6 +10657,9 @@ public class LocalChatActivity extends Activity {
                 if (session.sendMemory) entry.put("sendMemory", true);
                 if (!TextUtils.isEmpty(session.digest)) entry.put("digest", session.digest);
                 if (session.digestCount > 0) entry.put("digestCount", session.digestCount);
+                /* 【1.1.25 加】上次请求网关回报的真实 prompt_tokens（上下文实况要用真数） */
+                if (session.lastPromptTokens > 0) entry.put("lastPromptTokens", session.lastPromptTokens);
+                if (session.lastPromptAt > 0) entry.put("lastPromptAt", session.lastPromptAt);
                 /* 【1.1.12 加】按会话接口地址/密钥覆盖（空串不写） */
                 if (!TextUtils.isEmpty(session.baseOverride)) entry.put("baseOverride", session.baseOverride);
                 if (!TextUtils.isEmpty(session.keyOverride)) entry.put("keyOverride", session.keyOverride);
@@ -10590,6 +10730,8 @@ public class LocalChatActivity extends Activity {
                 session.digest = messageText(entry, "digest");
                 session.digestCount = Math.max(0, entry.optInt("digestCount", 0));
                 if (session.digestCount > session.messages.length()) session.digestCount = session.messages.length();
+                session.lastPromptTokens = Math.max(0, entry.optInt("lastPromptTokens", 0));
+                session.lastPromptAt = Math.max(0L, entry.optLong("lastPromptAt", 0L));
                 if (!entry.has("memory")) legacyMemoryTargets.add(session);
                 /* 【1.1.12 加】按会话接口地址/密钥覆盖（老存档没有 = 留空跟随全局） */
                 session.baseOverride = messageText(entry, "baseOverride").trim();

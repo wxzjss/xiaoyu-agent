@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.20（2026-12-25）
+
+- **手机版：补上 Office 文档生成能力（PDF / Word / PPT / Excel），把小鱼的「做不了」变成「能做」**
+  - 起因：主人发来会话截图，小鱼回答「PPTX 是二进制 zip 文件，无法直接制作」「PDF 显示中文需要嵌字体，超出文本生成范围，所以真做不了」——这是**能力缺口**不是事实。现在手机端本地就能生成这四种文件并发出去。
+  - 新增 `self/OfficeWriter.java`（纯 Java、零 `android.*`，离机可编译可跑）：极简 OOXML 写出——DOCX 7 部件（`word/document.xml` + 样式/关系/属性，标题 1–3/段落/项目符号/编号/代码块/表格/分页符）、PPTX 18 部件（16:9，母版/版式/主题/每页 slide，标题 + 一级/二级要点，封面与内页配色）、XLSX 9 部件（多工作表，`inlineStr` + `xml:space="preserve"`，列名 A–Z/AA…）。所有 ZipEntry 时间置 0，XML 过滤非法控制字符并转义。Markdown 子集解析（`#/##/###`、`-`/`1.`、``` 代码块、`| a | b |` 表格 + `|---|` 分隔行、`---` 分页），另有 `slidesFromMarkdown` 把 `# 标题` 切页。
+  - 新增 `self/PdfMaker.java`：**用系统 `android.graphics.pdf.PdfDocument` + `Canvas` 直接排版**成 A4（595×842pt，边距 50/56，页脚「第 N 页」），中文走手机自带字体（`Typeface.DEFAULT`/`DEFAULT_BOLD`/`MONOSPACE`），不再靠「手写 PDF 嵌字体」那条死路；`Paint.breakText` 按宽度折行（中文无空格也能切），支持标题/段落/列表/代码块/表格/分页。
+  - 新增 `self/OfficeTools.java`：四个工具——`make_pdf(path, markdown, title?)`、`make_docx(path, markdown, title?)`、`make_pptx(path, slides|markdown, title?)`、`make_xlsx(path, sheets)`。path 走 `MobileFiles.resolve`（文件区相对路径或绝对路径需全文件权限），扩展名可省自动补；返回绝对路径后提示用 `send_file` 发给主人。
+  - 接线：`buildRegistry` 挂 `OfficeTools.tools`；`startTurn` 的 systemContext 增加「手机端 Office 文档能力（能做，别再说做不了）」明确点名四个工具与 Markdown 子集；`onCreate` 播种配方技能 `office-docs`（含语法、PPT 两种写法、Excel 形状、常见错误）。
+  - 哨兵：新增 `check_ui119.py`（静态接线 + **真跑** javac 编译 `OfficeWriter` 生成 docx/pptx/xlsx/md-pptx 并用 Python `zipfile`+`xml.etree` 校验必需部件齐全、全部 XML 合法、中文/表格/分页/多工作表和 Markdown 切页正确；`PdfMaker` 因依赖 `android.graphics` 只验源码接线），`run.sh` 扩为 16 步全绿（顺手把旧的 `/8` 步号统一回 `/16`）。
+
 ## 1.1.19（2026-12-25）
 
 - **手机版：给小鱼配齐设备内「真编 APK」的开发/编译/打包签名环境（DevKit）**
@@ -15,7 +25,7 @@
   - 接线：`buildRegistry` 挂上 `DevKit.tools`；`startTurn` 的 systemContext 增加「手机端开发/编译/打包签名能力」说明；`onCreate` 首次启动把配方技能 `devkit-build-apk` 写进技能本（`SkillBook`），教她整条流水线、语法限制（Java 1.8、无 gradle/Kotlin/第三方库）和报错定位。
   - **Manifest 加 `android:extractNativeLibs="true"`**：`libaapt2.so/libzipalign.so` 要被解到 `nativeLibraryDir` 才有真实文件路径可 exec（默认 false 时只留在 APK 里）。
   - 工具链来源（可复现）：aapt2/zipalign ← `AndroidIDEOfficial/androidide-tools` v34.0.4 aarch64；ecj ← Maven Central 3.33.0；d8 ← build-tools 34.0.0；android.jar ← platform 34。
-  - 哨兵：新增 `check_ui118.py`（35 项：静态接线 + 资产/ABI + **真跑** `ApkSigner` 并 `apksigner verify` / `zipalign -c`），`run.sh` 扩为 15 步全绿。
+  - 哨兵：新增 `check_ui118.py`（42 项：静态接线 + 资产/ABI + **真跑** `ApkSigner` 并 `apksigner verify` / `zipalign -c`），`run.sh` 扩为 16 步全绿。
   - 注意：真机上 `dalvikvm`/`app_process` 各 ROM 行为不完全一致，aapt2 是 arm64 静态二进制只支持 arm64-v8a 设备；如遇个别机型跑不起来，日志里有每步退出码可定位。
 
 ## 1.1.18（2026-12-25）

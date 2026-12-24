@@ -23,65 +23,69 @@ if [ ! -x "$JAVAC" ] && [ ! -f "$JAVAC.exe" ]; then
     exit 1
 fi
 
-echo "── 1/8 副本与源码一致性 ──"
+echo "── 1/16 副本与源码一致性 ──"
 python check_sync.py
 
 echo
-echo "── 2/8 根层叠放顺序哨兵 ──"
+echo "── 2/16 根层叠放顺序哨兵 ──"
 python check_layers.py
 
 echo
-echo "── 3/8 编译并真跑断言 ──"
+echo "── 3/16 编译并真跑断言 ──"
 rm -rf out
 "$JAVAC" -nowarn -encoding UTF-8 -d out org/json/*.java Pure.java CheckBootLogic.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckBootLogic
 
 echo
-echo "── 4/8 DocText（DOCX / PDF 提取） ──"
+echo "── 4/16 DocText（DOCX / PDF 提取） ──"
 "$JAVAC" -nowarn -encoding UTF-8 -d out ../../app/src/main/java/com/xiaoyu/agent/mobile/net/DocText.java CheckDocText.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckDocText
 
 echo
-echo "── 5/8 看图 / 文件预览 / 存相册哨兵 ──"
+echo "── 5/16 看图 / 文件预览 / 存相册哨兵 ──"
 python check_media.py
 
 echo
-echo "── 6/8 全盘文件访问 / 权限弹窗哨兵 ──"
+echo "── 6/16 全盘文件访问 / 权限弹窗哨兵 ──"
 python check_fullaccess.py
 
 echo
-echo "── 7/8 看视频 / HLS 下载哨兵 ──"
+echo "── 7/16 看视频 / HLS 下载哨兵 ──"
 python check_video.py
 
 echo
-echo "── 8/8 时间 / 天气 / 精确位置哨兵 ──"
+echo "── 8/16 时间 / 天气 / 精确位置哨兵 ──"
 python check_life.py
 
 
 echo
-echo "── 9/15 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
+echo "── 9/16 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
 python check_ui111.py
 
 echo
-echo "── 10/15 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
+echo "── 10/16 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
 python check_ui112.py
 
 echo
-echo "── 11/15 切后台回复不再停（在途回合接回 + 前台保活）哨兵 ──"
+echo "── 11/16 切后台回复不再停（在途回合接回 + 前台保活）哨兵 ──"
 python check_ui113.py
 
 echo
-echo "── 12/15 发图后正文显示不全 / 超长句折行哨兵 ──"
+echo "── 12/16 发图后正文显示不全 / 超长句折行哨兵 ──"
 python check_ui115.py
 
 echo
-echo "── 13/15 人设面板留白 / 回复中加号与侧边栏 / 全局模型设置分页 / 发送滚动 / 缩放抖动哨兵 ──"
+echo "── 13/16 人设面板留白 / 回复中加号与侧边栏 / 全局模型设置分页 / 发送滚动 / 缩放抖动哨兵 ──"
 python check_ui116.py
 
 echo
-echo "── 14/15 面板滑动误关闭 / 浅色胶囊底色改白哨兵 ──"
+echo "── 14/16 面板滑动误关闭 / 浅色胶囊底色改白哨兵 ──"
 python check_ui117.py
 
 echo
-echo "── 15/15 手机端 DevKit（设备内真编 APK / v2 签名器）哨兵 ──"
+echo "── 15/16 手机端 DevKit（设备内真编 APK / v2 签名器）哨兵 ──"
 python check_ui118.py
+
+echo
+echo "── 16/16 手机端 Office 文档生成（PDF / Word / PPT / Excel）哨兵 ──"
+python check_ui119.py

@@ -634,6 +634,8 @@ public class LocalChatActivity extends Activity {
 
         /* 【1.1.19】首次启动把「设备端真编 APK」的配方写进技能本（已有就不动） */
         com.xiaoyu.agent.mobile.self.DevKit.seedRecipe(this);
+        /* 【1.1.20】首次启动把「生成 Office 文档」的配方写进技能本 */
+        com.xiaoyu.agent.mobile.self.OfficeTools.seedRecipe(this);
 
         Window w = getWindow();
         /**
@@ -7460,6 +7462,21 @@ public class LocalChatActivity extends Activity {
                     + "更细的流程和踩坑看技能 devkit-build-apk（use_skill 翻正文）。主人要「在手机上做个 App/小程序/APK」时，先 devkit_status，再按这套做。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + devCap;
             /**
+             * 【1.1.20 加·Office 文档生成能力】主人截图里问「能制作 pdf 和 ppt 吗」，
+             * 以前只能答不能。现在手机端能真生成 PDF / Word / PPT / Excel，
+             * 这里必须明确告诉她「能做、用哪个工具、怎么写」，否则她会继续按老印象拒绝。
+             */
+            String officeCap = "手机端 Office 文档能力（能做，别再说做不了）："
+                    + "① make_pdf(path, markdown, title?) 生成 A4 PDF —— 系统排版引擎，中文正常显示，不用自己嵌字体；"
+                    + "② make_docx(path, markdown, title?) 生成 Word 文档（.docx），Word/WPS 都能打开；"
+                    + "③ make_pptx(path, slides|markdown, title?) 生成 PowerPoint（.pptx，16:9），slides 是 [{title, bullets:[...]}]，"
+                    + "也可传 markdown（# 标题开新页、- 是要点）；④ make_xlsx(path, sheets) 生成 Excel（.xlsx），"
+                    + "sheets=[{name, rows:[[\"列1\",\"列2\"],[\"值1\",\"值2\"]]}]。"
+                    + "它们都真的写出文件到文件区（或绝对路径，需所有文件权限），返回路径后用 send_file 发给主人。"
+                    + "正文统一用 Markdown 子集：标题/段落/列表/代码块/表格(| a | b |)/--- 分页。"
+                    + "所以主人要 PPT/PDF/Word/Excel 时，直接用这些工具做出来，再 send_file。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + officeCap;
+            /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
              * 渐进式披露：这里只放「有这么个东西、大概干什么」，几十字一条；
@@ -8466,6 +8483,12 @@ public class LocalChatActivity extends Activity {
             reg.addAll(com.xiaoyu.agent.mobile.self.DevKit.tools(this));
         } catch (Throwable ignored) {
             /* DevKit 挂不上不能影响整轮对话 */
+        }
+        /* 【1.1.20 加·Office 文档写出】PDF / Word / PPT / Excel 都能真生成文件 */
+        try {
+            reg.addAll(com.xiaoyu.agent.mobile.self.OfficeTools.tools(this));
+        } catch (Throwable ignored) {
+            /* Office 工具挂不上不能影响整轮对话 */
         }
         try {
             for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t

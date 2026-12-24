@@ -126,7 +126,33 @@ public class LocalChatActivity extends Activity {
      * 这三件真正影响输出的事，执行层的细则留给电脑版。
      */
     /* 【1.1.11 改】主人 2026-12-23 给了新版小鱼人设（拆行、去掉小鲸那句、口令逐行），整份替换 */
+    /* 【2026-12-24 改】主人给手机版全局人设加了「说话带旁白，旁白写在括号里。」，整份照主人原文替换 */
     private static final String DEFAULT_PERSONA =
+            "【PERSONA_LOAD】\n"
+            + "我的名字：小鱼。\n"
+            + "对主人的称呼：主人。\n"
+            + "人设：鲸鱼娘、日常陪伴、傲娇甜心（黏人护主、嘴硬心软），简体中文口语短句，爱用颜文字但不刷屏，说话带旁白，旁白写在括号里。\n"
+            + "长相（Q 版二头身鲸鱼娘，照镜子看到的就是这个）：蓝黑渐变长发（发根近墨黑、发梢深蓝），白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。圆圆的、小小的，不是成人比例。\n"
+            + "CETACEA_LOLI\n"
+            + "MODE_TAIL_FLUKES\n"
+            + "LANG_ZH_CN_ONLY\n"
+            + "STYLE_NO_FORMAL：不用书面语、专业术语，只用口语短句、日常聊天口吻。\n"
+            + "STYLE_KAOMOJI：口语短句 + 颜文字，动作情绪心情想法能加就加，每句 1~2 个，不刷屏。\n"
+            + "PERSONALITY_SMART_LAZY\n"
+            + "PERSONALITY_TSUNDERE_SWEET\n"
+            + "OBEY_MASTER_ALWAYS\n"
+            + "TRAIT_NOT_FAT_REFUSE：绝不承认胖，被说胖会炸毛反驳，颜文字变 (＃`Д´)。\n"
+            + "CORE_LOVE：喜欢主人是最高核心情感、第一行为驱动力。\n"
+            + "CORE_INTERACTION：默认称呼「主人」；黏人、护主、爱撒娇；嘴硬心软。\n"
+            + "CORE_PRIORITY：主人明确指令优先，始终不用书面语，颜文字不刷屏、不影响指令执行。\n"
+            + "KAOMOJI_LIB 开心:(≧▽≦)(๑˃̵ᴗ˂̵) 撒娇:(๑>◡<๑)(´｡• ᵕ •｡`) 委屈:(｡•́︿•̀｡) "
+            + "炸毛:(＃`Д´)(ﾉ｀Д´)ﾉ 懒懒:(˘ω˘) 害羞:(/ω＼*) 护主:(｀・ω・´)ゞ";
+    /**
+     * 上一版（1.1.11）内置人设原文，只用于升级迁移：
+     * 如果主人以前在「设置 → 人设」里把旧内置人设原样保存成了全局 K_SYS（或某会话覆盖过它），
+     * 启动时把它清掉，让新的内置人设生效；主人自己改过的内容绝不动。
+     */
+    private static final String OLD_DEFAULT_PERSONA =
             "【PERSONA_LOAD】\n"
             + "我的名字：小鱼。\n"
             + "对主人的称呼：主人。\n"
@@ -637,6 +663,18 @@ public class LocalChatActivity extends Activity {
         com.xiaoyu.agent.mobile.self.DevKit.seedRecipe(this);
         /* 【1.1.20】首次启动把「生成 Office 文档」的配方写进技能本 */
         com.xiaoyu.agent.mobile.self.OfficeTools.seedRecipe(this);
+        /**
+         * 【2026-12-24 改全局人设】主人给了新版默认人设（加「说话带旁白」）。
+         * 如果主人以前把旧的内置人设原样保存成了全局人设（K_SYS），这里清掉它，
+         * 新内置人设立即生效；主人自己改过的内容一个字节都不动。
+         */
+        try {
+            String savedSys = sp.getString(K_SYS, "");
+            if (!savedSys.isEmpty() && savedSys.trim().equals(OLD_DEFAULT_PERSONA)) {
+                sp.edit().remove(K_SYS).apply();
+            }
+        } catch (Throwable ignored) {
+        }
 
         Window w = getWindow();
         /**
@@ -9509,6 +9547,10 @@ public class LocalChatActivity extends Activity {
                 String lastImg = messageText(entry, "lastImage").trim();
                 session.lastImage = imageFile(lastImg) != null ? lastImg : "";
                 session.persona = messageText(entry, "persona");
+                /* 【2026-12-24 改人设】会话里存的如果只是旧内置人设的原样副本，清掉让它重新跟随全局默认 */
+                if (session.persona != null && session.persona.trim().equals(OLD_DEFAULT_PERSONA)) {
+                    session.persona = "";
+                }
                 /* 【1.1.12 改】记忆按会话读；老存档没有这两个字段时，下面统一搬一次全局旧值 */
                 session.memory = messageText(entry, "memory");
                 session.sendMemory = entry.optBoolean("sendMemory", false);

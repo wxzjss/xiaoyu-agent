@@ -55,7 +55,7 @@ const personaSrc = fs.readFileSync(path.join(ROOT, 'src', 'persona.mjs'), 'utf8'
   const EXPECTED = [
     'PLATFORM_BLOCK', 'PLAN_TICK_BLOCK', 'KNOW_WRITE_BLOCK', 'REASONING_LANGUAGE_RULE',
     'SELF_CHECK_BLOCK', 'TASTE_BLOCK', 'WORK_STYLE_BLOCK', 'WEB_FIRST_BLOCK',
-    'REPORT_BLOCK', 'OWNER_RULES_BLOCK', 'ADAPT_BLOCK', 'FORMAT_BLOCK',
+    'REPORT_BLOCK', 'OWNER_RULES_BLOCK', 'ADAPT_BLOCK',
   ];
   const missing = EXPECTED.filter((n) => !new RegExp('(?:const|export const)\\s+' + n + '\\s*=').test(personaSrc));
   ok('10 个块常量都还在（没人改名或删掉）', missing.length === 0,

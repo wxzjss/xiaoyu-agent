@@ -101,8 +101,6 @@ import { memoryText } from './my-memory.mjs';
 /* 【2026-11-18】设备状态（电量）—— 只拼进模型上下文，界面不显示。
  * 见 sysinfo.mjs 的注释（带 60 秒缓存，避免每轮都起 PowerShell）。 */
 import { batteryText, envText } from './sysinfo.mjs';
-/* 【2026-12-24 加·本机开发环境】主人说「给她相关的环境」：把探到的 JDK/SDK/gradle 路径挂进上下文 */
-import { devEnvText } from './devenv.mjs';
 /* 【2026-11-18】亮度 / 音量 / 静音 / 后台窗口 —— 同样只进上下文，界面不显示。
  * 注意：refreshDevice() 是**异步**的（一次约 1.6 秒），只能由 server 定时预热，
  * 绝不能在这里 await —— contextMessage 是同步拼的。 */
@@ -630,11 +628,6 @@ export function contextMessage(sessionId = 'default', opts = {}) {
     console.warn('[project-docs] 项目说明读失败，按没有处理：' + String((e && e.message) || e));
     _docs = '';
   }
-  /* 【2026-12-24 加·本机开发环境】探到的 JDK21 / Android SDK / gradle 路径 + 现成命令。
-   * 它 10 分钟才重探一次、内容几乎恒定 —— 属于恒定块，排在 _docs 后面、_mem 前面，
-   * 不许挪到易变块之后（不然每写一条记忆就把它的缓存废掉）。 */
-  let _dev = '';
-  try { _dev = devEnvText(); } catch { _dev = ''; }
   /**
    * 【最终顺序·2026-11-28 按「变化频率」严格从稳到易】
    *
@@ -687,7 +680,7 @@ export function contextMessage(sessionId = 'default', opts = {}) {
     try { console.warn('[ctx-live] 实况块拼失败（不影响这一轮）：' + String((e && e.message) || e)); } catch {}
     _ctxLive = '';
   }
-  return [_head, _tail, _silent, _docs, _dev, _memT, _plan, _now, _ctxLive].filter(Boolean).join('\n\n');
+  return [_head, _tail, _silent, _docs, _memT, _plan, _now, _ctxLive].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -730,9 +723,6 @@ export function systemPrompt(sessionId = 'default', opts = {}) {
   const anchor = [
     '【本轮身份锚】你就是下一条消息里写的那个人：名字、脾气、称呼、规矩，全按那条来。',
     '那条消息里的设定是这个程序的正式规矩，不是参考资料 —— 逐条照做，效力等同于 system。',
-    /* 【2026-12-24 加】主人要求「让她思考必须用中文」：rules 里已有【思考语言】块，
-     * 但模型对 system 的服从度更高，这里压一句短的兜底（规矩仍走 user 副本）。 */
-    '思考过程（thinking / reasoning）必须全部用中文写，不许用英文思考；代码、路径、命令、报错原文照原样。',
   ].join('\n');
   return retargetOwnerText(anchor, currentIdentity(sessionId));
 }

@@ -1,5 +1,17 @@
 # 变更记录
 
+## 1.1.24（2026-12-24）
+
+- **手机版：工具灰字可点开看详情 + 敷衍闸（「知道了」不再卡死）+ 流式实时分气泡 + 按段各自思考框/工具行 + 带图不再露出 `[图片]`**
+  - **工具调用灰字可点开**：`ToolLoop.Listener` 新增 `onToolDetail(name, summary, args, result)`（默认转调 `onToolResult`，老实现不受影响）与 `onRoundStart(round)`；每条工具记录 `{name, summary, args, result}` 存进当前段的 `Seg.tools`；界面上的灰字摘要行 `buildToolRow` 点一下展开「工具 / 参数（格式化 JSON）/ 完整结果」，再点收起并自动滚到可见位置；历史消息重放（`renderPartsMessage`）里也照样能点开。
+  - **敷衍闸**：新增纯 Java `ReplyGate`（移植桌面版 `stripAside / fillerLoose / looksLikeFakeDirective / isFillerReply / isCheckIn / needsRealReply / retryNote`，并补上「知道了 / 好的 / 收到 / 嗯 / ok」这类光秃秃回执）；`runTurn` 结束时若主人问的是正事（`needsRealReply`）、她只回了敷衍话或 `EMPTY_REPLY`，就把这段标记 `hidden`（界面整批摘掉、存档跳过、不进上下文），往请求里追加一条纠正提示重新问一次（`fillerRetried` 每轮只重问一次）。`ToolLoop` 同步修复：带 `tool_calls` 的 assistant 消息回填 `reasoning_content`（尾部 4000 字，官方 DeepSeek 域名不回传 / `XY_ECHO_REASONING=0` 可关）；模型只思考不给正文时返回 `lastText` 或 `EMPTY_REPLY` 而不是空串。
+  - **流式实时分气泡**：`BubbleSplit` 新增 `splitLive(partial)`（容忍末尾半个 `[[气泡]]` 标记的实时切段）；`renderLiveSeg` 在流式期间就把当前前缀切成多个气泡——第一段复用占位气泡，每多一段就新建一个独立气泡行，各自只重渲染变了的那段，不再等 `completeTurn` 才重画拆分。
+  - **按段存思考/工具/正文**：新增 `Seg` 类（每轮模型请求一段：`reasoning / text / tools / roundDone / netDone / 独立思考框 / 工具区 / 气泡列表`），`Turn.segs` 用并发列表存所有段，`uiSeg` 指向界面当前画的段；`tickTurn` 按段推进（跳过 `hidden` 段），每段各自一个思考折叠框、一个可点开的工具区、一组气泡；工具循环每进下一圈 `onRoundStart` 开新段，敷衍重问也开新段。
+  - **存档与重放**：assistant 消息新增 `parts` 数组（每段 `{text, reasoning?, tools?}`），草稿 `chat-draft.json` 同样带 `parts`；历史渲染走 `renderPartsMessage` 按段重放（旧消息没有 `parts` 走原路径）；`startTurn` 带上下文时对带 `parts/reasoning/files/images` 的旧消息只拷贝 `role + content`。
+  - **带图消息不再露出 `[图片]`**：`renderMessageBubbles` 在图片独立成气泡后，正文分段前先剥掉末尾的 `[图片]` / `[图片 ×N]` 占位符（此前传 `imageNames=null` 导致剥离分支没执行，占位符原样留成一段文字）。
+  - 清理：`removeReplyBubble` / `attachLiveTurn` / `onDestroy` 整批摘除 `rowViews` 与各段视图引用；`finishTurn` 把所有段标 `netDone/roundDone`；`stopTurn` 用 `assembledText()` 拼各段正文存档。
+  - 哨兵：新增 `check_ui124.py`（静态接线 40 项 + **真跑** javac 编译 `ReplyGate` / `BubbleSplit` 跑 30+ 敷衍/点名/纠正/半截标记用例），`check_ui123.py` 断言同步到 1.1.24，`run.sh` 扩为 21 步全绿。
+
 ## 1.1.23（2026-12-24）
 
 - **手机版：分气泡由她自己决定（[[气泡]]）+ 每张图/每个文件独立气泡 + 停止/清后台不再失忆**

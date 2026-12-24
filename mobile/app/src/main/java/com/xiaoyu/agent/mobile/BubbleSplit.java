@@ -48,9 +48,29 @@ public final class BubbleSplit {
         return out;
     }
 
-    /** 流式阶段显示用：把标记换成换行，标记本体不露出来。 */
+    /**
+     * 流式阶段显示用：把标记换成换行，标记本体不露出来。
+     * 末尾如果只收到半个标记（「[[气」这种），也先藏起来别露给主人。
+     */
     public static String stripForStream(String partial) {
         if (partial == null) return "";
-        return partial.replace(MARK, "\n");
+        return trimHalfMark(partial).replace(MARK, "\n");
+    }
+
+    /**
+     * 【1.1.24 加·流式实时分气泡】流式期间的当前前缀切段：
+     * 先藏掉末尾没写完的半个标记，再按完整标记切成若干段（每段对应一个气泡）。
+     * 与 {@link #split(String)} 的区别只在于容忍半截标记。
+     */
+    public static List<String> splitLive(String partial) {
+        return split(trimHalfMark(partial == null ? "" : partial));
+    }
+
+    /** 末尾若是标记的前缀（1..len-1 个字符）就砍掉。 */
+    private static String trimHalfMark(String s) {
+        for (int k = Math.min(MARK.length() - 1, s.length()); k >= 1; k--) {
+            if (s.endsWith(MARK.substring(0, k))) return s.substring(0, s.length() - k);
+        }
+        return s;
     }
 }

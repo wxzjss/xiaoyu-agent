@@ -76,6 +76,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -527,6 +528,50 @@ public class LocalChatActivity extends Activity {
     private AtomicFile store;
     private boolean storeReadOnly;
 
+    /**
+     * 【1.1.24 加·按轮分段】一轮对话里的一次模型请求 = 一段：
+     * 自己的思考链、自己的正文、自己调过的工具。工具循环的下一轮、或者敷衍重问，
+     * 都会新起一段 —— 思考框和工具行就挂在**这一段自己的气泡**上，不再全堆在第一条上。
+     * 网络线程只往 reasoning/text/tools 里写；界面线程只读。
+     */
+    private static final class Seg {
+        final StringBuilder reasoning = new StringBuilder();
+        /** 这一段的正文（网络线程整体赋值，界面线程只读 —— 用 volatile String 避免读到写一半） */
+        volatile String text = "";
+        /** 本次工具调用记录（{name, summary, args, result}），点击小灰字能看到全文 */
+        final List<JSONObject> tools = new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** 正在跑的工具行文案（网络线程写，界面线程读） */
+        volatile String toolPending = "";
+        /** 【1.1.24 加】敷衍重问：这一段的「知道了」不算数，界面收掉、存档跳过 */
+        volatile boolean hidden;
+        /** 这一轮（一次模型请求）已经结束（onRoundDone） */
+        volatile boolean roundDone;
+        /** 这一轮网络侧已经收完（没有更多正文了） */
+        volatile boolean netDone;
+        /** ── 以下全是界面线程状态 ── */
+        boolean uiBuilt;
+        /** 本段自己的思考折叠框（Turn.thinkBox/Head/Body 是「当前段」的镜像） */
+        LinearLayout thinkBox;
+        TextView thinkHead;
+        TextView thinkBody;
+        boolean thinkOpened;
+        boolean thinkClosed;
+        /** 本段在列表里占过的整行（失败/隐藏/清场时整批摘掉） */
+        final List<View> rows = new ArrayList<>();
+        /** 本段正文的气泡（[0] 是第一个气泡，其余按 [[气泡]] 实时拆出来） */
+        final List<TextView> bubbles = new ArrayList<>();
+        /** 每个气泡当前已渲染到的原文片段（只更新变化的那一个） */
+        final List<String> bubbleShown = new ArrayList<>();
+        boolean bubbleHidden;
+        /** 本段工具区（灰字行容器）；null = 还没有 */
+        LinearLayout toolLine;
+        int toolSynced = -1;
+        String toolSyncedPending = null;
+
+        Seg() {
+        }
+    }
+
     private static final class Turn {
         /** 【1.1.13 改】不再 final：Activity 被系统销毁重建后要换成新实例里的同名 Session */
         Session session;
@@ -534,9 +579,74 @@ public class LocalChatActivity extends Activity {
         final String sessionId;
         final String url;
         final String key;
-        final byte[] payload;
         volatile HttpURLConnection connection;
         volatile boolean cancelled;
+        /** 【1.1.24 加】按轮分的段；网络线程追加新的段，界面按最后一段同步显示 */
+        final java.util.concurrent.CopyOnWriteArrayList<Seg> segs =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** 【1.1.24 加】界面画到了 segs 里的第几段（-1 = 还没开始画） */
+        int uiSeg = -1;
+        /** 【1.1.24 加】敷衍重问只重问一次 */
+        volatile boolean fillerRetried;
+        /** 【1.1.24 加】本轮最后一条用户消息的纯文字（敷衍闸判断主人是不是在问事） */
+        String lastUser = "";
+        /** 【1.1.24 加】界面线程正在给哪一段建视图（buildThinkBox 读它） */
+        Seg buildingSeg;
+        /** 【1.1.24 改】可重建（tools 关闭时敷衍重问要往 payload 里补一条纠正消息） */
+        volatile byte[] payload;
+        /** 【1.1.24 加】startTurn 拼好的请求体模板（重问时换掉 messages 重算 payload 用） */
+        volatile JSONObject payloadBody;
+
+        /** 网络线程：新起一段（每轮模型请求一段）。 */
+        Seg beginSeg() {
+            Seg s = new Seg();
+            segs.add(s);
+            return s;
+        }
+
+        /** 当前（最后一段）的段；还没有就补一个。 */
+        Seg curSeg() {
+            if (segs.isEmpty()) segs.add(new Seg());
+            return segs.get(segs.size() - 1);
+        }
+
+        /** 【1.1.24 加】把可见各段正文拼成存档用的全文（段与段之间用 [[气泡]] 隔开）。 */
+        String assembledText() {
+            StringBuilder sb = new StringBuilder();
+            for (Seg s : segs) {
+                if (s.hidden) continue;
+                String t = s.text == null ? "" : s.text;
+                if (t.trim().isEmpty()) continue;
+                if (sb.length() > 0) sb.append("\n[[气泡]]\n");
+                sb.append(t);
+            }
+            return sb.toString();
+        }
+
+        /** 【1.1.24 加】按段存进存档的 parts 数组（每段正文 / 思考 / 工具记录），重放历史用。 */
+        JSONArray partsJson() {
+            JSONArray arr = new JSONArray();
+            for (Seg s : segs) {
+                if (s.hidden) continue;
+                String t = s.text == null ? "" : s.text;
+                String th = s.reasoning.toString();
+                boolean hasTools = !s.tools.isEmpty();
+                if (t.trim().isEmpty() && th.trim().isEmpty() && !hasTools) continue;
+                try {
+                    JSONObject p = new JSONObject();
+                    p.put("text", t);
+                    if (!th.isEmpty()) p.put("reasoning", th);
+                    if (hasTools) {
+                        JSONArray ts = new JSONArray();
+                        for (JSONObject rec : s.tools) ts.put(rec);
+                        p.put("tools", ts);
+                    }
+                    arr.put(p);
+                } catch (JSONException ignored) {
+                }
+            }
+            return arr;
+        }
 
         /* ───── 工具循环（2026-11-23 加·内置联网） ─────
          *
@@ -545,17 +655,18 @@ public class LocalChatActivity extends Activity {
          * extraBody 是 thinking / reasoning_effort 这类字段，每轮都要原样带上。 */
         JSONArray messages;
         JSONObject extraBody;
-        /** 界面上的「正在搜：xxx」那一行（工具执行时显示，结束后收掉） */
-        TextView toolLine;
+        /** 【1.1.24 改】界面上的工具行容器（每段一个，挂在思考框和正文之间；见 showToolLine） */
+        LinearLayout toolLine;
         /** 工具循环本体（取消时要断开它的连接） */
         volatile com.xiaoyu.agent.mobile.net.ToolLoop toolLoop;
+        /** 当前段（uiSeg 指向的那段）正在长的第一个正文气泡 */
         TextView bubble;
         /** 【0.9.55 加】思考链的折叠框（DeepSeek 那种「已思考 · 点开看」）。没有思考时为 null。 */
         LinearLayout thinkBox;
         TextView thinkBody;
         TextView thinkHead;
         boolean thinkOpen;
-        /** 本轮思考链全文（流式过程中不断追加） */
+        /** 本轮思考链全文（流式过程中不断追加；跨所有段的总和，草稿/存档兼容用） */
         final StringBuilder reasoning = new StringBuilder();
         /** 思考链是否有新内容（让界面知道该刷折叠框了） */
         volatile boolean reasoningDirty;
@@ -583,18 +694,22 @@ public class LocalChatActivity extends Activity {
         volatile String replyTarget = "";
         /** 网络侧已经收完了（finishTurn 进来过），吐字吐完才能收尾 */
         volatile boolean netDone;
+        /** 【1.1.24 加】网络线程算好的最终正文（== 各段正文按 [[气泡]] 拼接后的样子）；出错时是 null */
+        volatile String outText;
         /** 网络侧给的最终正文；出错时是 null */
         String finalReply;
         /** 网络侧给的错误信息 */
         String finalError;
-        /** 正文已经吐到第几个字 */
+        /** 当前段（uiSeg）的正文已经吐到第几个字 */
         int shownReply;
-        /** 思考链已经吐到第几个字 */
+        /** 当前段（uiSeg）的思考链已经吐到第几个字 */
         int shownThink;
-        /** 思考链是不是已经自动收起了（收起之后才开始吐正文） */
+        /** 当前段（uiSeg）的思考链是不是已经自动收起了（收起之后才开始吐正文） */
         boolean thinkClosed;
-        /** 是不是已经自动展开过一次（主人手动收起后不要再抢着展开） */
+        /** 当前段（uiSeg）的思考链是不是已经自动展开过一次 */
         boolean thinkOpened;
+        /** 【1.1.24 加】本回合在列表里加过的整行（每段一行；失败/停止时整批摘掉） */
+        final List<View> rowViews = new ArrayList<>();
         /** pump 是否在跑，防止重复挂 */
         boolean ticking;
         /** 上一次 pump 的时间戳（算 dt 用） */
@@ -1292,9 +1407,16 @@ public class LocalChatActivity extends Activity {
                 boolean hit = i == jumpTo
                         || (!hitQuery.isEmpty()
                             && plain.toLowerCase(Locale.CHINA).contains(hitQuery.toLowerCase(Locale.CHINA)));
-                /* 【1.1.23 改·分气泡由她决定】renderMessageBubbles 把一条消息画成多个独立气泡：
-                 * 正文按她自己写的 [[气泡]] 标记分段；每张图、每个文件各自一个气泡。 */
-                TextView bubble = renderMessageBubbles(role, content, i, hit, imgNames, fileArr);
+                /* 【1.1.24 改·按段重放】assistant 消息带 parts（每段正文/思考/工具）就按段画：
+                 * 每段各自挂自己的思考折叠框、可点开的工具灰字行和气泡，跟当时流式时一致。
+                 * 老消息没有 parts 走原来的整条渲染。 */
+                JSONArray parts = "assistant".equals(role) ? m.optJSONArray("parts") : null;
+                TextView bubble;
+                if (parts != null && parts.length() > 0) {
+                    bubble = renderPartsMessage(parts, i, hit, imgNames, fileArr);
+                } else {
+                    bubble = renderMessageBubbles(role, content, i, hit, imgNames, fileArr);
+                }
                 /**
                  * 【2026-11-23 加·语音条画在文字上面】
                  *
@@ -1329,9 +1451,11 @@ public class LocalChatActivity extends Activity {
                     }
                 }
                 /* 【0.9.55 加】历史里的思考链也补一个折叠框（默认收起），
-                 * 让主人隔几天回来还能点开看她当时怎么想的。 */
+                 * 让主人隔几天回来还能点开看她当时怎么想的。
+                 * 【1.1.24】带 parts 的已经按段各自画过思考框了，这里不再重复画整条汇总的。 */
                 String past = m.optString("reasoning", "");
-                if (!"user".equals(role) && !TextUtils.isEmpty(past) && bubble != null) {
+                if (!"user".equals(role) && !TextUtils.isEmpty(past) && bubble != null
+                        && (parts == null || parts.length() == 0)) {
                     try {
                         LinearLayout parent = (LinearLayout) bubble.getParent();
                         LinearLayout think = buildThinkBox(null);
@@ -3405,10 +3529,109 @@ public class LocalChatActivity extends Activity {
                 addImageBubble(f.getAbsolutePath(), role);
             }
         }
-        for (String seg : splitSegments(content)) {
+        /* 【1.1.24 修·带图消息下一行多出「[图片]」占位符】
+         * 存档里 flatText 会把图片变成正文末尾的 "[图片]" / "[图片 ×N]"（给眼睛看、给搜索用），
+         * 旧版是在 addBubble 里「画了真图才剥掉」；1.1.23 改成图片单独成气泡后，正文分段调
+         * addBubble 时传的 imageNames 是 null，这一剥就没执行 —— 占位符原样留成一段文字。
+         * 图片已经由上面的 addImageBubble 各自画成气泡了，正文分段前先剥掉末尾占位符。 */
+        String shownContent = content;
+        if (imageNames != null && !imageNames.isEmpty() && shownContent != null) {
+            shownContent = shownContent.replaceAll("\\n?\\[图片(?: ×\\d+)?\\]\\s*$", "").trim();
+        }
+        for (String seg : splitSegments(shownContent)) {
             TextView b = addBubble(role, seg, msgIndex, hit, null);
             if (first == null) first = b;
             if (assistant && b != null) renderTailBubble = b;
+        }
+        if (files != null) {
+            for (int k = 0; k < files.length(); k++) {
+                JSONObject fo = files.optJSONObject(k);
+                if (fo == null) continue;
+                TextView fb = addFileBubble(fo, role);
+                if (first == null) first = fb;
+            }
+        }
+        return first;
+    }
+
+    /**
+     * 【1.1.24 加·按段重放历史】把带 parts 的一条 assistant 消息按段画出来：
+     * 每段 = 该段思考折叠框 + 该段可点开的工具灰字行 + 该段正文按 [[气泡]] 拆出的气泡。
+     * 图片、文件气泡照旧各占一行。返回第一个气泡（语音条/搜索跳转用）。
+     */
+    private TextView renderPartsMessage(JSONArray parts, int msgIndex, boolean hit,
+                                        List<String> imageNames, JSONArray files) {
+        TextView first = null;
+        String role = "assistant";
+        if (imageNames != null) {
+            for (String name : imageNames) {
+                File f = imageFile(name);
+                if (f == null) continue;
+                addImageBubble(f.getAbsolutePath(), role);
+            }
+        }
+        for (int k = 0; k < parts.length(); k++) {
+            JSONObject part = parts.optJSONObject(k);
+            if (part == null) continue;
+            String text = part.optString("text", "");
+            List<String> segs = splitSegments(text);
+            TextView firstOfPart = null;
+            if (segs.isEmpty()) {
+                /* 这一段只有思考/工具、没正文：挂一个隐形的锚点气泡，让思考框和工具行有地方放 */
+                TextView anchor = addBubble(role, " ", msgIndex, hit, null);
+                anchor.setVisibility(View.GONE);
+                firstOfPart = anchor;
+                if (first == null) first = anchor;
+            } else {
+                for (String seg : segs) {
+                    TextView b = addBubble(role, seg, msgIndex, hit, null);
+                    if (first == null) first = b;
+                    if (firstOfPart == null) firstOfPart = b;
+                    if (b != null) renderTailBubble = b;
+                }
+            }
+            if (firstOfPart == null) continue;
+            try {
+                LinearLayout parent = (LinearLayout) firstOfPart.getParent();
+                String past = part.optString("reasoning", "");
+                if (!TextUtils.isEmpty(past)) {
+                    LinearLayout think = buildThinkBox(null);
+                    think.setVisibility(View.VISIBLE);
+                    LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    tlp.bottomMargin = Ui.dp(this, 6);
+                    parent.addView(think, 0, tlp);
+                    if (think.getChildCount() > 1) {
+                        ((TextView) think.getChildAt(1)).setText(past);
+                    }
+                    TextView head = (TextView) think.getChildAt(0);
+                    head.setText("已思考 " + past.length() + " 字 ▾");
+                    final LinearLayout thinkRef = think;
+                    final TextView bodyRef = (TextView) think.getChildAt(1);
+                    final TextView headRef = head;
+                    final boolean[] open = {false};
+                    headRef.setOnClickListener(v -> {
+                        open[0] = !open[0];
+                        bodyRef.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+                        headRef.setText(open[0] ? "已思考 ▴" : "已思考 " + past.length() + " 字 ▾");
+                        if (open[0]) revealExpanded(thinkRef);
+                    });
+                }
+                JSONArray tools = part.optJSONArray("tools");
+                if (tools != null && tools.length() > 0) {
+                    LinearLayout box = new LinearLayout(this);
+                    box.setOrientation(LinearLayout.VERTICAL);
+                    for (int t = 0; t < tools.length(); t++) {
+                        JSONObject rec = tools.optJSONObject(t);
+                        if (rec == null) continue;
+                        box.addView(buildToolRow(rec, true));
+                    }
+                    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    blp.bottomMargin = Ui.dp(this, 4);
+                    parent.addView(box, Math.min(parent.getChildCount(), 1), blp);
+                }
+            } catch (Exception e) { /* 某段过程画不出就不画，不影响正文 */ }
         }
         if (files != null) {
             for (int k = 0; k < files.length(); k++) {
@@ -7074,6 +7297,17 @@ public class LocalChatActivity extends Activity {
             activeTurn.thinkHead = null;
             activeTurn.toolLine = null;
             activeTurn.followCleanup = null;
+            for (Seg seg : activeTurn.segs) {
+                seg.thinkBox = null;
+                seg.thinkHead = null;
+                seg.thinkBody = null;
+                seg.toolLine = null;
+                seg.bubbles.clear();
+                seg.bubbleShown.clear();
+                seg.rows.clear();
+                seg.uiBuilt = false;
+            }
+            activeTurn.rowViews.clear();
             activeTurn = null;
         }
         /* 没有在途回合（或已经退出）就把保活服务收掉；还有回合在跑时服务继续挂着 */
@@ -7483,7 +7717,25 @@ public class LocalChatActivity extends Activity {
         turn.thinkBody = null;
         turn.thinkHead = null;
         turn.bubble = null;
+        /* 【1.1.24 加】各段的界面引用全作废（旧视图随旧 Activity 回收），按段重建 */
+        for (Seg seg : turn.segs) {
+            seg.thinkBox = null;
+            seg.thinkHead = null;
+            seg.thinkBody = null;
+            seg.thinkOpened = false;
+            seg.thinkClosed = false;
+            seg.uiBuilt = false;
+            seg.bubbles.clear();
+            seg.bubbleShown.clear();
+            seg.rows.clear();
+            seg.toolLine = null;
+            seg.toolSynced = -1;
+            seg.toolSyncedPending = null;
+        }
+        turn.rowViews.clear();
         turn.ticking = false;
+        turn.thinkOpened = false;
+        turn.thinkClosed = false;
         setBusy(true);
 
         if (turn.imageTurn) {
@@ -7525,7 +7777,14 @@ public class LocalChatActivity extends Activity {
 
         scrollToBottomNext = true;
         render();
-        String shown = turn.replyTarget == null ? "" : turn.replyTarget;
+        /* 【1.1.24 改·按段回接】当前段（uiSeg）找回来：没有段就补一个；每个段在列表里各自一行 */
+        if (turn.segs.isEmpty()) turn.segs.add(new Seg());
+        if (turn.uiSeg < 0 || turn.uiSeg >= turn.segs.size()) turn.uiSeg = turn.segs.size() - 1;
+        Seg cur = turn.segs.get(turn.uiSeg);
+        String shown = cur.text != null && !cur.text.isEmpty()
+                ? cur.text : (turn.replyTarget == null ? "" : turn.replyTarget);
+        cur.uiBuilt = false;
+        turn.buildingSeg = cur;
         turn.bubble = addBubble("assistant", shown.isEmpty() ? "正在等待回复…" : shown);
         try {
             LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
@@ -7535,14 +7794,31 @@ public class LocalChatActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             tlp.bottomMargin = Ui.dp(this, 6);
             bubbleBox.addView(think, 0, tlp);
+            cur.bubbles.clear();
+            cur.bubbleShown.clear();
+            cur.bubbles.add(turn.bubble);
+            cur.bubbleShown.add(shown);
+            cur.rows.clear();
+            try {
+                View row = (View) turn.bubble.getParent().getParent();
+                cur.rows.add(row);
+                turn.rowViews.add(row);
+            } catch (Exception ignored) {
+            }
+            cur.uiBuilt = true;
+            cur.toolSynced = -1;
+            cur.toolSyncedPending = null;
+            if (cur.tools.isEmpty() && cur.toolPending != null && !cur.toolPending.isEmpty()) {
+                cur.toolSynced = 0;
+            }
             /* 回来不重播思考动画：折叠框若已有内容就收着挂出来，点开能看；正文直接继续吐 */
             turn.thinkClosed = true;
-            if (turn.reasoning.length() > 0) {
+            if (cur.reasoning.length() > 0) {
                 turn.thinkOpened = true;
                 think.setVisibility(View.VISIBLE);
-                if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
+                if (turn.thinkBody != null) turn.thinkBody.setText(cur.reasoning.toString());
                 if (turn.thinkHead != null) {
-                    turn.thinkHead.setText("已思考 " + turn.reasoning.length() + " 字 ▾");
+                    turn.thinkHead.setText("已思考 " + cur.reasoning.length() + " 字 ▾");
                 }
             }
         } catch (Exception e) {
@@ -7550,9 +7826,10 @@ public class LocalChatActivity extends Activity {
             turn.thinkBody = null;
             turn.thinkHead = null;
         }
+        turn.buildingSeg = null;
         /* 水位线追平当前已有内容：已经收到的部分立刻显示，后面的继续吐 */
         turn.shownReply = shown.length();
-        turn.shownThink = turn.reasoning.length();
+        turn.shownThink = cur.reasoning.length();
 
         if (turn.netDone) {
             /* 已经收完：直接落定全文 / 生图 / 语音按钮（completeTurn 会补一次全文并重画） */
@@ -7739,6 +8016,13 @@ public class LocalChatActivity extends Activity {
                     requestMessages.put(new JSONObject()
                             .put("role", kept.optString("role"))
                             .put("content", forModel(keptContent)));
+                } else if (kept.has("parts") || kept.has("reasoning")
+                        || kept.has("files") || kept.has("images")) {
+                    /* 【1.1.24 加】存档里的 parts/reasoning/files/images 是给界面重放用的，
+                     * 别原样塞回请求（有的接口不认未知字段）；只带 role + content。 */
+                    requestMessages.put(new JSONObject()
+                            .put("role", kept.optString("role"))
+                            .put("content", kept.opt("content")));
                 } else {
                     requestMessages.put(kept);
                 }
@@ -7797,6 +8081,8 @@ public class LocalChatActivity extends Activity {
             JSONObject extra = new JSONObject();
             applyThinking(extra, support, thinkingFor(target));
             turn = new Turn(target, url, key, body.toString().getBytes(StandardCharsets.UTF_8));
+            turn.payloadBody = body;
+            turn.lastUser = userText != null ? userText : lastUserPlainText(target);
             turn.messages = requestMessages;
             turn.extraBody = extra;
         } catch (JSONException e) {
@@ -7818,11 +8104,11 @@ public class LocalChatActivity extends Activity {
         // 【0.9.53】发送/重生成/重试都要看见新内容，别还原上次翻到中间的位置
         scrollToBottomNext = true;
         render();
+        /* 【1.1.24 改·按段挂思考框】首段先立起来：占位气泡 + 该段自己的思考框（默认藏，收到思考再露） */
+        Seg firstSeg = turn.beginSeg();
+        turn.uiSeg = 0;
+        turn.buildingSeg = firstSeg;
         turn.bubble = addBubble("assistant", "正在等待回复…");
-        /**
-         * 【0.9.55 加】思考框插在这个气泡的父容器最上面 —— 于是「思考在上、回复在下」，
-         * 跟 DeepSeek APK 的层级关系一致。一开始先藏起来，等真收到 reasoning 再露。
-         */
         try {
             LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
             LinearLayout think = buildThinkBox(turn);
@@ -7835,6 +8121,17 @@ public class LocalChatActivity extends Activity {
             /* 拿不到父容器就退化成「没有思考框的老样子」，别让整轮对话挂在这儿 */
             turn.thinkBox = null;
         }
+        turn.buildingSeg = null;
+        if (firstSeg.bubbles.isEmpty() && turn.bubble != null) {
+            firstSeg.bubbles.add(turn.bubble);
+            firstSeg.bubbleShown.add("");
+        }
+        if (turn.bubble != null && turn.bubble.getParent() != null
+                && turn.bubble.getParent().getParent() instanceof View) {
+            firstSeg.rows.add((View) turn.bubble.getParent().getParent());
+            turn.rowViews.add((View) turn.bubble.getParent().getParent());
+        }
+        firstSeg.uiBuilt = true;
         /* 【1.1.21 改·工作目录按会话】runTurnInSession 进入本会话工作目录作用域，跑完在 finally 里清掉 */
         new Thread(() -> runTurnInSession(turn), "local-chat").start();
     }
@@ -8241,7 +8538,8 @@ public class LocalChatActivity extends Activity {
          * 现在把「已经产生的部分」（正文 / 思考 / 图 / 文件）当成一条 assistant 消息落进历史：
          * 下一轮模型能看到自己上一条说到哪了，主人翻记录也还在。
          */
-        String partial = turn.replyTarget != null ? turn.replyTarget : "";
+        String partial = turn.assembledText();
+        if (partial.isEmpty() && turn.replyTarget != null) partial = turn.replyTarget;
         if (partial.isEmpty() && turn.finalReply != null) partial = turn.finalReply;
         boolean hasSomething = !TextUtils.isEmpty(partial.trim())
                 || !turn.producedImages.isEmpty() || !turn.producedFiles.isEmpty();
@@ -8447,9 +8745,22 @@ public class LocalChatActivity extends Activity {
 
     private void removeReplyBubble(Turn turn) {
         try {
+            if (turn == null) return;
+            /* 【1.1.24 改·按段】本回合在列表里占过的整行（每段一行 + 拆出来的额外气泡行）全摘掉 */
+            for (View row : new ArrayList<>(turn.rowViews)) {
+                list.removeView(row);
+            }
+            turn.rowViews.clear();
+            for (Seg seg : turn.segs) {
+                for (View row : new ArrayList<>(seg.rows)) list.removeView(row);
+                seg.rows.clear();
+                seg.bubbles.clear();
+                seg.bubbleShown.clear();
+                seg.uiBuilt = false;
+            }
             if (turn.bubble == null) return;
             View bubbleRow = (View) turn.bubble.getParent().getParent();
-            list.removeView(bubbleRow);
+            if (bubbleRow != null && bubbleRow.getParent() == list) list.removeView(bubbleRow);
         } catch (Exception ignored) {
         }
     }
@@ -8537,6 +8848,12 @@ public class LocalChatActivity extends Activity {
         });
 
         if (turn != null) {
+            Seg seg = turn.buildingSeg;
+            if (seg != null) {
+                seg.thinkBox = box;
+                seg.thinkHead = head;
+                seg.thinkBody = body;
+            }
             turn.thinkBox = box;
             turn.thinkHead = head;
             turn.thinkBody = body;
@@ -8628,90 +8945,118 @@ public class LocalChatActivity extends Activity {
         }
     }
 
+    /**
+     * 【1.1.24 改·按段跑】
+     * 一轮对话里每次模型请求各占一段（Seg）：工具循环每转一圈、或敷衍重问，都新起一段，
+     * 各自记自己的思考、正文、工具记录；界面按段分别挂思考框 / 工具行 / 气泡。
+     */
     private void runTurn(Turn turn) {
         String reply = null;
         String error = null;
         try {
             final boolean toolsOn = toolsEnabled();
-            /**
-             * 【2026-11-23 改·走工具循环】
-             *
-             * 有工具可调（toolsEnabled）时走 ToolLoop：它会在「模型说要搜 → 本地执行 →
-             * 把结果塞回去 → 再问一轮」之间循环，正文照样流式回填。
-             * 关掉工具（模型不认 tools 字段时会 400）就退回原来的单轮 askModel ——
-             * 那条路一个字没动，等于只是多包了一层。
-             */
-            if (toolsOn) {
-                ToolLoop loop = new ToolLoop(turn.url, turn.key, turn.messages, true,
-                        () -> turn.cancelled,
-                        text -> {
-                            if (turn.cancelled) return;
-                            turn.replyTarget = text.toString();
-                            postPump(turn);
-                        },
-                        delta -> {
-                            if (turn.cancelled) return;
-                            turn.reasoning.append(delta);
-                            postPump(turn);
-                        },
-                        new ToolLoop.Listener() {
-                            @Override
-                            public void onTool(String name, String summary) {
-                                postToolLine(turn, "正在" + summary);
-                            }
+            /* 首段已经由 startTurn 立好；重问时在循环末尾 beginSeg 新起一段 */
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (toolsOn) {
+                    ToolLoop loop = new ToolLoop(turn.url, turn.key, turn.messages, true,
+                            () -> turn.cancelled,
+                            text -> {
+                                if (turn.cancelled) return;
+                                /* 流式正文写进当前段（每段各记各的，界面按段实时拆气泡） */
+                                turn.curSeg().text = text.toString();
+                                postPump(turn);
+                            },
+                            delta -> {
+                                if (turn.cancelled) return;
+                                turn.curSeg().reasoning.append(delta);
+                                turn.reasoning.append(delta);
+                                postPump(turn);
+                            },
+                            new ToolLoop.Listener() {
+                                @Override
+                                public void onRoundStart(int round) {
+                                    /* 工具循环进入下一轮：新起一段（round==0 是首轮/重问首轮，段已建好） */
+                                    if (round > 0) turn.beginSeg();
+                                }
 
-                            @Override
-                            public void onToolResult(String name, String result) {
-                                postToolLine(turn, "工具完成：" + result);
-                            }
+                                @Override
+                                public void onTool(String name, String summary) {
+                                    Seg seg = turn.curSeg();
+                                    seg.toolPending = "正在" + summary;
+                                    postToolLine(turn, "正在" + summary);
+                                }
 
-                            @Override
-                            public void onRoundDone(int round) {
-                                /* 每一轮结束都把已想到的东西收起来，让下一轮重新展开 ——
-                                 * 不然搜了三四轮，思考链会一直挂着不收，正文被顶得很低。 */
-                                MAIN.post(() -> {
-                                    LocalChatActivity host = sCurrent;
-                                    if (host != null && !host.destroyed && host.activeTurn == turn
-                                            && host.isCurrentTurn(turn) && !turn.thinkClosed) {
-                                        host.closeThinkBox(turn);
+                                @Override
+                                public void onToolResult(String name, String result) {
+                                    /* 老的 result-only 回调：详情记录走 onToolDetail，这里只兜底提示 */
+                                    postToolLine(turn, "工具完成：" + result);
+                                }
+
+                                @Override
+                                public void onToolDetail(String name, String summary, String args, String result) {
+                                    /* 【1.1.24 加·灰字点开看全文】记下工具名/摘要/原始参数/完整结果 */
+                                    Seg seg = turn.curSeg();
+                                    try {
+                                        JSONObject rec = new JSONObject();
+                                        rec.put("name", name == null ? "" : name);
+                                        rec.put("summary", summary == null ? "" : summary);
+                                        rec.put("args", args == null ? "" : args);
+                                        rec.put("result", result == null ? "" : result);
+                                        seg.tools.add(rec);
+                                    } catch (JSONException ignored) {
                                     }
-                                });
-                            }
+                                    seg.toolPending = "";
+                                    postToolLine(turn, "工具完成：" + summary);
+                                }
 
-                            /**
-                             * 【2026-11-23 改】send_file 的面板改在 buildRegistry() 里
-                             * 用包装工具弹（见 wrapSendFile）。这里留空实现只是为了接口不破。
-                             */
-                            @Override
-                            public void onSendFile(String path) {
-                            }
-                        }, buildRegistry(turn.url, turn.key, modelFor(turn.session), turn.extraBody,
-                                turn.producedImages))
-                        .model(modelFor(turn.session))
-                        .extra(turn.extraBody);
-                turn.toolLoop = loop;
-                reply = loop.run();
-                postClearToolLine(turn);
-            } else {
-                reply = askModel(turn, new Consumer<CharSequence>() {
-                    /**
-                     * 【2026-11-23 改·主人要「不断吐字的过程动画」】
-                     *
-                     * 老写法是「40ms 节流 + 直接 setText 全量快照」：网络来多少字，气泡就
-                     * 一次性变多长。网速快的时候看着就是一整段蹦出来，完全没有"在说话"的感觉；
-                     * 而且这里在做节流判断，等于把「什么时候该画」和「数据到哪了」搅在一起。
-                     *
-                     * 现在这里只干一件事：**记下目标文本**。画由 pumpTurn 按水位线慢慢追。
-                     * 不节流了 —— 一次赋值而已，比原来还便宜。
-                     */
-                    @Override
-                    public void accept(CharSequence text) {
-                        if (turn.cancelled) return;
-                        turn.replyTarget = text.toString();
-                        postPump(turn);
+                                @Override
+                                public void onRoundDone(int round) {
+                                    /* 这一段模型请求结束：标记收尾，界面在思考吐完/正文开吐后关掉它的思考框 */
+                                    turn.curSeg().roundDone = true;
+                                    postPump(turn);
+                                }
+
+                                @Override
+                                public void onSendFile(String path) {
+                                }
+                            }, buildRegistry(turn.url, turn.key, modelFor(turn.session), turn.extraBody,
+                                    turn.producedImages))
+                            .model(modelFor(turn.session))
+                            .extra(turn.extraBody);
+                    turn.toolLoop = loop;
+                    reply = loop.run();
+                    postClearToolLine(turn);
+                } else {
+                    reply = askModel(turn, new Consumer<CharSequence>() {
+                        @Override
+                        public void accept(CharSequence text) {
+                            if (turn.cancelled) return;
+                            turn.curSeg().text = text == null ? "" : text.toString();
+                            postPump(turn);
+                        }
+                    });
+                }
+                /* 【1.1.24 加·敷衍闸】该正经回答却只回「知道了 / 我在 / 你继续说」→ 收掉这段、纠正重问一次 */
+                if (!shouldRetryFiller(turn, reply)) break;
+                turn.fillerRetried = true;
+                Seg bad = turn.curSeg();
+                bad.hidden = true;
+                bad.roundDone = true;
+                bad.netDone = true;
+                try {
+                    turn.messages.put(new JSONObject().put("role", "user")
+                            .put("content", ReplyGate.retryNote(turn.lastUser)));
+                    if (turn.payloadBody != null) {
+                        turn.payloadBody.put("messages", turn.messages);
+                        turn.payload = turn.payloadBody.toString().getBytes(StandardCharsets.UTF_8);
                     }
-                });
+                } catch (JSONException ignored) {
+                }
+                turn.beginSeg();
             }
+            /* 各段正文按 [[气泡]] 拼成最终回复（存档/界面重画用） */
+            String all = turn.assembledText();
+            if (!all.isEmpty()) reply = all;
         } catch (ToolLoop.CancelledException e) {
             return;                                  // 点了停止，不算错误
         } catch (Exception e) {
@@ -8719,6 +9064,18 @@ public class LocalChatActivity extends Activity {
         }
         if (turn.cancelled) return;
         postTurnResult(turn, reply, error);
+    }
+
+    /**
+     * 【1.1.24 加】敷衍闸：该正经回答、她却只回一句占位话（或空回复兜底）→ 值得重问一次。
+     * 主人只是点名「在吗」时不拦；每轮最多重问一次（fillerRetried）。
+     */
+    private static boolean shouldRetryFiller(Turn turn, String reply) {
+        if (turn == null || turn.fillerRetried || reply == null) return false;
+        String u = turn.lastUser == null ? "" : turn.lastUser;
+        if (!ReplyGate.needsRealReply(u)) return false;
+        if (ToolLoop.EMPTY_REPLY.equals(reply)) return true;
+        return ReplyGate.isFillerReply(reply);
     }
 
     /**
@@ -9055,36 +9412,156 @@ public class LocalChatActivity extends Activity {
         return String.format(Locale.ROOT, "%.1f MB", n / (1024.0 * 1024.0));
     }
 
-    /** 「正在搜：xxx」那种过程行 —— 挂在思考框和正文气泡之间，一看就知道她在干什么。 */
+    /**
+     * 【1.1.24 改·灰字可点开看全文】
+     *
+     * 原来只是一行 12.5sp 灰字，工具名/参数/结果都看不到。现在每段一个工具区容器
+     * （挂在思考框和正文之间），每个工具一条：上面一行灰字（摘要），点一下展开
+     * 工具名、原始参数和完整结果，再点收起。
+     */
     private void showToolLine(Turn turn, String text) {
-        if (turn.bubble == null) return;
         try {
-            View parent = (View) turn.bubble.getParent();
-            if (!(parent instanceof LinearLayout)) return;
-            LinearLayout box = (LinearLayout) parent;
-            if (turn.toolLine == null) {
-                turn.toolLine = Ui.text(this, text, 12.5f, Ui.DIM, false);
-                turn.toolLine.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
-                /* 插在气泡前面（index 0 是思考框，所以插到 1）——
-                 * 视觉顺序是「思考 → 工具 → 正文」，跟真实发生顺序一致。 */
+            syncToolLines(turn);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * 把某段（uiSeg）的工具区对齐到 seg.tools / seg.toolPending：新增工具就追加一条可点开的灰字行。
+     * @return 界面是否有变化
+     */
+    private boolean syncToolLines(Turn turn) {
+        if (turn.uiSeg < 0 || turn.uiSeg >= turn.segs.size()) return false;
+        Seg seg = turn.segs.get(turn.uiSeg);
+        if (seg.bubbles.isEmpty()) return false;
+        int count = seg.tools.size();
+        String pending = seg.toolPending == null ? "" : seg.toolPending;
+        if (count == 0 && pending.isEmpty()) {
+            seg.toolSynced = 0;
+            seg.toolSyncedPending = "";
+            return false;
+        }
+        if (seg.toolSynced == count && Objects.equals(seg.toolSyncedPending, pending)) return false;
+        boolean changed = false;
+        try {
+            if (seg.toolLine == null) {
+                LinearLayout box = (LinearLayout) seg.bubbles.get(0).getParent();
+                seg.toolLine = new LinearLayout(this);
+                seg.toolLine.setOrientation(LinearLayout.VERTICAL);
                 int at = Math.min(box.getChildCount(), 1);
-                box.addView(turn.toolLine, at);
+                box.addView(seg.toolLine, at);
+                turn.toolLine = seg.toolLine;
+                changed = true;
+            }
+            for (int i = Math.max(0, seg.toolSynced); i < count; i++) {
+                JSONObject rec = seg.tools.get(i);
+                if (rec == null) continue;
+                seg.toolLine.addView(buildToolRow(rec, false));
+                changed = true;
+            }
+            TextView pend = (TextView) seg.toolLine.getTag(TOOL_PENDING_TAG);
+            if (pending.isEmpty()) {
+                if (pend != null && pend.getVisibility() != View.GONE) {
+                    pend.setVisibility(View.GONE);
+                    changed = true;
+                }
             } else {
-                turn.toolLine.setText(text);
+                if (pend == null) {
+                    pend = Ui.text(this, pending, 12.5f, Ui.DIM, false);
+                    pend.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
+                    seg.toolLine.addView(pend);
+                    seg.toolLine.setTag(TOOL_PENDING_TAG, pend);
+                    changed = true;
+                }
+                if (!pending.equals(pend.getText().toString())) {
+                    pend.setText(pending);
+                    changed = true;
+                }
+                if (pend.getVisibility() != View.VISIBLE) {
+                    pend.setVisibility(View.VISIBLE);
+                    changed = true;
+                }
+            }
+            if (seg.toolLine.getChildCount() > 0 && seg.toolLine.getVisibility() != View.VISIBLE) {
+                seg.toolLine.setVisibility(View.VISIBLE);
             }
         } catch (Exception ignored) {
-            // 界面结构变了就当这行画不出来，不影响正文
+        }
+        seg.toolSynced = count;
+        seg.toolSyncedPending = pending;
+        return changed;
+    }
+
+    /** 工具区里"正在…"那行的 tag（挂在容器上方便找）。 */
+    private static final int TOOL_PENDING_TAG = 0x7f0b1a24;
+
+    /**
+     * 一条可点开的工具记录：上面一行灰字摘要，点一下展开工具名/参数/完整结果，再点收起。
+     */
+    private View buildToolRow(final JSONObject rec, boolean history) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        String name = rec.optString("name", "");
+        String summary = rec.optString("summary", "");
+        final String headText = (history ? "🔧 " : "") + (summary.isEmpty() ? name : summary);
+        final TextView head = Ui.text(this, headText + " ▸", 12.5f, Ui.DIM, false);
+        head.setClickable(true);
+        head.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
+        head.setContentDescription("点一下看这个工具的详细内容");
+        final TextView detail = Ui.selectable(this, toolDetailText(rec), 12f, Ui.DIM, false);
+        detail.setLineSpacing(Ui.dp(this, 2), 1f);
+        detail.setVisibility(View.GONE);
+        detail.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        detail.setBackground(Ui.round(Ui.chipBg(), 8, this));
+        final boolean[] open = {false};
+        head.setOnClickListener(v -> {
+            open[0] = !open[0];
+            detail.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+            head.setText(headText + (open[0] ? " ▾" : " ▸"));
+            if (open[0]) revealExpanded(wrap);
+        });
+        wrap.addView(head);
+        wrap.addView(detail);
+        return wrap;
+    }
+
+    /** 工具记录整理成能读的详情：工具名、参数（尽量缩进）、结果全文。 */
+    private static String toolDetailText(JSONObject rec) {
+        String name = rec.optString("name", "");
+        String args = prettyJson(rec.optString("args", ""));
+        String result = rec.optString("result", "");
+        StringBuilder sb = new StringBuilder();
+        sb.append("工具：").append(name);
+        if (!args.isEmpty()) sb.append("\n参数：\n").append(args);
+        sb.append("\n结果：\n").append(result);
+        return sb.toString();
+    }
+
+    private static String prettyJson(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.isEmpty()) return "";
+        try {
+            if (t.startsWith("[")) return new JSONArray(t).toString(2);
+            return new JSONObject(t).toString(2);
+        } catch (Exception e) {
+            return t;
         }
     }
 
     private void clearToolLine(Turn turn) {
-        if (turn.toolLine == null) return;
         try {
-            View parent = (View) turn.toolLine.getParent();
-            if (parent instanceof LinearLayout) ((LinearLayout) parent).removeView(turn.toolLine);
+            if (turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()) {
+                Seg seg = turn.segs.get(turn.uiSeg);
+                seg.toolPending = "";
+                if (seg.toolLine != null) {
+                    TextView pend = (TextView) seg.toolLine.getTag(TOOL_PENDING_TAG);
+                    if (pend != null) pend.setVisibility(View.GONE);
+                }
+            }
+            turn.toolLine = null;
         } catch (Exception ignored) {
         }
-        turn.toolLine = null;
     }
 
     /**
@@ -9127,26 +9604,39 @@ public class LocalChatActivity extends Activity {
         if (dt > 0.2f) dt = 0.2f;          // 切后台回来别一口气吐几千字
         if (dt < 0.016f) dt = 0.016f;
 
-        /**
-         * 【1.1.16 修·主人报「发消息后上下文滚到以前消息位置」】
-         *
-         * 判据从「!canScrollVertically(1)」改成带 120px 容差：上一帧吐字让内容
-         * 长高、scroll 还没被 followBottom 滚到位时，严格的 canScrollVertically(1)
-         * 已经是 true，atBottom 会被误判成 false，下一跳不再 followBottom →
-         * 画面永远停在长高前的位置（看上去就是滚回了以前的消息）。
-         */
         boolean atBottom = isNearBottom();
         boolean changed = false;
 
-        /* ── ① 思考链 ── */
-        String thinkTarget = turn.reasoning.toString();
+        if (turn.segs.isEmpty()) turn.segs.add(new Seg());
+        if (turn.uiSeg < 0) turn.uiSeg = 0;
+
+        /* 【1.1.24 加·按段】跳过被敷衍闸收掉的段（「知道了」那段）：气泡整批摘掉 */
+        while (turn.uiSeg < turn.segs.size() && turn.segs.get(turn.uiSeg).hidden) {
+            Seg hide = turn.segs.get(turn.uiSeg);
+            if (!hide.bubbleHidden) {
+                hide.bubbleHidden = true;
+                removeSegViews(turn, hide);
+                changed = true;
+            }
+            turn.uiSeg++;
+            if (turn.uiSeg < turn.segs.size()) beginUiSeg(turn, turn.segs.get(turn.uiSeg));
+        }
+        if (turn.uiSeg >= turn.segs.size()) {
+            if (turn.netDone) {
+                completeTurn(turn);
+                return;
+            }
+            ui.postDelayed(() -> tickTurn(turn), 33);
+            return;
+        }
+
+        Seg cur = turn.segs.get(turn.uiSeg);
+        if (!cur.uiBuilt) beginUiSeg(turn, cur);
+        turn.buildingSeg = cur;
+
+        /* ── ① 思考链（当前段自己的） ── */
+        String thinkTarget = cur.reasoning.toString();
         if (turn.thinkBody != null && !turn.thinkClosed) {
-            /**
-             * 一收到思考就**自动展开**（主人要的「思考过程中思考链要展开让人看到里面内容」）。
-             *
-             * 只展开一次：主人嫌它碍事手动收起来了，下一跳不许再抢着弹开 ——
-             * 那会变成「我收它，它自己开」的拉锯。
-             */
             if (!turn.thinkOpened && thinkTarget.length() > 0) {
                 turn.thinkOpened = true;
                 if (turn.thinkBox != null) turn.thinkBox.setVisibility(View.VISIBLE);
@@ -9161,7 +9651,7 @@ public class LocalChatActivity extends Activity {
                 changed = true;
             }
             boolean thinkDrained = turn.shownThink >= thinkTarget.length();
-            boolean replyStarted = !turn.replyTarget.isEmpty() || turn.netDone;
+            boolean replyStarted = !cur.text.isEmpty() || cur.roundDone || turn.netDone;
             if (thinkDrained && replyStarted) {
                 closeThinkBox(turn);
                 changed = true;
@@ -9174,21 +9664,41 @@ public class LocalChatActivity extends Activity {
             }
         }
 
-        /* ── ② 正文（必须等思考链闭上） ── */
+        /* ── ② 正文（当前段；按 [[气泡]] 实时拆成多个气泡） ── */
         boolean thinkGateOpen = turn.thinkBody == null || turn.thinkClosed;
         if (thinkGateOpen) {
-            int targetLen = turn.replyTarget.length();
+            turn.replyTarget = cur.text;
+            int targetLen = cur.text.length();
             if (turn.shownReply < targetLen) {
                 int step = typeStep(targetLen - turn.shownReply, dt);
                 turn.shownReply = Math.min(targetLen, turn.shownReply + step);
-                /* 【1.1.23 加】流式期间先把 [[气泡]] 标记换行显示，不把标记本体露给主人；
-                 * 收尾 completeTurn 重画时再按标记真正拆成多个独立气泡 */
-                turn.bubble.setText(ChatMd.render(BubbleSplit.stripForStream(
-                        turn.replyTarget.substring(0, turn.shownReply))));
                 changed = true;
-            } else if (turn.shownReply == 0 && turn.reasoning.length() > 0) {
-                turn.bubble.setText("思考中…");
+            } else if (turn.shownReply == 0 && cur.reasoning.length() > 0
+                    && !cur.roundDone && !turn.netDone) {
+                if (cur.bubbles.isEmpty() || turn.bubble == null) {
+                    // 还没气泡就不画
+                } else if (!"思考中…".equals(cur.bubbleShown.get(0))) {
+                    cur.bubbles.get(0).setText("思考中…");
+                }
             }
+            if (turn.shownReply > 0 || !cur.bubbles.isEmpty()) {
+                if (renderLiveSeg(turn, cur)) changed = true;
+            }
+        }
+        turn.buildingSeg = null;
+
+        /* 工具行跟着当前段刷新（点了展开/新完成一个都靠它对齐） */
+        if (syncToolLines(turn)) changed = true;
+
+        /* 当前段吐完/想完，后面还有段（工具循环下一轮 / 重问）→ 切到下一段 */
+        boolean curDrained = turn.shownReply >= cur.text.length()
+                && (turn.thinkBody == null || turn.thinkClosed || turn.shownThink >= cur.reasoning.length());
+        if (curDrained && turn.uiSeg < turn.segs.size() - 1) {
+            if (!turn.thinkClosed && turn.thinkBody != null) closeThinkBox(turn);
+            turn.uiSeg++;
+            Seg next = turn.segs.get(turn.uiSeg);
+            if (!next.hidden && !next.uiBuilt) beginUiSeg(turn, next);
+            changed = true;
         }
 
         if (changed && atBottom) followBottom(turn);
@@ -9201,19 +9711,134 @@ public class LocalChatActivity extends Activity {
             }
         }
 
-        /* ── ③ 收尾判定 ── */
-        boolean replyDrained = turn.shownReply >= turn.replyTarget.length();
+        /* ── ③ 收尾判定（所有段都吐完、当前停在最后一段） ── */
+        boolean replyDrained = turn.shownReply >= cur.text.length();
         boolean thinkDrained = turn.thinkBody == null || turn.thinkClosed
-                || turn.shownThink >= turn.reasoning.length();
-        if (turn.netDone && replyDrained && thinkDrained) {
+                || turn.shownThink >= cur.reasoning.length();
+        boolean onLastSeg = turn.uiSeg >= turn.segs.size() - 1;
+        if (turn.netDone && onLastSeg && replyDrained && thinkDrained) {
             completeTurn(turn);
             return;
         }
 
-        /* 还没完：续下一跳。网络已经收完但没吐完时同样要继续跳 ——
-         * 这正是「哪怕实际早就说完了也要播放动画」的实现方式。
-         * 注意 ticking 保持为 true：这中间新来的 delta 只更新 replyTarget，不再另起一条循环。 */
+        /* 还没完：续下一跳。网络已经收完但没吐完时同样要继续跳 */
         ui.postDelayed(() -> tickTurn(turn), 33);
+    }
+
+    /**
+     * 【1.1.24 加·按段】界面切到某一段时给它立视图：
+     * 一条新的助手气泡行（占位）+ 该段自己的思考框（藏在 index 0）。
+     */
+    private void beginUiSeg(Turn turn, Seg seg) {
+        if (seg == null || seg.uiBuilt) return;
+        seg.uiBuilt = true;
+        turn.buildingSeg = seg;
+        TextView b = addBubble("assistant", "正在等待回复…");
+        if (b == null) return;
+        seg.bubbles.clear();
+        seg.bubbleShown.clear();
+        seg.bubbles.add(b);
+        seg.bubbleShown.add("");
+        try {
+            View row = (View) b.getParent().getParent();
+            seg.rows.add(row);
+            turn.rowViews.add(row);
+        } catch (Exception ignored) {
+        }
+        turn.bubble = b;
+        turn.toolLine = null;
+        seg.toolLine = null;
+        seg.toolSynced = -1;
+        seg.toolSyncedPending = null;
+        turn.shownReply = 0;
+        turn.shownThink = 0;
+        turn.thinkClosed = false;
+        turn.thinkOpened = false;
+        try {
+            LinearLayout bubbleBox = (LinearLayout) b.getParent();
+            LinearLayout think = buildThinkBox(turn);
+            think.setVisibility(View.GONE);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.bottomMargin = Ui.dp(this, 6);
+            bubbleBox.addView(think, 0, tlp);
+        } catch (Exception e) {
+            turn.thinkBox = null;
+            turn.thinkBody = null;
+            turn.thinkHead = null;
+        }
+        turn.buildingSeg = null;
+    }
+
+    /**
+     * 【1.1.24 加·流式实时分气泡】当前段已吐出的前缀按 [[气泡]] 实时切段：
+     * 第 1 段画在该段第一条气泡上，后面每多一段就新建一个独立气泡行；
+     * 每个气泡只在自己那段文字变了才重渲染。
+     * @return 界面是否有变化
+     */
+    private boolean renderLiveSeg(Turn turn, Seg cur) {
+        boolean changed = false;
+        try {
+            if (cur.bubbles.isEmpty()) return false;
+            turn.bubble = cur.bubbles.get(0);
+            List<String> parts = BubbleSplit.splitLive(turn.replyTarget.substring(0, turn.shownReply));
+            if (parts.isEmpty()) {
+                if (turn.shownReply == 0 && cur.reasoning.length() > 0
+                        && !cur.roundDone && !turn.netDone) {
+                    if (!"思考中…".equals(cur.bubbleShown.get(0))) {
+                        cur.bubbleShown.set(0, "思考中…");
+                        cur.bubbles.get(0).setText("思考中…");
+                        changed = true;
+                    }
+                }
+                return changed;
+            }
+            for (int i = 0; i < parts.size(); i++) {
+                String part = parts.get(i);
+                while (cur.bubbles.size() <= i) {
+                    TextView nb = addBubble("assistant", " ");
+                    if (nb == null) break;
+                    cur.bubbles.add(nb);
+                    cur.bubbleShown.add("");
+                    try {
+                        View row = (View) nb.getParent().getParent();
+                        cur.rows.add(row);
+                        turn.rowViews.add(row);
+                    } catch (Exception ignored) {
+                    }
+                    changed = true;
+                }
+                if (i >= cur.bubbles.size()) break;
+                if (!part.equals(cur.bubbleShown.get(i))) {
+                    cur.bubbleShown.set(i, part);
+                    cur.bubbles.get(i).setText(i == 0
+                            ? ChatMd.render(BubbleSplit.stripForStream(part))
+                            : ChatMd.render(part));
+                    changed = true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return changed;
+    }
+
+    /** 【1.1.24 加】把某一段在列表里占的行全摘掉（敷衍段隐藏 / 失败清场用）。 */
+    private void removeSegViews(Turn turn, Seg seg) {
+        if (seg == null) return;
+        try {
+            for (View row : new ArrayList<>(seg.rows)) {
+                list.removeView(row);
+                turn.rowViews.remove(row);
+            }
+            seg.rows.clear();
+            seg.bubbles.clear();
+            seg.bubbleShown.clear();
+            seg.toolLine = null;
+            seg.toolSynced = -1;
+            seg.toolSyncedPending = null;
+            seg.uiBuilt = false;
+        } catch (Exception ignored) {
+        }
     }
 
     /**
@@ -9230,12 +9855,19 @@ public class LocalChatActivity extends Activity {
         return step < 1 ? 1 : step;
     }
 
-    /** 思考结束：把折叠框自动收起来，标题换成最终字数。 */
+    /** 思考结束：把折叠框自动收起来，标题换成最终字数（按当前段）。 */
     private void closeThinkBox(Turn turn) {
         turn.thinkClosed = true;
-        if (turn.thinkBody != null) turn.thinkBody.setVisibility(View.GONE);
+        int n = turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()
+                ? turn.segs.get(turn.uiSeg).reasoning.length() : turn.reasoning.length();
+        if (turn.thinkBody != null) {
+            turn.thinkBody.setVisibility(View.GONE);
+            if (turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()) {
+                turn.thinkBody.setText(turn.segs.get(turn.uiSeg).reasoning.toString());
+            }
+        }
         if (turn.thinkHead != null) {
-            turn.thinkHead.setText("已思考 " + turn.reasoning.length() + " 字 ▾");
+            turn.thinkHead.setText("已思考 " + n + " 字 ▾");
         }
     }
 
@@ -9262,7 +9894,15 @@ public class LocalChatActivity extends Activity {
             /* 收尾先按老路径把全文渲染到当前气泡（同一帧不闪空白），紧接着下面统一重画拆分 */
             turn.bubble.setText(ChatMd.render(turn.finalReply));
         }
-        if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
+        if (turn.thinkBody != null) {
+            int n = turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()
+                    ? turn.uiSeg : turn.segs.size() - 1;
+            if (n >= 0 && n < turn.segs.size()) {
+                turn.thinkBody.setText(turn.segs.get(n).reasoning.toString());
+            } else {
+                turn.thinkBody.setText(turn.reasoning.toString());
+            }
+        }
         /**
          * 【1.1.23 改·每段话 / 每张图 / 每个文件独立气泡】
          *
@@ -9394,6 +10034,10 @@ public class LocalChatActivity extends Activity {
              * 免得水位线追不到末尾、动画永远放不完。 */
             turn.replyTarget = reply;
             turn.netDone = true;
+            for (Seg seg : turn.segs) {
+                seg.netDone = true;
+                seg.roundDone = true;
+            }
             pumpTurn(turn);        // 立刻推一跳，别等下一个 postDelayed
             return;
         }
@@ -9423,6 +10067,12 @@ public class LocalChatActivity extends Activity {
             JSONArray fs = new JSONArray();
             for (JSONObject fo : turn.producedFiles) fs.put(fo);
             if (fs.length() > 0) keep.put("files", fs);
+        }
+        /* 【1.1.24 加·按段存档】每段的正文 / 思考 / 工具记录存进 parts：
+         * 重开这个会话时，每段各自的思考框、可点开的工具灰字、气泡都能原样重放。 */
+        if (turn != null) {
+            JSONArray parts = turn.partsJson();
+            if (parts != null && parts.length() > 0) keep.put("parts", parts);
         }
         session.messages.put(keep);
     }
@@ -9566,6 +10216,7 @@ public class LocalChatActivity extends Activity {
                         String thought = messageText(delta, "reasoning_content");
                         if (!thought.isEmpty()) {
                             turn.reasoning.append(thought);
+                            turn.curSeg().reasoning.append(thought);
                             turn.reasoningDirty = true;
                         }
                         if (!part.isEmpty()) {
@@ -9732,7 +10383,8 @@ public class LocalChatActivity extends Activity {
     private void writeTurnDraft(final Turn turn) {
         if (turn == null || turn.session == null || turn.cancelled) return;
         try {
-            final String text = turn.replyTarget == null ? "" : turn.replyTarget;
+            final String text = turn.assembledText().isEmpty()
+                    ? (turn.replyTarget == null ? "" : turn.replyTarget) : turn.assembledText();
             final String think = turn.reasoning == null ? "" : turn.reasoning.toString();
             final JSONArray imgs = new JSONArray();
             for (String n : turn.producedImages) imgs.put(n);
@@ -9748,6 +10400,8 @@ public class LocalChatActivity extends Activity {
             data.put("reasoning", think);
             data.put("images", imgs);
             data.put("files", files);
+            JSONArray draftParts = turn.partsJson();
+            if (draftParts != null && draftParts.length() > 0) data.put("parts", draftParts);
             data.put("ts", System.currentTimeMillis());
             final String json = data.toString();
             final java.io.File f = draftFile();
@@ -9831,6 +10485,8 @@ public class LocalChatActivity extends Activity {
                             }
                             if (fa.length() > 0) keep.put("files", fa);
                         }
+                        JSONArray draftParts = d.optJSONArray("parts");
+                        if (draftParts != null && draftParts.length() > 0) keep.put("parts", draftParts);
                         keep.put("interrupted", true);
                         target.messages.put(keep);
                         save();

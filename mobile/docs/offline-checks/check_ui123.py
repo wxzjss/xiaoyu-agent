@@ -77,13 +77,16 @@ def main():
        "renderMessageBubbles(role, content, i, hit, imgNames, fileArr)" in src)
     rmb = body_of(src, "renderMessageBubbles")
     ok("renderMessageBubbles：每图一个图片气泡、每段一个文字气泡、每文件一个文件气泡",
-       "addImageBubble(" in rmb and "splitSegments(content)" in rmb and "addBubble(role, seg, msgIndex, hit, null)" in rmb
+       "addImageBubble(" in rmb and "splitSegments(shownContent)" in rmb and "addBubble(role, seg, msgIndex, hit, null)" in rmb
        and "addFileBubble(" in rmb)
+    ok("renderMessageBubbles：带图消息先剥掉末尾 [图片] 占位符再分段（1.1.24）",
+       'String shownContent = content;' in rmb and 'imageNames != null && !imageNames.isEmpty()' in rmb
+       and 'replaceAll("\\\\n?\\\\[图片(?: ×\\\\d+)?\\\\]\\\\s*$", "")' in rmb)
     ok("addImageBubble / addFileBubble 存在",
        "private void addImageBubble(" in src and "private TextView addFileBubble(" in src
        and "📄 " in src and "已存到 " in src)
-    ok("流式阶段把 [[气泡]] 标记换成换行显示",
-       "BubbleSplit.stripForStream(" in body_of(src, "tickTurn"))
+    ok("流式阶段把 [[气泡]] 标记换成换行显示（1.1.24 起在 renderLiveSeg）",
+       "BubbleSplit.stripForStream(" in body_of(src, "renderLiveSeg"))
     ct = body_of(src, "completeTurn")
     ok("收尾统一重画并记录尾气泡",
        "render();" in ct and "turn.bubble = renderTailBubble;" in ct
@@ -132,9 +135,9 @@ def main():
     ok("loadHistory 调 recoverDraft，onCreate 提示已恢复",
        "recoverDraft();" in body_of(src, "loadHistory") and "draftRecovered" in src
        and "上次没说完的回复已保留在聊天里" in raw)
-    ok("版本号升到 1.1.23 / versionCode 61",
-       "versionName '1.1.23'" in GRADLE.read_text(encoding="utf-8")
-       and "versionCode 61" in GRADLE.read_text(encoding="utf-8"))
+    ok("版本号升到 1.1.24 / versionCode 62",
+       "versionName '1.1.24'" in GRADLE.read_text(encoding="utf-8")
+       and "versionCode 62" in GRADLE.read_text(encoding="utf-8"))
 
     print("== 五、真跑 BubbleSplit（javac + java） ==")
     java_home = os.environ.get("JAVA_HOME", r"D:/jdk21/jdk-21.0.12.1+1")

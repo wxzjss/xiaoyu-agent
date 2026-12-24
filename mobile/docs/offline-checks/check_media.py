@@ -152,9 +152,12 @@ check("F1", "b.setText(me || err ? content : ChatMd.render(content));" in raw,
       "气泡正文：助手消息过 ChatMd，用户/错误气泡原样", "addBubble 没接 Markdown 加粗渲染")
 check("F2", "b.setText(me || err ? stripped : ChatMd.render(stripped));" in raw,
       "去图片占位符后的正文也过渲染", "stripped 分支没渲染")
-check("F3", raw.count("ChatMd.render(") >= 4 and "ChatMd.render(turn.replyTarget.substring" in raw
+# 【1.1.23 改】流式改成先过 BubbleSplit.stripForStream 再 ChatMd.render（把 [[气泡]] 标记换成换行）
+check("F3", raw.count("ChatMd.render(") >= 4
+      and "ChatMd.render(BubbleSplit.stripForStream(" in raw
+      and "turn.replyTarget.substring(0, turn.shownReply)" in raw
       and "ChatMd.render(turn.finalReply)" in raw,
-      "流式更新与收尾都过渲染（流式不打星号）", "流式/收尾路径漏了渲染")
+      "流式更新与收尾都过渲染（流式不打星号、不露 [[气泡]] 标记）", "流式/收尾路径漏了渲染")
 check("F4", "StyleSpan" in md_raw and "Typeface.BOLD" in md_raw and "SpannableStringBuilder" in md_raw
       and "indexOf(\"**\", open + 2)" in md_raw,
       "ChatMd：成对 ** 转 StyleSpan(BOLD)，未配对原样保留（流式安全）", "ChatMd 实现不符")

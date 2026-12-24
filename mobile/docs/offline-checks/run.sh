@@ -23,81 +23,85 @@ if [ ! -x "$JAVAC" ] && [ ! -f "$JAVAC.exe" ]; then
     exit 1
 fi
 
-echo "── 1/19 副本与源码一致性 ──"
+echo "── 1/20 副本与源码一致性 ──"
 python check_sync.py
 
 echo
-echo "── 2/19 根层叠放顺序哨兵 ──"
+echo "── 2/20 根层叠放顺序哨兵 ──"
 python check_layers.py
 
 echo
-echo "── 3/19 编译并真跑断言 ──"
+echo "── 3/20 编译并真跑断言 ──"
 rm -rf out
 "$JAVAC" -nowarn -encoding UTF-8 -d out org/json/*.java Pure.java CheckBootLogic.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckBootLogic
 
 echo
-echo "── 4/19 DocText（DOCX / PDF 提取） ──"
+echo "── 4/20 DocText（DOCX / PDF 提取） ──"
 "$JAVAC" -nowarn -encoding UTF-8 -d out ../../app/src/main/java/com/xiaoyu/agent/mobile/net/DocText.java CheckDocText.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckDocText
 
 echo
-echo "── 5/19 看图 / 文件预览 / 存相册哨兵 ──"
+echo "── 5/20 看图 / 文件预览 / 存相册哨兵 ──"
 python check_media.py
 
 echo
-echo "── 6/19 全盘文件访问 / 权限弹窗哨兵 ──"
+echo "── 6/20 全盘文件访问 / 权限弹窗哨兵 ──"
 python check_fullaccess.py
 
 echo
-echo "── 7/19 看视频 / HLS 下载哨兵 ──"
+echo "── 7/20 看视频 / HLS 下载哨兵 ──"
 python check_video.py
 
 echo
-echo "── 8/19 时间 / 天气 / 精确位置哨兵 ──"
+echo "── 8/20 时间 / 天气 / 精确位置哨兵 ──"
 python check_life.py
 
 
 echo
-echo "── 9/19 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
+echo "── 9/20 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
 python check_ui111.py
 
 echo
-echo "── 10/19 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
+echo "── 10/20 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
 python check_ui112.py
 
 echo
-echo "── 11/19 切后台回复不再停（在途回合接回 + 前台保活）哨兵 ──"
+echo "── 11/20 切后台回复不再停（在途回合接回 + 前台保活）哨兵 ──"
 python check_ui113.py
 
 echo
-echo "── 12/19 发图后正文显示不全 / 超长句折行哨兵 ──"
+echo "── 12/20 发图后正文显示不全 / 超长句折行哨兵 ──"
 python check_ui115.py
 
 echo
-echo "── 13/19 人设面板留白 / 回复中加号与侧边栏 / 全局模型设置分页 / 发送滚动 / 缩放抖动哨兵 ──"
+echo "── 13/20 人设面板留白 / 回复中加号与侧边栏 / 全局模型设置分页 / 发送滚动 / 缩放抖动哨兵 ──"
 python check_ui116.py
 
 echo
-echo "── 14/19 面板滑动误关闭 / 浅色胶囊底色改白哨兵 ──"
+echo "── 14/20 面板滑动误关闭 / 浅色胶囊底色改白哨兵 ──"
 python check_ui117.py
 
 echo
-echo "── 15/19 手机端 DevKit（设备内真编 APK / v2 签名器）哨兵 ──"
+echo "── 15/20 手机端 DevKit（设备内真编 APK / v2 签名器）哨兵 ──"
 python check_ui118.py
 
 echo
-echo "── 16/19 手机端 Office 文档生成（PDF / Word / PPT / Excel）哨兵 ──"
+echo "── 16/20 手机端 Office 文档生成（PDF / Word / PPT / Excel）哨兵 ──"
 python check_ui119.py
 
 echo
-echo "── 17/19 直存下载 / 工作目录按会话 / 自清理 / 发图贴底 / PPT 嵌图哨兵 ──"
+echo "── 17/20 直存下载 / 工作目录按会话 / 自清理 / 发图贴底 / PPT 嵌图哨兵 ──"
 python check_ui120.py
 
 echo
-echo "── 18/19 发送后贴底同步滚动 / 缩略图缓存（不再快速滚一下）哨兵 ──"
+echo "── 18/20 发送后贴底同步滚动 / 缩略图缓存（不再快速滚一下）哨兵 ──"
 python check_ui121.py
 
 echo
-echo "── 19/19 手机版全局人设（主人 12-24 原文 + 旧副本迁移）哨兵 ──"
+echo "── 19/20 手机版全局人设（主人 12-24 原文 + 旧副本迁移）哨兵 ──"
 python check_ui122.py
+
+echo
+echo "── 20/20 分气泡由她决定 / 文件图片各自气泡 / 停止与清后台不失忆哨兵 ──"
+python check_ui123.py

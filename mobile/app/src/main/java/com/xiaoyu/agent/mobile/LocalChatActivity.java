@@ -601,6 +601,13 @@ public class LocalChatActivity extends Activity {
         long lastTickAt;
         /** 【2026-12-23 加】本轮 generate_image 工具画出来的图片文件名（非空就挂到这条回复上） */
         final List<String> producedImages = new ArrayList<>();
+        /**
+         * 【1.1.23 加·每个文件独立气泡】本轮 send_file 交给主人的文件（每项 {name, where, size}）。
+         * 回复落地时随 assistant 消息存成 files 数组，重开会话也照样画成文件气泡。
+         */
+        final List<JSONObject> producedFiles = new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** 【1.1.23 加】上次写「在途草稿」的时间（节流 ~800ms，进程被杀也不丢已说出的部分） */
+        long lastDraftSave = 0L;
         /** 【1.1.13 加】这一轮是生图（不是聊天）：界面重建后走 finishImageTurn 收尾 */
         boolean imageTurn;
         /** 【1.1.13 加】界面不在时暂存生图结果（参考图 / 落盘文件名） */
@@ -746,6 +753,11 @@ public class LocalChatActivity extends Activity {
         sCurrent = this;
         /* 【1.1.13 加】后台有在途回合就把它接回这个新界面（见 attachLiveTurn）；没有才普通渲染 */
         if (!attachLiveTurn()) render();
+        /* 【1.1.23 加】上次进程被杀留下的半截回复已恢复进历史：告诉主人一声 */
+        if (draftRecovered) {
+            draftRecovered = false;
+            Toast.makeText(this, "上次没说完的回复已保留在聊天里", Toast.LENGTH_LONG).show();
+        }
 
         /**
          * 【2026-11-23 加·启动时静默查更新】
@@ -1266,16 +1278,23 @@ public class LocalChatActivity extends Activity {
             emptyLp.topMargin = Ui.dp(this, 16);
             list.addView(empty, emptyLp);
         } else {
+            renderTailBubble = null;
             for (int i = 0; i < msgs.length(); i++) {
                 JSONObject m = msgs.optJSONObject(i);
                 if (m == null) continue;
                 String role = m.optString("role", "assistant");
                 String content = flatText(m.opt("content"));
-                if (TextUtils.isEmpty(content)) continue;
+                List<String> imgNames = namesOf(m);
+                JSONArray fileArr = filesOf(m);
+                if (TextUtils.isEmpty(content) && (imgNames == null || imgNames.isEmpty())
+                        && (fileArr == null || fileArr.length() == 0)) continue;
+                String plain = content == null ? "" : content;
                 boolean hit = i == jumpTo
                         || (!hitQuery.isEmpty()
-                            && content.toLowerCase(Locale.CHINA).contains(hitQuery.toLowerCase(Locale.CHINA)));
-                TextView bubble = addBubble(role, content, i, hit, namesOf(m));
+                            && plain.toLowerCase(Locale.CHINA).contains(hitQuery.toLowerCase(Locale.CHINA)));
+                /* 【1.1.23 改·分气泡由她决定】renderMessageBubbles 把一条消息画成多个独立气泡：
+                 * 正文按她自己写的 [[气泡]] 标记分段；每张图、每个文件各自一个气泡。 */
+                TextView bubble = renderMessageBubbles(role, content, i, hit, imgNames, fileArr);
                 /**
                  * 【2026-11-23 加·语音条画在文字上面】
                  *
@@ -3351,6 +3370,136 @@ public class LocalChatActivity extends Activity {
         list.addView(rowWrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return b;
+    }
+
+    /**
+     * 【1.1.23 加·分气泡由她决定】她自己在正文里写 [[气泡]] 来切分聊天气泡（单独一行/行内都认）。
+     * 切分逻辑抽到 BubbleSplit（纯 Java、零 android 依赖），离机哨兵能直接 javac 真跑。
+     */
+    private static List<String> splitSegments(String content) {
+        return BubbleSplit.split(content);
+    }
+
+    /** 存档里的 files 数组（send_file 交出去的文件气泡）：每项 {name, where, size}。 */
+    private static JSONArray filesOf(JSONObject m) {
+        if (m == null) return null;
+        JSONArray arr = m.optJSONArray("files");
+        return (arr == null || arr.length() == 0) ? null : arr;
+    }
+
+    /**
+     * 【1.1.23 加】把一条消息画成若干独立气泡：
+     *   · 每个图片一个图片气泡；
+     *   · 正文按她写的 [[气泡]] 切段，每段一个文字气泡（代码围栏/表格/列表都留在同一段里）；
+     *   · 每个文件（send_file 交出去的）一个文件卡片气泡。
+     * 返回第一个气泡（语音条/思考框/搜索跳转挂在它上面），没有则返回 null。
+     */
+    private TextView renderMessageBubbles(String role, String content, int msgIndex, boolean hit,
+                                         List<String> imageNames, JSONArray files) {
+        TextView first = null;
+        boolean assistant = !"user".equals(role) && !"error".equals(role);
+        if (imageNames != null) {
+            for (String name : imageNames) {
+                File f = imageFile(name);
+                if (f == null) continue;
+                addImageBubble(f.getAbsolutePath(), role);
+            }
+        }
+        for (String seg : splitSegments(content)) {
+            TextView b = addBubble(role, seg, msgIndex, hit, null);
+            if (first == null) first = b;
+            if (assistant && b != null) renderTailBubble = b;
+        }
+        if (files != null) {
+            for (int k = 0; k < files.length(); k++) {
+                JSONObject fo = files.optJSONObject(k);
+                if (fo == null) continue;
+                TextView fb = addFileBubble(fo, role);
+                if (first == null) first = fb;
+            }
+        }
+        return first;
+    }
+
+    /** 【1.1.23 加】每张图片独立一个气泡（不再和文字挤在同一个气泡里）。 */
+    private void addImageBubble(final String absPath, String role) {
+        boolean me = "user".equals(role);
+        LinearLayout rowWrap = new LinearLayout(this);
+        rowWrap.setOrientation(LinearLayout.HORIZONTAL);
+        rowWrap.setGravity(me ? Gravity.END : Gravity.START);
+        rowWrap.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(this, 5);
+        box.setPadding(p, p, p, p);
+        box.setBackground(Ui.roundStroke(Ui.PANEL, Ui.LINE, 12, this));
+
+        int maxW = (int) (getResources().getDisplayMetrics().widthPixels * 0.58f);
+        ImageView iv = new ImageView(this);
+        iv.setAdjustViewBounds(true);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setMaxWidth(maxW);
+        iv.setMaxHeight((int) (getResources().getDisplayMetrics().heightPixels * 0.45f));
+        iv.setContentDescription("消息里的图片，点一下放大，长按保存");
+        /* 圆角：跟气泡的 12dp 一致，图片边角不再硬切 */
+        iv.setBackground(Ui.round(Ui.LINE, 10, this));
+        iv.setClipToOutline(true);
+        final String imgPath = absPath;
+        final String imgName = new File(absPath).getName();
+        iv.setOnClickListener(v -> openImageViewer(imgPath, imgName));
+        iv.setOnLongClickListener(v -> {
+            showImageMenu(imgPath, imgName);
+            return true;
+        });
+        loadImageInto(iv, absPath, maxW);
+        box.addView(iv);
+        rowWrap.addView(box, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        list.addView(rowWrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    /** 【1.1.23 加】每个文件独立一个卡片气泡（send_file 交出来的，已存在 下载/小鱼Agent/）。 */
+    private TextView addFileBubble(final JSONObject fo, String role) {
+        boolean me = "user".equals(role);
+        String name = fo.optString("name", "文件");
+        String where = fo.optString("where", "");
+        long size = fo.optLong("size", 0);
+        String whereShown = where.startsWith("Download/")
+                ? "下载/" + where.substring("Download/".length()) : where;
+
+        LinearLayout rowWrap = new LinearLayout(this);
+        rowWrap.setOrientation(LinearLayout.HORIZONTAL);
+        rowWrap.setGravity(me ? Gravity.END : Gravity.START);
+        rowWrap.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(this, 11);
+        box.setPadding(p, Ui.dp(this, 9), p, Ui.dp(this, 9));
+        box.setBackground(me ? Ui.round(Ui.ACCENT, 12, this)
+                : Ui.roundStroke(Ui.PANEL, Ui.LINE, 12, this));
+
+        TextView title = Ui.text(this, "📄 " + name, 14.5f, me ? 0xFFffffff : Ui.TEXT, true);
+        title.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.72f));
+        title.setSingleLine(false);
+        box.addView(title);
+        String sub = "";
+        if (!TextUtils.isEmpty(whereShown)) sub = "已存到 " + whereShown;
+        if (size > 0) sub += (sub.isEmpty() ? "" : " · ") + fmtBytes(size);
+        if (!sub.isEmpty()) {
+            TextView st = Ui.text(this, sub, 12f, me ? 0xFFE8F4FF : Ui.DIM, false);
+            st.setPadding(0, Ui.dp(this, 3), 0, 0);
+            box.addView(st);
+        }
+        box.setOnClickListener(v -> Toast.makeText(this,
+                whereShown.isEmpty() ? name : "文件在：" + whereShown, Toast.LENGTH_LONG).show());
+        rowWrap.addView(box, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        list.addView(rowWrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return title;
     }
 
     /** 老签名：临时气泡 / 错误提示用，默认不在历史里。 */
@@ -7359,6 +7508,7 @@ public class LocalChatActivity extends Activity {
                 try {
                     appendAssistantReply(target, turn, turn.finalReply);
                     save();
+                    clearDraft();
                 } catch (JSONException e) {
                     turn.finalReply = null;
                     turn.finalError = "无法保存模型回复";
@@ -7530,6 +7680,18 @@ public class LocalChatActivity extends Activity {
                     + "正文统一用 Markdown 子集：标题/段落/列表/代码块/表格(| a | b |)/--- 分页。"
                     + "所以主人要 PPT/PDF/Word/Excel 时，直接用这些工具做出来，再 send_file。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + officeCap;
+            /**
+             * 【1.1.23 加·说话节奏与分气泡】主人要求：
+             *   · 日常聊天：一段话不超过 15 个字，并且要分多个气泡发；
+             *   · 工作/汇报：可以自由决定分不分多个气泡（不受 15 字限制）。
+             * 分气泡由她自己决定：正文里写 [[气泡]] 就切一个独立气泡（标记本身不显示）。
+             */
+            String bubbleCap = "说话节奏与分气泡（重要）：你在正文里写 [[气泡]] 就是把话切成两个独立的聊天气泡显示"
+                    + "（标记本身不会给主人看到）。日常闲聊时：每段话不超过 15 个字，而且要把话拆成多个气泡来发"
+                    + "（比如：主人～(≧▽≦)\n[[气泡]]\n今天想吃米饭…）；"
+                    + "干活/汇报/技术回答时：不受 15 字限制，分不分多个气泡由你自己决定——想拆就在新一行写 [[气泡]]，不想拆就一整段说完。"
+                    + "[[气泡]] 只用来切文字，图片和文件会自动各自成气泡，不用给它写标记。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + bubbleCap;
             /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
@@ -8071,6 +8233,30 @@ public class LocalChatActivity extends Activity {
         Turn turn = cancelActiveTurn();
         if (turn == null) return;
         removeReplyBubble(turn);
+        /**
+         * 【1.1.23 改·点停止不再失忆】
+         *
+         * 原来这里直接删气泡就完了 —— 主人明明已经看到她说了一半，历史里却一个字都没有，
+         * 下一轮她完全不知道自己刚才说过什么（工具造的图/文件也白做了）。
+         * 现在把「已经产生的部分」（正文 / 思考 / 图 / 文件）当成一条 assistant 消息落进历史：
+         * 下一轮模型能看到自己上一条说到哪了，主人翻记录也还在。
+         */
+        String partial = turn.replyTarget != null ? turn.replyTarget : "";
+        if (partial.isEmpty() && turn.finalReply != null) partial = turn.finalReply;
+        boolean hasSomething = !TextUtils.isEmpty(partial.trim())
+                || !turn.producedImages.isEmpty() || !turn.producedFiles.isEmpty();
+        if (hasSomething) {
+            try {
+                appendAssistantReply(turn.session,
+                        turn, TextUtils.isEmpty(partial) ? "（已停止，这一条只有图片/文件）" : partial);
+                save();
+                scrollToBottomNext = true;
+                render();
+                scrollToBottomReliably();
+            } catch (JSONException ignored) {
+            }
+        }
+        clearDraft();
         setBusy(false);
     }
 
@@ -8217,6 +8403,9 @@ public class LocalChatActivity extends Activity {
          * 主人手指一按（哪怕是往上翻）立刻停手，不抢滚动。 */
         pinToBottomFor(900);
     }
+
+    /** 【1.1.23 加】render() 重画到最后一条 assistant 消息的最后一个正文气泡（「听她说」按钮与收尾用）。 */
+    private TextView renderTailBubble;
 
     /** 手指按屏幕就 ++；用来让「图片晚到自动贴底」在主人手动翻看时立刻让位。 */
     private int touchSeq = 0;
@@ -8759,6 +8948,8 @@ public class LocalChatActivity extends Activity {
         if (src == null || !src.isFile()) return null;
         try {
             final String where = copyToPublicDownloads(src);
+            /* 【1.1.23 加】记到本轮 producedFiles：回复落地时存进存档、在聊天里画成独立文件气泡 */
+            recordProducedFile(src, where);
             final String msg = "已保存到手机「" + where + "」：" + src.getName()
                     + "（" + fmtBytes(src.length()) + "）。主人不用再手动点保存，文件在系统「文件管理 → 下载 → 小鱼Agent」里。";
             ui.post(() -> Toast.makeText(this, "已保存到「" + where + "」", Toast.LENGTH_LONG).show());
@@ -8767,6 +8958,24 @@ public class LocalChatActivity extends Activity {
             final String err = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
             ui.post(() -> Toast.makeText(this, "直接保存没成：" + err + "，改用保存面板", Toast.LENGTH_LONG).show());
             return null;
+        }
+    }
+
+    /** 【1.1.23 加】把 send_file 交出去的文件记到当前回合（去重），并刷新在途草稿（防进程被杀丢文件记录）。 */
+    private void recordProducedFile(java.io.File src, String where) {
+        Turn t = activeTurn;
+        if (t == null || src == null || where == null) return;
+        try {
+            for (JSONObject o : t.producedFiles) {
+                if (where.equals(o.optString("where"))) return;
+            }
+            JSONObject fo = new JSONObject();
+            fo.put("name", src.getName());
+            fo.put("where", where);
+            fo.put("size", src.length());
+            t.producedFiles.add(fo);
+            writeTurnDraft(t);
+        } catch (Exception ignored) {
         }
     }
 
@@ -8972,7 +9181,10 @@ public class LocalChatActivity extends Activity {
             if (turn.shownReply < targetLen) {
                 int step = typeStep(targetLen - turn.shownReply, dt);
                 turn.shownReply = Math.min(targetLen, turn.shownReply + step);
-                turn.bubble.setText(ChatMd.render(turn.replyTarget.substring(0, turn.shownReply)));
+                /* 【1.1.23 加】流式期间先把 [[气泡]] 标记换行显示，不把标记本体露给主人；
+                 * 收尾 completeTurn 重画时再按标记真正拆成多个独立气泡 */
+                turn.bubble.setText(ChatMd.render(BubbleSplit.stripForStream(
+                        turn.replyTarget.substring(0, turn.shownReply))));
                 changed = true;
             } else if (turn.shownReply == 0 && turn.reasoning.length() > 0) {
                 turn.bubble.setText("思考中…");
@@ -8980,6 +9192,14 @@ public class LocalChatActivity extends Activity {
         }
 
         if (changed && atBottom) followBottom(turn);
+        /* 【1.1.23 加】吐字/思考有变化时节流写草稿（~800ms 一次）：清后台被杀也不丢已说出的字 */
+        if (changed) {
+            long nowMs = SystemClock.uptimeMillis();
+            if (nowMs - turn.lastDraftSave > 800L) {
+                turn.lastDraftSave = nowMs;
+                writeTurnDraft(turn);
+            }
+        }
 
         /* ── ③ 收尾判定 ── */
         boolean replyDrained = turn.shownReply >= turn.replyTarget.length();
@@ -9033,35 +9253,36 @@ public class LocalChatActivity extends Activity {
             turn.followCleanup = null;
         }
         setBusy(false);
-        if (turn.finalReply != null && !turn.finalReply.isEmpty()) {
-            /* 水位线可能因为 dt 截断停在差一两个字的位置，这里补一次，保证屏上是全文 */
-            /* 【1.1.11 改】最终回复带代码围栏 → 整块重画成代码框；否则照旧只换文字 */
-            if (ChatMd.hasCode(turn.finalReply) && turn.bubble != null
-                    && turn.bubble.getParent() instanceof LinearLayout) {
-                renderAssistantBody((LinearLayout) turn.bubble.getParent(), turn.bubble, turn.finalReply);
-            } else {
-                turn.bubble.setText(ChatMd.render(turn.finalReply));
-            }
-            if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
+        if (turn.finalReply != null && !turn.finalReply.isEmpty()
+                && ChatMd.hasCode(turn.finalReply) && turn.bubble != null
+                && turn.bubble.getParent() instanceof LinearLayout) {
+            /* 带代码围栏：先按老路径把代码框画上（随后统一重画仍会按 [[气泡]] 拆成多个气泡） */
+            renderAssistantBody((LinearLayout) turn.bubble.getParent(), turn.bubble, turn.finalReply);
+        } else if (turn.bubble != null && turn.finalReply != null && !turn.finalReply.isEmpty()) {
+            /* 收尾先按老路径把全文渲染到当前气泡（同一帧不闪空白），紧接着下面统一重画拆分 */
+            turn.bubble.setText(ChatMd.render(turn.finalReply));
         }
+        if (turn.thinkBody != null) turn.thinkBody.setText(turn.reasoning.toString());
         /**
-         * 【2026-12-23 加】这一轮 generate_image 画过图：气泡里得把图也画出来。
-         * 占位气泡是纯 TextView，挂不了 ImageView —— 直接整列重画一次，读的是刚落盘的存档
-         * （里面的 images 已经写进那条 assistant 消息了）。
+         * 【1.1.23 改·每段话 / 每张图 / 每个文件独立气泡】
+         *
+         * 流式时还是一个气泡在长（字一点点出来）；收尾这一次统一重画整列：
+         * render() 里按她自己写的 [[气泡]] 标记把正文拆成多个独立气泡，
+         * 图片/文件（producedImages/producedFiles 已经随消息落盘）也各画各的气泡。
+         * 存档里仍是一条 assistant 消息（上下文不变，只是显示拆开）。
          */
-        if (!turn.producedImages.isEmpty()) {
-            boolean atBottom = isNearBottom();
-            /* 【1.1.16】重画前明确「这次要到底」，别让 render() 去读 scrollMemory 旧坐标 */
-            scrollToBottomNext = true;
-            render();
-            if (atBottom) {
-                scrollToBottomReliably();
-                /* 【1.1.21 修】重画后每张图都是另开线程解码的，2.5 秒内持续贴底，
-                 * 免得第 2/3 张图落位时把最后几行字顶到屏幕外（主人碰屏幕就停）。 */
-                pinToBottomFor(2500);
-            }
-            return;
+        boolean atBottom = isNearBottom();
+        /* 【1.1.16】重画前明确「这次要到底」，别让 render() 去读 scrollMemory 旧坐标 */
+        scrollToBottomNext = true;
+        render();
+        if (atBottom) {
+            scrollToBottomReliably();
+            /* 【1.1.21 修】重画后图片是异步解码落位的，2.5 秒内持续贴底，
+             * 免得图落位把最后几行顶到屏幕外（主人碰屏幕就停）。 */
+            pinToBottomFor(2500);
         }
+        /* 【1.1.23 加】重画后拿最后一条正文气泡给「听她说」按钮当锚点 */
+        turn.bubble = renderTailBubble;
         /**
          * 【2026-11-23 加·她说完之后能出声】
          *
@@ -9160,6 +9381,8 @@ public class LocalChatActivity extends Activity {
             try {
                 appendAssistantReply(turn.session, turn, reply);
                 save();
+                /* 【1.1.23 加】回复已落进历史，在途草稿没用了 */
+                clearDraft();
             } catch (JSONException e) {
                 error = "无法保存模型回复";
                 reply = null;
@@ -9195,6 +9418,12 @@ public class LocalChatActivity extends Activity {
             for (String n : turn.producedImages) imgs.put(n);
             keep.put("images", imgs);
         }
+        /* 【1.1.23 加·每个文件独立气泡】本轮 send_file 交出去的文件也随消息存档 */
+        if (turn != null && !turn.producedFiles.isEmpty()) {
+            JSONArray fs = new JSONArray();
+            for (JSONObject fo : turn.producedFiles) fs.put(fo);
+            if (fs.length() > 0) keep.put("files", fs);
+        }
         session.messages.put(keep);
     }
 
@@ -9204,6 +9433,8 @@ public class LocalChatActivity extends Activity {
         turn.netDone = true;
         turn.ticking = false;
         endLiveTurn(turn);
+        /* 【1.1.23 加】这一轮失败收尾，在途草稿清掉（避免下次启动被当成半截回复恢复） */
+        clearDraft();
         if (turn.followCleanup != null) {
             turn.followCleanup.run();
             turn.followCleanup = null;
@@ -9470,6 +9701,152 @@ public class LocalChatActivity extends Activity {
 
     // ────────────────────────────── 存档 ──────────────────────────────
 
+    /* ────────────── 【1.1.23 加·在途草稿：停止/清后台/被杀都不失忆】 ──────────────
+     *
+     * 原来的落盘时机：
+     *   · 主人发消息那一刻，user 消息立刻进 session.messages 并 save()；
+     *   · assistant 回复要等「整个工具循环跑完、网络收完」的 finishTurn 才 append + save()。
+     * 所以工具调用中 / 长回复吐字中途，回复只在内存里的 Turn 上：
+     *   · 点「停止」：旧实现直接 removeReplyBubble，已说出的字全丢；
+     *   · 清后台把进程杀了：Turn 随进程没了，只剩一条没人答的 user 消息。
+     * 现在：
+     *   1) 流式/工具期间每 ~800ms 把当前回合的已产生内容（正文/思考/图/文件）写成
+     *      files/chat-draft.json（单线程顺序写，原子 rename）；
+     *   2) 启动时 loadHistory 后若没有活着的进程级回合（sLiveTurn==null），且该会话
+     *      最后一条还是 user 消息，就把草稿恢复成一条带 interrupted 标记的 assistant
+     *      消息并保存；之后正常结束（完成/失败/停止）都清草稿。
+     */
+    private static final java.util.concurrent.ExecutorService DRAFT_WRITER =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "xiaoyu-draft");
+                t.setDaemon(true);
+                return t;
+            });
+    private boolean draftRecovered;
+
+    private java.io.File draftFile() {
+        return new java.io.File(getFilesDir(), "chat-draft.json");
+    }
+
+    /** 把当前回合已产生的部分内容写进草稿（异步、顺序、原子替换）；空回合不写。 */
+    private void writeTurnDraft(final Turn turn) {
+        if (turn == null || turn.session == null || turn.cancelled) return;
+        try {
+            final String text = turn.replyTarget == null ? "" : turn.replyTarget;
+            final String think = turn.reasoning == null ? "" : turn.reasoning.toString();
+            final JSONArray imgs = new JSONArray();
+            for (String n : turn.producedImages) imgs.put(n);
+            final JSONArray files = new JSONArray();
+            for (JSONObject fo : turn.producedFiles) files.put(fo);
+            if (TextUtils.isEmpty(text) && TextUtils.isEmpty(think)
+                    && imgs.length() == 0 && files.length() == 0) {
+                return;
+            }
+            final JSONObject data = new JSONObject();
+            data.put("sessionId", turn.session.id);
+            data.put("text", text);
+            data.put("reasoning", think);
+            data.put("images", imgs);
+            data.put("files", files);
+            data.put("ts", System.currentTimeMillis());
+            final String json = data.toString();
+            final java.io.File f = draftFile();
+            DRAFT_WRITER.execute(() -> {
+                java.io.File tmp = new java.io.File(f.getParentFile(), f.getName() + ".tmp");
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+                    fos.write(json.getBytes(StandardCharsets.UTF_8));
+                    fos.flush();
+                } catch (Exception e) {
+                    try {
+                        tmp.delete();
+                    } catch (Exception ignored) {
+                    }
+                    return;
+                }
+                if (!tmp.renameTo(f)) {
+                    try {
+                        tmp.delete();
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 回复已经落进历史（完成/失败/取消/停止）后把草稿清掉。 */
+    private void clearDraft() {
+        final java.io.File f = draftFile();
+        DRAFT_WRITER.execute(() -> {
+            try {
+                f.delete();
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    /**
+     * 启动恢复：上次进程死在半路（清后台/被系统杀）留下的草稿 → 变成一条 assistant 消息。
+     * 只有会话最后一条还是 user（说明回复还没落盘过）才恢复，避免重复；恢复后立刻 save 并删草稿。
+     */
+    private void recoverDraft() {
+        java.io.File f = draftFile();
+        if (!f.isFile()) return;
+        if (sLiveTurn != null) return;
+        try {
+            String raw = new String(readAllBytes(f), StandardCharsets.UTF_8);
+            JSONObject d = new JSONObject(raw);
+            String sid = d.optString("sessionId", "");
+            String text = d.optString("text", "");
+            String think = d.optString("reasoning", "");
+            JSONArray imgs = d.optJSONArray("images");
+            JSONArray files = d.optJSONArray("files");
+            boolean hasAny = !TextUtils.isEmpty(text) || !TextUtils.isEmpty(think)
+                    || (imgs != null && imgs.length() > 0)
+                    || (files != null && files.length() > 0);
+            if (hasAny && !sid.isEmpty()) {
+                Session target = null;
+                for (Session s : sessions) {
+                    if (s.id.equals(sid)) {
+                        target = s;
+                        break;
+                    }
+                }
+                if (target != null && target.messages.length() > 0) {
+                    JSONObject last = target.messages.optJSONObject(target.messages.length() - 1);
+                    if (last != null && "user".equals(last.optString("role"))) {
+                        JSONObject keep = new JSONObject().put("role", "assistant")
+                                .put("content", TextUtils.isEmpty(text) ? "（上一条回复被中断了，没来得及说完）" : text);
+                        if (!TextUtils.isEmpty(think)) keep.put("reasoning", think);
+                        if (imgs != null && imgs.length() > 0) {
+                            JSONArray a = new JSONArray();
+                            for (int k = 0; k < imgs.length(); k++) a.put(imgs.optString(k));
+                            keep.put("images", a);
+                        }
+                        if (files != null && files.length() > 0) {
+                            JSONArray fa = new JSONArray();
+                            for (int k = 0; k < files.length(); k++) {
+                                JSONObject fo = files.optJSONObject(k);
+                                if (fo != null) fa.put(fo);
+                            }
+                            if (fa.length() > 0) keep.put("files", fa);
+                        }
+                        keep.put("interrupted", true);
+                        target.messages.put(keep);
+                        save();
+                        draftRecovered = true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                f.delete();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void save() {
         if (storeReadOnly) return;
         FileOutputStream out = null;
@@ -9583,6 +9960,8 @@ public class LocalChatActivity extends Activity {
             }
             sessions.addAll(loaded);
             activeSession = selected != null ? selected : loaded.get(0);
+            /* 【1.1.23 加】进程死在半路留下的在途草稿 → 补成 assistant 消息，不再「失忆」 */
+            recoverDraft();
             return;
         } catch (FileNotFoundException e) {
             File base = store.getBaseFile();

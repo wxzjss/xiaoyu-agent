@@ -7,7 +7,7 @@
   2. OLD_DEFAULT_PERSONA 保留为上一版（1.1.11）原文，且只在「与旧内置人设完全相同」时才清理
      （K_SYS 全局 + 会话 persona 两处迁移），主人自己改过的人设不受影响；
   3. personaFor 的回落链没变：会话 → 全局 K_SYS → 内置 DEFAULT_PERSONA；
-  4. 版本号按主人要求不动（仍 1.1.22 / versionCode 60）。
+  4. versionCode 不回退（≥ 60；人设修订那次按主人要求没升版，后续版本正常升）。
 """
 import re
 import sys
@@ -82,8 +82,13 @@ def main():
        'String global = sp.getString(K_SYS, "").trim();' in src
        and "return global.isEmpty() ? DEFAULT_PERSONA : global;" in src)
     g = GRADLE.read_text(encoding="utf-8")
-    ok("版本号按主人要求不动：1.1.22 / versionCode 60",
-       "versionName '1.1.22'" in g and "versionCode 60" in g)
+    m_name = re.search(r"versionName\s+'([0-9.]+)'", g)
+    m_code = re.search(r"versionCode\s+(\d+)", g)
+    # 人设那次修订按主人要求没升版；后续版本（1.1.23+）正常升版。这里只守「不能比 60 还旧」。
+    ok("versionCode 不回退（≥ 60，当前 1.1.x）",
+       m_name is not None and m_code is not None and int(m_code.group(1)) >= 60
+       and m_name.group(1).startswith("1.1."),
+       str(g[:0]) or "versionName/versionCode 不对")
 
     print()
     print("passed=%d failed=%d" % (passed, failed))

@@ -6197,7 +6197,7 @@
           <!-- 【2026-11-28 加·主动拍一张】跟「最近看过」不是一回事：那个是回看她
                以前看过的帧，这个是主人让她现在看一眼，拍完直接挂成附件。 -->
           <button type="button" role="menuitem" id="pickScreen" title="让她看一眼你现在的屏幕，拍下来的图会挂到这条消息上">
-            <span class="ico">📷</span><span>拍一张屏幕</span><span class="sub">给她看</span>
+            <span class="ico">📷</span><span>拍屏</span><span class="sub">给她看</span>
           </button>
           <button type="button" role="menuitem" id="logDownload" class="logItem" title="把这个会话的原始记录和附件打成一个压缩包下载">
             <span class="ico">📦</span><span>下载日志</span><span class="sub">.zip</span>
@@ -21540,19 +21540,16 @@ function openCfgMenu(which) {
       nm.style.overflow = 'hidden';
       nm.style.textOverflow = 'ellipsis';
       b.appendChild(nm);
-      b.onclick = () => setSessionCfg({ modelId: m.id === cfgState.modelId && cfgState.isModelCustom ? '' : m.id });
+      b.onclick = () => {
+        /* 已自定义到它 → 再点一下回默认；没自定义且点的就是当前默认模型 → 关掉菜单就行（不改配置） */
+        if (cfgState.isModelCustom) setSessionCfg({ modelId: m.id === cfgState.modelId ? '' : m.id });
+        else if (m.active) closeCfgMenu();
+        else setSessionCfg({ modelId: m.id });
+      };
       cfgMenuList.appendChild(b);
     }
-    // 回默认
-    const back = document.createElement('button');
-    back.type = 'button';
-    back.className = 'cfgMenuItem';
-    back.innerHTML = '<span class="ck">' + (cfgState.isModelCustom ? '' : '✓') + '</span>';
-    const t = document.createElement('span');
-    t.textContent = '默认（跟右上角一致）';
-    back.appendChild(t);
-    back.onclick = () => setSessionCfg({ modelId: '' });
-    cfgMenuList.appendChild(back);
+    /* 【2026-12-24 删·主人】不再单列「默认（跟右上角一致）」：默认时列表里那个
+     * 同名模型已经打了勾，再挂一个「默认」就两个勾并排。点那个模型本身就是回默认。 */
   } else {
     cfgMenuHead.textContent = '换思考强度（只影响这个会话）';
     const levels = cfgState.sessionId === sessionId ? (cfgState.levels || []) : [];
@@ -24720,6 +24717,19 @@ setInterval(async () => {
  */
 const skinState = { on: false, settings: { surface: .2, veil: .14, playbackRate: 1 }, hasVideo: false, allowMobileVideo: false };
 
+/* 【2026-12-24 加·预设统一】面板暗度 / 蒙版 / 音乐三件套的预设值只在这里写一份：
+ * 右下角小面板与【外观 → 背景】共用同一套（主人 12-24 钦点的新数值）。 */
+const SKIN_PRESETS = {
+  native: { surface: .95, veil: .95, musicVolume: 0 },
+  balanced: { surface: .45, veil: .20, musicVolume: .15 },
+  clear: { surface: 0, veil: 0, musicVolume: .15 },
+  default: { surface: .20, veil: .14, musicVolume: .15 },
+};
+const skinSubs = new Set();
+function notifySkin() {
+  for (const f of Array.from(skinSubs)) { try { f(); } catch {} }
+}
+
 const skinVideoEl = document.getElementById('bgVideo');
 const skinKnobEl = document.getElementById('skinKnob');
 const skinPanelEl = document.getElementById('skinPanel');
@@ -24737,7 +24747,65 @@ function applySkinVars() {
   if (out) {
     out.textContent = `暗色 面板 ${Math.round((Number.isFinite(s) ? s : .2) * 100)}% · 蒙版 ${Math.round((Number.isFinite(v) ? v : .14) * 100)}%`;
   }
+  try { notifySkin(); } catch {}
 }
+
+/* 【2026-12-24 加】套用一套预设：面板暗度 / 蒙版 / 音乐三样一起改、一起存 */
+function applySkinPreset(name) {
+  const p = SKIN_PRESETS[name];
+  if (!p) return;
+  skinState.settings.surface = p.surface;
+  skinState.settings.veil = p.veil;
+  skinState.settings.musicVolume = p.musicVolume;
+  applySkinVars();
+  try {
+    musState.volume = p.musicVolume;
+    if (musicEl) musicEl.volume = p.musicVolume;
+    paintMusicUI();
+    if (musState.on && musState.bound && musState.hasMusic) musicStart(); else musicStop();
+  } catch {}
+  try {
+    fetch('/api/skin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ surface: p.surface, veil: p.veil, musicVolume: p.musicVolume }),
+    }).then((x) => x.json())
+      .then((r) => { if (r && !r.error && r.settings) skinState.settings = { ...skinState.settings, ...r.settings }; })
+      .catch(() => {});
+  } catch {}
+  try { notifySkin(); } catch {}
+}
+
+/* 【2026-12-24 加·外观中心（模块脚本）用的小桥】模块拿不到这里的变量，
+ * 这里把读/写/套预设挂到 window 上；外观里的「背景」页就调这几个。 */
+window.__xySkin = {
+  state() {
+    const s = Number(skinState.settings.surface);
+    const v = Number(skinState.settings.veil);
+    let mv = 0;
+    try { mv = Number(musState.volume); } catch {}
+    if (!Number.isFinite(mv)) mv = 0;
+    return {
+      surface: Number.isFinite(s) ? s : .2,
+      veil: Number.isFinite(v) ? v : .14,
+      music: Number.isFinite(mv) ? mv : 0,
+    };
+  },
+  set(key, v, persist) {
+    const x = Math.max(0, Math.min(1, Number(v) || 0));
+    if (key === 'surface' || key === 'veil') {
+      pushSkinSettings({ [key]: x }, !!persist);
+    } else if (key === 'music') {
+      if (persist) pushMusic({ musicVolume: x });
+      else {
+        try { musState.volume = x; if (musicEl) musicEl.volume = x; paintMusicUI(); } catch {}
+      }
+    }
+    try { notifySkin(); } catch {}
+  },
+  preset(name) { applySkinPreset(name); },
+  on(fn) { if (typeof fn === 'function') skinSubs.add(fn); },
+};
 
 function teardownSkin() {
   skinState.on = false;
@@ -24886,14 +24954,11 @@ if (skinPanelEl) {
   skinPanelEl.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-pre]');
     if (b) {
-      const pre = b.dataset.pre;
-      const presets = { native: { surface: .85, veil: .5 }, balanced: { surface: .2, veil: .14 }, clear: { surface: 0, veil: 0 } };
-      if (presets[pre]) pushSkinSettings(presets[pre], true);
+      applySkinPreset(b.dataset.pre);
       return;
     }
     if (e.target.closest('#skReset')) {
-      const d = { surface: .2, veil: .14 };
-      pushSkinSettings(d, true);
+      applySkinPreset('default');
     }
   });
   // Esc 收起；点面板外面也收起
@@ -24949,6 +25014,7 @@ function paintMusicUI() {
   }
   const sk = document.getElementById('skMusic');
   if (sk) sk.value = String(Math.round((musState.volume || 0) * 100));
+  try { notifySkin(); } catch {}
 }
 
 /** 真要出声：设音量、设源、开播。被拦就把「等交互」的旗子插上。 */
@@ -25013,6 +25079,10 @@ async function refreshMusic() {
 
 async function pushMusic(patch) {
   Object.assign(musState, patch);
+  /* 【2026-12-24 补】pushSkinSettings 会把整份 skinState.settings 写回；音乐音量在这里也记一份，
+   * 免得拖完音乐再拖面板暗度时，把刚调好的音乐音量用旧值覆盖掉。 */
+  if (patch && 'musicVolume' in patch) skinState.settings.musicVolume = patch.musicVolume;
+  if (patch && 'musicOn' in patch) skinState.settings.musicOn = patch.musicOn;
   paintMusicUI();
   if (musState.on && musState.bound && musState.hasMusic) musicStart();
   else musicStop();

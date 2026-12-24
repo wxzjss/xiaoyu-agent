@@ -107,7 +107,7 @@ export function readSkin() {
   } catch {}
   return {
     surface: clampNum(raw.surface, 0, 1, DEFAULTS.surface),
-    veil: clampNum(raw.veil, 0, 0.8, DEFAULTS.veil),
+    veil: clampNum(raw.veil, 0, 1, DEFAULTS.veil),
     playbackRate: clampNum(raw.playbackRate, 0.25, 4, DEFAULTS.playbackRate),
     file: typeof raw.file === 'string' ? raw.file.trim() : '',
     // 没写过就当开（老版本 skin.json 里没这几个键，升级上来也该有音乐）
@@ -125,7 +125,7 @@ export function writeSkin(patch) {
   const next = { ...cur };
   const p = patch && typeof patch === 'object' ? patch : {};
   if ('surface' in p) next.surface = clampNum(p.surface, 0, 1, cur.surface);
-  if ('veil' in p) next.veil = clampNum(p.veil, 0, 0.8, cur.veil);
+  if ('veil' in p) next.veil = clampNum(p.veil, 0, 1, cur.veil);
   if ('playbackRate' in p) next.playbackRate = clampNum(p.playbackRate, 0.25, 4, cur.playbackRate);
   if ('file' in p) next.file = typeof p.file === 'string' ? p.file.trim() : '';
   if ('musicOn' in p) next.musicOn = Boolean(p.musicOn);

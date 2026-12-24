@@ -302,8 +302,8 @@ const reviewDoc = read('docs/frontend-candidate-a-review.md');
    *   ⑥ 后端接口回的是 dataUrl 而不是 path = 附件链路只认 path，挂不上 */
   const srvNC = stripComments(read('src/server.mjs'));
 
-  t.ok('① 加号菜单里有「拍一张屏幕」入口',
-    /id="pickScreen"/.test(htmlNC) && /拍一张/.test(htmlNC));
+  t.ok('① 加号菜单里有「拍屏」入口',
+    /id="pickScreen"[\s\S]{0,200}?<span>拍屏<\/span>/.test(htmlNC));
   t.ok('① 入口有子标题说明干什么（不然跟「图片」分不清）',
     /id="pickScreen"[\s\S]{0,220}?<span class="sub">/.test(htmlNC));
 

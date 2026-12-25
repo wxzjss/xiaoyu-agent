@@ -1,5 +1,17 @@
 # 变更记录
 
+## 1.1.26（2026-12-25）
+
+- **手机版：发图不再限制 4 张 + 发来的文件点一下直接看（SVG 直接渲染）**
+  - **发图不限张数**：`addPendingImage` 里 `pendingImages.size() >= 4` 的闸门和「一次最多带 4 张图」Toast 删除，挂多少收多少；缩略图条包一层横向滚动（`attachScroll`），新加的图增量追加 `appendAttachCell`（不再每来一张就把前面的缩略图全重新解码一遍）；单张体积保护照旧（`shrinkToFile` 长边 1280 / JPEG q85）。
+  - **文件气泡点一下直接看**：`addFileBubble` 点击原来只弹 Toast 报路径，现在走 `openProducedFile` → 后台 `resolveProducedFile`（绝对路径 / 公共下载目录 / `Download/小鱼Agent/<名>` / API 29+ 查 `MediaStore.Downloads` 拷到 `cacheDir/preview` 兜底）→ `openFilePreview`（图片全屏看图，文本 / PDF / Word 提取正文）。
+  - **SVG 直接渲染**：新增 `isSvgFileName` + `openSvgPreview`（离线 WebView、关 JS、禁文件/内容访问，SVG 以 base64 data URL 塞进 `<img>` 渲染，可双指缩放；不进 `isImageFileName`，位图路径不会拿到空图）；`mimeOfName` 认 `.svg`；`closeViewer` 销毁 WebView。
+  - **用其他应用打开**：预览页 ⋮ 新增这一项 —— `LocalFileProvider` 新增 `share` 段（`cacheDir/share`），`openWithOtherApp` 拷副本后用 `content://` + 临时读权限交给系统选择器，zip / 音视频等应用内没预览器的类型也能开。
+  - 哨兵：新增 `check_ui126.py`（21 项），`run.sh` 扩为 23 步；旧哨兵版本断言同步 1.1.26 / versionCode 64。
+- **电脑版：一条消息带几张图不再设上限**
+  - `src/attach.mjs` 的 `inflateImages` 删掉 `MAX_IMGS = 4` 截断和「还有 N 张图没塞进上下文」省略提示，`_images` 有几张就编几张进 content；单张 8MB 的体积守卫保留（超了跳过那一张，路径仍在正文里）。
+  - 门禁：新增 `scripts/check-msg-images.mjs`（真跑 7 张 / 12 张全部变成 `image_url`）。
+
 ## 1.1.25（2026-12-24）
 
 - **手机版：工具详情框内可滚可收起 + 新气泡清掉「正在等待回复…」+ 做完工作必须汇报 + 会话里 AI 能看到【上下文长度 / 上下文总长度】**

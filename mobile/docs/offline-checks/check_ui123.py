@@ -135,9 +135,9 @@ def main():
     ok("loadHistory 调 recoverDraft，onCreate 提示已恢复",
        "recoverDraft();" in body_of(src, "loadHistory") and "draftRecovered" in src
        and "上次没说完的回复已保留在聊天里" in raw)
-    ok("版本号升到 1.1.25 / versionCode 63",
-       "versionName '1.1.25'" in GRADLE.read_text(encoding="utf-8")
-       and "versionCode 63" in GRADLE.read_text(encoding="utf-8"))
+    ok("版本号升到 1.1.26 / versionCode 64",
+       "versionName '1.1.26'" in GRADLE.read_text(encoding="utf-8")
+       and "versionCode 64" in GRADLE.read_text(encoding="utf-8"))
 
     print("== 五、真跑 BubbleSplit（javac + java） ==")
     java_home = os.environ.get("JAVA_HOME", r"D:/jdk21/jdk-21.0.12.1+1")

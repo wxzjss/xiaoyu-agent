@@ -740,29 +740,69 @@ export default function LogView() {
     prevCountRef.current = count;
   }, [count]);
 
-  /* 「再往前看」：补完把视口还到「离底同样的距离」，一像素都不跳 */
+  /**
+   * 【2026-12-25 改·「↑ 再往前看 100 轮（还有 N 轮没显示）」这颗按钮删掉，改成滚到顶自动补】
+   *
+   * 主人原话：「改成随滚轮滚动，自动加载，不要这个提示按钮了」。
+   *
+   * 旧按钮的两处毛病：① 顶上常年挂着一颗「还有 333 轮没显示」，像半成品；
+   * ② 补历史必须精确点它，滚到顶再多滚一格什么都不发生，手感是断的。
+   *
+   * 现在只有一个入口：**主人滚到（或滚近）最顶就补下一段**，补完把视口还到
+   * 「离底同样的距离」—— 他正看着的那条一个字都不挪，只是上面多了一截。
+   * 一直往上滚就一直补，补到 `start === 0`（真到了最早那句）自然停。
+   *
+   * 三条安全线：
+   *   · `OLDER_TRIGGER` 只认「离顶 240px 以内」，太早触发会在中途不停补，反而卡；
+   *   · `olderPending` 防重入 —— 一次补历史要等 React 换完 DOM 才落地，
+   *     期间滚轮还会再发几发 scroll，不防就是一次补十几段（真机能把主线程顶住）；
+   *   · 视口起不来时（内容比视口还矮、scrollTop 恒为 0，用户没得滚）也补一次，
+   *     否则短会话反而永远看不见前面的历史。
+   */
+  const OLDER_STEP = 100;
+  const OLDER_TRIGGER = 240;
+  /** 渲染期就把「当前窗口起点」记进 ref：滚动回调是 [] 依赖，拿不到最新的 merged.start */
+  const startRef = useRef(0);
+  startRef.current = merged.start;
+  const olderPending = useRef(false);
+
   useLayoutEffect(() => {
+    const el = listRef.current || document.getElementById('log');
+    if (!el) return;
+    const tryLoad = () => {
+      if (startRef.current <= 0) return;
+      if (olderPending.current) return;
+      olderPending.current = true;
+      /* 先记「离底多远」，换完 DOM 由下面那个 effect 按这个数还原 —— 一像素都不跳 */
+      keepFromBottom.current = el.scrollHeight - el.scrollTop;
+      /* 【保险】万一 start 没变（比如刚好同一批被别处改回原值），下面那个 effect 不会跑，
+       * 锁就永远开着、以后再也补不了。给一个兜底解锁，超时后放行。 */
+      setTimeout(() => { olderPending.current = false; }, 1500);
+      setWindowStart(snap.sid, Math.max(0, startRef.current - OLDER_STEP));
+    };
+    const onScrollNearTop = () => {
+      if (el.scrollTop > OLDER_TRIGGER) return;
+      tryLoad();
+    };
+    el.addEventListener('scroll', onScrollNearTop, { passive: true });
+    /* 【兜底】整个窗口比视口还矮 → 滚不动 → scroll 永远不会来，但上面明明还有历史 */
+    if (el.scrollTop <= 0 && el.scrollHeight <= el.clientHeight + 8) tryLoad();
+    return () => el.removeEventListener('scroll', onScrollNearTop);
+  }, [snap.sid, merged.start]);
+
+  /* 补完把视口还到「离底同样的距离」，一像素都不跳；顺手解掉重入锁 */
+  useLayoutEffect(() => {
+    olderPending.current = false;
     const el = listRef.current;
     if (!el || keepFromBottom.current == null) return;
     writeTop(el.scrollHeight - keepFromBottom.current);
     keepFromBottom.current = null;
   }, [merged.start]);
 
-  const onLoadEarlier = () => {
-    const el = listRef.current;
-    if (el) keepFromBottom.current = el.scrollHeight - el.scrollTop;
-    setWindowStart(snap.sid, Math.max(0, merged.start - 100));
-  };
-
   const lastItem = merged.items.length ? merged.items[merged.items.length - 1] : null;
 
   return (
     <>
-      {merged.start > 0 ? (
-        <button type="button" className="loadEarlier" onClick={onLoadEarlier}>
-          {'↑ 再往前看 100 轮（还有 ' + merged.start + ' 轮没显示）'}
-        </button>
-      ) : null}
       {rows.map((r) => (
         /**
          * 【2026-11-12 加·行 key 带上会话身份】

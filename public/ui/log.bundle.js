@@ -10603,20 +10603,41 @@
       }
       prevCountRef.current = count;
     }, [count]);
+    const OLDER_STEP = 100;
+    const OLDER_TRIGGER = 240;
+    const startRef = (0, import_react16.useRef)(0);
+    startRef.current = merged.start;
+    const olderPending = (0, import_react16.useRef)(false);
     (0, import_react16.useLayoutEffect)(() => {
+      const el = listRef.current || document.getElementById("log");
+      if (!el) return;
+      const tryLoad = () => {
+        if (startRef.current <= 0) return;
+        if (olderPending.current) return;
+        olderPending.current = true;
+        keepFromBottom.current = el.scrollHeight - el.scrollTop;
+        setTimeout(() => {
+          olderPending.current = false;
+        }, 1500);
+        setWindowStart(snap.sid, Math.max(0, startRef.current - OLDER_STEP));
+      };
+      const onScrollNearTop = () => {
+        if (el.scrollTop > OLDER_TRIGGER) return;
+        tryLoad();
+      };
+      el.addEventListener("scroll", onScrollNearTop, { passive: true });
+      if (el.scrollTop <= 0 && el.scrollHeight <= el.clientHeight + 8) tryLoad();
+      return () => el.removeEventListener("scroll", onScrollNearTop);
+    }, [snap.sid, merged.start]);
+    (0, import_react16.useLayoutEffect)(() => {
+      olderPending.current = false;
       const el = listRef.current;
       if (!el || keepFromBottom.current == null) return;
       writeTop(el.scrollHeight - keepFromBottom.current);
       keepFromBottom.current = null;
     }, [merged.start]);
-    const onLoadEarlier = () => {
-      const el = listRef.current;
-      if (el) keepFromBottom.current = el.scrollHeight - el.scrollTop;
-      setWindowStart(snap.sid, Math.max(0, merged.start - 100));
-    };
     const lastItem = merged.items.length ? merged.items[merged.items.length - 1] : null;
     return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
-      merged.start > 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("button", { type: "button", className: "loadEarlier", onClick: onLoadEarlier, children: "\u2191 \u518D\u5F80\u524D\u770B 100 \u8F6E\uFF08\u8FD8\u6709 " + merged.start + " \u8F6E\u6CA1\u663E\u793A\uFF09" }) : null,
       rows.map((r) => (
         /**
          * 【2026-11-12 加·行 key 带上会话身份】

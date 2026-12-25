@@ -225,8 +225,8 @@ def main():
 
     print("== 六、版本号 ==")
     g = GRADLE.read_text(encoding="utf-8")
-    ok("版本号升到 1.1.26 / versionCode 64",
-       "versionName '1.1.26'" in g and "versionCode 64" in g)
+    ok("版本号升到 1.1.27 / versionCode 65",
+       "versionName '1.1.27'" in g and "versionCode 65" in g)
 
     print("== 七、真跑 ReplyGate + BubbleSplit.splitLive（javac + java） ==")
     java_home = os.environ.get("JAVA_HOME", r"D:/jdk21/jdk-21.0.12.1+1")

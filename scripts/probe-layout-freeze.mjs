@@ -93,7 +93,10 @@ for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
     await cdp.send('Tracing.start', { categories: 'devtools.timeline,disabled-by-default-devtools.timeline.invalidationTracking', transferMode: 'ReportEvents' });
     await cdp.eval('window.__long = { n: 0, max: 0 }; return 1;');
     const t0 = Date.now();
-    await cdp.eval('var b = document.querySelector(".loadEarlier"); if (b) b.click(); return 1;');
+    /* 【2026-12-25 改】「↑ 再往前看」按钮已删，补历史的入口换成「滚到顶」。
+     * 这里照样把 #log 拉回顶部并补一发 scroll（跟主人滚轮滚到顶等价），
+     * 测的还是同一件事：补一批历史要花多久、会不会冻住主线程。 */
+    await cdp.eval('var lg = document.getElementById("log"); if (lg) { lg.scrollTop = 0; lg.dispatchEvent(new Event("scroll")); } return 1;');
     await sleep(20000);
     await cdp.send('Tracing.end');
     await Promise.race([done, sleep(15000)]);

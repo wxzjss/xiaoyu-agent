@@ -173,10 +173,10 @@ def main():
     ok("ToolLoop 有 lastPromptTokens 记账",
        "private int lastPromptTokens = 0;" in loop_src and "public int lastPromptTokens()" in loop_src)
 
-    print("== 五、版本号 1.1.26 / versionCode 64 ==")
+    print("== 五、版本号 1.1.27 / versionCode 65 ==")
     g = GRADLE.read_text(encoding="utf-8")
-    ok("版本号升到 1.1.26 / versionCode 64",
-       "versionName '1.1.26'" in g and "versionCode 64" in g)
+    ok("版本号升到 1.1.27 / versionCode 65",
+       "versionName '1.1.27'" in g and "versionCode 65" in g)
 
     print("== 六、真跑 ContextMeter（javac + java） ==")
     java_home = os.environ.get("JAVA_HOME", r"D:/jdk21/jdk-21.0.12.1+1")

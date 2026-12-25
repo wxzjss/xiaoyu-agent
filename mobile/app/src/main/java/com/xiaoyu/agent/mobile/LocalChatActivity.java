@@ -1177,8 +1177,13 @@ public class LocalChatActivity extends Activity {
         LinearLayout composer = Ui.column(this, 0);
         composer.setPadding(bp, Ui.dp(this, 8), bp, Ui.dp(this, 6));
         composer.setBackgroundColor(0x00FFFFFF);
-        LinearLayout bar2 = Ui.row(this);
-        bar2.setGravity(Gravity.BOTTOM);
+        /* 【1.1.27 改·输入框变高时 + / 发送 不许往上跑】
+         * 原来输入行是 LinearLayout(HORIZONTAL) + 输入框 width=0 weight=1：
+         * 输入框多行变高时，带 weight 的子项第一轮测量宽度是 0、高度按 maxLines 顶满，
+         * 行高和子项的实际高度对不上，按钮就会随输入框变高往上移位（主人 12-25 截图报的）。
+         * 改成 FrameLayout：输入框 MATCH_PARENT 宽、底部对齐，+ 与发送各自 gravity=BOTTOM，
+         * 父高度由输入框撑开，三个孩子永远贴同一条底边 —— 不依赖 weight/gravity 的传递。 */
+        android.widget.FrameLayout bar2 = new android.widget.FrameLayout(this);
 
         /* 【0.9.55】待发图片条必须排在输入行**上面**：先加它，再加 bar2。
          * 顺序反了缩略图会掉到输入框底下（见下方那段注释）。 */
@@ -1215,8 +1220,9 @@ public class LocalChatActivity extends Activity {
         plusBtn.setBackground(Ui.roundStroke(Ui.fieldSolid(), Ui.LINE, 14, this));
         plusBtn.setContentDescription("更多功能：导入文件、会话记忆、设置");
         plusBtn.setOnClickListener(v -> openPlusSheet());
-        LinearLayout.LayoutParams plusParams = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        android.widget.FrameLayout.LayoutParams plusParams = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
         plusParams.rightMargin = Ui.dp(this, 8);
         bar2.addView(plusBtn, plusParams);
 
@@ -1232,7 +1238,11 @@ public class LocalChatActivity extends Activity {
         input.setMaxLines(5);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        bar2.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        android.widget.FrameLayout.LayoutParams inputParams = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        inputParams.leftMargin = Ui.dp(this, 54);
+        inputParams.rightMargin = Ui.dp(this, 74);
+        bar2.addView(input, inputParams);
 
         /* 【2026-12-23 删·主人要求去掉「说话」按钮】
          * 它常驻在输入框和发送之间，把输入框挤窄了一大截；语音功能本身不带按钮了，
@@ -1241,10 +1251,29 @@ public class LocalChatActivity extends Activity {
         sendBtn = Ui.button(this, "发送", true);
         sendBtn.setMinHeight(Ui.dp(this, 50));
         sendBtn.setMinWidth(Ui.dp(this, 66));
-        LinearLayout.LayoutParams sbp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 0);
+        android.widget.FrameLayout.LayoutParams sbp = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.END);
         sbp.leftMargin = Ui.dp(this, 8);
         bar2.addView(sendBtn, sbp);
+        /* 按钮宽度会随「发送/停止」、系统字号变化：实测到宽度变了就同步输入框的左右让位，
+         * 否则文字放大后按钮会压到输入框上。 */
+        View.OnLayoutChangeListener syncInputMargins = (v, l, t, r, b, ol, ot, or, ob) -> {
+            if (input == null) return;
+            int lw = plusBtn.getWidth() + Ui.dp(this, 8);
+            int rw = sendBtn.getWidth() + Ui.dp(this, 8);
+            ViewGroup.LayoutParams cur = input.getLayoutParams();
+            if (cur instanceof android.widget.FrameLayout.LayoutParams) {
+                android.widget.FrameLayout.LayoutParams flp = (android.widget.FrameLayout.LayoutParams) cur;
+                if (flp.leftMargin != lw || flp.rightMargin != rw) {
+                    flp.leftMargin = lw;
+                    flp.rightMargin = rw;
+                    input.setLayoutParams(flp);
+                }
+            }
+        };
+        plusBtn.addOnLayoutChangeListener(syncInputMargins);
+        sendBtn.addOnLayoutChangeListener(syncInputMargins);
         sendBtn.setOnClickListener(v -> {
             if (activeTurn == null) send();
             else stopTurn();
@@ -3294,10 +3323,44 @@ public class LocalChatActivity extends Activity {
                 tv.setTextColor(Ui.TEXT);
                 tv.setLineSpacing(Ui.dp(this, 3), 1f);
                 tv.setMaxWidth(maxW);
+                tuneBubbleMinWidth(tv, maxW);
                 tv.setTag("codeSeg");
                 box.addView(tv);
             }
         }
+    }
+
+    /**
+     * 【1.1.27 加·气泡最小宽度按实际文本兜底】
+     *
+     * 短句（如「小鱼在呢！」）在 WRAP_CONTENT 祖先链里第一次测量容易拿到偏窄的
+     * AT_MOST，被折成两行、折完宽度就停在「最长那一行」。这里按实际正文量一遍：
+     *  · 单行放得下（无硬换行、整句宽 ≤ maxWidth - 余量）→ minWidth = 整句宽 + 2px；
+     *  · 否则（长句本来就该折行）→ 退回「小鱼？」3 字兜底，绝不把气泡撑爆。
+     * 字符含 `**` 粗体等 Span 时走 Layout.getDesiredWidth（认 Span 宽度）。
+     */
+    private void tuneBubbleMinWidth(TextView b, int maxWidth) {
+        if (b == null) return;
+        CharSequence cs = b.getText();
+        if (cs == null) return;
+        String plain = cs.toString();
+        int floor = Math.round(b.getPaint().measureText("小鱼？"));
+        if (plain.indexOf('\n') >= 0 || plain.trim().isEmpty()) {
+            b.setMinWidth(floor);
+            return;
+        }
+        float w;
+        try {
+            w = android.text.Layout.getDesiredWidth(cs, b.getPaint());
+        } catch (Throwable t) {
+            w = b.getPaint().measureText(plain);
+        }
+        if (w <= 0 || w > maxWidth - Ui.dp(this, 2)) {
+            b.setMinWidth(floor);
+            return;
+        }
+        int want = (int) Math.ceil(w) + Math.max(2, Ui.dp(this, 1));
+        b.setMinWidth(Math.max(floor, want));
     }
 
     /**
@@ -3400,7 +3463,21 @@ public class LocalChatActivity extends Activity {
          *
          * 现在只留文字本身的宽度 —— 刚好够「小鱼？」横排一行，一像素都不多给。
          */
-        b.setMinWidth(Math.round(b.getPaint().measureText("小鱼？")));
+        /* 【1.1.27 改·短句气泡不再无故折行（「小鱼在呢！」被折成「小鱼在」+「呢！」）】
+         * 原来只兜「小鱼？」3 个字的 minWidth —— 比 3 个字长的短句（5 个字）就没兜住：
+         * 气泡在 WRAP_CONTENT 祖先链里第一次量到偏窄的 AT_MOST，按 4 个字折行，
+         * 折完宽度就停在「最长那一行」，后面空一大块（拉起输入法触发整体重排才恢复）。
+         * 现在按实际文本量：单行放得下（宽度 ≤ 82% 屏且无硬换行）就把 minWidth 顶到
+         * 「整句宽 + 2px 余量」，测量口径差的那几个像素也一起兜住；
+         * 只有真的该折行的长句才退回「小鱼？」兜底。 */
+        tuneBubbleMinWidth(b, bubbleMax);
+        b.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                tuneBubbleMinWidth(b, bubbleMax);
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
         /**
          * 【0.9.55 加·图要真的画出来，不能只剩「[图片]」三个字】
          *

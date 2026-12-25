@@ -12410,6 +12410,10 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
           /* 【2026-11-10 A2 收编】与 files 同一支：sentfile 也只是信号，
            * 文件卡由服务端清单（k:'file'）→ FileCard 画，见上面的分支说明。 */
         } else if (ev.type === 'done') {
+          /* 【2026-12-25 加·每轮结束弹「下一句」】她这一轮答完了 → 让输入框上方那行
+           * 去问一次模型，按上下文给 4 条主人可能想说的话。整段是异步的、失败静默，
+           * 不影响通知 / 收尾 / 后面那些补拉逻辑。 */
+          try { if (typeof window.refreshSuggestChips === 'function') window.refreshSuggestChips(); } catch {}
           /* 【2026-11-13 合并·mac 侧】系统通知：她这一轮答完了 → 弹一条。
            * 文本用服务端算好的 turnTexts（真正落盘的那几句），不是屏幕上的临时节点；
            * 弹不弹的最终判断在主进程（窗口就在最前面就不弹），这里只管递话。 */
@@ -24703,14 +24707,25 @@ refreshMusic();
  * 给几条一句话就能开工的例子，另带「换一批」轮换。
  * 点了只把字填进输入框（不自动发送），主人还能改。
  *
- * 显隐的判据只有一条：这个会话屏幕上一笔历史都没有且已经在会话里 ——
- * 老会话 / 有历史一律不出现。画历史的是 renderLog，它一动 #log
- * 这里的 MutationObserver 就重判一遍，不用谁特意来叫。
+ * 【2026-12-25 扩·每轮结束也弹「下一句」】
+ *
+ * 主人原话：「每次 ai 回答完我的消息、结束这一轮时，都自动调用模型根据上下文
+ * 弹出来一些这种预消息」。所以这个块现在有两种内容：
+ *   · 空会话 → 静态例子（老行为，`GROUPS` 轮换）；
+ *   · 非空会话 → 每轮 done 之后去 /api/suggest 要 4 条「主人下一句可能说什么」。
+ * 两者共用一个坑位（输入框上方那一行），谁有内容谁上，都没有就整行收起。
+ *
+ * 几条纪律：
+ *   · 建议**不抢镜**：只在真正结束一轮之后才要，过期（下一轮已经开跑）就别再画；
+ *   · 生成失败一律当没有（服务端已经是这个口径，这里再兜一层）；
+ *   · 点了还是只填输入框，绝不自动发送 —— 预消息是给人改的草稿，不是替人说话；
+ *   · 切会话立刻清空，免得把 A 会话的建议挂在 B 会话的输入框上。
  */
 (function startChips() {
   const wrap = document.getElementById('startChips');
   const listEl = document.getElementById('startChipsList');
   const moreBtn = document.getElementById('startChipsMore');
+  const tipEl = wrap ? wrap.querySelector('.startChipsTip') : null;
   const logEl = document.getElementById('log');
   if (!wrap || !listEl || !moreBtn || !logEl || !input) return;
   const GROUPS = [
@@ -24718,9 +24733,15 @@ refreshMusic();
     ['把一个文件夹里的照片按日期分好类', '帮我把这段话翻译成英文', '列一下我这个项目还欠着哪些活', '把这段会议记录提炼成待办清单'],
   ];
   let gi = 0;
-  function paint() {
+  /** 模型给的建议（非空会话用）；null = 还没有 / 已过期 */
+  let tips = null;
+  /** tips 属于哪个会话、属于哪一轮（防止错挂） */
+  let tipsSid = null;
+  let tipsStamp = 0;
+
+  function paintChips(texts) {
     listEl.textContent = '';
-    for (const txt of GROUPS[gi % GROUPS.length]) {
+    for (const txt of texts) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'startChip';
@@ -24733,15 +24754,86 @@ refreshMusic();
       listEl.appendChild(b);
     }
   }
-  moreBtn.onclick = () => { gi = (gi + 1) % GROUPS.length; paint(); };
-  function refresh() {
-    const empty = !logEl.querySelector('.msg') && !logEl.querySelector('details.toolhub');
-    wrap.hidden = !(empty && sessionId);
+
+  function paint() {
+    const hasHistory = Boolean(logEl.querySelector('.msg') || logEl.querySelector('details.toolhub'));
+    if (!hasHistory) {
+      if (tipEl) tipEl.textContent = '可以试试';
+      paintChips(GROUPS[gi % GROUPS.length]);
+    } else if (Array.isArray(tips) && tips.length) {
+      if (tipEl) tipEl.textContent = '接着可以问';
+      paintChips(tips);
+    } else {
+      listEl.textContent = '';
+    }
+    refresh();
   }
+
+  moreBtn.onclick = () => {
+    const hasHistory = Boolean(logEl.querySelector('.msg') || logEl.querySelector('details.toolhub'));
+    if (!hasHistory) {
+      gi = (gi + 1) % GROUPS.length;
+      paint();
+      return;
+    }
+    /* 有历史时「换一批」= 让模型重生成一轮（force=1 绕缓存） */
+    void askTips(true);
+  };
+
+  /**
+   * 去服务端要这一轮的「下一句」。
+   * @param {boolean} force true = 换一批，绕过服务端缓存重新生成
+   */
+  async function askTips(force) {
+    const sid = sessionId;
+    if (!sid) return;
+    if (typeof busy !== 'undefined' && busy && !force) return;   // 还在答，别插队
+    const stamp = ++tipsStamp;
+    try {
+      const r = await fetch('/api/suggest?sessionId=' + encodeURIComponent(sid) + (force ? '&force=1' : ''))
+        .then((x) => x.json())
+        .catch(() => null);
+      /* 等回来时已经切了会话 / 又开了一轮 → 这批建议作废 */
+      if (stamp !== tipsStamp || sessionId !== sid) return;
+      const items = (r && Array.isArray(r.items) ? r.items : []).filter(Boolean).slice(0, 4);
+      if (!items.length) return;
+      tips = items;
+      tipsSid = sid;
+      paint();
+    } catch { /* 没建议就没有，屏幕上少一行灰字，不影响任何事 */ }
+  }
+
+  /** done 之后叫它：稍等一下再要（落盘/收尾都完成，历史才是最终形态） */
+  window.refreshSuggestChips = function () {
+    tips = null;
+    tipsSid = null;
+    paint();
+    setTimeout(() => { void askTips(false); }, 600);
+  };
+
+  function refresh() {
+    const hasHistory = Boolean(logEl.querySelector('.msg') || logEl.querySelector('details.toolhub'));
+    /* 【1.1.27 改】判据放宽：空会话照旧显示例子；有历史时只有「有可画的建议」才显示，
+     * 而且必须是本会话的（tipsSid 对上），否则一整行收起 —— 不再只看「有没有历史」。 */
+    const showTips = hasHistory && Array.isArray(tips) && tips.length && tipsSid === sessionId;
+    const show = Boolean(sessionId) && (!hasHistory || showTips);
+    wrap.hidden = !show;
+  }
+
   paint();   // 先画一组出来，别等「换一批」才有点击目标
   try {
     new MutationObserver(refresh).observe(logEl, { childList: true, subtree: true });
   } catch { /* 观察不上就只靠开机那一判 */ }
+  /* 切会话：这批建议属于上一个会话，立刻作废 */
+  try {
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('xy:session-switch', () => {
+        tips = null;
+        tipsSid = null;
+        paint();
+      });
+    }
+  } catch {}
   refresh();
 })();
 

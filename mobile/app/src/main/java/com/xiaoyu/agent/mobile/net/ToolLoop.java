@@ -39,8 +39,16 @@ import java.nio.charset.StandardCharsets;
  */
 public final class ToolLoop {
 
-    /** 最多几轮「调用工具 → 再问」。三条足够走完「搜索 → 打开 → 回答」。 */
-    private static final int MAX_ROUNDS = 6;
+    /**
+     * 最多几轮「调用工具 → 再问」。
+     *
+     * 【1.1.27 改·主人报「干一段时间就自动停了」】原来是 6 轮 —— 稍微复杂一点的活
+     * （查资料 + 写文件 + 改 + 验证）6 轮根本不够，撞顶后还把最后一段话当结论静默交出去，
+     * 看起来就是「干到一半自己停了」。桌面端默认是不限轮（MAX_ROUNDS=unlimited），
+     * 手机这边放宽到 24 轮（够一轮完整调查），撞顶时给明确交代（见 run() 末尾）。
+     * 真正的死循环保护还在：24 轮、每轮最多 3 个调用、单次请求 180 秒超时。
+     */
+    private static final int MAX_ROUNDS = 24;
     /** 单轮最多执行几个工具调用 */
     private static final int MAX_CALLS = 3;
     /** 单个工具结果回填给模型时的字数上限 */
@@ -274,12 +282,12 @@ public final class ToolLoop {
             if (listener != null) listener.onRoundDone(round);
         }
         /**
-         * 轮数用完了还在想调工具 —— 把手上最后一段话当结论交出去，
-         * 总比抛个错让主人什么都看不到强。空的话给一句解释。
+         * 轮数用完了还在想调工具 —— 把手上最后一段话交出去，但**明说**是撞了轮数上限，
+         * 不能像以前那样只有一句「我继续」就静默收尾（主人会以为「干一半自己停了」）。
          */
-        return lastText.isEmpty()
-                ? "（工具调用轮数已经用完，这一轮没能得出结论。要不要把问题拆小一点再问一次？）"
-                : lastText;
+        String capNote = "（这一轮工具调用已经到上限 " + MAX_ROUNDS + " 轮，先停在这里。"
+                + "要我接着做就回一句「继续」。）";
+        return lastText.isEmpty() ? capNote : lastText + "\n\n" + capNote;
     }
 
     /**

@@ -102,7 +102,8 @@ for (let run = 1; run <= RUNS; run += 1) {
     await cdp.eval(RESET_LONG);
     await cdp.eval(WRAP_MD);
     const t1 = Date.now();
-    const clicked = await cdp.eval('var b = document.querySelector(".loadEarlier"); if (b) { b.click(); return true; } return false;');
+    /* 【2026-12-25 改】按钮已删，改成滚到顶触发自动补历史 */
+    const clicked = await cdp.eval('var lg = document.getElementById("log"); if (!lg) return false; var had = (window.__logStore ? window.__logStore.getWindowStart(window.sessionId) : 0) > 0; lg.scrollTop = 0; lg.dispatchEvent(new Event("scroll")); return had;');
     await sleep(6000);
     const b = JSON.parse(await cdp.eval(READ));
     const loadMs = Date.now() - t1;

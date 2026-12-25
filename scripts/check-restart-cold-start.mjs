@@ -256,10 +256,11 @@ async function cycle(n) {
    * 修法：不赌固定时长，轮询等「有没有 loadEarlier」这个状态**连续两次一样**再取样。
    * 这样两次采样的口径必然一致，测的才是「数据有没有叠」，而不是「谁跑得快」。
    */
+  /* 【2026-12-25 改】loadEarlier 按钮已删，这条探针只剩「等消息数稳下来」这一件事 */
   const leProbe = `(function(){
     var lg = document.getElementById('log');
     if (!lg) return { ok:false };
-    return { ok:true, le: !!lg.querySelector('button.loadEarlier'), n: lg.querySelectorAll('.msg').length };
+    return { ok:true, le: false, n: lg.querySelectorAll('.msg').length };
   })();`;
   let prev = null;
   for (let i = 0; i < 40; i++) {
@@ -335,7 +336,11 @@ try {
     + '（盘上 recovered 那条被人为隐藏，屏幕上一个字都没提）');
   c.ok('很早那几条没被摆到屏幕上（窗口生效）', s1.text.indexOf('QA重启第0问') < 0 && s1.text.indexOf('QA重启第5答') < 0,
     '第0问命中 ' + (s1.text.indexOf('QA重启第0问') >= 0) + ' / 第5答命中 ' + (s1.text.indexOf('QA重启第5答') >= 0));
-  c.ok('顶部有「再往前看」而不是把 60 条全塞进屏幕', s1.loadEarlier === true, s1.loadEarlierText.slice(0, 40));
+  /* 【2026-12-25 改】「↑ 再往前看」按钮已删（主人钦点：滚到顶自动补历史）——
+   * 这里改判：那颗按钮不许再出现；「没有把 60 条全塞进屏幕」由上一行
+   * 「很早那几条没被摆到屏幕上（窗口生效）」兜着。 */
+  c.ok('顶上不再有「再往前看」提示按钮（已改成滚到顶自动补）', s1.loadEarlier === false,
+    '按钮=' + (s1.loadEarlier ? '还在（不该有）' : '已删'));
   c.ok('主按钮文案是【发送】、没在跑', s1.sendText === '发送' && s1.busy === false,
     '「' + s1.sendText + '」busy=' + s1.busy);
 

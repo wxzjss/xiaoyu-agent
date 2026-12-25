@@ -483,6 +483,10 @@ export async function switchSessionSafe(id, opts) {
 }
 
 export async function switchSession(id, opts) {
+  /* 【2026-12-25 加】换会话 → 输入框上方那批「下一句」建议属于上一个会话，立刻作废。 */
+  try {
+    window.dispatchEvent(new CustomEvent('xy:session-switch'));
+  } catch {}
   // 换会话 = 换了一份历史，球的数必须跟着换（先清掉旧数字，别让上一份的残留骗人）
   /**
    * 【2026-10-26 主人报：批量删除开了之后，关掉会话、下次打开还是启用状态】

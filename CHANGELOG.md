@@ -1,5 +1,25 @@
 # 变更记录
 
+## 1.1.27（2026-12-25）
+
+- **手机版：输入框变高时「+」和「发送」不再往上跑 + 短句气泡不再无故折行 + 干活不再干一半自己停**
+  - **按钮贴底**：输入行原来是 `LinearLayout(HORIZONTAL)` + 输入框 `width=0/weight=1` + `bar2.setGravity(BOTTOM)`，输入框多行长高时带 weight 的子项首轮测量不到宽度，按钮就跟着跑到上面去了 —— 整行换成 `FrameLayout`：输入框 `MATCH_PARENT`、`gravity=BOTTOM` 撑开父高，`+` 挂 `BOTTOM|START`、发送挂 `BOTTOM|END`，三者共用同一条底边；按钮宽度会变（发送↔停止、系统字号）时用 `OnLayoutChangeListener` 同步输入框左右 margin（初值 54dp / 74dp，不再靠 weight 抢宽度）。
+  - **短句不再折行**：气泡 `minWidth` 原来是固定的 `measureText("小鱼？")`（只兜住 3 个字），「小鱼在呢！」这类 5 字短句因为测量偏小被折成两行。改成 `tuneBubbleMinWidth()` —— 用 `Layout.getDesiredWidth(cs, paint)`（认 Span，和真正的排版同一套口径）量实际文本宽度，能一行放下就把 `minWidth` 顶到 `ceil(w)+≥2px`；只有文本含**硬换行**、或本身宽度已超过 `maxWidth-2dp` 时才退回 3 字兜底。流式输出每次 `setText` 后由 `TextWatcher` 重算；代码块旁边的分段 `TextView` 走同一套。82% 屏宽上限、`setHorizontallyScrolling(false)`、高质量断行策略全保留。
+  - **工具轮数 6 → 24**：`net/ToolLoop.java` 的 `MAX_ROUNDS` 原来是硬顶 6 轮（桌面端 `maxRounds` 是 `unlimited`），撞顶后旧代码**静默**返回最后一段话，看着就像「干到一半自己停了」。放宽到 24 轮，并且撞顶时明确写一句「（这一轮工具调用已经到上限 24 轮，先停在这里。要我接着做就回一句「继续」。）」，不再装没事。死循环保护照旧：单轮最多 3 个调用、读超时 180 秒。
+  - 哨兵：新增 `check_ui127.py`（18 项），`run.sh` 扩为 24 步；`check_ui123/124/125.py` 版本断言同步 1.1.27 / versionCode 65。
+- **电脑版：长会话补历史改成「滚到顶自动加载」，顶上那颗提示按钮删掉**
+  - 原来对话区顶上常年挂一颗 `↑ 再往前看 100 轮（还有 333 轮没显示）`：既挡视线，又必须精确点它才有反应，滚到顶再多滚一格什么都不发生。现在整个删掉，只留一个入口 —— **主人滚到离顶 240px 以内就自动补下一段（一次 100 轮）**，补完把视口还到「离底同样的距离」，正在看的那条一个字都不挪，只是上面多了内容；一直往上滚就一直补，补到 `start === 0` 自然停。
+  - 三条安全线：`olderPending` 防重入（一次补历史要等 React 换完 DOM，期间滚轮还会发好几发 scroll，不防就是一口气补十几段把主线程顶住）；1.5 秒兜底解锁；内容比视口还矮、压根滚不动时也补一次，否则短窗口反而永远看不到前面的历史。
+  - 门禁同步：`check-load-earlier.mjs` 从「只点 button.loadEarlier」改成「把 #log 滚到顶」走真实入口，并新增一条「那颗按钮不许再挂回来」；`check-restart-cold-start.mjs` 的 loadEarlier 断言反过来（必须为 false）；`probe-layout-freeze.mjs` / `probe-long-session.mjs` 两个探针也改成滚到顶触发。实测：300 条消息的会话滚三次（6 行 → 106 → 206 → 300）一路补到最早那句，全程没有按钮。
+- **电脑版：折叠存档提示收短（对标 WorkBuddy 的轻量事件）**
+  - 原来在对话流里插一段长解释「（更早的对话太长，已经折叠存档了 —— 没丢，翻得回；这里是从摘要接着走的。）」，占地方又打断阅读。改成一句「上下文已压缩（更早的折叠存档没丢，点「翻原文」能翻回来）」，样式仍是 `note` 轻提示、`翻原文` 按钮照旧出现；数据一点没动，`.state/folded/` 里的原文、以及 `folded_list` / `folded_read` 两个工具都能翻。
+  - 依据：WorkBuddy 的上下文压缩在时间线上只是一条 `context-compaction` 事件，文案就 `Context compressed` 六个词，不往对话流里写解释段。
+- **电脑版：每轮回答结束后自动生成「下一句」预消息（输入框上方 chips）**
+  - 新模块 `src/suggest.mjs`：取会话尾部若干轮（跳过 `context/summary/note`、剥掉 `<thinking>`、尾部截 1200 字）拼提示词，调 `chat()` 非流式出一组 JSON 数组，`parseItems` 兼容裸数组 / ```json 围栏 / 前后夹废话，`cleanItems` 去序号引号、去重、截 24 字、最多 4 条。缓存键是「消息条数 + 末条时间 + 末条长度」，同一轮只烧一次 token，失败静默退回旧缓存；结果只写 `.state/suggest.json`，**不进上下文、不 push 回会话**。
+  - 接口：`GET /api/suggest?sessionId=…&force=1`（有 `force` 就是「换一批」）、`POST /api/suggest/set {enabled}`；末条不是 assistant 消息时直接返回空，不浪费调用。
+  - 前端：`startChips` 改成双模式 —— 空会话还是原来的静态鼓励词轮换；有历史就等这轮 `done` 后拉 4 条「接着可以问」，点「换一批」`force` 重生成，切会话时 `xy:session-switch` 立刻作废上一会话的 chips。
+  - 门禁：新增 `scripts/check-suggest-chips.mjs`（24 项，含真跑 `parseItems` / `cleanItems` / 开关关闭时不出网）。
+
 ## 1.1.26（2026-12-25）
 
 - **手机版：发图不再限制 4 张 + 发来的文件点一下直接看（SVG 直接渲染）**

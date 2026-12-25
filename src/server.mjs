@@ -273,6 +273,8 @@ import { runtimeInfo, installRuntime, removeRuntime, readyPythons, readyFfmpeg, 
 import { postMail, peekMail, takeMail, claimMail, ackSessionMail, formatMail, peerInfo, mailCount, forgetSessionPeer } from './peer.mjs';
 import { getThinking, setThinking, LEVELS, levelFor, detectSessionLevels } from './thinking.mjs';
 import { getChatStyle, setChatStyle } from './chatstyle.mjs';
+/* 【2026-12-25 加】每轮结束后自动生成「预消息」（输入框上方那几条） */
+import { suggestFor, forgetSuggest, suggestEnabled, setSuggestEnabled } from './suggest.mjs';
 import {
   getRetry429,
   setRetry429,
@@ -877,12 +879,16 @@ function publicSession(session) {
      * 主人看到的就是「上下文突然没了」，还以为是 503 那句话把历史弄坏了。
      * 现在摘要的位置补一条**可见**的系统提示，把这件事说破。 */
     if (m && m.context && m.summary && !foldNoteShown) {
-      /* 【2026-11-14 恢复】主人只是问「为什么会出现」，不是要删 —— 提示照旧留着：
-       * 它是在说「老原文没丢，折进 .state/folded/ 了」，这句交代有用。 */
+      /* 【2026-12-25 改·主人问「这句有必要吗，能删了吗」】
+       * 原句是「（更早的对话太长，已经折叠存档了 —— 没丢，翻得回；这里是从摘要接着走的。）」，
+       * 一整句挤在对话流里，像谁在解释自己的机制。对标 WorkBuddy：它的上下文压缩
+       * 只在对话流上留一条**极轻的分隔标记**（"Context compressed"），点开才有原文。
+       * 所以这里把长句砍到一句话，翻原文的入口照留（按钮由 SysNote 认「折叠存档」挂）。
+       * 数据一点没少：原文仍在 .state/folded/，她也还能用 folded_list / folded_read 翻。 */
       turns.push({
         role: 'assistant',
         note: true,
-        text: '（更早的对话太长，已经折叠存档了 —— 没丢，翻得回；这里是从摘要接着走的。）',
+        text: '上下文已压缩（更早的折叠存档没丢，点「翻原文」能翻回来）',
       });
       foldNoteShown = true;
       continue;
@@ -6936,6 +6942,44 @@ const server = createServer(async (req, res) => {
     }
     try {
       return json(res, 200, setChatStyle(payload ?? {}));
+    } catch (err) {
+      return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
+    }
+  }
+
+  // ---- 【2026-12-25 加】每轮结束后的预消息（输入框上方那几条） ----
+  if (req.method === 'GET' && url.pathname === '/api/suggest') {
+    const sid = url.searchParams.get('sessionId') || '';
+    const force = url.searchParams.get('force') === '1';
+    if (!sid) return json(res, 200, { ok: false, error: '缺 sessionId', items: [] });
+    if (!suggestEnabled()) return json(res, 200, { ok: true, items: [], disabled: true });
+    let msgs = [];
+    try {
+      msgs = loadSession(sid)?.messages || [];
+    } catch { msgs = []; }
+    /* 这一轮还没答完（最后一条是主人说的）就别急着问 —— 建议是「答完之后我还能说什么」，
+     * 她还在写的时候给了也没用，前端下一轮还会再来问一次。 */
+    const tail = msgs.length ? msgs[msgs.length - 1] : null;
+    if (!tail || tail.role !== 'assistant') return json(res, 200, { ok: true, items: [] });
+    try {
+      const r = await suggestFor({ sessionId: sid, messages: msgs, force });
+      return json(res, 200, { ok: true, items: r.items || [], cached: Boolean(r.cached) });
+    } catch (err) {
+      /* 生成失败绝不影响聊天 */
+      return json(res, 200, { ok: false, items: [], error: String(err?.message ?? err) });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/suggest/set') {
+    let payload;
+    try {
+      payload = await body(req);
+    } catch {
+      return json(res, 400, { error: 'invalid JSON body' });
+    }
+    try {
+      const next = setSuggestEnabled(payload?.enabled !== false);
+      return json(res, 200, { ok: true, ...next });
     } catch (err) {
       return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
     }

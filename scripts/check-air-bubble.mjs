@@ -64,20 +64,21 @@ same('不误伤·普通正文原样放行', feedAll(['（普通一句话）']), 
 same('不误伤·正文里出现「think」这个词', feedAll(['I think this is fine']), 'I think this is fine');
 
 /* ── 二、前端兜底：源码判据 ───────────────────────────────────── */
-const STRIP = "replace(/<\\/?(?:thinking|think|reasoning)\\s*>/gi, '')";
-
+/* 【2026-12-25 改·判据从「锁字面」换成「锁语义」】
+ * 原来这里锁的是 `String(it.t||'').replace(标签).trim()` 这串字面量；
+ * 现在判空统一收口到 visibleText()（剥思考标签 + 零宽字符），
+ * 再锁字面就会把真修复拦死。改成判「分支真的走 visibleText 判空」+「visibleText 真的剥了这两类」。 */
+const visCount = ITEMS.split('if (!visibleText(it.t)) continue;').length - 1;
 t.ok(
-  '直播·text 条目剥标签后判空',
-  ITEMS.includes("if (!String(it.t || '')." + STRIP + '.trim()) continue;'),
-  'liveToItems 的 text 分支必须「剥掉思考标签后再判空」',
+  '直播·text / say 分支都走 visibleText 判空（至少 2 处）',
+  visCount >= 2,
+  '实际 ' + visCount + ' 处',
 );
-const stripCount = ITEMS.split(STRIP).length - 1;
-t.ok('直播·text 与 say 两条都剥（至少 2 处）', stripCount >= 2, '实际 ' + stripCount + ' 处');
-
 t.ok(
-  '历史·hasText 剥掉思考标签再判',
-  /function hasText\(s\)[\s\S]{0,600}?thinking\|think\|reasoning/.test(ITEMS),
-  'hasText 是历史路的总闸，纯标签正文必须判成「没字」',
+  '历史·hasText 走 visibleText（剥标签 + 零宽）',
+  /function visibleText\(s\)[\s\S]{0,400}?thinking\|think\|reasoning[\s\S]{0,300}?\\u200b/.test(ITEMS)
+    && /function hasText\(s\)\s*\{[\s\S]{0,120}?visibleText\(s\)/.test(ITEMS),
+  'hasText 是历史路的总闸：纯标签 / 纯零宽字符正文必须判成「没字」',
 );
 t.ok(
   '历史·assistant 绝不建 bubbles: [] 的空壳',
@@ -105,7 +106,7 @@ t.ok(
  * 「剥掉 HTML 标签后还剩什么」，只 trim 会把 `</thinking>` 当成"有字"。
  * 修之前这里是 3 个空气泡（实测：撤掉修复立刻复现，主人截图同款）。
  */
-const VISIBLE = (s) => String(s == null ? '' : s).replace(/<[^>]*>/g, '').replace(/[\s\u3000]/g, '');
+const VISIBLE = (s) => String(s == null ? '' : s).replace(/<[^>]*>/g, '').replace(/[\s\u3000\u200b\u200c\u200d\u2060\ufeff]/g, '');
 {
   const liveItems = [
     { k: 'think', t: '想一下' },
@@ -131,6 +132,71 @@ const VISIBLE = (s) => String(s == null ? '' : s).replace(/<[^>]*>/g, '').replac
     shells.length ? '还有 ' + shells.length + ' 个空壳：' + shells.map((r) => r.key).join(',') : '');
   t.ok('端到端·正常正文照旧画出来', asst.some((r) => (r.bubbles || []).some((b) => VISIBLE(b).includes('搜谁真的用了这个开关'))));
   t.ok('端到端·过程话也照旧画出来', asst.some((r) => (r.bubbles || []).some((b) => VISIBLE(b).includes('先看看这个界面'))));
+}
+
+/* ── 五、零宽字符（U+200B 等）当正文 —— 2026-12-25 主人报「小鲸鱼会话也有空白气泡」 ──
+ * 现场：模型调工具前吐一个 U+200B 当「这圈不说话」，trim() 不删它 →
+ * hasText 判成有字 → 空气泡（还挂着思考开关）。全盘 7 会话 125 条。
+ * 历史 + 直播两条路都要拦住；带真字/带真思考/带工具的不能一起被误杀。 */
+{
+  const ZW = '\u200b';
+  /* 直播：纯零宽 text / say / think 都不出条目 */
+  const liveZw = buildMerged({
+    sid: 'smoke-air-bubble-zw',
+    turns: [],
+    pendingUser: [],
+    live: {
+      running: true,
+      startedAt: 1795620508812,
+      turnId: 'tm-zw',
+      items: [
+        { k: 'text', t: ZW },
+        { k: 'say', who: '小鲸', t: ZW + '\u200c' },
+        { k: 'think', t: ZW },
+        { k: 'tool', id: 't9', name: 'read_file', status: 'ok', output: 'ok' },
+        { k: 'text', t: ZW + '（凑近看了眼）真话在这' },
+      ],
+    },
+  });
+  const liveAsst = liveZw.items.filter((r) => r && r.kind === 'assistant');
+  const liveShells = liveAsst.filter((r) => {
+    const bs = Array.isArray(r.bubbles) ? r.bubbles : [];
+    return bs.length === 0 || !bs.some((b) => VISIBLE(b) !== '');
+  });
+  t.ok('端到端·直播纯零宽 text/say 不出空气泡', liveShells.length === 0,
+    liveShells.length ? '还有 ' + liveShells.length + ' 个空壳：' + liveShells.map((r) => r.key).join(',') : '');
+  t.ok('端到端·直播零宽+真字混在一起照常显示',
+    liveAsst.some((r) => (r.bubbles || []).some((b) => VISIBLE(b).includes('凑近看了眼'))));
+  t.ok('端到端·直播纯零宽 think 也不出空思考条',
+    !liveZw.items.some((r) => r && r.kind === 'think' && !VISIBLE(r.text)));
+
+  /* 历史：content 只有 U+200B、带 reasoning + 工具 → 不出 assistant 空壳，思考/工具照旧 */
+  const histZw = buildMerged({
+    sid: 'smoke-air-bubble-zw-h',
+    pendingUser: [],
+    live: { running: false, items: [] },
+    turns: [
+      { role: 'user', text: '在吗' },
+      {
+        role: 'assistant', turn: 'tm-h', text: ZW, reasoning: '先想一下',
+        tools: [{ id: 'c1', name: 'read_file', args: {}, ok: true, output: 'x' }],
+      },
+      { role: 'assistant', turn: 'tm-h', text: ZW + '真回复' },
+    ],
+  });
+  const histAsst = histZw.items.filter((r) => r && r.kind === 'assistant');
+  const histShells = histAsst.filter((r) => {
+    const bs = Array.isArray(r.bubbles) ? r.bubbles : [];
+    return bs.length === 0 || !bs.some((b) => VISIBLE(b) !== '');
+  });
+  t.ok('端到端·历史纯零宽正文不出空气泡', histShells.length === 0,
+    histShells.length ? '还有 ' + histShells.length + ' 个空壳：' + histShells.map((r) => r.key).join(',') : '');
+  t.ok('端到端·历史零宽那圈的真思考没跟着丢',
+    histZw.items.some((r) => r && (r.kind === 'think' || r.kind === 'assistant') && VISIBLE(r.text || (r.reasoning || '')).includes('先想一下')));
+  t.ok('端到端·历史零宽那圈的工具还在',
+    histZw.items.some((r) => r && r.kind === 'tool' && r.name === 'read_file'));
+  t.ok('端到端·历史零宽+真字的回复照常显示',
+    histAsst.some((r) => (r.bubbles || []).some((b) => VISIBLE(b).includes('真回复'))));
 }
 
 t.done();

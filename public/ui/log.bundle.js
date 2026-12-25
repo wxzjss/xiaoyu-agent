@@ -7911,9 +7911,11 @@
     }
     return "\u5C0F\u9C7C";
   }
+  function visibleText(s) {
+    return String(s == null ? "" : s).replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, "").replace(/[\u200b\u200c\u200d\u2060\ufeff]/g, "").trim();
+  }
   function hasText(s) {
-    const _s = String(s == null ? "" : s).replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, "");
-    return _s.trim().length > 0;
+    return visibleText(s).length > 0;
   }
   function numOrNull(v) {
     return Number.isFinite(Number(v)) ? Number(v) : null;
@@ -8125,11 +8127,11 @@
       if (it.k !== "think" && it.k !== "text") _flushThink();
       const key = "l-" + i;
       if (it.k === "text") {
-        if (!String(it.t || "").trim()) continue;
-        if (!String(it.t || "").replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, "").trim()) continue;
+        if (!visibleText(it.t)) continue;
+        if (!visibleText(it.t)) continue;
         if (/^\s*【压缩记忆[·・]/.test(String(it.t || ""))) continue;
         if (it.process === true || it._process === true) {
-          if (String(it.t || "").trim()) {
+          if (visibleText(it.t)) {
             out.push({
               kind: "assistant",
               key,
@@ -8159,7 +8161,7 @@
         });
       } else if (it.k === "think") {
         const thinkText = String(it.t || "");
-        if (!thinkText.trim()) continue;
+        if (!visibleText(thinkText)) continue;
         _pendingThink += thinkText;
       } else if (it.k === "tool") {
         if (String(it.name || "") === "compress") continue;
@@ -8195,7 +8197,7 @@
           isLive: true
         });
       } else if (it.k === "say") {
-        if (!String(it.t || "").replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, "").trim()) continue;
+        if (!visibleText(it.t)) continue;
         out.push({
           kind: "say",
           key,
@@ -8450,7 +8452,7 @@
           if (it.usage && !target.usage) target.usage = it.usage;
         }
         if (it.kind === "assistant" && wantUsageRow) {
-          const _hasTalk = Array.isArray(it.bubbles) && it.bubbles.some((b) => String(b || "").trim());
+          const _hasTalk = Array.isArray(it.bubbles) && it.bubbles.some((b) => visibleText(b) !== "");
           if (_hasTalk) {
             it.usageRow = true;
             wantUsageRow = false;

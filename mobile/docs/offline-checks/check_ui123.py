@@ -72,7 +72,8 @@ def main():
     ok("BubbleSplit.java 存在且纯 Java 无 android 依赖",
        SPLIT.is_file() and "import android" not in SPLIT.read_text(encoding="utf-8"))
     ok("LocalChatActivity 的 splitSegments 委托给 BubbleSplit.split",
-       "return BubbleSplit.split(content);" in src)
+       re.search(r"return\s+BubbleSplit\.split\([^;]*\bcontent\b[^;]*\);", src) is not None
+       or "return BubbleSplit.split(content);" in src)
     ok("不再按空行自动拆段（render 走 renderMessageBubbles）",
        "renderMessageBubbles(role, content, i, hit, imgNames, fileArr)" in src)
     rmb = body_of(src, "renderMessageBubbles")
@@ -135,9 +136,14 @@ def main():
     ok("loadHistory 调 recoverDraft，onCreate 提示已恢复",
        "recoverDraft();" in body_of(src, "loadHistory") and "draftRecovered" in src
        and "上次没说完的回复已保留在聊天里" in raw)
-    ok("版本号升到 1.1.27 / versionCode 65",
-       "versionName '1.1.27'" in GRADLE.read_text(encoding="utf-8")
-       and "versionCode 65" in GRADLE.read_text(encoding="utf-8"))
+    _g = GRADLE.read_text(encoding="utf-8")
+    def _ver(x):
+        return tuple(int(i) for i in x.split("."))
+    _vm = re.search(r"versionName\s+'([\d.]+)'", _g)
+    _cm = re.search(r"versionCode\s+(\d+)", _g)
+    ok("版本号不低于 1.1.27 / versionCode 65（语义断言，升版不用改）",
+       bool(_vm) and bool(_cm) and _ver(_vm.group(1)) >= (1, 1, 27) and int(_cm.group(1)) >= 65,
+       "版本号回退了")
 
     print("== 五、真跑 BubbleSplit（javac + java） ==")
     java_home = os.environ.get("JAVA_HOME", r"D:/jdk21/jdk-21.0.12.1+1")

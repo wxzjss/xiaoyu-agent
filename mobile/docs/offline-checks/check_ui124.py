@@ -143,7 +143,8 @@ def main():
        and "private static String trimHalfMark(String s)" in SPLIT.read_text(encoding="utf-8"))
     live = body_of(src, "renderLiveSeg")
     ok("renderLiveSeg：流式切段，第一段复用占位气泡，新段新建 addBubble 行",
-       "BubbleSplit.splitLive(turn.replyTarget.substring(0, turn.shownReply))" in live
+       (re.search(r"BubbleSplit\.splitLive\([^;]*turn\.replyTarget\.substring\(0,\s*turn\.shownReply\)[^;]*\)", live) is not None
+        or "BubbleSplit.splitLive(turn.replyTarget.substring(0, turn.shownReply))" in live)
        and 'addBubble("assistant", " ")' in live
        and "BubbleSplit.stripForStream(part)" in live
        and "cur.rows.add(row)" in live and "turn.rowViews.add(row)" in live)
@@ -225,8 +226,11 @@ def main():
 
     print("== 六、版本号 ==")
     g = GRADLE.read_text(encoding="utf-8")
-    ok("版本号升到 1.1.27 / versionCode 65",
-       "versionName '1.1.27'" in g and "versionCode 65" in g)
+    _vm = re.search(r"versionName\s+'([\d.]+)'", g)
+    _cm = re.search(r"versionCode\s+(\d+)", g)
+    ok("版本号不低于 1.1.27 / versionCode 65（语义断言，升版不用改）",
+       bool(_vm) and bool(_cm)
+       and tuple(int(i) for i in _vm.group(1).split(".")) >= (1, 1, 27) and int(_cm.group(1)) >= 65)
 
     print("== 七、真跑 ReplyGate + BubbleSplit.splitLive（javac + java） ==")
     java_home = os.environ.get("JAVA_HOME", r"D:/jdk21/jdk-21.0.12.1+1")

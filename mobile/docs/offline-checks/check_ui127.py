@@ -180,8 +180,11 @@ ok("死循环保护还在（单轮工具上限 + 单请求超时）",
 
 print()
 print("== 四、版本号 1.1.27 / versionCode 65 ==")
-ok("versionName 1.1.27 且 versionCode 65",
-   "versionName '1.1.27'" in gradle and "versionCode 65" in gradle,
+_vm = re.search(r"versionName\s+'([\d.]+)'", gradle)
+_cm = re.search(r"versionCode\s+(\d+)", gradle)
+ok("versionName >= 1.1.27 且 versionCode >= 65（语义断言，升版不用改）",
+   bool(_vm) and bool(_cm)
+   and tuple(int(i) for i in _vm.group(1).split(".")) >= (1, 1, 27) and int(_cm.group(1)) >= 65,
    "版本号没升")
 
 print("\n结果：%d 过 / %d 败" % (passed, failed))

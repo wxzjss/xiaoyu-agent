@@ -223,15 +223,26 @@ function turnSpeaker() {
   return '小鱼';
 }
 
+/**
+ * 【2026-12-25 加·「只有零宽字符的正文」也是空气泡】
+ *
+ * 现场（电脑版「小鲸鱼」会话，实测）：模型调工具前会吐一个 U+200B（零宽空格）
+ * 当「这圈我不说话」的占位，服务端把它当正文落盘；`trim()` 不删 U+200B →
+ * hasText 判成「有字」→ 屏幕上冒出一个只剩署名+时间（且挂着思考开关、点了只弹思考）
+ * 的空白气泡。全盘 7 个会话 125 条（小鲸鱼 16 条、搭建鱼 68 条）。
+ *
+ * 口径：剥掉思考标签 + 零宽/不可见字符后还剩字，才算真有正文。
+ * 历史（hasText）与直播（text / say / think / 插话判空）都走这一个函数。
+ */
+function visibleText(s) {
+  return String(s == null ? '' : s)
+    .replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, '')
+    .replace(/[\u200b\u200c\u200d\u2060\ufeff]/g, '')
+    .trim();
+}
+
 function hasText(s) {
-  /* 【2026-11-25 修·空气泡的第二条来路（历史这半边）】
-   * 只判 trim 不够：`</thinking>`、`</thinking></thinking>` 这种纯标签正文
-   * trim 完也「有字」，于是历史里照样建一个气泡 —— 而 Markdown 把标签吞掉，
-   * 屏幕上就剩一个只有署名 + 时间的空壳。
-   * 口径与直播侧一致：剥掉思考标签之后还剩字，才算真有正文。
-   * 剥了之后空 → 这条 assistant 项连 bubbles 都不建（`[]` 也绝不建）。 */
-  const _s = String(s == null ? '' : s).replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, '');
-  return _s.trim().length > 0;
+  return visibleText(s).length > 0;
 }
 
 function numOrNull(v) {
@@ -619,7 +630,7 @@ function liveToItems(items, running, startedAt) {
        * 空正文本来就没有可显示的东西，直接跳过 —— 与「清单里那一条」不对等也没关系，
        * 因为它不含任何正文。
        */
-      if (!String(it.t || '').trim()) continue;
+      if (!visibleText(it.t)) continue;
       /**
        * 【2026-11-25 修·「好几个空气泡」（主人第二次报·附截图）】
        *
@@ -640,7 +651,7 @@ function liveToItems(items, running, startedAt) {
        * 只剥不判的话，`（正文）</thinking>` 这种尾巴还得照常显示正文，所以是「剥后判空」
        * 而不是「含标签就跳」。
        */
-      if (!String(it.t || '').replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, '').trim()) continue;
+      if (!visibleText(it.t)) continue;
       /**
        * 【2026-11-15 修·「只有署名的空消息」（主人报·游戏鱼截图）】
        *
@@ -666,7 +677,7 @@ function liveToItems(items, running, startedAt) {
        */
       if (it.process === true || it._process === true) {
         /* 【2026-11-17 晚·主人口径定案】与历史半边一致：有正文就正常气泡，不分档、不藏、不灰字。 */
-        if (String(it.t || '').trim()) {
+        if (visibleText(it.t)) {
           out.push({
             kind: 'assistant',
             key,
@@ -710,7 +721,7 @@ function liveToItems(items, running, startedAt) {
        * 流式状态由 sendingHint 那行负责；一旦有字，下个事件照样会补上这一块。
        */
       const thinkText = String(it.t || '');
-      if (!thinkText.trim()) continue;
+      if (!visibleText(thinkText)) continue;
       /* 先攒着，等后面那条正文（见上面 _pendingThink 那段）；没正文时到分段线/收尾会补出去。 */
       _pendingThink += thinkText;
     } else if (it.k === 'tool') {
@@ -774,7 +785,7 @@ function liveToItems(items, running, startedAt) {
        * 【2026-11-25 补】与 text 分支同一道：剥掉思考标签后没字也不画
        * （别人说的话同样可能被塞一个孤立的 `</thinking>`）。
        */
-      if (!String(it.t || '').replace(/<\/?(?:thinking|think|reasoning)\s*>/gi, '').trim()) continue;
+      if (!visibleText(it.t)) continue;
       out.push({
         kind: 'say',
         key,
@@ -1287,7 +1298,7 @@ export function buildMerged(snap) {
          * assistant 没有正文，只有用量行挂着：屏幕上一行「进入 · 计时 · tokens」
          * 孤零零悬着，看着像她签了到却不吭声。规矩：**没说话就没有署名行**。
          * 用量数字跟着下一句有话的话再挂（wantUsageRow 不清，顺延过去）。 */
-        const _hasTalk = Array.isArray(it.bubbles) && it.bubbles.some((b) => String(b || '').trim());
+        const _hasTalk = Array.isArray(it.bubbles) && it.bubbles.some((b) => visibleText(b) !== '');
         if (_hasTalk) {
           it.usageRow = true;
           wantUsageRow = false;

@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.1.28（2026-12-25）
+
+- **两端的「空白气泡」修掉了 —— 模型吐的零宽字符 U+200B 被当成正文**
+  - **根因**：模型调工具前会先吐一个 U+200B（零宽空格）当「这一圈不说话」的占位，服务端当正文原样落盘（全盘 7 个会话 125 条，小鲸鱼 16 条、搭建鱼 68 条、新会话 20 条、小白曦 18 条）。JS 的 `trim()` 和 Java 的 `trim()` 都**不删** U+200B → 前端判「有字」→ 建出气泡壳，但屏幕上一个字都没有（电脑上还带思考开关，点一下只弹思考）。手机端同理：`setText("\u200b")` 后气泡看着就是空白，之后流式每次都把零宽前缀写进去。
+  - **电脑版**：`src-ui/items.js` 新提 `visibleText()`（剥 `<thinking>/<think>/<reasoning>` 标签 + 零宽 U+200B/200C/200D/2060/FEFF 再 trim），`hasText` 改调它；历史路 `turnToItems` 与直播路 `liveToItems` 里 text/say/think 的判空、`_hasTalk` 全部换成 `visibleText`。纯零宽不再建 assistant 气泡壳，思考和工具条目照旧保留。`log.bundle.js` 重建后探针复核小鲸鱼会话空白 `reasoningToggle` 气泡 14 → 0。
+  - **手机版**：`ChatMd` 新增 `stripInvisible` / `isInvisibleOnly`（只用于显示/判空，不改存档原文）；`render()` 读历史、`splitSegments` 切段、`renderLiveSeg` 流式切段、恢复路径 `shown`（剥完为空就显示「正在等待回复…」而不是空白）、`completeTurn` 写最终气泡，5 处先剥零宽再判空。
+  - 门禁：`scripts/check-air-bubble.mjs` 扩到 25 项（新增「五、零宽字符」端到端：直播 + 历史两路、真话不丢、思考/工具不丢；语义断言替换原字面量断言），注入验证（删掉剥零宽那行 → 4 条变红，恢复 → 25/25）。新增手机哨兵 `check_ui128.py`（真跑 javac/java 验 `stripInvisible`/`isInvisibleOnly` 10 个用例），`run.sh` 扩为 25 步。
+
 ## 1.1.27（2026-12-25）
 
 - **手机版：输入框变高时「+」和「发送」不再往上跑 + 短句气泡不再无故折行 + 干活不再干一半自己停**

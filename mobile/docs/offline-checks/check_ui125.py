@@ -175,8 +175,11 @@ def main():
 
     print("== 五、版本号 1.1.27 / versionCode 65 ==")
     g = GRADLE.read_text(encoding="utf-8")
-    ok("版本号升到 1.1.27 / versionCode 65",
-       "versionName '1.1.27'" in g and "versionCode 65" in g)
+    _vm = re.search(r"versionName\s+'([\d.]+)'", g)
+    _cm = re.search(r"versionCode\s+(\d+)", g)
+    ok("版本号不低于 1.1.27 / versionCode 65（语义断言，升版不用改）",
+       bool(_vm) and bool(_cm)
+       and tuple(int(i) for i in _vm.group(1).split(".")) >= (1, 1, 27) and int(_cm.group(1)) >= 65)
 
     print("== 六、真跑 ContextMeter（javac + java） ==")
     java_home = os.environ.get("JAVA_HOME", r"D:/jdk21/jdk-21.0.12.1+1")

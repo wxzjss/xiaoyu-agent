@@ -1444,7 +1444,7 @@ public class LocalChatActivity extends Activity {
                 JSONObject m = msgs.optJSONObject(i);
                 if (m == null) continue;
                 String role = m.optString("role", "assistant");
-                String content = flatText(m.opt("content"));
+                String content = ChatMd.stripInvisible(flatText(m.opt("content")));
                 List<String> imgNames = namesOf(m);
                 JSONArray fileArr = filesOf(m);
                 if (TextUtils.isEmpty(content) && (imgNames == null || imgNames.isEmpty())
@@ -3607,7 +3607,8 @@ public class LocalChatActivity extends Activity {
      * 切分逻辑抽到 BubbleSplit（纯 Java、零 android 依赖），离机哨兵能直接 javac 真跑。
      */
     private static List<String> splitSegments(String content) {
-        return BubbleSplit.split(content);
+        /* 【1.1.28 加】剥掉零宽/不可见字符再切：纯 U+200B 的正文切出来是空的，不画空气泡 */
+        return BubbleSplit.split(ChatMd.stripInvisible(content));
     }
 
     /** 存档里的 files 数组（send_file 交出去的文件气泡）：每项 {name, where, size}。 */
@@ -8205,7 +8206,8 @@ public class LocalChatActivity extends Activity {
                 ? cur.text : (turn.replyTarget == null ? "" : turn.replyTarget);
         cur.uiBuilt = false;
         turn.buildingSeg = cur;
-        turn.bubble = addBubble("assistant", shown.isEmpty() ? "正在等待回复…" : shown);
+        String _shownVis = ChatMd.stripInvisible(shown);
+        turn.bubble = addBubble("assistant", _shownVis.isEmpty() ? "正在等待回复…" : _shownVis);
         try {
             LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
             LinearLayout think = buildThinkBox(turn);
@@ -10305,7 +10307,9 @@ public class LocalChatActivity extends Activity {
         try {
             if (cur.bubbles.isEmpty()) return false;
             turn.bubble = cur.bubbles.get(0);
-            List<String> parts = BubbleSplit.splitLive(turn.replyTarget.substring(0, turn.shownReply));
+            /* 【1.1.28 加】先剥零宽字符再切段：模型把 U+200B 当正文占位时，
+             * parts 为空 → 保持占位/思考中，不会把气泡 setText 成看不见的空白。 */
+            List<String> parts = BubbleSplit.splitLive(ChatMd.stripInvisible(turn.replyTarget.substring(0, turn.shownReply)));
             if (parts.isEmpty()) {
                 if (turn.shownReply == 0 && cur.reasoning.length() > 0
                         && !cur.roundDone && !turn.netDone) {
@@ -10414,14 +10418,17 @@ public class LocalChatActivity extends Activity {
             turn.followCleanup = null;
         }
         setBusy(false);
-        if (turn.finalReply != null && !turn.finalReply.isEmpty()
-                && ChatMd.hasCode(turn.finalReply) && turn.bubble != null
+        /* 【1.1.28 加】纯零宽字符（U+200B）不算回复正文：不 setText，免得留一个空白气泡；
+         * 随后的 render() 也会因为剥完为空而跳过这条消息（只有工具/思考就画工具/思考）。 */
+        String _visReply = ChatMd.stripInvisible(turn.finalReply);
+        if (!_visReply.isEmpty()
+                && ChatMd.hasCode(_visReply) && turn.bubble != null
                 && turn.bubble.getParent() instanceof LinearLayout) {
             /* 带代码围栏：先按老路径把代码框画上（随后统一重画仍会按 [[气泡]] 拆成多个气泡） */
-            renderAssistantBody((LinearLayout) turn.bubble.getParent(), turn.bubble, turn.finalReply);
-        } else if (turn.bubble != null && turn.finalReply != null && !turn.finalReply.isEmpty()) {
+            renderAssistantBody((LinearLayout) turn.bubble.getParent(), turn.bubble, _visReply);
+        } else if (turn.bubble != null && !_visReply.isEmpty()) {
             /* 收尾先按老路径把全文渲染到当前气泡（同一帧不闪空白），紧接着下面统一重画拆分 */
-            turn.bubble.setText(ChatMd.render(turn.finalReply));
+            turn.bubble.setText(ChatMd.render(_visReply));
         }
         if (turn.thinkBody != null) {
             int n = turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()

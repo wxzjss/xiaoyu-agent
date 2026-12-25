@@ -91,6 +91,27 @@ final class ChatMd {
         return src != null && src.indexOf("```") >= 0;
     }
 
+    /**
+     * 【1.1.28 加·零宽字符当正文 = 空白气泡】
+     *
+     * 主人报：手机版点一下「正在等待回复…」气泡后，气泡变空白、之后回复也全空白；
+     * 电脑版「小鲸鱼」会话同样有一堆空气泡。查实是同一个根因：模型调工具前会吐一个
+     * U+200B（零宽空格）当「这圈不说话」的占位正文，`trim()` 不删它 → 前端当「有字」
+     * 建出气泡壳，字却一个都看不见（电脑版全盘 7 个会话 125 条）。
+     *
+     * 剥掉零宽/不可见字符（U+200B/200C/200D/2060/FEFF）后再判有没有字。
+     * 只用于「显示/判空」，不改存档原文（复制、发给模型仍是原文）。
+     */
+    static String stripInvisible(String s) {
+        if (s == null) return "";
+        return s.replaceAll("[\u200b\u200c\u200d\u2060\ufeff]", "");
+    }
+
+    /** 剥掉零宽/不可见字符后是不是一个字都不剩（含纯空白）。 */
+    static boolean isInvisibleOnly(String s) {
+        return stripInvisible(s).trim().isEmpty();
+    }
+
     static CharSequence render(String src) {
         if (src == null || src.indexOf("**") < 0) return src;
         SpannableStringBuilder out = new SpannableStringBuilder();

@@ -309,6 +309,7 @@ public class LocalChatActivity extends Activity {
      */
     private FrameLayout viewer;
     private boolean viewerOpen;
+    private android.webkit.WebView viewerWeb;
     private String viewerPath;
     private String viewerName;
 
@@ -351,6 +352,7 @@ public class LocalChatActivity extends Activity {
     private final List<String> pendingImages = new ArrayList<>();
     /** 待发图片那一行（缩略图 + 删除按钮），有条目时才显示 */
     private LinearLayout attachStrip;
+    private android.widget.HorizontalScrollView attachScroll;
     /** 拍照落到哪儿（必须记下来，相机回来只有一个 data 里没有 data.getData()） */
     private File cameraTarget;
 
@@ -1180,14 +1182,20 @@ public class LocalChatActivity extends Activity {
 
         /* 【0.9.55】待发图片条必须排在输入行**上面**：先加它，再加 bar2。
          * 顺序反了缩略图会掉到输入框底下（见下方那段注释）。 */
+        /* 【1.1.26 改·待发图片不限制张数】缩略图条包一层横向滚动：
+         * 原来 4 张封顶时一行刚好放得下；现在挂几十张不包滚动会把输入区撑爆。 */
+        attachScroll = new android.widget.HorizontalScrollView(this);
+        attachScroll.setHorizontalScrollBarEnabled(false);
+        attachScroll.setVisibility(View.GONE);
         attachStrip = new LinearLayout(this);
         attachStrip.setOrientation(LinearLayout.HORIZONTAL);
-        attachStrip.setVisibility(View.GONE);
+        attachScroll.addView(attachStrip, new android.widget.HorizontalScrollView.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams stripParams = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 0);
         stripParams.topMargin = Ui.dp(this, 2);
         stripParams.bottomMargin = Ui.dp(this, 6);
-        composer.addView(attachStrip, stripParams);
+        composer.addView(attachScroll, stripParams);
 
         /**
          * 【0.9.52 改】输入框左边一个「+」，替掉原来底部那排「导入文本 / 工具 / 更多」。
@@ -2064,113 +2072,123 @@ public class LocalChatActivity extends Activity {
 
     private void addPendingImage(File file) {
         if (file == null || !file.exists() || file.length() == 0) return;
-        // 一图一轮上限 4 张，跟主流客户端一致，再多了模型也看不完
-        if (pendingImages.size() >= 4) {
-            Toast.makeText(this, "一次最多带 4 张图", Toast.LENGTH_SHORT).show();
+        /* 【2026-12-25 改·不再限制一次带几张图】原来这里 `pendingImages.size() >= 4` 直接弹
+         * 「一次最多带 4 张图」把多的丢掉；主人要求不限制，现在挂多少收多少。
+         * 体积保护仍在单张落地时做（shrinkToFile：长边 1280 / JPEG q85），
+         * 内存保护靠缩略图 62dp 降采样 + 横向滚动条，不再拿张数当闸。 */
+        pendingImages.add(file.getAbsolutePath());
+        if (attachStrip != null && pendingImages.size() > 1
+                && attachStrip.getChildCount() == pendingImages.size() - 1) {
+            /* 增量追加：一次勾几十张时，别每来一张就把前面的缩略图全部重新解码一遍 */
+            appendAttachCell(file.getAbsolutePath());
+            attachStrip.setVisibility(View.VISIBLE);
+            if (attachScroll != null) attachScroll.setVisibility(View.VISIBLE);
             return;
         }
-        pendingImages.add(file.getAbsolutePath());
         refreshAttachStrip();
     }
 
-    /** 待发图片那一行：缩略图（点一下删掉）。 */
+    /** 待发图片那一行：缩略图（点右上角 × 删掉）。 */
     private void refreshAttachStrip() {
         if (attachStrip == null) return;
         attachStrip.removeAllViews();
-        if (pendingImages.isEmpty()) {
-            attachStrip.setVisibility(View.GONE);
-            return;
+        boolean empty = pendingImages.isEmpty();
+        attachStrip.setVisibility(empty ? View.GONE : View.VISIBLE);
+        if (attachScroll != null) attachScroll.setVisibility(empty ? View.GONE : View.VISIBLE);
+        if (empty) return;
+        for (String path : pendingImages) appendAttachCell(path);
+    }
+
+    /** 造一格待发缩略图（62dp，按目标尺寸降采样解码，右上角 × 移除）。 */
+    private void appendAttachCell(final String path) {
+        if (attachStrip == null) return;
+        final File f = new File(path);
+
+        FrameLayout cell = new FrameLayout(this);
+        android.widget.ImageView iv = new android.widget.ImageView(this);
+        iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        /**
+         * 缩略图按 62dp 目标尺寸解码。
+         *
+         * 直接 decodeFile 会按原图尺寸解（1280 长边 → 一张 6MB 的 Bitmap），
+         * 挂 4 张就是 24MB，低端机直接 OOM。inSampleSize 让它一上手就小。
+         * （现在张数不设上限，这条降采样更是必须的。）
+         */
+        android.graphics.BitmapFactory.Options to = new android.graphics.BitmapFactory.Options();
+        to.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeFile(path, to);
+        int want = Ui.dp(this, 62);
+        int s = 1;
+        if (to.outWidth > 0 && to.outHeight > 0) {
+            while (to.outWidth / (s * 2) >= want && to.outHeight / (s * 2) >= want) s *= 2;
         }
-        attachStrip.setVisibility(View.VISIBLE);
-        for (int i = 0; i < pendingImages.size(); i++) {
-            final String path = pendingImages.get(i);
-            final File f = new File(path);
-
-            FrameLayout cell = new FrameLayout(this);
-            android.widget.ImageView iv = new android.widget.ImageView(this);
-            iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
-            /**
-             * 缩略图按 62dp 目标尺寸解码。
-             *
-             * 直接 decodeFile 会按原图尺寸解（1280 长边 → 一张 6MB 的 Bitmap），
-             * 挂 4 张就是 24MB，低端机直接 OOM。inSampleSize 让它一上手就小。
-             */
-            android.graphics.BitmapFactory.Options to = new android.graphics.BitmapFactory.Options();
-            to.inJustDecodeBounds = true;
-            android.graphics.BitmapFactory.decodeFile(path, to);
-            int want = Ui.dp(this, 62);
-            int s = 1;
-            if (to.outWidth > 0 && to.outHeight > 0) {
-                while (to.outWidth / (s * 2) >= want && to.outHeight / (s * 2) >= want) s *= 2;
-            }
-            android.graphics.BitmapFactory.Options to2 = new android.graphics.BitmapFactory.Options();
-            to2.inSampleSize = s;
-            android.graphics.Bitmap thumb = android.graphics.BitmapFactory.decodeFile(path, to2);
-            /**
-             * 【0.9.55 修·缩略图是空白方块】
-             *
-             * 现象：选完图，输入框上方出现一个 62dp 的方块 —— 位置、大小、圆角都对，
-             * 就是**里面什么都没有**，只剩右上角一个叉。抓屏采样那块像素，全是 LINE 色。
-             *
-             * 根因不是解码失败，是**画完被自己的背景盖了**：
-             * 老写法先 `setImageBitmap` 再 `setBackground(round(LINE))`，
-             * 而 `Ui.round(...)` 返回的是**不透明**圆角矩形（LINE 是实色），
-             * 背景画在内容**之上**？不是 —— 背景永远在内容之下。
-             *
-             * 真正的原因是 `FrameLayout cell` 的**子 View 顺序**：
-             * iv 用 `cell.addView(iv, LayoutParams(62dp,62dp))` 加进去，
-             * 但 iv 自己的 layoutParams 被 `addView(v, params)` 覆盖了 —— 这没问题。
-             *
-             * 那问题只可能在解码：这条路径选的图是 `files/shots/img-*.jpg`，
-             * 而 `to.outWidth/outHeight` 若为 0（文件被删/权限问题），
-             * `s` 就停在 1，第二遍 decodeFile 仍可能失败并静默返回 null。
-             *
-             * 所以这里把「解码失败」显式说出来，不再静默留一个空方块。
-             */
-            if (thumb == null) {
-                android.util.Log.w("xiaoyu", "缩略图解码失败 path=" + path
-                        + " exists=" + f.exists() + " len=" + f.length()
-                        + " outW=" + to.outWidth + " outH=" + to.outHeight + " s=" + s);
-                /* 解不出来就别装哑巴：画一个占位图标 + 给个说明，让主人知道图坏了 */
-                iv.setImageDrawable(null);
-                iv.setBackground(Ui.round(Ui.PANEL, 10, this));
-                TextView bad = Ui.text(this, "图\n读不出", 9.5f, Ui.DIM, false);
-                bad.setGravity(Gravity.CENTER);
-                cell.addView(bad, new FrameLayout.LayoutParams(
-                        Ui.dp(this, 62), Ui.dp(this, 62)));
-            } else {
-                iv.setImageBitmap(thumb);
-                iv.setBackground(Ui.round(Ui.LINE, 10, this));
-                /* 让圆角真的裁到图片上（GradientDrawable 能提供 outline，
-                 * 否则图是方的、圆角只在底下那层背景上，看着像没圆角） */
-                iv.setClipToOutline(true);
-            }
-            cell.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 62), Ui.dp(this, 62)));
-
-            TextView x = Ui.text(this, "×", 13, 0xFFFFFFFF, true);
-            x.setGravity(Gravity.CENTER);
-            x.setBackground(Ui.round(0x99000000, 9, this));
-            FrameLayout.LayoutParams xp = new FrameLayout.LayoutParams(Ui.dp(this, 18), Ui.dp(this, 18),
-                    Gravity.TOP | Gravity.END);
-            xp.topMargin = Ui.dp(this, -2);
-            xp.rightMargin = Ui.dp(this, -2);
-            cell.addView(x, xp);
-            x.setContentDescription("移除这张图");
-            x.setOnClickListener(v -> {
-                pendingImages.remove(path);
-                // 临时文件是我们自己缩出来的，删了就删了；不删会在私有目录里越堆越多
-                try {
-                    if (f.getName().startsWith("img-") || f.getName().startsWith("cam-")) f.delete();
-                } catch (Exception ignore) {
-                }
-                refreshAttachStrip();
-            });
-
-            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            cp.rightMargin = Ui.dp(this, 8);
-            attachStrip.addView(cell, cp);
+        android.graphics.BitmapFactory.Options to2 = new android.graphics.BitmapFactory.Options();
+        to2.inSampleSize = s;
+        android.graphics.Bitmap thumb = android.graphics.BitmapFactory.decodeFile(path, to2);
+        /**
+         * 【0.9.55 修·缩略图是空白方块】
+         *
+         * 现象：选完图，输入框上方出现一个 62dp 的方块 —— 位置、大小、圆角都对，
+         * 就是**里面什么都没有**，只剩右上角一个叉。抓屏采样那块像素，全是 LINE 色。
+         *
+         * 根因不是解码失败，是**画完被自己的背景盖了**：
+         * 老写法先 `setImageBitmap` 再 `setBackground(round(LINE))`，
+         * 而 `Ui.round(...)` 返回的是**不透明**圆角矩形（LINE 是实色），
+         * 背景画在内容**之上**？不是 —— 背景永远在内容之下。
+         *
+         * 真正的原因是 `FrameLayout cell` 的**子 View 顺序**：
+         * iv 用 `cell.addView(iv, LayoutParams(62dp,62dp))` 加进去，
+         * 但 iv 自己的 layoutParams 被 `addView(v, params)` 覆盖了 —— 这没问题。
+         *
+         * 那问题只可能在解码：这条路径选的图是 `files/shots/img-*.jpg`，
+         * 而 `to.outWidth/outHeight` 若为 0（文件被删/权限问题），
+         * `s` 就停在 1，第二遍 decodeFile 仍可能失败并静默返回 null。
+         *
+         * 所以这里把「解码失败」显式说出来，不再静默留一个空方块。
+         */
+        if (thumb == null) {
+            android.util.Log.w("xiaoyu", "缩略图解码失败 path=" + path
+                    + " exists=" + f.exists() + " len=" + f.length()
+                    + " outW=" + to.outWidth + " outH=" + to.outHeight + " s=" + s);
+            /* 解不出来就别装哑巴：画一个占位图标 + 给个说明，让主人知道图坏了 */
+            iv.setImageDrawable(null);
+            iv.setBackground(Ui.round(Ui.PANEL, 10, this));
+            TextView bad = Ui.text(this, "图\n读不出", 9.5f, Ui.DIM, false);
+            bad.setGravity(Gravity.CENTER);
+            cell.addView(bad, new FrameLayout.LayoutParams(
+                    Ui.dp(this, 62), Ui.dp(this, 62)));
+        } else {
+            iv.setImageBitmap(thumb);
+            iv.setBackground(Ui.round(Ui.LINE, 10, this));
+            /* 让圆角真的裁到图片上（GradientDrawable 能提供 outline，
+             * 否则图是方的、圆角只在底下那层背景上，看着像没圆角） */
+            iv.setClipToOutline(true);
         }
+        cell.addView(iv, new FrameLayout.LayoutParams(Ui.dp(this, 62), Ui.dp(this, 62)));
+
+        TextView x = Ui.text(this, "×", 13, 0xFFFFFFFF, true);
+        x.setGravity(Gravity.CENTER);
+        x.setBackground(Ui.round(0x99000000, 9, this));
+        FrameLayout.LayoutParams xp = new FrameLayout.LayoutParams(Ui.dp(this, 18), Ui.dp(this, 18),
+                Gravity.TOP | Gravity.END);
+        xp.topMargin = Ui.dp(this, -2);
+        xp.rightMargin = Ui.dp(this, -2);
+        cell.addView(x, xp);
+        x.setContentDescription("移除这张图");
+        x.setOnClickListener(v -> {
+            pendingImages.remove(path);
+            // 临时文件是我们自己缩出来的，删了就删了；不删会在私有目录里越堆越多
+            try {
+                if (f.getName().startsWith("img-") || f.getName().startsWith("cam-")) f.delete();
+            } catch (Exception ignore) {
+            }
+            refreshAttachStrip();
+        });
+
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cp.rightMargin = Ui.dp(this, 8);
+        attachStrip.addView(cell, cp);
     }
 
     /** 把待发图片读成 data URL 列表。失败就跳过，不让一张坏图把整条消息卡死。 */
@@ -3727,13 +3745,118 @@ public class LocalChatActivity extends Activity {
             st.setPadding(0, Ui.dp(this, 3), 0, 0);
             box.addView(st);
         }
-        box.setOnClickListener(v -> Toast.makeText(this,
-                whereShown.isEmpty() ? name : "文件在：" + whereShown, Toast.LENGTH_LONG).show());
+        /* 【1.1.26 改·点一下直接打开看】原来点一下只弹 Toast 报保存路径，
+         * 主人说 SVN/PNG 这些发过来的文件点不开 —— 现在还原真实路径后进统一预览：
+         * 图片全屏看、SVG 用 WebView 渲染、文本/PDF/Word 提取正文。 */
+        box.setOnClickListener(v -> openProducedFile(name, where));
         rowWrap.addView(box, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         list.addView(rowWrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return title;
+    }
+
+    /** 【1.1.26 加】文件气泡点击：后台定位真实文件（可能要查 MediaStore），再走统一预览。 */
+    private void openProducedFile(final String name, final String where) {
+        if (TextUtils.isEmpty(where) && TextUtils.isEmpty(name)) {
+            Toast.makeText(this, "这个文件没有记录保存位置", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            final java.io.File f = resolveProducedFile(name, where);
+            ui.post(() -> {
+                if (isFinishing()) return;
+                if (f == null || !f.isFile()) {
+                    String shown = TextUtils.isEmpty(where) ? name : where;
+                    Toast.makeText(this, "找不到这个文件了（可能被移动或删除）：" + shown, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                openFilePreview(f);
+            });
+        }, "open-produced").start();
+    }
+
+    /**
+     * 【1.1.26 加】把文件气泡里记的 where（形如「Download/小鱼Agent/xxx.svg」）还原成真实文件：
+     *   1) where 本身是绝对路径：直接用；
+     *   2) 公共下载目录（Environment.DIRECTORY_DOWNLOADS 就是 Download）+ where 去掉前缀；
+     *   3) 按文件名去 公共下载/小鱼Agent/ 找；
+     *   4) 没开「所有文件访问权限」时直接读公共目录会被分区存储拦：问 MediaStore.Downloads
+     *      要一份（本应用自己写进去的那条，读得到），拷到 cacheDir/preview 再看。
+     * 返回 null 表示真找不到。
+     */
+    private java.io.File resolveProducedFile(String name, String where) {
+        String w = where == null ? "" : where.trim();
+        String baseName = w.isEmpty() ? "" : w.substring(w.lastIndexOf('/') + 1);
+        if (baseName.isEmpty()) baseName = name == null ? "" : name.trim().replace('\\', '/');
+        if (baseName.contains("/")) baseName = baseName.substring(baseName.lastIndexOf('/') + 1);
+        if (w.startsWith("/")) {
+            java.io.File abs = new java.io.File(w);
+            if (abs.isFile()) return abs;
+        }
+        try {
+            java.io.File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!w.isEmpty()) {
+                String sub = w;
+                if (sub.startsWith(Environment.DIRECTORY_DOWNLOADS + "/")) {
+                    sub = sub.substring(Environment.DIRECTORY_DOWNLOADS.length() + 1);
+                } else if (sub.startsWith("下载/")) {
+                    sub = sub.substring("下载/".length());
+                }
+                if (!sub.isEmpty() && !sub.contains("..")) {
+                    java.io.File f = new java.io.File(dl, sub);
+                    if (f.isFile()) return f;
+                }
+            }
+            if (!baseName.isEmpty() && !baseName.contains("..")) {
+                java.io.File f = new java.io.File(new java.io.File(dl, "小鱼Agent"), baseName);
+                if (f.isFile()) return f;
+            }
+        } catch (Throwable ignore) {
+        }
+        if (Build.VERSION.SDK_INT >= 29 && !baseName.isEmpty() && !baseName.contains("..")) {
+            android.database.Cursor cur = null;
+            try {
+                cur = getContentResolver().query(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        new String[]{MediaStore.MediaColumns._ID,
+                                MediaStore.MediaColumns.DISPLAY_NAME,
+                                MediaStore.MediaColumns.RELATIVE_PATH},
+                        MediaStore.MediaColumns.DISPLAY_NAME + "=?",
+                        new String[]{baseName},
+                        MediaStore.MediaColumns.DATE_MODIFIED + " DESC");
+                android.net.Uri hit = null;
+                while (cur != null && cur.moveToNext()) {
+                    String rel = cur.getString(2);
+                    if (rel == null || !rel.contains("小鱼Agent")) continue;
+                    hit = android.content.ContentUris.withAppendedId(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI, cur.getLong(0));
+                    break;
+                }
+                if (hit != null) {
+                    java.io.File dir = new java.io.File(getCacheDir(), "preview");
+                    if (!dir.exists()) dir.mkdirs();
+                    java.io.File out = new java.io.File(dir, baseName);
+                    try (InputStream in = getContentResolver().openInputStream(hit);
+                         OutputStream os = new java.io.FileOutputStream(out)) {
+                        if (in == null) return null;
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                    }
+                    if (out.isFile() && out.length() > 0) return out;
+                }
+            } catch (Throwable ignore) {
+            } finally {
+                if (cur != null) {
+                    try {
+                        cur.close();
+                    } catch (Exception ignore) {
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /** 老签名：临时气泡 / 错误提示用，默认不在历史里。 */
@@ -4474,6 +4597,7 @@ public class LocalChatActivity extends Activity {
             case "webp": return "image/webp";
             case "gif": return "image/gif";
             case "bmp": return "image/bmp";
+            case "svg": return "image/svg+xml";
             case "pdf": return "application/pdf";
             case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
             case "doc": return "application/msword";
@@ -4501,6 +4625,14 @@ public class LocalChatActivity extends Activity {
         String lower = name.toLowerCase(Locale.ROOT);
         return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
                 || lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp");
+    }
+
+    /**
+     * 【1.1.26 加】是不是 SVG。SVG 是矢量文本，BitmapFactory 解不了（不放进 isImageFileName，
+     * 否则全屏看图 / 存相册那条位图路径会拿到空图）；单独走离线 WebView 渲染。
+     */
+    private static boolean isSvgFileName(String name) {
+        return name != null && name.toLowerCase(Locale.ROOT).endsWith(".svg");
     }
 
     /**
@@ -4588,6 +4720,11 @@ public class LocalChatActivity extends Activity {
             openImageViewer(f.getAbsolutePath(), name);
             return;
         }
+        /* 【1.1.26 加】SVG 直接渲染出来看，不再只给一屏 XML 源码 */
+        if (isSvgFileName(name)) {
+            openSvgPreview(f, name);
+            return;
+        }
         closeSheet();
         closeViewer();
         viewerPath = f.getAbsolutePath();
@@ -4664,15 +4801,152 @@ public class LocalChatActivity extends Activity {
                     content.setText(t);
                 } else {
                     content.setTextColor(Ui.DIM);
-                    content.setText("打不开预览：" + er + "\n\n可以点右上角 ⋮ 把它保存到手机本地，再用别的应用打开。");
+                    content.setText("打不开预览：" + er + "\n\n可以点右上角 ⋮ 选「用其他应用打开」，或者保存到手机本地再用别的应用打开。");
                 }
                 sc.scrollTo(0, 0);
             });
         }, "preview").start();
     }
 
+    /**
+     * 【1.1.26 加·SVG 直接渲染看】
+     *
+     * SVG 是矢量文本，BitmapFactory 解不了，以前走文本预览只看到一屏 XML 源码。
+     * 这里用离线 WebView 渲染（不联网、JS 关掉、禁止文件/内容访问）：
+     * 把 SVG 编成 base64 塞进 <img src="data:image/svg+xml;base64,...">，
+     * 走 <img> 而不是内联 <svg> —— 图里的脚本不会执行，外层 HTML 也不会被尖括号搅乱；
+     * max-width/max-height 100% 自适应屏幕，双指可以放大看细节。
+     */
+    private void openSvgPreview(final java.io.File f, String name) {
+        closeSheet();
+        closeViewer();
+        viewerPath = f.getAbsolutePath();
+        viewerName = name;
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setBackgroundColor(Ui.BG);
+        body.setClickable(true);
+
+        LinearLayout bar = Ui.row(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
+
+        TextView close = Ui.text(this, "‹", 28, Ui.TEXT, false);
+        close.setContentDescription("关闭预览");
+        close.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
+        close.setOnClickListener(v -> closeViewer());
+        bar.addView(close);
+
+        TextView title = Ui.text(this, name, 15, Ui.TEXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView more = Ui.text(this, "⋮", 22, Ui.TEXT, true);
+        more.setContentDescription("更多操作：用其他应用打开 / 保存到手机本地");
+        more.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        more.setOnClickListener(v -> showFileMenu(viewerPath, viewerName));
+        bar.addView(more);
+        body.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View line = new View(this);
+        line.setBackgroundColor(Ui.LINE);
+        body.addView(line, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+
+        final android.webkit.WebView web = new android.webkit.WebView(this);
+        android.webkit.WebSettings ws = web.getSettings();
+        ws.setJavaScriptEnabled(false);
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setSupportZoom(true);
+        ws.setBuiltInZoomControls(true);
+        ws.setDisplayZoomControls(false);
+        ws.setLoadWithOverviewMode(true);
+        ws.setUseWideViewPort(true);
+        web.setBackgroundColor(0xFFFFFFFF);
+        web.setWebViewClient(new android.webkit.WebViewClient());
+        body.addView(web, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        final FrameLayout layer = new FrameLayout(this);
+        layer.addView(body, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        viewer = layer;
+        viewerWeb = web;
+        viewerOpen = true;
+        root.addView(layer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        new Thread(() -> {
+            String html = null;
+            String err = null;
+            try {
+                byte[] raw = readFileUpTo(f, 8 * 1024 * 1024);
+                String svg = new String(raw, StandardCharsets.UTF_8);
+                if (svg.startsWith("\uFEFF")) svg = svg.substring(1);
+                if (!svg.toLowerCase(Locale.ROOT).contains("<svg")) {
+                    err = "这个 .svg 文件里没找到 <svg> 图形";
+                } else {
+                    String b64 = Base64.encodeToString(svg.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    html = "<!doctype html><html><head><meta charset=\"utf-8\">"
+                            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                            + "<style>html,body{margin:0;height:100%;background:#fff}"
+                            + "body{display:flex;align-items:center;justify-content:center}"
+                            + "img{max-width:100%;max-height:100%;display:block}</style></head><body>"
+                            + "<img src=\"data:image/svg+xml;base64," + b64 + "\" alt=\"\"></body></html>";
+                }
+            } catch (Exception e) {
+                err = e.getMessage() == null ? "这个文件读不出来" : e.getMessage();
+            }
+            final String h = html;
+            final String er = err;
+            ui.post(() -> {
+                if (viewer != layer || isFinishing()) return;
+                if (h != null) {
+                    web.loadDataWithBaseURL(null, h, "text/html", "utf-8", null);
+                } else {
+                    String msg = er == null ? "打不开预览" : er;
+                    msg = msg.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+                    web.loadDataWithBaseURL(null,
+                            "<!doctype html><html><head><meta charset=\"utf-8\"></head>"
+                                    + "<body style=\"margin:0;padding:24px;background:#fff;color:#666;"
+                                    + "font:15px/1.6 sans-serif\">打不开预览：" + msg + "</body></html>",
+                            "text/html", "utf-8", null);
+                }
+            });
+        }, "svg-preview").start();
+    }
+
+    /** 整个读进 byte[]，超过 limit 拒绝（SVG 预览用）。 */
+    private static byte[] readFileUpTo(java.io.File f, int limit) throws IOException {
+        long len = f.length();
+        if (len <= 0) throw new IOException("文件是空的");
+        if (len > limit) throw new IOException("文件太大，没法直接预览");
+        byte[] buf = new byte[(int) len];
+        int off = 0;
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            while (off < buf.length) {
+                int n = in.read(buf, off, buf.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+        }
+        return off == buf.length ? buf : java.util.Arrays.copyOf(buf, off);
+    }
+
     /** 【1.1.8 加】关掉看图 / 文件预览层。 */
     private void closeViewer() {
+        if (viewerWeb != null) {
+            try {
+                viewerWeb.stopLoading();
+                viewerWeb.destroy();
+            } catch (Exception ignore) {
+            }
+            viewerWeb = null;
+        }
         if (viewer != null) {
             try {
                 root.removeView(viewer);
@@ -4700,16 +4974,70 @@ public class LocalChatActivity extends Activity {
                 .show();
     }
 
-    /** 【1.1.8 加】文件预览页 ⋮ 的菜单：保存到手机本地（走系统「保存到…」）。 */
+    /** 【1.1.8 加】文件预览页 ⋮ 的菜单：用其他应用打开 / 保存到手机本地（走系统「保存到…」）。 */
     private void showFileMenu(final String path, final String name) {
         if (TextUtils.isEmpty(path)) return;
         final String label = TextUtils.isEmpty(name) ? new java.io.File(path).getName() : name;
         new AlertDialog.Builder(this)
                 .setTitle(label)
-                .setItems(new String[]{"保存到手机本地（选文件夹）"}, (d, which) ->
-                        exportLocalFile(new java.io.File(path)))
+                .setItems(new String[]{"用其他应用打开", "保存到手机本地（选文件夹）"}, (d, which) -> {
+                    java.io.File f = new java.io.File(path);
+                    if (which == 0) openWithOtherApp(f);
+                    else exportLocalFile(f);
+                })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /**
+     * 【1.1.26 加·用其他应用打开】
+     *
+     * 直接把原文件拷一份进 cacheDir/share（LocalFileProvider 的 share 段只认这个目录），
+     * 再用 content:// + 临时读权限丢给系统选择器。文本/图片/SVG 本身能在应用内看，
+     * 这条是给 zip、音视频这些应用内没预览器的类型兜底的。
+     */
+    private void openWithOtherApp(final java.io.File f) {
+        if (f == null || !f.isFile()) {
+            Toast.makeText(this, "这个文件找不到了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String label = f.getName();
+        new Thread(() -> {
+            String err = null;
+            java.io.File copy = null;
+            try {
+                java.io.File dir = LocalFileProvider.shareDir(this);
+                copy = new java.io.File(dir, label);
+                try (InputStream in = new java.io.FileInputStream(f);
+                     OutputStream os = new java.io.FileOutputStream(copy)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
+            } catch (Exception e) {
+                err = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            }
+            final String er = err;
+            final java.io.File target = copy;
+            ui.post(() -> {
+                if (isFinishing()) return;
+                if (er != null || target == null) {
+                    Toast.makeText(this, "打不开：" + (er == null ? "复制失败" : er), Toast.LENGTH_LONG).show();
+                    return;
+                }
+                try {
+                    android.net.Uri uri = LocalFileProvider.uriForShare(target);
+                    Intent i = new Intent(Intent.ACTION_VIEW);
+                    i.setDataAndType(uri, mimeOfName(target.getName()));
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    Intent chooser = Intent.createChooser(i, "用其他应用打开");
+                    chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(chooser);
+                } catch (Exception e) {
+                    Toast.makeText(this, "这台手机没有能打开这种文件的应用", Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "open-other").start();
     }
 
     /**

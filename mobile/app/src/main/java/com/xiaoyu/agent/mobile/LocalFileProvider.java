@@ -74,6 +74,25 @@ public class LocalFileProvider extends ContentProvider {
                 .build();
     }
 
+    /**
+     * 【1.1.26 加】「用其他应用打开」的临时分享目录：cacheDir/share。
+     * 把要交给外部 App 的文件先拷一份进来，再通过 content:// 授权读给那个 App。
+     */
+    public static File shareDir(android.content.Context c) {
+        File dir = new File(c.getCacheDir(), "share");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    public static Uri uriForShare(File file) {
+        return new Uri.Builder()
+                .scheme("content")
+                .authority(AUTHORITY)
+                .appendPath("share")
+                .appendPath(file.getName())
+                .build();
+    }
+
     @Override
     public boolean onCreate() {
         return true;
@@ -95,6 +114,10 @@ public class LocalFileProvider extends ContentProvider {
             name = segs.get(0);
         } else if (segs.size() == 2 && "update".equals(segs.get(0))) {
             dir = updateDir(getContext());
+            name = segs.get(1);
+        } else if (segs.size() == 2 && "share".equals(segs.get(0))) {
+            // 【1.1.26 加】用其他应用打开时的临时分享副本
+            dir = shareDir(getContext());
             name = segs.get(1);
         } else {
             return null;
@@ -128,9 +151,28 @@ public class LocalFileProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         String name = uri == null ? "" : uri.getLastPathSegment();
-        if (name != null && name.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) {
-            return "application/vnd.android.package-archive";
-        }
+        if (name == null) return "application/octet-stream";
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".bmp")) return "image/bmp";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".log")
+                || lower.endsWith(".csv") || lower.endsWith(".json")) return "text/plain";
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+        if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".doc")) return "application/msword";
+        if (lower.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
+        if (lower.endsWith(".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        if (lower.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+        if (lower.endsWith(".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
         return "image/jpeg";
     }
 

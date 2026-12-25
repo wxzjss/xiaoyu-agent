@@ -528,7 +528,7 @@ import {
 } from './sessions-core.mjs';
 /* 【2026-11-18】设备环境预热：位置天气、亮度音量窗口。
  * 都是「异步取、同步读」—— contextMessage 只读缓存，这里负责定时刷新。 */
-import { warmEnv } from './sysinfo.mjs';
+import { warmEnv, refreshBattery } from './sysinfo.mjs';
 import { refreshDevice } from './device-info.mjs';
 /* 【2026-11-18】工作区按会话分：文件预览 / 附件目录 / health 都要认会话目录 */
 import { workspaceFor, sharedWorkspace, currentSessionId, runInSession } from './workspace.mjs';
@@ -17321,6 +17321,9 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
          */
         try { if (typeof warmEnv === 'function') warmEnv().catch(() => {}); } catch {}
         try { if (typeof refreshDevice === 'function') refreshDevice().catch(() => {}); } catch {}
+        /* 【2026-12-25 加】电量也改成异步预热：同步起 PowerShell 会卡事件循环，
+         * 而且冷启动常常超过老代码那 3 秒 timeout（实测 4~5 秒），一超时就读不到。 */
+        try { if (typeof refreshBattery === 'function') refreshBattery().catch(() => {}); } catch {}
         /**
          * 【2026-12-06 接线·开机把「当前选中的那条」本地模型拉起来】
          *
@@ -17337,8 +17340,10 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
         try {
           const _warmEnvTimer = setInterval(() => { try { warmEnv().catch(() => {}); } catch {} }, 10 * 60 * 1000);
           const _warmDevTimer = setInterval(() => { try { refreshDevice().catch(() => {}); } catch {} }, 60 * 1000);
+          const _warmBatTimer = setInterval(() => { try { refreshBattery().catch(() => {}); } catch {} }, 30 * 1000);
           if (_warmEnvTimer.unref) _warmEnvTimer.unref();
           if (_warmDevTimer.unref) _warmDevTimer.unref();
+          if (_warmBatTimer.unref) _warmBatTimer.unref();
         } catch {}
       const actual = server.address().port;
       listeningPort = actual;

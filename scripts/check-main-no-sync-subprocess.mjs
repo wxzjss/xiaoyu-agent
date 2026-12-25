@@ -150,4 +150,20 @@ console.log('\n=== ③ 不许用 setImmediate 假装异步 ===');
 t.ok('clearWindowBorderColor 没有拿 setImmediate 包装同步调用',
   !/setImmediate[\s\S]{0,200}?exec(File)?Sync/.test(fbody));
 
+/* ══════════════════════════════════════════════════════════════
+   ④ 【2026-12-25】端口防劫持：绑之前查 127.0.0.1 有人没、绑之后验首页是不是自己
+   —— 现场：残留的 node 静态站占了 127.0.0.1:8788，本机 0.0.0.0:8788 能同时绑上，
+   窗口一加载就成了别人的网站。用剥了注释的 CODE 判，别被注释里的字骗过。
+   ══════════════════════════════════════════════════════════════ */
+console.log('\n=== ④ 端口被别的程序占着 127.0.0.1 时不许硬用 ===');
+t.ok('有回环占用探测 loopbackAnswers（先连 127.0.0.1:p 再决定要不要用）',
+  /const\s+loopbackAnswers\s*=\s*\(p\)\s*=>/.test(CODE) && /127\.0\.0\.1/.test(CODE));
+t.ok('有绑后自证 loopbackIsUs（首页标题必须是「小鱼Agent」）',
+  /const\s+loopbackIsUs\s*=\s*\(p\)\s*=>/.test(CODE) && /<title>小鱼Agent<\/title>/.test(CODE));
+t.ok('startServer 循环里先探再绑、绑完复验，不对就换下一个端口',
+  /await\s+loopbackAnswers\(p\)/.test(CODE)
+  && /serverInfo\s*=\s*await\s+run\(\{\s*port:\s*p/.test(CODE)
+  && /await\s+loopbackIsUs\(serverInfo\.port\)/.test(CODE)
+  && /serverInfo\.close/.test(CODE));
+
 t.done();

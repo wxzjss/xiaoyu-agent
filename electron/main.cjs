@@ -885,10 +885,60 @@ async function startServer() {
   for (const p of [8787, 8788, 8789, 8790]) if (!prefer.includes(p)) prefer.push(p);
   prefer.push(0);
 
+  /**
+   * 【2026-12-25 修·「打开小鱼Agent却是别人的网站」】
+   *
+   * 现场：一个后台残留的静态服务器 `node serve.cjs 8788` 占着 127.0.0.1:8788。
+   * 本机开了手机配对时服务端监听的是 0.0.0.0:8788，Windows 上 0.0.0.0 和
+   * 127.0.0.1 能同时绑上，listen 不报错；可窗口访问 http://127.0.0.1:8788/ 时
+   * 路由到更具体的 127.0.0.1 那条 socket —— 于是整个界面变成了别人的网页。
+   *
+   * 两道检查：
+   *   ① 绑之前先连一下 127.0.0.1:p，连得上说明回环地址上已经有东西了 → 换下一个端口；
+   *   ② 绑完再 GET 一次首页，标题必须是我们自己的「小鱼Agent」——不是就当被挡了，关掉换下一个。
+   */
+  const loopbackAnswers = (p) => new Promise((resolve) => {
+    let done = false;
+    const fin = (v) => { if (done) return; done = true; resolve(v); };
+    try {
+      const sock = require('node:net').connect({ host: '127.0.0.1', port: p });
+      sock.setTimeout(300);
+      sock.once('connect', () => { try { sock.destroy(); } catch {} fin(true); });
+      sock.once('timeout', () => { try { sock.destroy(); } catch {} fin(false); });
+      sock.once('error', () => { try { sock.destroy(); } catch {} fin(false); });
+    } catch { fin(false); }
+  });
+  const loopbackIsUs = (p) => new Promise((resolve) => {
+    let done = false;
+    const fin = (v) => { if (done) return; done = true; resolve(v); };
+    try {
+      const req = require('node:http').get({ host: '127.0.0.1', port: p, path: '/', timeout: 2500 }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { if (body.length < 200000) body += c; });
+        res.on('end', () => fin(res.statusCode === 200 && body.includes('<title>小鱼Agent</title>')));
+      });
+      req.on('timeout', () => { try { req.destroy(); } catch {} fin(false); });
+      req.on('error', () => fin(false));
+    } catch { fin(false); }
+  });
+
   let lastErr = null;
   for (const p of prefer) {
     try {
+      if (p !== 0 && await loopbackAnswers(p)) {
+        console.log(`[port] ${p} 的 127.0.0.1 已被别的程序占着，换下一个`);
+        lastErr = Object.assign(new Error(`port ${p} loopback occupied`), { code: 'EADDRINUSE' });
+        continue;
+      }
       serverInfo = await run({ port: p, quiet: true, selfCheck: false });
+      if (!(await loopbackIsUs(serverInfo.port))) {
+        console.warn(`[port] ${serverInfo.port} 绑上了但 127.0.0.1 回来的不是小鱼Agent 的页面（被别的程序挡着），换下一个`);
+        try { if (serverInfo.close) await serverInfo.close(); } catch {}
+        serverInfo = null;
+        lastErr = new Error(`port ${p} shadowed on 127.0.0.1`);
+        continue;
+      }
       // 服务端因为「重启让它生效」自己退了（退出码 75）：浏览器窗口还在，得重起一遍
       if (serverInfo && typeof serverInfo.on === 'function') {
         serverInfo.on('exit', (code) => {

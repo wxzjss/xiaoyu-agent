@@ -140,6 +140,7 @@ console.log('\n三、上下文末尾有【现在】：当前时间 + 电量');
   ok(/你回话时一个字都不许带/.test(ctx), '明确禁止她把方括号带进自己的回复');
 
   const sysinfo = await import(pathToFileURL(path.join(ROOT, 'src', 'sysinfo.mjs')).href);
+  sysinfo._resetBatteryCache && sysinfo._resetBatteryCache();
   const bat = sysinfo.batteryText();
   if (bat) {
     ok(ctx.includes(bat), '电量拼进了上下文', bat);
@@ -147,6 +148,30 @@ console.log('\n三、上下文末尾有【现在】：当前时间 + 电量');
   } else {
     console.log('  · 这台机器读不到电量（台式机/无电池），跳过电量断言');
   }
+}
+
+console.log('\n三·电量修复：容量法优先，不信会卡住的 Win32_Battery');
+{
+  const sysinfo = await import(pathToFileURL(path.join(ROOT, 'src', 'sysinfo.mjs')).href);
+  const sysinfoSrc = fs.readFileSync(path.join(ROOT, 'src', 'sysinfo.mjs'), 'utf8');
+  ok(/root\/WMI/.test(sysinfoSrc) && /BatteryStatus/.test(sysinfoSrc) && /BatteryFullChargedCapacity/.test(sysinfoSrc),
+    '电量读的是 root\\WMI 容量二件套（BatteryStatus + BatteryFullChargedCapacity）');
+  ok(typeof sysinfo._batteryFromOutput === 'function', '暴露了 _batteryFromOutput 供门禁喂合成数据');
+  /* 真实事故回放：12-25 凌晨容量已经掉到 24%（正在用电池），Win32 卡在 97%（接着电） */
+  const stale = sysinfo._batteryFromOutput('CAP=12000|50000|0|1|0\r\nW32=97|2');
+  ok(stale === '24%（正在用电池）', '容量 24% vs Win32 卡在 97% → 取 24%（正在用电池）', stale);
+  const chg = sysinfo._batteryFromOutput('CAP=40000|50000|1|0|1\r\nW32=99|2');
+  ok(chg === '80%（正在充电）', '充电中按容量算 80%（正在充电）', chg);
+  const full = sysinfo._batteryFromOutput('CAP=50000|50000|0|0|1\r\nW32=100|2');
+  ok(full === '100%（已充满）', '满电接电 → 100%（已充满）', full);
+  const fallback = sysinfo._batteryFromOutput('W32=77|2');
+  ok(fallback === '77%（接着电）', '容量读不到才退回 Win32_Battery', fallback);
+  ok(sysinfo._batteryFromOutput('') === '', '没有任何数据 → 空串（不瞎写）');
+  const apiSrc = fs.readFileSync(path.join(ROOT, 'src', 'server.mjs'), 'utf8');
+  ok(/import\s*\{[^}]*refreshBattery[^}]*\}\s*from\s*'\.\/sysinfo\.mjs'/.test(apiSrc),
+    'server.mjs 导入了 refreshBattery 做异步预热');
+  ok(/refreshBattery\(\)\.catch\(\(\) => \{\}\)/.test(apiSrc) && /_warmBatTimer/.test(apiSrc),
+    '开机预热 + 定时刷新电量（不在 contextMessage 里同步卡事件循环）');
 }
 
 console.log('\n四、电量不许进前端');

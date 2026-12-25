@@ -16,6 +16,11 @@
   - **电脑版**：`src-ui/items.js` 新提 `visibleText()`（剥 `<thinking>/<think>/<reasoning>` 标签 + 零宽 U+200B/200C/200D/2060/FEFF 再 trim），`hasText` 改调它；历史路 `turnToItems` 与直播路 `liveToItems` 里 text/say/think 的判空、`_hasTalk` 全部换成 `visibleText`。纯零宽不再建 assistant 气泡壳，思考和工具条目照旧保留。`log.bundle.js` 重建后探针复核小鲸鱼会话空白 `reasoningToggle` 气泡 14 → 0。
   - **手机版**：`ChatMd` 新增 `stripInvisible` / `isInvisibleOnly`（只用于显示/判空，不改存档原文）；`render()` 读历史、`splitSegments` 切段、`renderLiveSeg` 流式切段、恢复路径 `shown`（剥完为空就显示「正在等待回复…」而不是空白）、`completeTurn` 写最终气泡，5 处先剥零宽再判空。
   - 门禁：`scripts/check-air-bubble.mjs` 扩到 25 项（新增「五、零宽字符」端到端：直播 + 历史两路、真话不丢、思考/工具不丢；语义断言替换原字面量断言），注入验证（删掉剥零宽那行 → 4 条变红，恢复 → 25/25）。新增手机哨兵 `check_ui128.py`（真跑 javac/java 验 `stripInvisible`/`isInvisibleOnly` 10 个用例），`run.sh` 扩为 25 步。
+- **电脑版：A6 聚合预设换新地址 `https://api-a6api.asia/v1`**
+  - `public/index.html` 的 `PROVIDERS` 里把 A6 聚合加回（只留一条；之前误删成两条重复的），`base` 用新地址、`match: /a6api/i`（旧域名也能认）。用户模型列表里 3 条 A6 条目（生图 / 小鱼deepseek-v4.1-flash-1214 / 小鱼gpt-6.3-astra）同步换到新地址，key 保留、active 不变（已备份 `models.json.bak-20261225-a6`）。
+- **电脑版：「打开小鱼Agent却是别人的网站」第二次 —— 服务端侧补一道回环自证**
+  - 现场：武侠行项目（`jinyong-mud/server/combined.js`）的 `SITE_PORT` 默认也是 8788，它绑 `127.0.0.1:8788`；小鱼开了手机配对时绑 `0.0.0.0:8788`，Windows 允许两者共存，浏览器访问 `127.0.0.1:8788` 命中更具体的 127.0.0.1 那条 → 窗口变成武侠行页面。另外安装版 `app.asar` 还是 11-15 的旧壳（`electron/` 不进 sync-live），上午加在 `electron/main.cjs` 的守卫没生效。
+  - 修：`src/server.mjs` 在 `server.listen` 成功后（仅 `lanOn` 绑 0.0.0.0 时）GET 一次 `http://127.0.0.1:port/`，标题不是「小鱼Agent」就 `close()` 自己并抛 `EADDRINUSE` —— 旧壳的端口循环会顺延到下一个端口；新版 `main.cjs` 的守卫照旧双保险。新增门禁 `scripts/check-port-shadow.mjs`（6 项，隔离实例真跑「回环被占必须抛 EADDRINUSE」+「无占位正常起标题是 小鱼Agent」），两条注入验证各变红、恢复 6/6。
 
 ## 1.1.27（2026-12-25）
 

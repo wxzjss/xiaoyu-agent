@@ -22431,6 +22431,14 @@ const PROVIDERS = [
     hint: '整合站，一个 key 走很多家。',
   },
   {
+    /* 【2026-12-25 晚·主人指定】A6 换新地址 https://api-a6api.asia/v1（旧 a6api666.top 继续能认，
+       但不作为预设地址；之前误删成两条重复的，这次只留一条）。 */
+    key: 'a6api', name: 'A6聚合', base: 'https://api-a6api.asia/v1',
+    match: /a6api/i,
+    models: ['deepseek-v4.1-flash', 'deepseek-v4.1', 'deepseek-v4-pro'],
+    hint: '地址已经带到 /v1，直接填这个就好。',
+  },
+  {
     key: 'openai', name: 'OpenAI 官方', base: 'https://api.openai.com/v1',
     match: /api\.openai\.com/i,
     models: ['gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-4o', 'gpt-4o-mini'],

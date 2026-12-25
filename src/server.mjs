@@ -17337,7 +17337,37 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
      */
     const lanOn = process.env.XY_TEST_INSTANCE !== '1' && publicMobileState().enabled;
     const bindHost = lanOn ? '0.0.0.0' : '127.0.0.1';
-    server.listen(port, bindHost, () => {
+    server.listen(port, bindHost, async () => {
+      /**
+       * 【2026-12-25 晚·「打开小鱼Agent却是别人的网站」的服务端侧防线】
+       *
+       * 现场（第二次）：别的会话起的武侠行站点 `jinyong-mud/server/combined.js` 的
+       * SITE_PORT 默认也是 8788，它绑 127.0.0.1:8788；本机开了手机配对时小鱼绑的是
+       * 0.0.0.0:8788 —— Windows 允许 0.0.0.0 与 127.0.0.1 同时绑，listen 不报错，
+       * 但浏览器访问 127.0.0.1:8788 命中更具体的 127.0.0.1 那条 → 整个窗口变成别人的网页。
+       *
+       * 安装版 Electron 的 main.cjs 是旧壳（electron/ 不进 sync-live），上午加的
+       * 「绑前探测 + 标题自证」在没重装安装版之前用不上。这里在服务端自己补一道：
+       * 绑上 0.0.0.0 之后 GET 一下 127.0.0.1:port，标题不是我们自己的就关掉、抛
+       * EADDRINUSE —— 旧壳的端口循环会 catch 到并顺延到下一个端口。
+       */
+      if (lanOn) {
+        const _bp = (server.address() && server.address().port) || 0;
+        let _ours = false;
+        try {
+          const _r = await fetch('http://127.0.0.1:' + _bp + '/', { signal: AbortSignal.timeout(2500) });
+          const _t = await _r.text();
+          _ours = _r.status === 200 && _t.includes('<title>小鱼Agent</title>');
+        } catch { /* 拿不到就当作不是自己 */ }
+        if (!_ours) {
+          console.warn(`[port] ${_bp} 绑上了 0.0.0.0，但 127.0.0.1 回来的不是小鱼Agent（被别的程序占了回环），关掉换下一个端口`);
+          try { await close(); } catch {}
+          const e = new Error(`port ${_bp} shadowed on 127.0.0.1`);
+          e.code = 'EADDRINUSE';
+          reject(e);
+          return;
+        }
+      }
       /* 【2026-11-14】启动第一件事：清掉上一个进程留下的命令子进程（孤儿）。
        * 重启时 Electron 退得快，killTree 来不及，回归命令会在后台一直跑。 */
       try {

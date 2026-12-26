@@ -1295,6 +1295,31 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
   const head = headLength(messages);
 
   /**
+   * 【2026-12-26 修·本轮刚读/刚写的东西，这一轮里不许瘦成指针】
+   *
+   * 病根（裙摆鱼会话实测）：slimHistory 每轮都跑（过 45% 就动手），尾巴只保最近 14 条。
+   * 她那一轮 1000 多条工具往返：read_file 分 580/1080 字段读 actor.js，
+   * 下几轮前面几段就被降到 2 档「仅留指针」、正文一个字不剩 → 她以为没读到，
+   * 只好重读；重读的又很快变指针 —— 「读了被擦、擦掉重读」死循环。
+   *
+   * 判据：从尾部往前找**本轮起点** —— 真人 user 消息（不带 context / _sysNote /
+   * _internal / summary 这些注入形制），或者本轮中途 L3 折叠产生的摘要
+   * （折完真人 user 已被折进摘要，从摘要之后算本轮剩余段）。
+   * 起点及其之后的都是「本轮」→ 一律不降档、不掐残、不动参数。
+   * 等主人下一句话进来，这一轮变成旧历史，slimHistory 再照常收拾它。
+   *
+   * 找不到起点（全是工具填充的合成历史 / 门禁用例）→ turnStart = messages.length，
+   * 保持老行为，一个不豁免。
+   */
+  let turnStart = messages.length;
+  for (let i = messages.length - 1; i >= head; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.summary) { turnStart = i; break; }
+    if (m.role === 'user' && !m.context && !m._sysNote && !m._internal) { turnStart = i; break; }
+  }
+
+  /**
    * 尾巴从哪儿开始不动：近况是模型下一句的落脚点，一个字都不能碰。
    *
    * 【两套算法，token 预算优先】
@@ -1329,13 +1354,18 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
    * 「老」那批工具结果只留 300 字、「近」那批留 1200 字 —— 越远的事实越不值钱，
    * 但**条数和 id 一个不少**，需要的时候还能按占位里记的原图路径回查。
    */
-  const span = Math.max(1, keepFrom - head);
+  /**
+   * 本轮豁免：起点之后的一条都不动（见上面 turnStart 那段）。
+   * 尾巴保护区和本轮豁免取更靠前的那个当终点。
+   */
+  const stop = Math.min(keepFrom, turnStart);
+  const span = Math.max(1, stop - head);
   const oldLine = head + Math.floor(span * SLIM_OLD_SHARE);
 
   let changed = 0;
   const saved = [];
 
-  for (let i = head; i < keepFrom; i++) {
+  for (let i = head; i < stop; i++) {
     const m = messages[i];
     if (!m) continue;
     // 摘要和规矩副本不动：它们是压缩的产物/边界，改了会把压缩链路弄乱

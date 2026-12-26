@@ -1049,15 +1049,24 @@ const _truncIds = new Map();
    * 主人说删了 —— 回落就回落，别每轮弹这句。回落逻辑本身不变，只是不出声了。 */
 
   /**
-   * 【这一轮已经压过一次了，就别再压】
+   * 【这一轮压过还能不能再压 —— 不是「一轮只一次」，是「涨回来一大截才再压」】
    *
-   * 压缩是写在 for-round 里的：每一轮调模型前都量一次历史。
-   * 可万一压完还超（或者摘要很短、尾巴又长），下一 round 又会压一次 ——
-   * 实测「小鱼说话」那个会话一轮里被压了 41 次，越压越碎，人话都被压没了。
+   * 原来是一刀切的布尔：压过一次就整轮锁死。
+   * 2026-11-01 加它是为了拦「一轮里被压 41 次、越压越碎」——方向对，
+   * 可它把长轮也一起锁死了：裙摆鱼那一轮 1000 多条工具往返，开路压回 2.6 万 token
+   * 之后再也没压过，一路涨到 35 万（窗口 2.77 倍）还在跑。
    *
-   * 一轮只压一次就够了。这一轮真还不够，下一轮（主人再说话）自然会再压。
+   * 现在改成：压过之后允许再压，但必须同时满足
+   *   ① 离上次压成功过了冷却（COMPRESS_AGAIN_COOLDOWN_MS；
+   *      防止「压完还超 → 下一秒又压」的来回折腾、白花摘要钱）；
+   *   ② 历史比「上次压完那一刻」又涨出至少 max(8000, 窗口 25%) token。
+   * 两个条件缺一不可：刚压完就超线不会再压，老老实实等下一轮；
+   * 真干出活来又把上下文顶上来，才再折一次。
    */
+  const COMPRESS_AGAIN_COOLDOWN_MS = 60 * 1000;
   let compressedThisTurn = false;
+  let _lastCompressAt = 0;
+  let _lastCompressTokens = 0;
   /**
    * 【2026-11-07 主人要·真静默压缩】
    *
@@ -1134,6 +1143,20 @@ const _truncIds = new Map();
    */
   let win = 0;
   try { win = contextWindowOf(turnModel) || 0; } catch { win = 0; }
+
+  /**
+   * 这一圈还能不能再走 L3 折叠（规则见上面 compressedThisTurn 那段）。
+   * 没压过 → 能；压过 → 冷却到了 **且** 又涨了至少 max(8000, 窗口 25%) token 才能。
+   * estTokens 与闸门同一把尺子，避免「拿真数比估算」的错位。
+   */
+  const _canCompressNow = () => {
+    if (!compressedThisTurn) return true;
+    if (Date.now() - _lastCompressAt < COMPRESS_AGAIN_COOLDOWN_MS) return false;
+    let cur = 0;
+    try { cur = estTokens(messages, sessionId); } catch { cur = 0; }
+    const need = Math.max(8000, Math.floor((win || 0) * 0.25));
+    return (cur - _lastCompressTokens) >= need;
+  };
 
 /**
  * ★ 2026-10-31 主人要求「多设几条线」——四档刻度表。
@@ -1288,8 +1311,24 @@ const needsRealReply = (s) => {
  * 只统计**进上下文的**那部分（数组形态的图片不算字），跟真实膨胀口径一致。
  */
 const TOOL_OUT_TURN_BUDGET = 120000;
-const TURN_HEAD = 800;
-const TURN_TAIL = 400;
+const TURN_HEAD = 1200;
+const TURN_TAIL = 600;
+/**
+ * 【2026-12-26 修·超预算之后别把每条都永久钳死】
+ *
+ * 原来只要整轮累计过了 12 万字，后面**每一条**超过 1200 字的结果都被切成
+ * 「头 800 + 尾 400」，末尾还写着「要看全文就单独再调一次这个工具、或者用
+ * read_file 分段读，别一次全灌」。裙摆鱼那一轮就是照着这句话办的：
+ * actor.js 切成 580 字一段反复重读，工具输出累计涨到 112 万字，越读越碎、
+ * 越碎越读，整轮空转。
+ *
+ * 现在：
+ *   · 单条 ≤ TURN_SQUEEZE_MIN（6000 字）的中小结果**原样放行** ——
+ *     上下文体积由 L2 瘦身 / L3 折叠管，不靠这把闸见一条切一条；
+ *   · 只有单条本身就很大的才保留头尾；
+ *   · 提示语只陈述事实（中间省了多少、本条已压缩），**不再教她重读**。
+ */
+const TURN_SQUEEZE_MIN = 6000;
 
 /**
  * 【2026-11-30 修·三个「本轮计数器」是模块级的，并发会话互相清零】
@@ -1328,13 +1367,14 @@ function squeezeToolContent(content, name, turnChars) {
   } else {
     return content;
   }
-  if (text.length <= TURN_HEAD + TURN_TAIL) return content;
+  if (text.length <= Math.max(TURN_HEAD + TURN_TAIL, TURN_SQUEEZE_MIN)) return content;
   const cut = text.length - TURN_HEAD - TURN_TAIL;
   const out = text.slice(0, TURN_HEAD)
     + '\n\n…（这一轮工具输出总字数已超预算，本条中间省略 ' + cut + ' 字）…\n\n'
     + text.slice(-TURN_TAIL)
     + '\n\n【整轮预算闸】这一轮所有工具结果累计 ' + Number(turnChars || 0) + ' 字，超过 ' + TOOL_OUT_TURN_BUDGET
-    + ' 字。本条（' + name + '）已压缩。要看全文就单独再调一次这个工具、或者用 read_file 分段读，别一次全灌。';
+    + ' 字。本条（' + name + '）只保留了头尾，中间省略的 ' + cut + ' 字没有进上下文；'
+    + '用你已经看到的内容接着干活，不要为了补这段把同一份东西再读一遍。';
   if (isArray) {
     /* 【2026-11-17 关键·图片一张都不许丢】
      * 原来这里写的是 `return [{ type: 'text', text: out }]` —— 把整条压成纯文字，
@@ -1428,7 +1468,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       return { text: note, usage: usageTotal, lastUsage, files: outbox };
     }
     // 每轮调模型前都量一下历史；超了就把旧对话折成摘要。没超就什么都不做（不额外花钱）。
-    // 一轮只压一次（见上面 compressedThisTurn 的说明）
+    // 压过之后涨回来一大截才能再压（见上面 compressedThisTurn 的说明）
     const noCompress = { compressed: false, before: 0, after: 0 };
     // 【压缩改成我自己挑 —— 2026-10-30】
     // 主人原话：「我要求压缩是当前会话的ai自己手动压缩（决定哪些该删，哪些留一句话就够），
@@ -1681,7 +1721,7 @@ for (let round = 0; round < config.maxRounds; round++) {
      *     以后谁照着名字改它，只会改出第三种行为。
      *
      * 现在由闸门说了算，三个条件缺一不可：
-     *   ① 这一轮还没压过（compressedThisTurn）—— 一轮最多压一次，不然来回折腾；
+     *   ① 这一圈还能压（没压过，或者压过但冷却已到且又涨回来一大截 —— 看 _canCompressNow）；
      *   ② 我亲手写了 selfNote —— 模型一个字都不许代笔（主人 2026-10-30 的原话）；
      *   ③ L2 瘦完还占着 80% 窗口 —— 没到线就别白花这次钱的。
      *
@@ -1717,7 +1757,7 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 不再死等 93%。93% 那道紧急线仍然保留（更早、更急地救）。
      */
     let _rescueNote = '';
-    const _needFold = _gate.shouldFold && !selfNote && !compressedThisTurn;
+    const _needFold = _gate.shouldFold && !selfNote && _canCompressNow();
     if (_needFold) {
       try {
         _rescueNote = buildRescueNote(messages, { planText });
@@ -1757,7 +1797,7 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 所以「不压」不等于「放任它涨死」。
      */
     const _breakerOpen = (() => { try { return compressBreakerOpen(sessionId); } catch { return false; } })();
-    if (_breakerOpen && _gate.shouldFold && !compressedThisTurn) {
+    if (_breakerOpen && _gate.shouldFold && _canCompressNow()) {
       try {
         const st = compressBreakerState(sessionId);
         const left = Math.max(0, Math.round((st.openUntil - Date.now()) / 60000));
@@ -1770,7 +1810,7 @@ for (let round = 0; round < config.maxRounds; round++) {
         });
       } catch { /* 提示发不出去不影响干活 */ }
     }
-    if (!compressedThisTurn && _noteToUse && _gate.shouldFold && !_breakerOpen) {
+    if (_canCompressNow() && _noteToUse && _gate.shouldFold && !_breakerOpen) {
       try {
         compressed = await compressHistory({
           messages,
@@ -1860,6 +1900,8 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 但它没有摘要 —— 别把「这份笔记用掉了」写死：那会让下一段历史没有笔记可用。 */
     if (compressed.compressed) {
       compressedThisTurn = true;
+      _lastCompressAt = Date.now();
+      try { _lastCompressTokens = estTokens(messages, sessionId); } catch { _lastCompressTokens = 0; }
       /* 【2026-11-16 晚】压完了就把那句工作单摘掉 —— 不摘她会一直以为还有一份没写。 */
       dropCompressOrders();
       /**

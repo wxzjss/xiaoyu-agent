@@ -7261,16 +7261,23 @@ const server = createServer(async (req, res) => {
         _lastAlive = _nowMs;
         if (live && _evN) {
           for (let i = 0; i < _evN; i += 1) {
-            const _a = Number(live.events[i] && live.events[i].at);
+            const _e = live.events[i];
+            const _a = Number(_e && (_e.at ?? _e.ts));
             if (Number.isFinite(_a) && _a > 0) { _lastAlive = _a; break; }
           }
         }
       }
       if (live && _evN) {
-        /* 从尾部往前找最近一条带 at 的事件（很多 push 处不带 at，只扫 8 条容易扑空）。
-         * 事件是按时间递增压进来的，找到第一条就是最新的那条。 */
+        /* 从尾部往前找最近一条带时间的事件（at 或 ts）。
+         * 【2026-12-26 修·只认 at 不认 ts】落盘再读回来的 live 事件只有 ts
+         * （journalLiveEvent 存的 {k:'ev', ev} 里没有 at），原来只读 e.at →
+         * 读到 NaN → _lastAlive 停在 startedAt → 干了一个多小时的轮被当成
+         * 「静了 30 分钟」误删 running 记录（裙摆鱼 02:21:22 就是这么被删的，
+         * 界面上绿点没了、/api/running 空，轮其实还在跑）。
+         * 现在 at 和 ts 都认（at 是内存追加时间，ts 是落盘事件时间）。 */
         for (let i = _evN - 1; i >= 0 && i >= _evN - 200; i -= 1) {
-          const _a = Number(live.events[i] && live.events[i].at);
+          const _e = live.events[i];
+          const _a = Number(_e && (_e.at ?? _e.ts));
           if (Number.isFinite(_a) && _a > 0) { if (_a > _lastAlive) _lastAlive = _a; break; }
         }
       }
@@ -7309,7 +7316,8 @@ const server = createServer(async (req, res) => {
          * 实测把一个刚在动的会话报成「卡住 17 分钟」。往前找最近一个带 at 的。
          */
         for (let i = evCount - 1; i >= 0 && i >= evCount - 8; i -= 1) {
-          const a = Number(live.events[i] && live.events[i].at);
+          const _e = live.events[i];
+          const a = Number(_e && (_e.at ?? _e.ts));
           if (Number.isFinite(a) && a > 0) { lastEventAt = a; break; }
         }
       }

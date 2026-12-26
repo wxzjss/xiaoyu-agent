@@ -324,6 +324,28 @@ const deadNote = (origLen, fakeIdx) =>
   }
 }
 
+/* ── ⑪ 【2026-12-26 加·裙摆鱼死循环】本轮刚读的结果不许被降成指针 ──
+ *
+ * 裙摆鱼那轮（smy2hl9xqiqak）714 次工具调用里 282 次 read_file：
+ * 本轮读进来的结果被 slimHistory 当成「老消息」掐成指针/残片 → 读回来看不了 →
+ * 重新读 → 又被掐。判据：最后一条「真人 user」之后的消息，slimHistory 一个字都不许动；
+ * 这条线之前的旧消息照常瘦身（不能为了豁免本轮把整个瘦身关掉）。
+ */
+{
+  const msgs = [];
+  for (let i = 0; i < 60; i++) msgs.push(mkTool('old ' + i + ' ' + 'a'.repeat(3000)));
+  msgs.push({ role: 'user', content: '把那个文件改一下' });
+  const turnStart = msgs.length;
+  for (let i = 0; i < 30; i++) msgs.push(mkTool('cur ' + i + ' ' + 'b'.repeat(3000)));
+  const beforeTurn = msgs.slice(turnStart).map((m) => m.content);
+  slimHistory(msgs, { sessionId: '__nocase__' });
+  const curUntouched = msgs.slice(turnStart).every((m, i) => m.content === beforeTurn[i]);
+  const oldShrunk = msgs.slice(0, 60).some((m) => m.content.length < 3000);
+  ok('⑪本轮（最后一条真人 user 之后）刚读的结果一个字不动', curUntouched,
+    '被掐了 ' + msgs.slice(turnStart).filter((m, i) => m.content !== beforeTurn[i]).length + ' 条');
+  ok('⑪本轮之前的旧消息照常瘦身', oldShrunk);
+}
+
 fs.rmSync(join(here, '..', '.tmp-check-slim'), { recursive: true, force: true });
 console.log('\n' + pass + ' 过 / ' + fail + ' 挂');
 process.exit(fail ? 1 : 0);

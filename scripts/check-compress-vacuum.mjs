@@ -5,12 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const source = readFileSync(new URL('../src/agent.mjs', import.meta.url), 'utf8');
-assert.match(source, /const _needFold = _gate\.shouldFold && !selfNote && !compressedThisTurn;/, '兜底由折叠闸门决定');
+assert.match(source, /const _needFold = _gate\.shouldFold && !selfNote && _canCompressNow\(\);/, '兜底由折叠闸门决定（本轮还能压才算）');
 assert.doesNotMatch(source, /if \(!selfNote && _gate\.ratio >= CRITICAL_RATIO\) \{/, '兜底不能只在紧急线开启');
 assert.match(source, /if \(_needFold\) \{\s*try \{\s*_rescueNote = buildRescueNote\(messages, \{ planText \}\);/, '达到折叠闸门后应生成兜底摘要');
 assert.match(source, /if \(_rescueNote && _gate\.ratio >= CRITICAL_RATIO\) \{/, '保留紧急线分支');
 assert.match(source, /const _noteToUse = selfNote \|\| _rescueNote;/, '自写摘要优先，缺少时使用兜底摘要');
-assert.match(source, /if \(!compressedThisTurn && _noteToUse && _gate\.shouldFold && !_breakerOpen\) \{\s*try \{\s*compressed = await compressHistory\(\{[\s\S]*?selfNote: _noteToUse \|\| undefined,/, '折叠时必须把摘要传给压缩内核');
+assert.match(source, /if \(_canCompressNow\(\) && _noteToUse && _gate\.shouldFold && !_breakerOpen\) \{\s*try \{\s*compressed = await compressHistory\(\{[\s\S]*?selfNote: _noteToUse \|\| undefined,/, '折叠时必须把摘要传给压缩内核');
 assert.match(source, /if \(compressed\.compressed\) \{\s*compressedThisTurn = true;[\s\S]{0,400}?warnedRec\.tier = 0;/, '压缩成功后复位量线');
 
 const dataDir = mkdtempSync(join(tmpdir(), 'compress-vacuum-'));

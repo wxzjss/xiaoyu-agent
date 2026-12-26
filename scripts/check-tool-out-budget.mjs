@@ -75,6 +75,15 @@ t.ok('整轮预算压数组时图片原样保住',
   /const keep = content\.filter\(\(p\) => p && p\.type !== 'text'\)/.test(agentCode)
   && /\[{ type: 'text', text: out }, \.\.\.keep\]/.test(agentCode));
 
+/* 【2026-12-26 加·裙摆鱼死循环】预算闸压完不许教模型「分段重读」。
+ * 旧提示语写着「要看全文就单独再调一次这个工具、或者用 read_file 分段读」，
+ * 模型照做 → 每轮 read_file 十几次 → 又撞预算闸，循环 714 次只读。 */
+t.ok('预算闸不再教「再调一次 / 分段读」', !/分段读|单独再调一次/.test(agentCode));
+t.ok('预算闸明说「别为了补这段再读一遍」', /不要为了补这段把同一份东西再读一遍/.test(agentCode));
+t.ok('中小结果不进预算闸（TURN_SQUEEZE_MIN 保底）',
+  /TURN_SQUEEZE_MIN\s*=\s*\d+/.test(agentCode)
+  && /text\.length <= Math\.max\(TURN_HEAD \+ TURN_TAIL, TURN_SQUEEZE_MIN\)\)\s*return content;/.test(agentCode));
+
 /* ── ③ 三个「整轮」计数器必须每轮归零 ── */
 /**
  * 同样不锁名字：守的是「每轮开头把这三样清回去」这件事。

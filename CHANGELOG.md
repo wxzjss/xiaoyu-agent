@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.32（2026-12-26）
+
+- **弹层展开/收起动画（侧边栏、加号面板、所有底部/居中面板、看图与文件预览）**
+  - 以前 `showOverlay` / `showSheetLayer` 都是 `root.addView` 直接「啪」地出现，`closeSheet` / `closeOverlay` 直接 `removeView` 闪没。
+  - 新增 `animateLayerIn` / `animateLayerOut` / `removeLayerSafely`：侧边栏从左滑入（translationX −0.86 屏宽 → 0）+ 遮罩淡入；底部 sheet（加号面板、模型设置、人设、文件区…）从屏幕下方升起 + 遮罩淡入；居中卡片淡入 + 0.92→1 放大；收起走反向并在 `withEndAction` 里再摘视图。看图 / 文本预览 / SVG 预览 3 处加 `animateViewerIn` 淡入。
+- **发送不再卡一下**：`render()` 拆出 `renderOneMessage(i, …)`（原循环体原样搬家），新增「增量渲染」——还是同一会话、只多最后一条 user 消息、无搜索跳转时只把这一条接在末尾，不再整列 `removeAllViews` + 重建。
+- **做过 Agent 任务的会话点开不再卡一小顿**：长会话（>24 条）改分帧渲染 `renderChunk`（每帧 8 条，`postOnAnimation` 排下一帧，`renderGen` 代际作废切会话/重画的旧分帧），画完最后一帧由 `finishRender` 统一落位（标题 / 滚动 / ↓最新）；`completeTurn` 分帧未画完时尾气泡由 `pendingTailTurn` / `settlePendingTail` 延后补上。
+- **DevKit 根治 ecj 一启动就 SIGABRT（exit=134）**：`runJava` 改为优先**进程内**执行 `runInProcess` —— `DexClassLoader` 把 jar 里的 `classes.dex` 装进本 App 已跑着的 ART，反射调 ecj `Main(pw, pw, false, …).compile(argv)`（不让它 `System.exit`）/ d8 `D8.main(argv)`，`System.out/err` 重定向到内存缓冲，超时用线程 `join` 控制；jar 载不进来或一调就抛链接异常才退回原 `dalvikvm` → `app_process` 子进程兜底。不再依赖外部 `dalvikvm` 命令（部分机型/新系统一启动就被 ART abort）。
+- 门禁：新增 `check_ui133.py`（24 项），`run.sh` 29 → 30 步；`check_ui124` / `check_ui129` 两条断言随 `renderOneMessage` / `finishRender` 搬家同步；注入验证（删 `animateLayerIn` / 删进程内优先 → 各 1 红）后还原复绿。版本 `1.1.32` / `versionCode 70`。
+
 ## 1.1.31（2026-12-26）
 
 - **手机版思考链改中文（对齐电脑版）**：电脑版 `src/persona.mjs` 的 `REASONING_LANGUAGE_RULE`（`【思考语言】思考过程（reasoning / thinking）必须全部用中文写，不许出现英文段落。…例外：代码、命令行、路径、变量名、报错原文、专有名词照原样`）此前只存在于桌面端，手机版 system 里从无这条，模型就默认用英文思考。

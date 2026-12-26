@@ -219,8 +219,10 @@ def main():
     sb = sb[:sb.find("});") + 3] if sb.find("});") >= 0 else ""
     ok("滚动监听里调用 updateJumpBottom()（上滑露按钮、回底收起）",
        "updateJumpBottom();" in sb)
+    # 【1.1.32】render() 落位收尾搬进 finishRender（增量/分帧渲染共用），断言跟着搬家
     ok("render 落位后 / followBottom 贴底后也刷新按钮显隐",
-       "updateJumpBottom();" in body_of(src, "render")
+       "updateJumpBottom();" in body_of(src, "finishRender")
+       and "finishRender(" in body_of(src, "render")
        and "updateJumpBottom();" in body_of(src, "followBottom"))
 
     print()

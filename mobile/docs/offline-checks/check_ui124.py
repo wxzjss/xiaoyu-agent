@@ -205,7 +205,8 @@ def main():
     rd = body_of(src, "recoverDraft")
     ok("recoverDraft 恢复 parts",
        'd.optJSONArray("parts")' in rd and 'keep.put("parts", draftParts);' in rd)
-    rend = body_of(src, "render")
+    # 【1.1.32】render() 的逐条渲染循环体原样搬进了 renderOneMessage（为了增量/分帧渲染），断言跟着搬家
+    rend = body_of(src, "renderOneMessage")
     ok("render 历史消息：有 parts 走 renderPartsMessage，否则走 renderMessageBubbles",
        'm.optJSONArray("parts")' in rend and "renderPartsMessage(parts, i, hit, imgNames, fileArr)" in rend
        and "renderMessageBubbles(role, content, i, hit, imgNames, fileArr)" in rend)

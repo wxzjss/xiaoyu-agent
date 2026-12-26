@@ -21,6 +21,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
@@ -265,12 +267,139 @@ public final class DevKit {
     }
 
     /**
+     * 【1.1.32 加】进程内跑 jar 里的 main（ecj / d8）。
+     *
+     * 返回 null = 这条路走不通（jar 载不进来、类找不到、一调就抛 Error），调用方退回 dalvikvm；
+     * 返回非 null = 已跑完（code 0/1 编译结果，或 -9 超时），输出在 out 里。
+     */
+    private static Proc runInProcess(Context c, File jar, String mainClass, List<String> args, long timeoutMs) {
+        if (jar == null || !jar.isFile()) return null;
+        final Class<?> cls;
+        try {
+            File opt = new File(baseDir(c), "dexopt");
+            if (!opt.exists()) opt.mkdirs();
+            dalvik.system.DexClassLoader cl = new dalvik.system.DexClassLoader(
+                    jar.getAbsolutePath(), opt.getAbsolutePath(), null, DevKit.class.getClassLoader());
+            cls = cl.loadClass(mainClass);
+        } catch (Throwable t) {
+            return null;
+        }
+        final Proc p = new Proc();
+        final String[] argv = args.toArray(new String[0]);
+        final ByteArrayOutputStream cap = new ByteArrayOutputStream();
+        final PrintStream oldOut = System.out;
+        final PrintStream oldErr = System.err;
+        PrintStream psTmp;
+        try {
+            psTmp = new PrintStream(cap, true, "UTF-8");
+        } catch (java.io.UnsupportedEncodingException e) {
+            psTmp = new PrintStream(cap, true);
+        }
+        final PrintStream ps = psTmp;
+        final boolean[] crashed = {false};
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    boolean ecj = false;
+                    try {
+                        cls.getMethod("compile", String[].class);
+                        ecj = true;
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                    if (ecj) {
+                        /* ecj：new Main(pw, pw, false, ...) 再 compile(argv)；systemExitWhenFinished=false 不让它杀进程 */
+                        java.lang.reflect.Constructor<?> ctor = null;
+                        boolean five = false;
+                        for (java.lang.reflect.Constructor<?> k : cls.getConstructors()) {
+                            Class<?>[] pt = k.getParameterTypes();
+                            if (pt.length >= 4 && pt[0] == PrintWriter.class && pt[1] == PrintWriter.class
+                                    && pt[2] == boolean.class) {
+                                ctor = k;
+                                five = pt.length == 5;
+                                if (five) break;
+                            }
+                        }
+                        if (ctor == null) throw new IllegalStateException("ecj Main 构造器找不到");
+                        PrintWriter pw = new PrintWriter(ps, true);
+                        Object main = five
+                                ? ctor.newInstance(pw, pw, Boolean.FALSE, null, null)
+                                : ctor.newInstance(pw, pw, Boolean.FALSE, null);
+                        Object ok = cls.getMethod("compile", String[].class).invoke(main, (Object) argv);
+                        pw.flush();
+                        p.code = Boolean.TRUE.equals(ok) ? 0 : 1;
+                    } else {
+                        /* d8：build-tools 的 d8.jar 里没有 System.exit 调用，main 返回即完成 */
+                        cls.getMethod("main", String[].class).invoke(null, (Object) argv);
+                        p.code = 0;
+                    }
+                } catch (java.lang.reflect.InvocationTargetException ite) {
+                    Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
+                    cause.printStackTrace(ps);
+                    crashed[0] = true;
+                    p.code = 1;
+                } catch (Throwable t) {
+                    t.printStackTrace(ps);
+                    crashed[0] = true;
+                    p.code = 1;
+                } finally {
+                    try {
+                        ps.flush();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }, "devkit-inproc");
+        worker.setDaemon(true);
+        try {
+            System.setOut(ps);
+            System.setErr(ps);
+            worker.start();
+            worker.join(Math.max(5000, timeoutMs));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } finally {
+            try {
+                System.setOut(oldOut);
+                System.setErr(oldErr);
+            } catch (Throwable ignored) {
+            }
+        }
+        boolean timedOut = worker.isAlive();
+        if (timedOut) {
+            p.code = -9;
+            ps.print("\n[超时]");
+            ps.flush();
+        }
+        if (crashed[0] && !timedOut) {
+            /* 进程内这条路一调就炸（链接/版本问题）：把输出留给 dalvikvm 兜底，不在这儿判死刑 */
+            return null;
+        }
+        p.out = new String(cap.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        return p;
+    }
+
+    /**
      * 用 dalvikvm 跑一个 dex 化的 jar（ecj / d8）。
      *
      * 优先 /system/bin/dalvikvm -cp <jar> <main>；不行再退回 app_process -cp <jar>。
      * 两个入口在不同 ROM 上都有缺失的案例，所以试两遍。
+     * 【1.1.32】现在只是 runInProcess 走不通时的兜底。
      */
     public static Proc runJava(Context c, File jar, String mainClass, List<String> args, File cwd, long timeoutMs) {
+        /* 【1.1.32 加·根治 DevKit 在部分手机上 ecj 一启动就 SIGABRT(exit=134)】
+         *
+         * 旧路子：起子进程 `/system/bin/dalvikvm -cp ecj.jar ...` 跑 dex 化的 jar。
+         * 在部分机型/新系统上 dalvikvm 这个命令一启动就被 ART abort（SIGABRT，退出码 134），
+         * 连最干净的工程都编不了 —— 跟工程代码无关，是「借外部 dalvikvm 进程」这条路本身不可靠。
+         * 现在改成优先**进程内**跑：DexClassLoader 把 jar 里的 classes.dex 装进本 App 已经跑着的
+         * ART（跟界面同一个运行时，必然可用），反射调 ecj 的 Main.compile / d8 的 main；
+         * 输出重定向到内存缓冲，超时由独立线程控制。只有 jar 载不进来 / 一调就抛链接类异常，
+         * 才退回老的 dalvikvm → app_process 子进程，旧行为不丢。
+         */
+        Proc inProc = runInProcess(c, jar, mainClass, args, timeoutMs);
+        if (inProc != null) return inProc;
+
         List<String> base = new ArrayList<>();
         base.add(jar.getAbsolutePath());
         base.add(mainClass);

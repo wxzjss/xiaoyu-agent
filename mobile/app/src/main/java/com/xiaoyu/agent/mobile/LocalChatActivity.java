@@ -309,6 +309,10 @@ public class LocalChatActivity extends Activity {
      */
     private FrameLayout sheet;
     private boolean sheetOpen;
+    /** 【1.1.32 加】当前 sheet 是不是底部弹出（收起动画方向用：底部下滑 / 居中缩小淡出）。 */
+    private boolean sheetBottom;
+    /** 【1.1.32 加】弹层展开/收起动画时长（毫秒）。 */
+    private static final int LAYER_ANIM_MS = 220;
     /**
      * 【2026-12-23 1.1.8 加】全屏看图 / 文件预览那一层。
      *
@@ -1405,7 +1409,6 @@ public class LocalChatActivity extends Activity {
          * 工具回合线程由 runTurn 里 enterSession 单独管，互不干扰。 */
         com.xiaoyu.agent.mobile.files.MobileFiles.setSession(
                 activeSession == null ? "" : activeSession.id);
-        list.removeAllViews();
         JSONArray msgs = activeSession.messages;
         /**
          * 【0.9.52】搜索命中定位：从侧边栏点进来时，记着要跳到第几条、标哪一条。
@@ -1416,7 +1419,18 @@ public class LocalChatActivity extends Activity {
         final String hitQuery = pendingJumpQuery;
         pendingJumpQuery = "";
 
+        /* 【1.1.32 加·发送不再卡一下】增量渲染：发送只是在历史末尾加了一条 user 消息，
+         * 以前也走整列重画（removeAllViews + 逐条重建整列），长会话肉眼可见卡一下才出现。
+         * 现在如果「还是同一个会话、只多了最后一条、没有搜索跳转」，就只把这一条接在末尾。 */
+        boolean appendOnly = jumpTo < 0 && renderedSessionId != null
+                && renderedSessionId.equals(activeSession.id)
+                && renderedCount > 0 && renderedCount == msgs.length() - 1
+                && list.getChildCount() > 0 && !renderChunkPending;
+        final int gen = ++renderGen;
+        renderChunkPending = false;
+
         if (msgs.length() == 0) {
+            list.removeAllViews();
             boolean needsKey = keyFor(activeSession).isEmpty();
             /**
              * 【0.9.54 修·文字被截断】
@@ -1482,17 +1496,44 @@ public class LocalChatActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             emptyLp.topMargin = Ui.dp(this, 16);
             list.addView(empty, emptyLp);
+            renderedSessionId = activeSession.id;
+            renderedCount = 0;
+        } else if (appendOnly) {
+            renderTailBubble = null;
+            renderOneMessage(msgs.length() - 1, -1, "");
+            renderedCount = msgs.length();
         } else {
             renderTailBubble = null;
-            for (int i = 0; i < msgs.length(); i++) {
+            list.removeAllViews();
+            renderedSessionId = activeSession.id;
+            renderedCount = 0;
+            /* 【1.1.32 加·打开做过 Agent 任务的会话不再卡一小会】长会话分帧画：
+             * 每帧只建 RENDER_CHUNK 条，中间让出一帧给绘制和触摸，界面不再整段冻住。 */
+            if (msgs.length() > RENDER_CHUNK_MIN) {
+                renderChunkPending = true;
+                renderChunk(gen, msgs, 0, Math.min(RENDER_CHUNK, msgs.length()), jumpTo, hitQuery);
+                return;
+            }
+            for (int i = 0; i < msgs.length(); i++) renderOneMessage(i, jumpTo, hitQuery);
+            renderedCount = msgs.length();
+        }
+        finishRender(jumpTo, hitQuery);
+    }
+
+    /**
+     * 【1.1.32 加】只画第 i 条消息 —— 原来 render() 循环体的原样搬家（行为不变），
+     * 这样 render() 既能整列重画、也能增量只补一条、还能分帧一段一段画。
+     */
+    private void renderOneMessage(int i, int jumpTo, String hitQuery) {
+        JSONArray msgs = activeSession.messages;
                 JSONObject m = msgs.optJSONObject(i);
-                if (m == null) continue;
+                if (m == null) return;
                 String role = m.optString("role", "assistant");
                 String content = ChatMd.stripInvisible(flatText(m.opt("content")));
                 List<String> imgNames = namesOf(m);
                 JSONArray fileArr = filesOf(m);
                 if (TextUtils.isEmpty(content) && (imgNames == null || imgNames.isEmpty())
-                        && (fileArr == null || fileArr.length() == 0)) continue;
+                        && (fileArr == null || fileArr.length() == 0)) return;
                 String plain = content == null ? "" : content;
                 boolean hit = i == jumpTo
                         || (!hitQuery.isEmpty()
@@ -1575,10 +1616,30 @@ public class LocalChatActivity extends Activity {
                         });
                     } catch (Exception e) { /* 历史里的思考框画不出就不画，不影响正文 */ }
                 }
-                if (i == jumpTo) jumpTarget = bubble;
-            }
-        }
+    }
 
+    /** 【1.1.32 加】分帧渲染：一帧画一段，画完最后一帧再落位（标题/滚动）。 */
+    private void renderChunk(final int gen, final JSONArray msgs, final int from, final int to,
+                             final int jumpTo, final String hitQuery) {
+        if (gen != renderGen) return;
+        int end = Math.min(to, msgs.length());
+        for (int k = from; k < end; k++) renderOneMessage(k, jumpTo, hitQuery);
+        renderedCount = end;
+        if (end < msgs.length()) {
+            list.postOnAnimation(new Runnable() {
+                @Override public void run() {
+                    if (gen != renderGen) return;
+                    renderChunk(gen, msgs, end, Math.min(end + RENDER_CHUNK, msgs.length()), jumpTo, hitQuery);
+                }
+            });
+            return;
+        }
+        renderChunkPending = false;
+        finishRender(jumpTo, hitQuery);
+    }
+
+    /** 【1.1.32 加】消息列画完后的收尾：刷新标题 + 跳转/还原滚动位置（原 render() 尾部）。 */
+    private void finishRender(int jumpTo, String hitQuery) {
         updateHeader();
         if (jumpTarget != null && jumpTo >= 0) {
             // 滚到命中那条，让它停在屏幕靠上的位置，别被输入框压住
@@ -1612,6 +1673,19 @@ public class LocalChatActivity extends Activity {
         }
     }
 
+
+    /** 【1.1.32 加】分帧渲染收尾时把尾气泡补给等它的那一轮（completeTurn）。 */
+    private void settlePendingTail() {
+        if (pendingTailTurn == null) return;
+        Turn t = pendingTailTurn;
+        pendingTailTurn = null;
+        t.bubble = renderTailBubble;
+        if (t.finalReply != null && !t.finalReply.isEmpty()
+                && sp.getBoolean(K_TTS_AUTO, false)) {
+            attachSpeakButton(t);
+        }
+        settlePendingTail();
+    }
     private void updateHeader() {
         String label = sessionLabel(activeSession, sessions.indexOf(activeSession));
         drawerBtn.setContentDescription("打开会话侧边栏，当前：" + label);
@@ -3083,6 +3157,103 @@ public class LocalChatActivity extends Activity {
         root.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         overlayOpen = true;
+        /* 【1.1.32 加·主人：点左上角 ≡ 开侧边栏没有动画】从左滑入 + 遮罩淡入 */
+        animateLayerIn(card, mask, bottom, true);
+    }
+
+    /**
+     * 【1.1.32 加·主人：所有点击后展开新界面的按钮都要有展开过程动画】
+     *
+     * 以前 showOverlay / showSheetLayer 都是 root.addView 直接「啪」地出现，没有任何过程。
+     * 统一在这里给三种形态加过渡：
+     *   · side（侧边栏）：面板从左滑入（translationX -0.86屏宽 → 0），遮罩淡入；
+     *   · bottom（底部 sheet，加号面板 / 模型设置 / 人设等）：面板从屏幕下方升上来 + 遮罩淡入；
+     *   · center（居中卡片）：淡入 + 轻微放大（0.92 → 1）。
+     * 遮罩先透明再淡入，收起时走反向（见 animateLayerOut）。
+     */
+    private void animateLayerIn(View card, View mask, boolean bottom, boolean side) {
+        if (card == null) return;
+        try {
+            if (mask != null) {
+                mask.setAlpha(0f);
+                mask.animate().alpha(1f).setDuration(180).start();
+            }
+            if (side) {
+                float from = -getResources().getDisplayMetrics().widthPixels * 0.86f;
+                card.setTranslationX(from);
+                card.animate().translationX(0f).setDuration(LAYER_ANIM_MS)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+                        .start();
+            } else if (bottom) {
+                /* 先挪到屏幕外，等布局量出真实高度再从上滑到位（避免第一帧闪在中间） */
+                card.setTranslationY(getResources().getDisplayMetrics().heightPixels);
+                card.post(new Runnable() {
+                    @Override public void run() {
+                        int h = card.getHeight() > 0 ? card.getHeight() : Ui.dp(LocalChatActivity.this, 320);
+                        card.setTranslationY(h);
+                        card.animate().translationY(0f).setDuration(LAYER_ANIM_MS)
+                                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+                                .start();
+                    }
+                });
+            } else {
+                card.setAlpha(0f);
+                card.setScaleX(0.92f);
+                card.setScaleY(0.92f);
+                card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(LAYER_ANIM_MS)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+                        .start();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 【1.1.32 加】弹层收起动画：反向滑出/缩小 + 遮罩淡出，动画完再摘视图。 */
+    private void animateLayerOut(final View layer, View card, View mask, boolean bottom, boolean side) {
+        if (layer == null) return;
+        if (card == null || isFinishing() || isDestroyed()) {
+            removeLayerSafely(layer);
+            return;
+        }
+        try {
+            if (mask != null) mask.animate().alpha(0f).setDuration(160).start();
+            android.view.ViewPropertyAnimator a = card.animate()
+                    .setDuration(180)
+                    .setInterpolator(new android.view.animation.AccelerateInterpolator(1.4f))
+                    .withEndAction(new Runnable() {
+                        @Override public void run() {
+                            removeLayerSafely(layer);
+                        }
+                    });
+            if (side) {
+                float to = -getResources().getDisplayMetrics().widthPixels * 0.86f;
+                a.translationX(to);
+            } else if (bottom) {
+                a.translationY(Math.max(card.getHeight(), Ui.dp(this, 160)));
+            } else {
+                a.alpha(0f).scaleX(0.94f).scaleY(0.94f);
+            }
+            a.start();
+        } catch (Exception e) {
+            removeLayerSafely(layer);
+        }
+    }
+
+    private void removeLayerSafely(View layer) {
+        try {
+            if (layer != null && layer.getParent() == root) root.removeView(layer);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 【1.1.32 加】全屏看图 / 预览 / SVG 预览：淡入出现（之前是直接盖上）。 */
+    private void animateViewerIn(View layer) {
+        if (layer == null) return;
+        try {
+            layer.setAlpha(0f);
+            layer.animate().alpha(1f).setDuration(180).start();
+        } catch (Exception ignored) {
+        }
     }
 
     /**
@@ -3114,6 +3285,9 @@ public class LocalChatActivity extends Activity {
         root.addView(sheet, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         sheetOpen = true;
+        sheetBottom = bottom;
+        /* 【1.1.32 加·主人：点 + 展开面板没有动画】底部升起 / 居中淡入放大 */
+        animateLayerIn(card, mask, bottom, false);
         /**
          * 【2026-12-23 修·弹层打开时别让输入法自己冒出来】
          *
@@ -3207,26 +3381,34 @@ public class LocalChatActivity extends Activity {
 
     /** 只收临时面板，侧边栏原样留着。 */
     private void closeSheet() {
-        if (sheet != null) {
-            try {
-                root.removeView(sheet);
-            } catch (Exception ignore) {
-            }
-            sheet = null;
-        }
+        final FrameLayout old = sheet;
+        sheet = null;
         sheetOpen = false;
+        if (old != null) {
+            /* 【1.1.32 加】收起走反向动画，动画完再摘（以前直接 removeView，面板「闪没」没有过程） */
+            View card = old.getChildCount() > 1 ? old.getChildAt(1) : null;
+            View mask = old.getChildCount() > 0 ? old.getChildAt(0) : null;
+            animateLayerOut(old, card, mask, sheetBottom, false);
+        }
     }
 
     private void closeOverlay() {
         // 侧边栏要收，压在它上面的临时面板当然也一起收 —— 否则面板会孤零零浮在空屏幕上
         closeSheet();
-        detachOverlay();
+        final FrameLayout old = overlay;
+        overlay = null;
         drawerList = null;
         // 【0.9.54】抽屉都摘了，这两个指针也必须跟着清 —— 留着会指向已经不在树上的旧视图，
         // 下一次 refreshDrawer() 判断「抽屉开着」时可能拿它去 removeView，白忙一场。
         drawerBody = null;
         drawerFoot = null;
         overlayOpen = false;
+        /* 【1.1.32 加】侧边栏收起动画：向左滑出 + 遮罩淡出（原来是直接摘掉，没有过程） */
+        if (old != null) {
+            View card = old.getChildCount() > 1 ? old.getChildAt(1) : null;
+            View mask = old.getChildCount() > 0 ? old.getChildAt(0) : null;
+            animateLayerOut(old, card, mask, false, true);
+        }
         // 多选状态故意不清：勾选后要重画列表，清了就等于白勾。
         // 真正要复位的地方是 openDrawer()（从「≡」或底部按钮进来）。
     }
@@ -4895,6 +5077,7 @@ public class LocalChatActivity extends Activity {
         viewerOpen = true;
         root.addView(layer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        animateViewerIn(layer);
     }
 
     /**
@@ -4975,6 +5158,7 @@ public class LocalChatActivity extends Activity {
         viewerOpen = true;
         root.addView(layer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        animateViewerIn(layer);
 
         final java.io.File src = f;
         new Thread(() -> {
@@ -5074,6 +5258,7 @@ public class LocalChatActivity extends Activity {
         viewerOpen = true;
         root.addView(layer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        animateViewerIn(layer);
 
         new Thread(() -> {
             String html = null;
@@ -9323,6 +9508,16 @@ public class LocalChatActivity extends Activity {
 
     /** 【1.1.23 加】render() 重画到最后一条 assistant 消息的最后一个正文气泡（「听她说」按钮与收尾用）。 */
     private TextView renderTailBubble;
+    /** 【1.1.32 加·渲染优化】增量/分帧渲染的记账：上次画的是哪个会话、画到第几条、第几代（切会话/重画就作废旧分帧）、有没有分帧没画完。 */
+    private String renderedSessionId;
+    private int renderedCount = -1;
+    private int renderGen = 0;
+    private boolean renderChunkPending = false;
+    /** 【1.1.32 加】分帧渲染时等尾气泡的那一轮（completeTurn 里 render 后要拿 renderTailBubble）。 */
+    private Turn pendingTailTurn;
+    /** 【1.1.32 加】超过这个条数就分帧渲染；每帧画几条。 */
+    private static final int RENDER_CHUNK_MIN = 24;
+    private static final int RENDER_CHUNK = 8;
 
     /** 手指按屏幕就 ++；用来让「图片晚到自动贴底」在主人手动翻看时立刻让位。 */
     private int touchSeq = 0;
@@ -10664,14 +10859,19 @@ public class LocalChatActivity extends Activity {
         /* 【1.1.16】重画前明确「这次要到底」，别让 render() 去读 scrollMemory 旧坐标 */
         scrollToBottomNext = true;
         render();
+        if (renderChunkPending) {
+            /* 【1.1.32 加】长会话分帧渲染还没画完：尾气泡等 finishRender 落位后由 settlePendingTail 补上 */
+            pendingTailTurn = turn;
+        }
         if (atBottom) {
             scrollToBottomReliably();
             /* 【1.1.21 修】重画后图片是异步解码落位的，2.5 秒内持续贴底，
              * 免得图落位把最后几行顶到屏幕外（主人碰屏幕就停）。 */
             pinToBottomFor(2500);
         }
-        /* 【1.1.23 加】重画后拿最后一条正文气泡给「听她说」按钮当锚点 */
-        turn.bubble = renderTailBubble;
+        /* 【1.1.23 加】重画后拿最后一条正文气泡给「听她说」按钮当锚点
+         * 【1.1.32】分帧渲染未完成时这里不覆盖（等 settlePendingTail） */
+        if (!renderChunkPending) turn.bubble = renderTailBubble;
         /**
          * 【2026-11-23 加·她说完之后能出声】
          *

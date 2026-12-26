@@ -24356,7 +24356,7 @@ window.__xySkin = {
       veil: Number.isFinite(v) ? v : .14,
       music: Number.isFinite(mv) ? mv : 0,
       /* 【2026-12-26 加】视频背景开关（功能 id=videoBg，整台机器的开关）。
-       * 插件页瘦身后它不再列在插件页，开关由外观→背景页那颗调（setEnabled）。 */
+       * 插件页瘦身后它不再列在插件页，开关由外观→背景页那颗按钮调（__xySkin.setEnabled）。 */
       enabled: skinState.enabled !== false,
     };
   },
@@ -24376,7 +24376,7 @@ window.__xySkin = {
    * （全局 features.json，机器级开关，不带 sessionId 也放行）。
    * 改完跟插件页原来那段回调干同样的事：__applySkin 立刻铺/撤短片，refreshMusic 重新问一遍
    * 服务端把 musState.bound 同步（音乐跟视频背景绑死，关掉视频背景音乐也停）。 */
-  setEnabled(on) {
+  setEnabled: function setEnabled(on) {
     const next = !!on;
     return fetch('/api/features/set', {
       method: 'POST',

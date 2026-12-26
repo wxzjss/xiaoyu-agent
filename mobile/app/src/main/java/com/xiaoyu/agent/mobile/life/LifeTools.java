@@ -36,7 +36,8 @@ import java.util.concurrent.TimeUnit;
  *
  * 所以这里用原生 API 重写：
  *   · get_time      —— 直接读系统时钟 + 时区（不依赖外网接口，离线也能用；可选 tz 换时区）
- *   · get_weather   —— wttr.in（中文），city 可留空 = 让 wttr 按公网 IP 自己认城市
+ *   · get_weather   —— wttr.in（中文），city 可留空 = 按手机定位查当前所在地（【2026-12-26】原来留空走 IP 猜，
+ *                      常偏到别的城市且 wttr 只回坐标不回城市名）；没权限弹授权，定不到才退回 IP 估并标注
  *   · get_location  —— 手机 GPS/网络定位（ACCESS_FINE/COARSE_LOCATION 运行时权限）：
  *                      没权限 → 回调界面弹窗请主人授权，返回说明；
  *                      有权限 → 取 last known + 必要时等一次实时定位（最多 8 秒），
@@ -85,17 +86,18 @@ public final class LifeTools {
 
             public JSONObject definition() {
                 return com.xiaoyu.agent.mobile.net.ToolRegistry.define("get_weather",
-                        "查某个城市的实时天气（位置、天气状况、气温、体感、湿度、风速，中文）。"
-                                + "city 传城市名（中文或拼音都行，如 上海 / Shanghai）；留空 = 按当前网络 IP 自动认城市。"
-                                + "数据来源 wttr.in，需要联网。",
+                        "查实时天气（地点、天气状况、气温、体感、湿度、风速，中文）。"
+                                + "city 留空 = 按你现在的位置查：优先用手机定位（GPS/网络，需要位置权限，没给会弹窗请主人授权），"
+                                + "定不到才退回按公网 IP 估城市（可能偏到别的城市，结果里会写明是估算）；"
+                                + "也可以传城市名（中文或拼音都行，如 上海 / Shanghai）查指定城市。数据来源 wttr.in，需要联网。",
                         com.xiaoyu.agent.mobile.net.ToolRegistry.props(
                                 "city", com.xiaoyu.agent.mobile.net.ToolRegistry.str(
-                                        "可选：城市名，如 上海 / Beijing；留空=按网络 IP 自动判断")),
+                                        "可选：城市名，如 上海 / Beijing；留空=按手机定位查当前位置（定不到才按网络 IP 估）")),
                         new String[0]);
             }
 
             public String run(JSONObject args) throws Exception {
-                return weather(args.optString("city", ""));
+                return weather(ctx, args.optString("city", ""), askLocation);
             }
         });
 
@@ -148,22 +150,87 @@ public final class LifeTools {
 
     /* ─────────────────────── get_weather ─────────────────────── */
 
-    private static String weather(String city) {
+    /**
+     * 【2026-12-26 修·主人开了定位，问天气还是报错地点】
+     *
+     * 原来 city 留空就直接 wttr.in 空路径 —— 那是让 wttr 按公网 IP 猜城市：
+     *   · 手机流量/宽带的出口 IP 常落在别的城市（运营商网关），IP 定位本身就会偏；
+     *   · 而且 wttr.in 的 %l 在按 IP 查时返回的是经纬度（"34.77,113.72"），不是城市名，
+     *     模型拿到一串坐标只能自己猜是哪儿 → 答出错误的地点。
+     * 现在 city 留空 = 按手机定位查（跟 get_location 同一套：last known + 必要时等一次实时定位）：
+     *   · 拿到坐标 → wttr.in/&lt;lat&gt;,&lt;lon&gt; 查天气，地点名用 Geocoder 反查的地址；
+     *   · 没权限 → 弹授权提示并明确告诉模型「授权后再调一次」；
+     *   · 定不到（定位开关关/室内没信号）→ 才退回按公网 IP 估，并写明「估算，可能偏」。
+     * 传了 city 就照旧按城市名查。
+     */
+    private static String weather(Context ctx, String city, Runnable askLocation) {
         String c = city == null ? "" : city.trim();
         try {
-            String path = c.isEmpty() ? "" : URLEncoder.encode(c, "UTF-8");
+            if (c.isEmpty()) {
+                boolean fine = ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+                boolean coarse = ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+                Location fix = deviceFix(ctx);
+                if (fix == null && !fine && !coarse) {
+                    if (askLocation != null) {
+                        try { askLocation.run(); } catch (Throwable ignored) {}
+                    }
+                    return "失败：还没拿到位置权限，读不到手机定位，不知道主人现在在哪个城市。"
+                            + "手机屏幕上已经弹出授权提示，主人点「允许」后再调一次 get_weather 就行；"
+                            + "主人要是不想给权限，就把城市名传给 city（如 city=上海）按城市查。";
+                }
+                if (fix != null) {
+                    String place = addressName(ctx, fix.getLatitude(), fix.getLongitude());
+                    String latlon = String.format(Locale.ROOT, "%.4f,%.4f", fix.getLatitude(), fix.getLongitude());
+                    // 按坐标查：不用 %l（按坐标查时它只会把坐标原样回显，不是地名），地点名我们自己给
+                    String body = httpText("https://wttr.in/" + latlon + "?format=%C+%t+%f+%h+%w&lang=zh");
+                    if (body == null || body.trim().isEmpty()) return "失败：天气服务没返回内容（网络不通或 wttr.in 暂时抽风）";
+                    String acc = fix.hasAccuracy() ? "，定位精度约 " + Math.round(fix.getAccuracy()) + " 米" : "";
+                    return "天气（当前定位" + (place.isEmpty() ? "" : "：" + place) + "）：" + body.trim()
+                            + "\n（来源 wttr.in，中文；按手机定位 " + latlon + " 查的" + acc + "）";
+                }
+                // 有权限但定不到：退回按公网 IP 估，必须写明是估算
+                String body = httpText("https://wttr.in/?format=%C+%t+%f+%h+%w&lang=zh");
+                if (body == null || body.trim().isEmpty()) return "失败：天气服务没返回内容（网络不通或 wttr.in 暂时抽风）";
+                String guess = ipCityName();
+                return "天气（按公网 IP 估算" + (guess.isEmpty() ? "" : "：" + guess) + "）：" + body.trim()
+                        + "\n（手机定位暂时没定到，这份是按公网 IP 估的城市，可能偏到别的城市；回答时要如实告诉主人这是估算）";
+            }
+            String path = URLEncoder.encode(c, "UTF-8");
             // wttr.in 的 format 里用 + 当空格：%l 地点 %C 文字天气 %t 气温 %f 体感 %h 湿度 %w 风
             String url = "https://wttr.in/" + path + "?format=%l+%C+%t+%f+%h+%w&lang=zh";
             String body = httpText(url);
             if (body == null || body.trim().isEmpty()) return "失败：天气服务没返回内容（网络不通或 wttr.in 暂时抽风）";
             String t = body.trim();
-            if (t.contains("Unknown location") || t.contains("要查询的地点") ) {
+            if (t.contains("Unknown location") || t.contains("要查询的地点")) {
                 return "失败：wttr.in 不认这个城市「" + c + "」，换个写法（如 上海 / Shanghai / Beijing）再试";
             }
-            return "天气" + (c.isEmpty() ? "（按网络 IP 自动判断城市）" : "（" + c + "）") + "：" + t
+            return "天气（" + c + "）：" + t
                     + "\n（来源 wttr.in，中文；气温/体感含单位，风为风速风向）";
         } catch (Exception e) {
             return "失败：查天气没成（" + (e.getMessage() == null ? e.toString() : e.getMessage()) + "）";
+        }
+    }
+
+    /** 公网 IP 估出来的城市名（ip-api；失败返回空串，不抛）。 */
+    private static String ipCityName() {
+        try {
+            String body = httpText("http://ip-api.com/json/?lang=zh-CN");
+            if (body == null) return "";
+            JSONObject d = new JSONObject(body);
+            if (!"success".equals(d.optString("status"))) return "";
+            StringBuilder sb = new StringBuilder();
+            String region = d.optString("regionName", "");
+            String city = d.optString("city", "");
+            if (region != null && !region.isEmpty()) sb.append(region);
+            if (city != null && !city.isEmpty()) {
+                if (sb.length() > 0) sb.append(" ");
+                sb.append(city);
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
         }
     }
 
@@ -183,6 +250,47 @@ public final class LifeTools {
                     + "（主人要是不想给权限，也可以先用 get_weather 按城市查天气。）";
         }
 
+        Location best = deviceFix(ctx);
+
+        if (best == null) {
+            // 定不到：明确说原因 + 退回 IP 粗略定位
+            String why = "没定到位（系统定位开关可能没开，或室内没信号）";
+            if (!fine) why = "只有粗略位置权限（没给「精确位置」），而且网络定位暂时也拿不到";
+            return "失败：" + why + "。\n\n退回公网 IP 粗略定位：" + ipLocation();
+        }
+
+        long ageSec = Math.max(0, (System.currentTimeMillis() - best.getTime()) / 1000);
+        StringBuilder out = new StringBuilder();
+        out.append("位置：纬度 ").append(String.format(Locale.ROOT, "%.6f", best.getLatitude()))
+                .append("，经度 ").append(String.format(Locale.ROOT, "%.6f", best.getLongitude())).append("\n");
+        if (best.hasAccuracy()) {
+            out.append("精度：约 ").append(Math.round(best.getAccuracy())).append(" 米");
+        } else {
+            out.append("精度：未知");
+        }
+        out.append("（来源 ").append(best.getProvider() == null ? "?" : best.getProvider());
+        out.append(ageSec <= 5 ? "，刚拿到" : "，" + ageSec + " 秒前").append("）\n");
+        out.append("坐标体系：WGS-84（国内地图软件按 GCJ-02 显示时可能有几百米偏移，属坐标系差异）\n");
+        if (!fine) {
+            out.append("提示：当前只给了粗略位置权限，精度只有几百米到几公里；要米级精度得在系统设置里给「精确位置」。\n");
+        }
+
+        // 反查地址（Geocoder 依赖系统服务/网络，失败不影响坐标）
+        String addr = addressName(ctx, best.getLatitude(), best.getLongitude());
+        if (!addr.isEmpty()) out.append("地址：").append(addr).append("\n");
+        return out.toString().trim();
+    }
+
+    /**
+     * 取当前设备定位（有位置权限时）：先看各 provider 的 last known，没有近 30 秒的就当场等一次实时定位（最多 8 秒）。
+     * 没权限 / 拿不到 → 返回 null。get_location 和 get_weather 共用（【2026-12-26】从 location 里抽出来）。
+     */
+    private static Location deviceFix(Context ctx) {
+        boolean fine = ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean coarse = ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        if (!fine && !coarse) return null;
         Location best = null;
         LocationManager lm = null;
         try {
@@ -235,51 +343,29 @@ public final class LifeTools {
                 }
             }
         }
+        return best;
+    }
 
-        if (best == null) {
-            // 定不到：明确说原因 + 退回 IP 粗略定位
-            String why = "没定到位（系统定位开关可能没开，或室内没信号）";
-            if (!fine) why = "只有粗略位置权限（没给「精确位置」），而且网络定位暂时也拿不到";
-            return "失败：" + why + "。\n\n退回公网 IP 粗略定位：" + ipLocation();
-        }
-
-        long ageSec = Math.max(0, (System.currentTimeMillis() - best.getTime()) / 1000);
-        StringBuilder out = new StringBuilder();
-        out.append("位置：纬度 ").append(String.format(Locale.ROOT, "%.6f", best.getLatitude()))
-                .append("，经度 ").append(String.format(Locale.ROOT, "%.6f", best.getLongitude())).append("\n");
-        if (best.hasAccuracy()) {
-            out.append("精度：约 ").append(Math.round(best.getAccuracy())).append(" 米");
-        } else {
-            out.append("精度：未知");
-        }
-        out.append("（来源 ").append(best.getProvider() == null ? "?" : best.getProvider());
-        out.append(ageSec <= 5 ? "，刚拿到" : "，" + ageSec + " 秒前").append("）\n");
-        out.append("坐标体系：WGS-84（国内地图软件按 GCJ-02 显示时可能有几百米偏移，属坐标系差异）\n");
-        if (!fine) {
-            out.append("提示：当前只给了粗略位置权限，精度只有几百米到几公里；要米级精度得在系统设置里给「精确位置」。\n");
-        }
-
-        // 反查地址（Geocoder 依赖系统服务/网络，失败不影响坐标）
+    /** 经纬度反查地址名（Geocoder；失败/没结果返回空串，不抛）。 */
+    private static String addressName(Context ctx, double lat, double lon) {
         try {
             Geocoder gc = new Geocoder(ctx, Locale.CHINA);
-            List<Address> addrs = gc.getFromLocation(best.getLatitude(), best.getLongitude(), 1);
-            if (addrs != null && !addrs.isEmpty()) {
-                Address a = addrs.get(0);
-                StringBuilder sb = new StringBuilder();
-                if (a.getCountryName() != null) sb.append(a.getCountryName());
-                if (a.getAdminArea() != null) sb.append(a.getAdminArea());
-                if (a.getLocality() != null) sb.append(a.getLocality());
-                if (a.getSubLocality() != null) sb.append(a.getSubLocality());
-                if (a.getThoroughfare() != null) sb.append(a.getThoroughfare());
-                if (a.getFeatureName() != null && !a.getFeatureName().equals(a.getThoroughfare())) {
-                    sb.append(a.getFeatureName());
-                }
-                if (sb.length() > 0) out.append("地址：").append(sb).append("\n");
+            List<Address> addrs = gc.getFromLocation(lat, lon, 1);
+            if (addrs == null || addrs.isEmpty()) return "";
+            Address a = addrs.get(0);
+            StringBuilder sb = new StringBuilder();
+            if (a.getCountryName() != null) sb.append(a.getCountryName());
+            if (a.getAdminArea() != null) sb.append(a.getAdminArea());
+            if (a.getLocality() != null) sb.append(a.getLocality());
+            if (a.getSubLocality() != null) sb.append(a.getSubLocality());
+            if (a.getThoroughfare() != null) sb.append(a.getThoroughfare());
+            if (a.getFeatureName() != null && !a.getFeatureName().equals(a.getThoroughfare())) {
+                sb.append(a.getFeatureName());
             }
-        } catch (Exception ignored) {
-            // 反查地址失败就不给地址，坐标仍然有用
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
         }
-        return out.toString().trim();
     }
 
     /** 等一次实时定位，最多 8 秒；等不到返回 null。 */
@@ -352,7 +438,10 @@ public final class LifeTools {
         conn.setInstanceFollowRedirects(true);
         conn.setConnectTimeout(10_000);
         conn.setReadTimeout(15_000);
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (XiaoyuAgent Mobile)");
+        // 【2026-12-26】不能冒充浏览器 UA：原来写 Mozilla/5.0 (XiaoyuAgent Mobile)，
+        // 实测 wttr.in 会当浏览器返回整页 HTML（剥标签只剩经纬度和温度、没有地名），
+        // ip-api 也会空回/连不上。非浏览器 UA 两边才稳定回纯文本。
+        conn.setRequestProperty("User-Agent", "XiaoyuAgent/1.0");
         try {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {

@@ -103,12 +103,25 @@ check("B1", "TimeZone.getDefault" in tm and "SimpleDateFormat" in tm and "new Da
 check("B2", "认不出这个时区" in tm and "TimeZone.getTimeZone" in tm,
       "传错时区会明确报错（不默默给 GMT）", "get_time 没校验 tz 参数")
 
-# C. get_weather
+# C. get_weather（【2026-12-26】city 留空改为按手机定位查，定不到才按公网 IP 估）
 we = body_of(life_raw, "weather")
 check("C1", "wttr.in" in we and "lang=zh" in we and "URLEncoder.encode(c" in we,
       "get_weather 走 wttr.in 中文并编码城市名", "get_weather 没走 wttr.in/中文")
-check("C2", 'c.isEmpty() ? ""' in we and "自动判断城市" in we,
-      "city 留空 = 按 IP 自动认城市", "get_weather 没处理空 city")
+check("C2", "deviceFix(ctx)" in we and "addressName(ctx" in we and "wttr.in/\" + latlon" in we
+      and "ipCityName()" in we and "公网 IP 估算" in we and "可能偏到别的城市" in we,
+      "city 留空 = 先按手机定位（坐标查 wttr + 反查地名），定不到才 IP 估算并标注误差",
+      "get_weather 没按手机定位查/没标注 IP 估算")
+check("C3", "askLocation" in we and "再调一次 get_weather" in we,
+      "没位置权限时弹授权并要求授权后再调一次", "get_weather 没权限分支缺弹窗/提示")
+check("C4", "get_weather" in life and "按手机定位" in life,
+      "get_weather 工具描述写明留空=按手机定位", "get_weather 描述没写按定位")
+wua = body_of(life_raw, "httpText")
+m_ua = re.search(r'setRequestProperty\(\s*"User-Agent"\s*,\s*"([^"]*)"\s*\)', wua)
+check("C5", m_ua and "Mozilla" not in m_ua.group(1) and "/" in m_ua.group(1),
+      "httpText 用非浏览器 UA（Mozilla 型会让 wttr.in 回整页 HTML）", "httpText UA 仍冒充浏览器或缺 UA")
+ipc = body_of(life_raw, "ipCityName")
+check("C6", "ip-api.com" in ipc and "lang=zh-CN" in ipc and "regionName" in ipc and "city" in ipc,
+      "IP 兜底城市名走 ip-api 中文（省+市）", "ipCityName 没走 ip-api/缺省市")
 
 # D. get_location
 loc = body_of(life_raw, "location")
@@ -116,10 +129,13 @@ check("D1", "ACCESS_FINE_LOCATION" in loc and "ACCESS_COARSE_LOCATION" in loc an
       "get_location 先查精确/粗略位置权限，没权限回调弹窗", "get_location 没做权限检查/回调")
 check("D2", "再调一次 get_location" in loc,
       "没权限时明确告诉模型「授权后再调一次」", "没权限提示不完整")
-check("D3", "getLastKnownLocation" in loc and "waitForFix" in loc and "isProviderEnabled" in loc,
-      "有权限：last known + 必要时等一次实时定位", "get_location 没取定位")
-check("D4", "Geocoder" in loc and "getFromLocation" in loc and "WGS-84" in loc,
-      "反查地址 + 说明 WGS-84 坐标系", "get_location 缺反查地址或坐标系说明")
+df = body_of(life_raw, "deviceFix")
+check("D3", "getLastKnownLocation" in df and "waitForFix" in df and "isProviderEnabled" in df
+      and "deviceFix(ctx)" in loc,
+      "有权限：last known + 必要时等一次实时定位（deviceFix 共用）", "get_location/deviceFix 没取定位")
+an = body_of(life_raw, "addressName")
+check("D4", "Geocoder" in an and "getFromLocation" in an and "addressName(ctx" in loc and "WGS-84" in loc,
+      "反查地址（addressName 共用）+ 说明 WGS-84 坐标系", "缺反查地址或坐标系说明")
 check("D5", "ipLocation()" in loc and "几十公里" in life_raw and "城市级" in life_raw,
       "定不到时退回 IP 城市级并注明误差", "get_location 没 IP 兜底或没标注估算")
 wf = body_of(life_raw, "waitForFix")
@@ -148,10 +164,11 @@ check("F4", "REQ_LOCATION_PERM = 4315" in src,
       "位置权限请求码独立（4315）", "REQ_LOCATION_PERM 没定义或冲突")
 
 # G. 提示与摘要
-check("G1", "生活小工具" in src and "get_location" in src and "get_weather" in src,
-      "系统提示写明三个生活工具与位置权限行为", "系统提示没写生活小工具")
-check("G2", "看主人在哪" in loop and "查天气" in loop and "看现在几点" in loop,
-      "ToolLoop 过程行有生活工具中文摘要", "ToolLoop 摘要缺生活工具")
+check("G1", "生活小工具" in src and "get_location" in src and "get_weather" in src
+      and "按手机定位查主人现在所在地" in src and "别自己猜城市名" in src,
+      "系统提示写明三个生活工具、天气按定位查、别自己猜城市名", "系统提示没写生活小工具/定位查天气")
+check("G2", "看主人在哪" in loop and "查天气" in loop and "看现在几点" in loop and "按当前定位" in loop,
+      "ToolLoop 过程行有生活工具中文摘要（天气按当前定位）", "ToolLoop 摘要缺生活工具/按当前定位")
 
 # H. 电脑端
 for tool in ["get_time", "get_weather", "get_location"]:
@@ -165,6 +182,12 @@ check("H4", "wttr.in" in d_life and "ip-api.com" in d_life and "Intl.DateTimeFor
       "电脑端同样 wttr.in 天气 / ip-api 位置 / Intl 时间", "电脑端实现缺项")
 check("H5", "手机版会弹窗请求位置权限" in d_life or "手机版会弹窗" in d_life,
       "电脑端明确说明米级位置要去手机端（电脑只有 IP 城市级）", "电脑端没提示精度边界")
+m_d_ua = re.search(r"const UA = '([^']*)'", d_life)
+check("H6", m_d_ua and "Mozilla" not in m_d_ua.group(1) and "/" in m_d_ua.group(1),
+      "电脑端 UA 非浏览器型（Mozilla 型会让 wttr.in 回整页 HTML）", "电脑端 UA 仍冒充浏览器")
+check("H7", "按公网 IP 估算的城市" in d_life and "可能偏到别的城市" in d_life
+      and "ip-api.com/json/?lang=zh-CN" in d_life,
+      "电脑端空 city 先 ip-api 拿城市名再查、并标注是估算", "电脑端空 city 仍直接让 wttr 按 IP 猜/没标估算")
 
 failed = results.count(False)
 print("结果: %d 过 / %d 败" % (len(results) - failed, failed))

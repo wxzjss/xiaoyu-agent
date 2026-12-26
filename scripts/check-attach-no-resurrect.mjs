@@ -47,6 +47,8 @@ c.ok('addAttachment 末尾调了 syncAttachStore',
 c.ok('syncAttachStore 有 __attachTransient 保护（临时换入换出时不落盘）',
   /window\.syncAttachStore\s*=\s*function\s*\(\)\s*\{[\s\S]{0,260}__attachTransient/.test(HTML));
 c.ok('sendPendingNow 临时换入换出用了 __attachTransient 计数', /window\.__attachTransient\s*=/.test(HTML));
+c.ok('盘上记录带 v:2 标记，restoreAttachments 只认 v === 2（老格式陈旧快照当过期丢掉）',
+  /v:\s*2/.test(HTML) && /a\.v\s*===\s*2/.test(HTML));
 /* renderAttachBar 里不许落盘：switchSession 清空后会调它，那时 sessionId 还是旧会话，会把旧会话存档误删。
  * 取函数体要按花括号配对截（不能按固定长度截 —— 后面紧跟着 addAttachment，它也调了 syncAttachStore，会假红）。 */
 function fnBody(src, sig) {
@@ -249,6 +251,24 @@ try {
   const a3 = await cdp.eval(PROBE);
   c.ok('③ 再切 B → 切回 A：删掉的图不复活（内存 Map 那条路也同步删了）',
     a3 && a3.mem === 0 && a3.show === false && a3.chips === 0 && a3.disk === 0, JSON.stringify(a3));
+
+  /* ---------- ④ 老版本留在盘上的陈旧快照（无 v:2 标记）→ 升级后第一次打开也不许复活 ---------- */
+  console.log('\n--- ④ 旧格式陈旧快照（无 v 标记）→ reload 后被当过期丢掉 ---');
+  await cdp.eval(`
+    localStorage.setItem('xy.atts.' + ${JSON.stringify(ID_A)}, JSON.stringify([
+      { path: 'D:\\\\qa\\\\陈旧快照.png', name: '陈旧快照.png', kind: 'image', size: 999, dataUrl: 'data:image/png;base64,iVBORw0KGgo=' }
+    ]));
+    return 1;
+  `);
+  const rl4 = await realReload('case4');
+  c.ok('④ reload 后页面起来了', rl4);
+  if (await cdp.eval('return window.sessionId;') !== ID_A) {
+    await cdp.eval('await window.switchSessionSafe(' + JSON.stringify(ID_A) + '); return 1;');
+    await sleep(1000);
+  }
+  const l4 = await cdp.eval(PROBE);
+  c.ok('④ 老格式那条陈旧快照没被放回输入框，且已从盘上清掉',
+    l4 && l4.mem === 0 && l4.show === false && l4.chips === 0 && l4.raw === null && l4.disk === 0, JSON.stringify(l4));
 
   /* 清场：把这两份 localStorage 抹掉（隔离实例本来也是临时目录，双保险） */
   try {

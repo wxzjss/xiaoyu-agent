@@ -6824,8 +6824,10 @@ window.syncAttachStore = function () {
   try {
     if (window.__attachTransient) return;
     const sid = sessionId || 'default';
+    /* v:2 = 新格式标记（12-26 起）。老版本写进盘的记录没有它，属于「删了/发了没回写」的
+     * 陈旧快照 —— restoreAttachments 读盘时只认带 v:2 的（迁移见那边）。 */
     const copy = attachments.map((a) => ({
-      path: a.path, name: a.name, kind: a.kind, size: a.size, dataUrl: a.dataUrl,
+      path: a.path, name: a.name, kind: a.kind, size: a.size, dataUrl: a.dataUrl, v: 2,
     }));
     if (copy.length) {
       _attachBySid.set(sid, copy);
@@ -6849,7 +6851,22 @@ window.restoreAttachments = function () {
       /* 刷新回来 / 第一次切到这个会话：内存里没有，读盘 */
       let raw = null;
       try { raw = localStorage.getItem('xy.atts.' + sid); } catch {}
-      if (raw) { try { list = JSON.parse(raw); } catch { list = null; } }
+      let parsed = null;
+      if (raw) { try { parsed = JSON.parse(raw); } catch { parsed = null; } }
+      if (Array.isArray(parsed)) {
+        /* 【2026-12-26 迁移】只认带 v:2 的新格式记录。老版本写进盘的那批没有 v ——
+         * 它们正是「删了/发了没回写」留下的陈旧快照（主人机上的 xy.atts.<sid> 就是），
+         * 一律当过期丢掉，顺手把盘上那条清干净；否则升级后第一次打开还会把旧附件放回输入框。 */
+        list = parsed.filter((a) => a && a.path && a.v === 2);
+        if (list.length !== parsed.length) {
+          try {
+            if (list.length) localStorage.setItem('xy.atts.' + sid, JSON.stringify(list));
+            else localStorage.removeItem('xy.atts.' + sid);
+          } catch {}
+        }
+      } else {
+        list = null;
+      }
     }
     attachments.length = 0;
     for (const a of (Array.isArray(list) ? list : [])) {

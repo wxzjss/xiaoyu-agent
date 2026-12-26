@@ -18,6 +18,10 @@
 
   ③ 设置页模型设置：语言模型字段顺序统一为 模型名 → 接口地址 → 密钥
      与加号面板、生图模型面板一致。
+
+  ④ save() 异步写盘：主线程只做浅快照（snapshotMessages），序列化 + AtomicFile
+     写盘在 SAVE_WRITER（单线程 xiaoyu-save）；saveSeq 作废排队旧任务；
+     退出中（isFinishing）当场同步 writeStore。
 """
 import re
 import sys
@@ -189,6 +193,37 @@ def main():
     ok("生图模型面板仍是 模型名 → 接口地址 → 密钥（对照没被改坏）",
        i_img_model > 0 and i_img_base > 0 and i_img_key > 0
        and i_img_model < i_img_base < i_img_key)
+
+    # ── 四、存档异步写盘 ──
+    print("== 四、save() 异步写盘（主线程不做整份 JSON 序列化） ==")
+    sv = body_of(src, "save")
+    ws = body_of(src, "writeStore")
+    ok("SAVE_WRITER 单线程守护线程（xiaoyu-save）+ saveLock + volatile saveSeq",
+       '"xiaoyu-save"' in src and "private final Object saveLock" in src
+       and "private volatile long saveSeq = 0L;" in src)
+    ok("save()：messages 用 snapshotMessages 浅拷贝快照（不再把活的 session.messages 交给后台线程）",
+       '.put("messages", snapshotMessages(session.messages))' in sv
+       and "JSONArray snapshotMessages(JSONArray msgs)" in src
+       and "JSONArray shallowCopy(JSONArray src)" in src,
+       "还没做快照")
+    ok("save()：主线程里不再 startWrite/写盘（只剩写 store 的活挪到 writeStore）",
+       "store.startWrite()" not in sv and "store.finishWrite" not in sv
+       and "data.toString()" not in sv)
+    ok("save()：seq 作废旧任务 + 交后台 SAVE_WRITER 执行",
+       "saveSeq++;" in sv and "final long seq = saveSeq;" in sv
+       and "SAVE_WRITER.execute(() -> {" in sv
+       and "if (seq != saveSeq) return;" in sv)
+    ok("save()：退出中（isFinishing）当场同步 writeStore + return（不给杀进程留空档）",
+       "if (isFinishing()) {" in sv
+       and re.search(r"if \(isFinishing\(\)\) \{\s*writeStore\(data\);\s*return;", sv) is not None)
+    ok("writeStore：后台序列化 data.toString() + AtomicFile startWrite/finishWrite，失败 failWrite + 回主线程 Toast",
+       "out.write(data.toString().getBytes(StandardCharsets.UTF_8));" in ws
+       and "store.finishWrite(out);" in ws and "store.failWrite(out);" in ws
+       and "runOnUiThread(" in ws and "聊天存档写入失败" in ws)
+    ok("save() 仍保留 entry.put 字面量（check_ui112 的断言没破）",
+       'entry.put("memory", session.memory)' in sv
+       and 'entry.put("digest", session.digest)' in sv
+       and 'entry.put("digestCount", session.digestCount)' in sv)
 
     print()
     print("passed=%d failed=%d" % (passed, failed))

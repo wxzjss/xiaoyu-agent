@@ -11254,13 +11254,99 @@ public class LocalChatActivity extends Activity {
         }
     }
 
+    /**
+     * 【1.1.29 加·切会话卡顿】存档异步写盘。
+     *
+     * 以前 save() 在主线程里把整份 sessions（几百 KB ~ 几 MB）JSONObject.toString()
+     * 再 AtomicFile 写盘，实测 40 条带工具的消息就 52~71ms，切会话必卡一下。
+     * 现在主线程只做两件便宜事：把各会话的 messages / parts / tools 列表壳子浅拷贝一份
+     * （只复制列表本身，元素还是原引用，微秒级），然后交给后台单线程序列化 + 写盘。
+     * 排队期间又来了新 save 就只写最新那份（saveSeq 作废旧任务）。
+     */
+    private static final java.util.concurrent.ExecutorService SAVE_WRITER =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "xiaoyu-save");
+                t.setDaemon(true);
+                return t;
+            });
+    private final Object saveLock = new Object();
+    private volatile long saveSeq = 0L;
+
+    /** 浅拷贝一个 JSONArray（只复制列表壳子）。 */
+    private static JSONArray shallowCopy(JSONArray src) throws Exception {
+        if (src == null) return null;
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < src.length(); i++) out.put(src.opt(i));
+        return out;
+    }
+
+    /**
+     * 给存档做快照：messages 列表、每条的 parts、每 part 的 tools 都换成新列表壳子，
+     * 免得后台线程正在 toString() 时主线程又往里 append（边改边读会炸）。
+     * 消息对象本身不深拷（字段只是引用替换，读到的要么旧值要么新值，都合法）。
+     */
+    private static JSONArray snapshotMessages(JSONArray msgs) throws Exception {
+        if (msgs == null) return null;
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < msgs.length(); i++) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m == null) continue;
+            JSONObject copy = new JSONObject();
+            java.util.Iterator<String> it = m.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                Object v = m.opt(k);
+                if ("parts".equals(k) && v instanceof JSONArray) {
+                    JSONArray ps = new JSONArray();
+                    JSONArray parr = (JSONArray) v;
+                    for (int p = 0; p < parr.length(); p++) {
+                        JSONObject part = parr.optJSONObject(p);
+                        if (part == null) continue;
+                        JSONObject pc = new JSONObject();
+                        java.util.Iterator<String> pit = part.keys();
+                        while (pit.hasNext()) {
+                            String pk = pit.next();
+                            Object pv = part.opt(pk);
+                            if ("tools".equals(pk) && pv instanceof JSONArray) {
+                                pc.put(pk, shallowCopy((JSONArray) pv));
+                            } else {
+                                pc.put(pk, pv);
+                            }
+                        }
+                        ps.put(pc);
+                    }
+                    copy.put(k, ps);
+                } else {
+                    copy.put(k, v);
+                }
+            }
+            out.put(copy);
+        }
+        return out;
+    }
+
+    /** 后台线程：序列化 + 原子写盘；失败回主线程提示。 */
+    private void writeStore(JSONObject data) {
+        synchronized (saveLock) {
+            FileOutputStream out = null;
+            try {
+                out = store.startWrite();
+                out.write(data.toString().getBytes(StandardCharsets.UTF_8));
+                store.finishWrite(out);
+            } catch (Exception e) {
+                if (out != null) store.failWrite(out);
+                runOnUiThread(() -> Toast.makeText(this, "聊天存档写入失败", Toast.LENGTH_LONG).show());
+            }
+        }
+    }
+
     private void save() {
         if (storeReadOnly) return;
-        FileOutputStream out = null;
         try {
             JSONArray entries = new JSONArray();
             for (Session session : sessions) {
-                JSONObject entry = new JSONObject().put("id", session.id).put("messages", session.messages);
+                JSONObject entry = new JSONObject().put("id", session.id)
+                        .put("messages", snapshotMessages(session.messages));
                 if (!session.modelOverride.isEmpty()) entry.put("modelOverride", session.modelOverride);
                 if (session.thinking != ThinkingLevel.DEFAULT) entry.put("thinking", session.thinking.id);
                 if (!session.kind.isEmpty()) entry.put("kind", session.kind);
@@ -11283,13 +11369,22 @@ public class LocalChatActivity extends Activity {
                 if (session.updatedAt > 0) entry.put("updatedAt", session.updatedAt);
                 entries.put(entry);
             }
-            JSONObject data = new JSONObject().put("version", STORE_VERSION)
+            final JSONObject data = new JSONObject().put("version", STORE_VERSION)
                     .put("activeSessionId", activeSession.id).put("sessions", entries);
-            out = store.startWrite();
-            out.write(data.toString().getBytes(StandardCharsets.UTF_8));
-            store.finishWrite(out);
+            saveSeq++;
+            final long seq = saveSeq;
+            /* 【1.1.29 加】正在退出（onDestroy）就当场写完，不给系统杀进程留空档；
+             * 平时交给后台，主线程立刻返回，切会话不再等这 50~70ms。 */
+            if (isFinishing()) {
+                writeStore(data);
+                return;
+            }
+            SAVE_WRITER.execute(() -> {
+                /* 排队期间又存过更新的（seq 变了）→ 这次作废，后面那次会写全量最新状态 */
+                if (seq != saveSeq) return;
+                writeStore(data);
+            });
         } catch (Exception e) {
-            if (out != null) store.failWrite(out);
             Toast.makeText(this, "聊天存档写入失败", Toast.LENGTH_LONG).show();
         }
     }

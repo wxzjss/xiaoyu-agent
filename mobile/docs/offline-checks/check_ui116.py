@@ -125,8 +125,10 @@ check("D1", "private boolean isNearBottom()" in src and "private int bottomGap()
       and "bottomGap() <= 120" in src,
       "新增 bottomGap/isNearBottom（120px 容差）", "缺少带容差的贴底判断")
 tick = strip_comments(body_of(raw, "tickTurn"))
-check("D2", "boolean atBottom = isNearBottom();" in tick,
-      "吐字循环用容差判贴底，不会因一帧长高误判离开底部", "tickTurn 仍是严格 canScrollVertically")
+check("D2", "boolean atBottom = isNearBottom();" in tick
+      or "boolean atBottom = stickBottom || isNearBottom();" in tick,
+      "吐字循环用容差判贴底（1.1.29 起叠加 stickBottom 粘性标记），不会因一帧长高误判离开底部",
+      "tickTurn 仍是严格 canScrollVertically")
 follow = strip_comments(body_of(raw, "followBottom"))
 check("D3", "int oldH = Math.max(0, ob - ot);" in follow
       and "oldH - scroll.getHeight() - scroll.getScrollY() <= 120" in follow

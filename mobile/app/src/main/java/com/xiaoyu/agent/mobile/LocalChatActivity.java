@@ -257,6 +257,14 @@ public class LocalChatActivity extends Activity {
 
     private LinearLayout list;          // 消息都挂这儿
     private ScrollView scroll;
+    /** 【1.1.29 加】消息区外层容器：装着 scroll，右下角浮一颗「↓ 最新」跳底按钮（不碰 root 子序）。 */
+    private FrameLayout messageWrap;
+    /** 【1.1.29 加】右下角「↓ 最新」：离底部太远才露出来，点一下回到底部。 */
+    private TextView jumpBottom;
+    /** 【1.1.29 加】粘性贴底：只要主人还在底部（不主动上滑），流式/思考链怎么长高都继续跟随。 */
+    private boolean stickBottom = true;
+    /** 【1.1.29 加】回复途中切了深浅色：先只存盘，等这一轮说完再整屏重建（不打断在途气泡）。 */
+    private boolean pendingRelaunch = false;
     private EditText input;
     private Button sendBtn;
     private Button drawerBtn;
@@ -1170,7 +1178,42 @@ public class LocalChatActivity extends Activity {
         list.setPadding(lp, lp, lp, lp);
         scroll.addView(list, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        page.addView(scroll, new LinearLayout.LayoutParams(
+        /* 【1.1.29 加·右下角「↓ 最新」】scroll 外包一层 FrameLayout，按钮浮在上面；
+         * page 的子项数量/顺序不变（check_layers.py 守的 root 子序也不动）。 */
+        messageWrap = new FrameLayout(this);
+        messageWrap.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        jumpBottom = Ui.text(this, "↓ 最新", 13f, Ui.ACCENT, true);
+        jumpBottom.setBackground(Ui.roundStroke(Ui.fieldSolid(), Ui.LINE, 999, this));
+        jumpBottom.setPadding(Ui.dp(this, 14), Ui.dp(this, 9), Ui.dp(this, 14), Ui.dp(this, 9));
+        jumpBottom.setElevation(Ui.dp(this, 4));
+        jumpBottom.setMinHeight(Ui.dp(this, 44));
+        jumpBottom.setGravity(Gravity.CENTER);
+        jumpBottom.setContentDescription("回到底部最新的消息");
+        jumpBottom.setVisibility(View.GONE);
+        jumpBottom.setOnClickListener(v -> {
+            stickBottom = true;
+            if (activeTurn != null) followBottom(activeTurn);
+            scroll.smoothScrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+            updateJumpBottom();
+        });
+        FrameLayout.LayoutParams jlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.END | Gravity.BOTTOM);
+        int jm = Ui.dp(this, 14);
+        jlp.setMargins(jm, 0, jm, jm);
+        messageWrap.addView(jumpBottom, jlp);
+        /* 【1.1.29 加·粘性贴底】滚动一动就重算：还在底部（gap ≤ 24dp）→ stickBottom=true，
+         * 若正在回复就立刻续上贴底监听；主人主动上滑离底 → stickBottom=false，绝不抢滚动。 */
+        scroll.setOnScrollChangeListener(new View.OnScrollChangeListener() {
+            @Override
+            public void onScrollChange(View v, int sx, int sy, int osx, int osy) {
+                stickBottom = bottomGap() <= Ui.dp(LocalChatActivity.this, 24);
+                if (stickBottom && activeTurn != null && !activeTurn.cancelled) followBottom(activeTurn);
+                updateJumpBottom();
+            }
+        });
+        page.addView(messageWrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // ---- 输入区与快捷入口 ----
@@ -1562,6 +1605,8 @@ public class LocalChatActivity extends Activity {
                 } else {
                     scrollToBottomReliably();
                 }
+                /* 【1.1.29 加】重画落位后按新高度决定「↓ 最新」露不露 */
+                updateJumpBottom();
             });
         }
     }
@@ -6340,6 +6385,28 @@ public class LocalChatActivity extends Activity {
              * 有空指针风险，也没意义。
              */
             if (wantDark != hadDark) {
+                /**
+                 * 【1.1.29 改·回复途中切深浅色，本轮气泡不再全丢】
+                 *
+                 * 老做法是当场 recreate() 整屏重建。但回复在途时界面是靠 attachLiveTurn()
+                 * 把在途回合接回来的，它只重建最后一段（turn.uiSeg）的气泡/思考框/工具行，
+                 * 前面已经说过的段全没了 —— 表现就是「切完颜色，这一轮说过的话消失了」。
+                 * 现在：还有在途回合就只把 K_DARK 存盘（上面已 apply）、置 pendingRelaunch，
+                 * 提示一句并关面板，界面颜色先不动（此刻 applyTheme 会让后半轮新气泡拿新色
+                 * 配旧背景，反而花）；等这一轮在 completeTurn / finalizeFailedTurn 收尾时
+                 * 再 recreate()，新 Activity 的 onCreate 读到新 K_DARK 自动套新主题，
+                 * 历史里的整轮回复由 render() 完整画回来。
+                 * 空闲时（没有在途回合）仍走原来的立即重建。
+                 */
+                if (activeTurn != null) {
+                    pendingRelaunch = true;
+                    Toast.makeText(this, "这一轮说完自动切换深浅色", Toast.LENGTH_SHORT).show();
+                    root.post(() -> {
+                        closeSheet();
+                        root.post(this::applySystemBarTone);
+                    });
+                    return;
+                }
                 Ui.applyTheme(wantDark);
                 recreate();
                 return;
@@ -8557,6 +8624,8 @@ public class LocalChatActivity extends Activity {
          */
         // 【0.9.53】发送/重生成/重试都要看见新内容，别还原上次翻到中间的位置
         scrollToBottomNext = true;
+        /* 【1.1.29 加】新的一轮开始：重新贴底，粘性跟随置真 */
+        stickBottom = true;
         render();
         /* 【1.1.24 改·按段挂思考框】首段先立起来：占位气泡 + 该段自己的思考框（默认藏，收到思考再露） */
         Seg firstSeg = turn.beginSeg();
@@ -9082,6 +9151,8 @@ public class LocalChatActivity extends Activity {
                 if (!wasNearBottom) {
                     list.removeOnLayoutChangeListener(this);
                     turn.followPending = false;
+                    /* 【1.1.29 加】主人主动往上翻了：清掉粘性贴底，别抢滚动 */
+                    stickBottom = false;
                     return;
                 }
                 if (!isCurrentTurn(turn)) {
@@ -9095,6 +9166,7 @@ public class LocalChatActivity extends Activity {
                  * 同一帧落位，没有任何中间画面。 */
                 if (scroll != null && list != null && !isFinishing()) {
                     scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                    updateJumpBottom();
                 }
             }
         };
@@ -9119,7 +9191,21 @@ public class LocalChatActivity extends Activity {
         return !scroll.canScrollVertically(1) || bottomGap() <= 120;
     }
 
+    /** 【1.1.29 加】右下角「↓ 最新」的显隐：离底部超过 max(180dp, 1/3 屏高) 才露出来。 */
+    private void updateJumpBottom() {
+        if (jumpBottom == null || scroll == null || list == null) return;
+        int gap = bottomGap();
+        boolean show = gap > Math.max(Ui.dp(this, 180), scroll.getHeight() / 3);
+        if (show) {
+            if (jumpBottom.getVisibility() != View.VISIBLE) jumpBottom.setVisibility(View.VISIBLE);
+        } else if (jumpBottom.getVisibility() != View.GONE) {
+            jumpBottom.setVisibility(View.GONE);
+        }
+    }
+
     private void scrollToBottomReliably() {
+        /* 【1.1.29 加】程序主动回底 = 重新贴底，粘性跟随恢复 */
+        stickBottom = true;
         list.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override
             public void onLayoutChange(View v, int l, int t, int r, int b,
@@ -10036,9 +10122,35 @@ public class LocalChatActivity extends Activity {
         };
         head.setOnClickListener(v -> toggle.run());
         /* 点内容本身收起：给 detail 挂点击（SelTextView 普通点击照常触发监听） */
+        /* 【1.1.29 改·一下即闭合】SelTextView 是 textIsSelectable=true 的 TextView：
+         * 第一次点它只拿到焦点、走不到 OnClickListener，所以以前要点两下才收起来。
+         * 现在自己判 tap：DOWN 记位置/时刻，UP 时位移 ≤ touchSlop 且没到长按时长
+         * （长按是选字，不算点击）、且当前展开、且没有已选中的文字 → toggle 收起。
+         * 返回 false 不消费事件：长按选字、框内上下滚都不受影响。删掉 OnClickListener 防双触发。 */
         detail.setContentDescription("点一下收起这个工具的详细内容");
-        detail.setOnClickListener(v -> {
-            if (open[0]) toggle.run();
+        final int tapSlop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        final long tapLongPressMs = android.view.ViewConfiguration.getLongPressTimeout();
+        final float[] downXY = {0f, 0f};
+        final long[] downAt = {0L};
+        detail.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent ev) {
+                int act = ev.getActionMasked();
+                if (act == android.view.MotionEvent.ACTION_DOWN) {
+                    downXY[0] = ev.getX();
+                    downXY[1] = ev.getY();
+                    downAt[0] = SystemClock.uptimeMillis();
+                } else if (act == android.view.MotionEvent.ACTION_UP) {
+                    float dx = Math.abs(ev.getX() - downXY[0]);
+                    float dy = Math.abs(ev.getY() - downXY[1]);
+                    long held = SystemClock.uptimeMillis() - downAt[0];
+                    if (open[0] && !detail.hasSelection()
+                            && dx <= tapSlop && dy <= tapSlop && held < tapLongPressMs) {
+                        toggle.run();
+                    }
+                }
+                return false;
+            }
         });
         /* 兜底：点框里空白处（没落到文字上）也能收起 */
         sc.setOnClickListener(v -> {
@@ -10129,7 +10241,11 @@ public class LocalChatActivity extends Activity {
         if (dt > 0.2f) dt = 0.2f;          // 切后台回来别一口气吐几千字
         if (dt < 0.016f) dt = 0.016f;
 
-        boolean atBottom = isNearBottom();
+        /* 【1.1.29 加·粘性贴底】以前只看瞬时 isNearBottom()（120px）：思考链流式吐字时
+         * 主人上滑看历史会误判成"不再跟随"，滑回底部后若一帧长高 >120px 又判成"离开了"，
+         * 结果不再自动跟随。现在叠一层 stickBottom：滚动监听里按 gap ≤ 24dp 重算，
+         * 回到底部即恢复跟随；只有真正往上翻（gap 变大）才清掉。 */
+        boolean atBottom = stickBottom || isNearBottom();
         boolean changed = false;
 
         if (turn.segs.isEmpty()) turn.segs.add(new Seg());
@@ -10418,6 +10534,14 @@ public class LocalChatActivity extends Activity {
             turn.followCleanup = null;
         }
         setBusy(false);
+        /* 【1.1.29 加】本轮期间切过深浅色（showLook 里挂的 pendingRelaunch）：现在这一轮
+         * 已经收尾、落盘也完成了，才整屏重建换主题。先 endLiveTurn/摘监听再重建，
+         * 免得新 Activity 的 attachLiveTurn 又把刚结束的回合接回去。 */
+        if (pendingRelaunch) {
+            pendingRelaunch = false;
+            recreate();
+            return;
+        }
         /* 【1.1.28 加】纯零宽字符（U+200B）不算回复正文：不 setText，免得留一个空白气泡；
          * 随后的 render() 也会因为剥完为空而跳过这条消息（只有工具/思考就画工具/思考）。 */
         String _visReply = ChatMd.stripInvisible(turn.finalReply);
@@ -10626,6 +10750,14 @@ public class LocalChatActivity extends Activity {
             turn.followCleanup = null;
         }
         setBusy(false);
+        /* 【1.1.29 加】本轮期间切过深浅色：失败也要换主题。错误气泡不在历史里、重建后会没，
+         * 先用 Toast 把原因留在屏上，再重建。 */
+        if (pendingRelaunch) {
+            pendingRelaunch = false;
+            Toast.makeText(this, "回复未完成：" + turn.finalError, Toast.LENGTH_LONG).show();
+            recreate();
+            return;
+        }
         boolean atBottom = isNearBottom();
         removeReplyBubble(turn);
         addErrorBubble("回复未完成：" + turn.finalError);

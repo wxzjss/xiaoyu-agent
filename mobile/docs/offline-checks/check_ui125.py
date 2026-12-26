@@ -86,8 +86,15 @@ def main():
        and "MATCH_PARENT" in row and "WRAP_CONTENT" in row)
     ok("buildToolRow：点头那一行可切换 ▸/▾", "head.setOnClickListener(v -> toggle.run());" in row
        and '" ▾"' in row and '" ▸"' in row)
-    ok("buildToolRow：点内容本身能再闭合（detail 点击 + 空处兜底 + 无障碍说明）",
-       "detail.setOnClickListener(v ->" in row and "if (open[0]) toggle.run();" in row
+    ok("buildToolRow：点内容本身一下即闭合（detail 自己判 tap：位移 ≤ slop、没到长按、没选中字；空处兜底 + 无障碍说明）",
+       "detail.setOnTouchListener(new View.OnTouchListener()" in row
+       and "android.view.MotionEvent.ACTION_DOWN" in row
+       and "android.view.MotionEvent.ACTION_UP" in row
+       and "open[0] && !detail.hasSelection()" in row
+       and "dx <= tapSlop && dy <= tapSlop && held < tapLongPressMs" in row
+       and "toggle.run();" in row and "return false;" in row
+       and "getScaledTouchSlop()" in row and "getLongPressTimeout()" in row
+       and "detail.setOnClickListener(v ->" not in row
        and "sc.setOnClickListener(v ->" in row
        and "点一下收起这个工具的详细内容" in row)
 

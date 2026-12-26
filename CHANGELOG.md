@@ -1,5 +1,17 @@
 # 变更记录
 
+## 1.1.29（2026-12-26）
+
+- **手机版：切到有工具调用 / 写代码的会话不再卡顿**
+  - **根因（桌面 JVM 实测基线：40 条带工具消息）**：切会话链路上两个主线程同步大活 —— ① `render()` 全量重建每个工具行时 `buildToolRow` 当场拼 `toolDetailText(rec)`（参数 `prettyJson(toString(2))` + 4000 字结果），320 次共 42.3ms / 165 万字符；② `save()` 在主线程把整份 sessions JSON `toString()` 再 `AtomicFile` 写盘，52~71ms / 2.18MB。
+  - **修**：① 工具行 detail 改成空壳 `Ui.selectable(this, "", 12f, Ui.DIM, false)`，首次展开时才 `detail.setText(toolDetailText(rec))`（`detailFilled[0]` 标记，之后不重算）；② `save()` 改成「主线程只做浅壳快照 `snapshotMessages`（messages / parts / tools 列表壳子，微秒级）+ 后台单线程序列化写盘 `SAVE_WRITER`（线程名 `xiaoyu-save`）」，`saveSeq` 作废排队旧任务；退出中（`isFinishing()`）当场同步写完再返回，不给杀进程留空档。
+  - 哨兵：`check_ui129.py` 的 detail 断言同步成懒生成；新增 `check_ui130.py`（26 项，含 `save()` 异步、快照、seq 作废、退出同步），`run.sh` 扩为 27 步；注入验证（改回同步写盘 / 改回预构建 detail → 对应断言变红）后恢复复绿。
+- **手机版：消息操作菜单（复制 / 重新生成 / 删除这条）由长按改双击触发**
+  - `addBubble` 不再挂 `box.setOnLongClickListener` / 震动，改为新方法 `bindDoubleTapTree(box, () -> showMessageActions(msgIndex, role, content))`：递归挂在 box 所有子孙上，第一次按下只记时间/坐标、返回 false（单击/拖动/长按选词不受影响），`getDoubleTapTimeout()` 内、位移 ≤ `getScaledTouchSlop()` 的第二次 DOWN 触发菜单并 `return true` 吞掉这一次手势（避免同时触发可选中文字的「双击选词」），`UP/CANCEL` 清状态。`renderPartsMessage` 里后挂进气泡的思考框补挂一次；工具行不挂（详情本身要点一下展开/收起）。
+- **手机版：设置页「模型设置 → 语言模型」字段顺序统一为「模型名 → 接口地址 → 密钥」**
+  - 以前是「接口地址 → 密钥 → 默认模型名」，与加号面板、设置页生图模型不一致；现在三处同序。
+- **其他**：`scripts/check-prompt-facts.mjs` 的出厂人设头断言同步为 `【PERSONA_LOAD】` 首行且全篇仅一次（58/58）。
+
 ## 未发布（2026-12-25）
 
 - **新插件：AI味检测（`plugins/ai-flavor/`，功能插件）**

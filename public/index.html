@@ -6806,26 +6806,39 @@ let attachments = [];
  * 可主人切出去看一眼别的会话再切回来，挑好的文件全没了，得一个一个重选。
  *
  * 现在跟草稿一个规矩：按会话各存一份 —— 切走前把当前这份存到旧会话名下，
- * 切进来后把目标会话那份换回来。内存 Map + localStorage（`xy.atts.<sid>`）；
- * 只在切会话那一拍写一次（附件里有 dataUrl，几十 KB，不能每敲一个字都写）。
+ * 切进来后把目标会话那份换回来。内存 Map + localStorage（`xy.atts.<sid>`）。
  * 写不进盘（配额/私密模式）也不影响主流程 —— 内存那份照样能用。
+ *
+ * 【2026-12-26 修·删掉/发出去的图片按 F5 又复活】
+ * 病根：落盘原来只在「切会话 stash」那一拍做一次。之后点 × 删掉、或发送时清空，
+ * 都只改了内存里的 attachments —— _attachBySid 和 localStorage 里的旧快照原样躺着。
+ * F5 后新页面的 _attachBySid 是空的，restoreAttachments 读盘就把旧附件又放回输入框；
+ * 不刷新、切走再切回也一样复活（内存 Map 里是旧副本）。
+ * 现在：每次增/删/清空/回填都走 syncAttachStore 立刻回写，持久层跟内存始终一份账。
  */
 window.attachments = attachments;   // chat.js 清附件那段读的是 window.attachments
 const _attachBySid = new Map();
-/** 把现在这组附件存到「当前会话」名下（切走时调） */
-window.stashAttachments = function () {
+/** 把「内存里这组附件」立刻回写到当前会话名下（增/删/清空/回填后都调，切走时也调）。
+ *  __attachTransient > 0 表示正在做临时换入换出（sendPendingNow），那会儿不算数、不落盘。 */
+window.syncAttachStore = function () {
   try {
+    if (window.__attachTransient) return;
     const sid = sessionId || 'default';
     const copy = attachments.map((a) => ({
       path: a.path, name: a.name, kind: a.kind, size: a.size, dataUrl: a.dataUrl,
     }));
-    _attachBySid.set(sid, copy);
     if (copy.length) {
+      _attachBySid.set(sid, copy);
       try { localStorage.setItem('xy.atts.' + sid, JSON.stringify(copy)); } catch {}
     } else {
+      _attachBySid.delete(sid);
       try { localStorage.removeItem('xy.atts.' + sid); } catch {}
     }
   } catch {}
+};
+/** 把现在这组附件存到「当前会话」名下（切走时调） */
+window.stashAttachments = function () {
+  try { window.syncAttachStore(); } catch {}
 };
 /** 把「目标会话」名下的附件换进当前这一组（切进来时调） */
 window.restoreAttachments = function () {
@@ -7004,7 +7017,7 @@ function renderAttachBar() {
     rm.className = "arm";
     rm.textContent = "×";
     rm.title = "移掉";
-    rm.onclick = () => { attachments.splice(i, 1); renderAttachBar(); syncSendBtn(); };
+    rm.onclick = () => { attachments.splice(i, 1); renderAttachBar(); syncSendBtn(); try { window.syncAttachStore(); } catch {} };
     chip.appendChild(rm);
     attachBar.appendChild(chip);
   });
@@ -7022,6 +7035,7 @@ function addAttachment(item) {
   });
   renderAttachBar();
   syncSendBtn();
+  try { window.syncAttachStore(); } catch {}
 }
 
 // ---- 打开浮层：栏式浏览 ----
@@ -11943,6 +11957,8 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
     }
     attachments = [];
     renderAttachBar();
+    /* 【2026-12-26 修·F5 复活】发出去了，持久层里那份也得跟着清（否则刷新又冒出来） */
+    try { window.syncAttachStore(); } catch {}
   }
   // 注意顺序：先清空输入框，再刷按钮状态，否则生成中会一直显示「发送」。
   /* 【2026-11-13 修·主人报「发消息不立即显示，得过一会才显示」】
@@ -12650,6 +12666,8 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
             attachments = Array.isArray(sending) ? sending.slice() : [];
             renderAttachBar();
             syncSendBtn();
+            /* 【2026-12-26 修·F5 复活】放回来了，持久层也记上 */
+            try { window.syncAttachStore(); } catch {}
             autosizeInput();
             input.focus();
             addSysNote('（这句已经放回输入框了，附件也一起带回来了 —— 按 Enter 就重发。）');
@@ -12898,6 +12916,8 @@ function queueFromInput() {
     autosizeInput();
     syncSendBtn();
     renderAttachBar();
+    /* 【2026-12-26 修·F5 复活】已经收进队列了，持久层里那份待发附件同步清掉 */
+    try { window.syncAttachStore(); } catch {}
     /* 【2026-11-08 修·删掉的预发送消息重启后又跑回输入框】
      *
      * 草稿（xy.draft.<sid>）和队列（xy_pending_<sid>）是两个独立的 key。
@@ -12999,6 +13019,8 @@ function editPending(id) {
     autosizeInput();
     syncSendBtn();
     try { renderAttachBar(); } catch (e) {}
+    /* 【2026-12-26 修·F5 复活】从队列搬回输入框了，持久层也跟着记上 */
+    try { window.syncAttachStore(); } catch (e) {}
     input.focus({ preventScroll: true });
     /* 【2026-11-15 加】搬回去之后说一句，别让人以为「编辑」是把字弄丢了 */
     try { toast('已放回输入框 —— 改完再点【发送】'); } catch (e) {}
@@ -13019,6 +13041,10 @@ async function sendPendingNow(id) {
     /* 复用 interject：它读的是输入框 + attachments，所以先临时换进去再换回来 */
     let keepV = '';
     let keepA = [];
+    /* 【2026-12-26 修·F5 复活】临时换入换出期间不让 syncAttachStore 落盘 ——
+     * 不然 interject 清空时会把这批队列附件误写进当前会话的持久层（或把当前会话存档写空）。
+     * 用计数挡住；finally 还原完再减回去、正常回写一次。 */
+    window.__attachTransient = (window.__attachTransient || 0) + 1;
     try {
       keepV = input.value;
       keepA = attachments.slice();
@@ -13035,6 +13061,10 @@ async function sendPendingNow(id) {
         autosizeInput();
         syncSendBtn();
         try { renderAttachBar(); } catch (e) {}
+      } catch (e) {}
+      try {
+        window.__attachTransient = Math.max(0, (window.__attachTransient || 1) - 1);
+        if (!window.__attachTransient) window.syncAttachStore();
       } catch (e) {}
     }
   } else {
@@ -13504,6 +13534,8 @@ async function sendBuffered() {
   attachments = [];
   renderAttachBar();
   syncSendBtn();
+  /* 【2026-12-26 修·F5 复活】收进缓冲窗了，持久层里那份也得跟着清 */
+  try { window.syncAttachStore(); } catch {}
   /* 立刻给反馈：点下去就看见「正在发送消息」，别让那 3 秒缓冲变成一段空白 */
   try { _sendFeedbackAt = Date.now(); showSending(); } catch (e) {}
   if (_holdState && _holdState.timer) {
@@ -13559,6 +13591,8 @@ async function send() {
       attachments = [];
       renderAttachBar();
       syncSendBtn();
+      /* 【2026-12-26 修·F5 复活】连同这句一起发走了，持久层那份同步清掉 */
+      try { window.syncAttachStore(); } catch {}
       if (text || msg.atts.length) _holdState.queue.push(msg);
     }
     clearTimeout(_holdState.timer);
@@ -13613,6 +13647,8 @@ async function interject(_passed = null) {
     autosizeInput();
     attachments = [];
     renderAttachBar();
+    /* 【2026-12-26 修·F5 复活】插话带走了这些附件，持久层也清掉（临时换入换出期间由 __attachTransient 挡住） */
+    try { window.syncAttachStore(); } catch {}
   }
   // 插话也是「现在这个身份说的话」，署名跟着当前身份走
   /* 【2026-11-02 主人：插话位置错乱 —— 同一轮插三次，第二次只算到 1 个字】
@@ -13722,6 +13758,8 @@ async function interject(_passed = null) {
     if (atts.length) {
       attachments = [...atts, ...attachments];
       renderAttachBar();
+      /* 【2026-12-26 修·F5 复活】没插进去、附件退回输入框了，持久层也记上 */
+      try { window.syncAttachStore(); } catch {}
     }
     return;
   }

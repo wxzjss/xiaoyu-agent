@@ -4230,6 +4230,22 @@ public class LocalChatActivity extends Activity {
         return defaultPersonaText();
     }
 
+    /**
+     * 【1.1.31 加·主人 20:24：手机版思考链怎么还是英文？要像电脑版一样】
+     *
+     * 查下来：电脑版 src/persona.mjs 有一条 REASONING_LANGUAGE_RULE（2026-09-xx 加），
+     * 要求「思考过程（reasoning / thinking）必须全部用中文写」，每次请求都拼在
+     * system 里；手机版一直没有这条，模型默认（尤其英文语料训的）就用英文想，
+     * 思考框里整段英文。这里照抄电脑版那句（逐字一致，方便两边对齐），
+     * 作为独立一段拼在 system 的最前面（人设之前，位置靠前模型不容易忘）。
+     * 由 startTurn 里 `sys = personaFor(...) + 思考语言规则` 统一带上，人设怎么改都不会丢。
+     */
+    private static final String REASONING_LANGUAGE_RULE =
+            "【思考语言】思考过程（reasoning / thinking）必须全部用中文写，不许出现英文段落。\n"
+            + "推理步骤、自问自答、中间判断、删改计划，一律中文。\n"
+            + "最终回答也用中文。\n"
+            + "例外：代码、命令行、路径、变量名、报错原文、专有名词照原样，不要翻译也不要音译。";
+
     private void showSessionModel() {
         if (activeTurn != null) {
             Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
@@ -8405,6 +8421,8 @@ public class LocalChatActivity extends Activity {
         /* 【2026-11-23 改·人设按会话】先看这个会话自己写没写，没写才回落到
          * 「手机全局那条（老版本的 K_SYS）」→ 再回落到内置人设。 */
         String sys = personaFor(activeSession);
+        /* 【1.1.31 加·电脑版同款】思考链必须用中文写：规则拼在人设前面，每次请求都带（见 REASONING_LANGUAGE_RULE 注释）。 */
+        if (!sys.contains("【思考语言】")) sys = REASONING_LANGUAGE_RULE + "\n\n" + sys;
         Session target = activeSession;
         String model = modelFor(target);
         ThinkingSupport support = thinkingSupport(base, model);

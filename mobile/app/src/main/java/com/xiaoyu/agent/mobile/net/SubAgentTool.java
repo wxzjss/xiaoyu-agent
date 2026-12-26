@@ -204,13 +204,27 @@ public final class SubAgentTool {
     }
 
     /**
+     * 【1.1.31 加·主人：手机版思考链怎么还是英文？要像电脑版一样】
+     *
+     * 跟主对话（LocalChatActivity.REASONING_LANGUAGE_RULE）逐字同一段：
+     * 子 Agent 也是同一个模型，不写这条它照样用英文想。放这里而不是跨包
+     * 去引界面类，是因为 net 层不该依赖 Activity。
+     */
+    private static final String REASONING_LANGUAGE_RULE =
+            "【思考语言】思考过程（reasoning / thinking）必须全部用中文写，不许出现英文段落。\n"
+            + "推理步骤、自问自答、中间判断、删改计划，一律中文。\n"
+            + "最终回答也用中文。\n"
+            + "例外：代码、命令行、路径、变量名、报错原文、专有名词照原样，不要翻译也不要音译。";
+
+    /**
      * 子 Agent 的人设。
      *
      * 跟主对话**故意不一样**：它不需要小鱼的语气，需要的是「干活利索、只交结论」。
      * 让它也卖萌的话，交回来的东西全是颜文字，主 Agent 还得再读一遍废话。
      */
     private String systemPrompt(Job job) {
-        return "你是小鱼（一个手机 AI 助手）派出的子 Agent，名字叫「" + job.name + "」。\n"
+        return REASONING_LANGUAGE_RULE + "\n\n"
+                + "你是小鱼（一个手机 AI 助手）派出的子 Agent，名字叫「" + job.name + "」。\n"
                 + "你的职责：把交给你的那件事干完，然后**只交结论**。\n"
                 + "\n"
                 + "要求：\n"

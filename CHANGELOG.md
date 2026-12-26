@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.1.31（2026-12-26）
+
+- **手机版思考链改中文（对齐电脑版）**：电脑版 `src/persona.mjs` 的 `REASONING_LANGUAGE_RULE`（`【思考语言】思考过程（reasoning / thinking）必须全部用中文写，不许出现英文段落。…例外：代码、命令行、路径、变量名、报错原文、专有名词照原样`）此前只存在于桌面端，手机版 system 里从无这条，模型就默认用英文思考。
+  - `LocalChatActivity` 新增 `REASONING_LANGUAGE_RULE`（四句逐字对齐电脑版），`startTurn` 里 `String sys = personaFor(activeSession);` 之后、`String systemContext = sys;` 之前拼在 system 最前，带 `!sys.contains("【思考语言】")` 防重复；之后所有能力说明照旧挂在 `systemContext` 后面。
+  - 子 Agent（`net/SubAgentTool.java`）的 `systemPrompt(job)` 同样带上这段规则（同一模型，不带照样英文想；net 层不跨包引 Activity，常量各留一份）。
+- 新增门禁 `check_ui132.py`（9 项：常量四句逐字、拼接位置顺序、防重复、子 Agent 同带），`run.sh` 28 → 29 步；注入验证（删掉拼接行 → 4 项变红）后还原复绿。
+- 版本 `1.1.31` / `versionCode 69`（`check_ui128.py` 版本断言同步）。
+
 ## 1.1.30（2026-12-26）
 
 - 手机版按钮自适应换行：新增 `ui/FlowRow.java`（纯 SDK 流式布局，不引 AndroidX）。所有对话框底栏 / 面板底栏 / 顶栏（模型 · 思考）/ 抽屉头部与底栏 / 多选底栏 / 导入导出行改用 `Ui.flowRow`：一行放得下与原来完全一致（含 `Ui.flex` 空档与等分权重），放不下（窄屏 / 大系统字号 / 按钮多）自动折到下一行，按钮保持自然宽度不再互相挤、截断或被顶出屏幕。输入行原有 `syncInputMargins` 自适应保留。

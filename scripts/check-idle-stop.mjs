@@ -96,8 +96,11 @@ const MIN = 60 * 1000;
 {
   const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*\/\/.*$/gm, ' ');
   const code = strip(fs.readFileSync('src/agent.mjs', 'utf8'));
-  t.ok('agent 建了空转守卫（createIdleGuard + idleStopConfig）',
-    /createIdleGuard\(\s*idleStopConfig\(\)\s*\)/.test(code));
+  t.ok('agent 建了空转守卫（createIdleGuard + idleStopConfig，阈值经 config.get 读 .env）',
+    /createIdleGuard\(\s*idleStopConfig\(\s*\{/.test(code)
+    && /get\(\s*['"]IDLE_STOP_MINUTES['"]/.test(code)
+    && /get\(\s*['"]IDLE_STOP_ROUNDS['"]/.test(code)
+    && /import\s*\{[^}]*\bget\b[^}]*\}\s*from\s*['"]\.\/config\.mjs['"]/.test(code));
   t.ok('每圈开头 beginRound + check', /_idleGuard\.beginRound\(\)/.test(code) && /_idleGuard\.check\(\)/.test(code));
   t.ok('刹停时给主人发 notice 提示', /onEvent\(\{\s*type:\s*'text',\s*text:\s*'\\n\\n（'\s*\+\s*idleNote\s*\+\s*'）',\s*notice:\s*true\s*\}\)/.test(code));
   t.ok('刹停时把提示落成一条 assistant', /messages\.push\(\{\s*role:\s*'assistant',\s*content:\s*idleNote\s*\}\)/.test(code));

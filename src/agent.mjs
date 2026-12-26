@@ -20,7 +20,7 @@ import { slimRoundMessages, measureMessages } from './turn-slim.mjs';
 import { toolSchemas, enabledToolSchemas, runTool, setToolContext, beginOutbox, ctxNow } from './tools.mjs';
 /* 【2026-11-19 加】工具「正在跑」的账 —— 中途被杀时，续跑得知道自己调过什么 */
 import { beginTool } from './tool-journal.mjs';
-import { config } from './config.mjs';
+import { config, get } from './config.mjs';
 /* 瘦身暴涨时要把那一条落到 .state/slim-spike.log（打包版没有控制台） */
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -1417,7 +1417,12 @@ __turn.turnChars = 0;
  * （写类工具成功 / 这一圈吐了正文）→ 判空转，刹停并给主人发一条 notice。
  * 局部变量（不放进跨会话的 TURN_STATE）：这一轮结束就跟着释放。
  */
-const _idleGuard = createIdleGuard(idleStopConfig());
+/* 【1.1.28 修】阈值走 config.get 读（.env 优先，隔离实例 process.env 优先）：
+ * 以前 idleStopConfig() 只读 process.env，主人在 .env 里写 IDLE_STOP_MINUTES 不生效。 */
+const _idleGuard = createIdleGuard(idleStopConfig({
+  IDLE_STOP_MINUTES: get('IDLE_STOP_MINUTES', ''),
+  IDLE_STOP_ROUNDS: get('IDLE_STOP_ROUNDS', ''),
+}));
 
 for (let round = 0; round < config.maxRounds; round++) {
     /**

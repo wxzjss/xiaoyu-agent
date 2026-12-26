@@ -1,6 +1,13 @@
 /**
  * 门禁：插件页那行计数必须说得清、且数字对得上
  *
+ * 【2026-12-26 口径更新·插件页瘦身】
+ *   - 13 条自带能力（web/读文件/写文件/列目录/跑命令/plan/note/记忆本/skills/knowledge/sendFile/
+ *     sessionName/videoBg）改成 hidden，不再出现在插件页清单里（工具仍归它）；
+ *   - 管理员权限卡是 adminPaintInto() 现插进列表的，既不在 featRows 也不在 featApPlugins，
+ *     以前 hint 漏计它 → 现在单列「管理员 1」：`N 个插件（系统 X · 管理员 1 · 自己加 M）`。
+ *   所以下面的假数据期望值跟着重算：36 行系统 → 37 个插件；再加 3 个自己加 → 40 个。
+ *
  * 【这条门禁在防什么·2026-11-27 主人问出来的】
  *
  * 主人原话：「插件页显示有 38 个插件，实际有 38 个吗？如果没有或显示的有问题，
@@ -73,28 +80,33 @@ if (seg) {
   ];
 
   /* ── 全态：只有系统自带 ── */
+  /* 【2026-12-26 插件页瘦身】计数口径改了：管理员权限卡（adminPaintInto 现插进列表的那张）
+   * 以前漏计，现在单列「管理员 1」→ 36 行系统 = 37 个插件（系统 36 · 管理员 1）。 */
   const onlySys = runHint({ rows: system36, dir: [] });
-  t.ok('只有系统时：总数对（36）', onlySys.includes('36 个插件'), onlySys);
-  t.ok('只有系统时：说清「全是系统自带」', onlySys.includes('全是系统自带'), onlySys);
+  t.ok('只有系统时：总数对（36 系统 + 1 管理员 = 37）', onlySys.includes('37 个插件'), onlySys);
+  t.ok('只有系统时：写明系统 36', onlySys.includes('系统 36'), onlySys);
+  t.ok('只有系统时：管理员卡单列 1', onlySys.includes('管理员 1'), onlySys);
   t.ok('只有系统时：关着的数对（3）', onlySys.includes('3 个关着'), onlySys);
 
   /* ── 全态：有插件目录条目 → 必须拆开写来源 ── */
   const withDir = runHint({ rows: system36, dir: dirWith3 });
-  t.ok('有自建时：总数 39（36+3）', withDir.includes('39 个插件'), withDir);
+  t.ok('有自建时：总数 40（36 系统 + 3 自己加 + 1 管理员）', withDir.includes('40 个插件'), withDir);
   t.ok('有自建时：写明系统几个（36）', withDir.includes('系统 36'), withDir);
   t.ok('有自建时：写明自己加几个（3，含插件目录）', withDir.includes('自己加 3'), withDir);
+  t.ok('有自建时：管理员卡单列 1', withDir.includes('管理员 1'), withDir);
   t.ok('有自建时：关着 4 个（3 功能关 + 1 插件关）', withDir.includes('4 个关着'), withDir);
 
   /* ── 搜索态：分母不许跟着变小（这是探针当场抓到的真 bug） ── */
   const searched = runHint({ rows: system36, dir: dirWith3, query: '功能3' });
-  t.ok('搜索时：写「筛出 N 个 / 共 39 个」而不是「共 10 个」',
-    searched.includes('筛出') && searched.includes('共 39 个'), searched);
+  t.ok('搜索时：写「筛出 N 个 / 共 40 个」而不是「共 10 个」',
+    searched.includes('筛出') && searched.includes('共 40 个'), searched);
   t.ok('搜索时：不许出现「共 10 个」这种把分母算小的结果',
     !searched.includes('共 10 个'), searched);
 
-  /* ── 空列表：不许崩、不许报负数 ── */
+  /* ── 空列表：不许崩、不许报负数（管理员卡那张是页面现插的，仍算 1） ── */
   const empty = runHint({ rows: [], dir: [] });
   t.ok('一个都没有时不崩、不出现负数', typeof empty === 'string' && !empty.includes('-'), empty);
+  t.ok('空列表时：仍是「1 个插件（系统 0 · 管理员 1）」', empty.includes('1 个插件') && empty.includes('系统 0') && empty.includes('管理员 1'), empty);
 }
 
 /* ── 真实数据对账：仓库里现在的功能数就是 36，与主人看到的 38 差 2 要能解释 ── */

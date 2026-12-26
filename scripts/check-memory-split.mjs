@@ -28,12 +28,15 @@ try {
 
   const { buildSystemPrompt } = await import('../src/persona.mjs');
   const { memoryText } = await import('../src/my-memory.mjs');
-  const { getFeatures, setFeatureFor } = await import('../src/features.mjs');
+  const { getFeatures, setFeatureFor, FEATURES } = await import('../src/features.mjs');
 
   const fa = getFeatures('sess-A');
-  const mf = fa.features.find((f) => f.id === 'memory');
-  ok(mf && mf.name === '记忆本', '功能页这一项叫【记忆本】', mf && mf.name);
+  /* 【2026-12-26 插件页瘦身】「记忆本」已改成 hidden（不再列在插件页，开关搬到设置面板），
+   * 定义本身还在 FEATURES 里 —— 查定义读 FEATURES，不读插件页清单。 */
+  const mf = FEATURES.find((f) => f.id === 'memory');
+  ok(mf && mf.name === '记忆本', 'FEATURES 里这一项叫【记忆本】', mf && mf.name);
   ok(mf && /会话记忆本/.test(mf.desc) && /闲聊记忆/.test(mf.desc), '功能说明写明两本：会话记忆本 + 闲聊记忆', mf && mf.desc.slice(0, 70));
+  ok(mf && mf.hidden === true && !fa.features.some((f) => f.id === 'memory'), '记忆本已移出插件页清单（hidden），工具仍归它', mf && mf.hidden);
 
   const pa = String(buildSystemPrompt({ sessionId: 'sess-A' }) || '');
   const pb = String(buildSystemPrompt({ sessionId: 'sess-B' }) || '');

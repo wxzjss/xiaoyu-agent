@@ -763,6 +763,15 @@ body.railOff #railBtn { color: var(--accent); opacity: .75; }
 #appearanceDlg .apSkinRow input[type=range] { flex: 1 1 auto; accent-color: var(--accent); }
 #appearanceDlg .apSkinRow .apSkinVal { flex: 0 0 44px; text-align: right; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
 #appearanceDlg .apSkinNote { font-size: 11.5px; color: var(--dim); line-height: 1.6; }
+/* 【2026-12-26 加】视频背景开关（功能 id=videoBg，以前在插件页；插件页瘦身后搬来背景页） */
+#appearanceDlg .apSkinSw {
+  flex: 0 0 auto; min-width: 52px; padding: 3px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--panel); color: var(--dim);
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+#appearanceDlg .apSkinSw.on { border-color: var(--ok, #3fb950); color: var(--ok, #3fb950); background: rgba(63,185,80,.10); }
+#appearanceDlg .apSkinSw[disabled] { opacity: .45; cursor: not-allowed; }
+#appearanceDlg .apSkinHint { flex: 1 1 auto; font-size: 11.5px; color: var(--dim); }
 `;
 
 function injectCss() {
@@ -896,7 +905,10 @@ const SKIN_PRESETS_UI = [
 ];
 
 function renderSkinTab() {
-  const st = (window.__xySkin && window.__xySkin.state) ? window.__xySkin.state() : { surface: .2, veil: .14, music: .15 };
+  const st = (window.__xySkin && window.__xySkin.state) ? window.__xySkin.state() : { surface: .2, veil: .14, music: .15, enabled: true };
+  /* 【2026-12-26 加】视频背景开关（功能 id=videoBg）—— 以前在插件页，插件页瘦身后归这儿。
+   * 值还是主脚本那份（__xySkin.state().enabled），这里不另存。 */
+  const skinOn = st.enabled !== false;
   const pct = (v) => Math.round((Number.isFinite(Number(v)) ? Number(v) : 0) * 100);
   const row = (key, label) => `<div class="apSkinRow">
       <label>${label}</label>
@@ -908,6 +920,11 @@ function renderSkinTab() {
     ${row('surface', '面板暗度')}
     ${row('veil', '蒙版')}
     ${row('music', '音乐')}
+    <div class="apSkinRow">
+      <label>视频背景</label>
+      <button type="button" class="apSkinSw${skinOn ? ' on' : ''}" data-skinen="${skinOn ? '1' : '0'}">${skinOn ? '开' : '关'}</button>
+      <span class="apSkinHint">关掉后短片和绑定的背景音乐都不出（上面的旋钮值留着，开回来还在）</span>
+    </div>
     <div class="apSkinNote">面板暗度 / 蒙版是背景上的暗色压层，越高越暗；音乐是背景音乐音量。拖动即时生效、松手存档，跟右下角小面板共用同一份值。</div>
   </div>`;
 }
@@ -924,6 +941,14 @@ function syncSkinInputs() {
     if (String(inp.value) !== String(pct)) inp.value = String(pct);
     const out = document.querySelector(`#apBody .apSkinVal[data-skinval="${k}"]`);
     if (out) out.textContent = pct + '%';
+  }
+  /* 【2026-12-26 加】视频背景开关也回填（别处改了 videoBg，这里按钮不能还写着旧状态） */
+  const sw = document.querySelector('#apBody [data-skinen]');
+  if (sw) {
+    const on = st.enabled !== false;
+    sw.dataset.skinen = on ? '1' : '0';
+    sw.classList.toggle('on', on);
+    sw.textContent = on ? '开' : '关';
   }
 }
 let skinSubBound = false;
@@ -984,6 +1009,20 @@ function bindPanel(dlg) {
       applyWallpaper(id);
       renderBody();
       save({ wallpaperId: id });
+      return;
+    }
+
+    /* 【2026-12-26 加】视频背景开关：点一下写 features.json 的 videoBg（整台机器），
+     * 桥那边（__xySkin.setEnabled）顺手 __applySkin + refreshMusic，跟插件页原来那颗一个效果。 */
+    const skinSw = ev.target.closest('[data-skinen]');
+    if (skinSw) {
+      if (skinSw.disabled) return;
+      skinSw.disabled = true;
+      const next = skinSw.dataset.skinen !== '1';
+      let ok = false;
+      try { ok = !!(window.__xySkin && window.__xySkin.setEnabled && await window.__xySkin.setEnabled(next)); } catch { ok = false; }
+      renderBody();
+      if (!ok) tip('视频背景开关没存上，再点一次试试');
       return;
     }
 

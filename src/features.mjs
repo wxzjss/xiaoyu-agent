@@ -22,6 +22,7 @@ export const FEATURES = [
     name: '联网搜索',
     desc: '上网搜东西，再打开搜到的网页读正文。关掉之后既搜不了也打不开网页。',
     tools: ['web_search', 'fetch_url'],
+    hidden: true,
   },
   {
     /**
@@ -72,30 +73,35 @@ export const FEATURES = [
     name: '读文件',
     desc: '读工作区里的文本文件。',
     tools: ['read_file'],
+    hidden: true,
   },
   {
     id: 'writeFile',
     name: '写文件',
     desc: '在工作区里新建或覆盖文件。',
     tools: ['write_file'],
+    hidden: true,
   },
   {
     id: 'listDir',
     name: '看目录',
     desc: '列工作区里的文件和文件夹，以及在文件里搜内容。',
     tools: ['list_dir', 'search_files'],
+    hidden: true,
   },
   {
     id: 'shell',
     name: '跑命令',
     desc: '在这台电脑上跑 PowerShell 命令。关掉之后完全碰不到命令行。',
     tools: ['run_command'],
+    hidden: true,
   },
   {
     id: 'plan',
     name: '任务清单',
     desc: '多步的事先拆清单，边做边勾进度。',
     tools: ['plan'],
+    hidden: true,
   },
   {
     /**
@@ -117,6 +123,7 @@ export const FEATURES = [
      * 等于把刚装上的眼睛又捂回去。 */
     tools: ['memory_add', 'memory_pin', 'memory_search'],
     defaultOn: true,
+    hidden: true,
     // 专业模式下这两支笔一并收走：专业模式连人设都不带，记忆也不读，
     // 那就别让人能往本子里写 —— 只写不读＝黑洞。
     offInPure: true,
@@ -131,6 +138,7 @@ export const FEATURES = [
     desc: '放在 data/skills/ 里的「手艺」：写周报的格式、剪视频的流程、审稿的规矩……平时只看见标题和一句话，用到时她自己翻开读。关掉之后她翻不了，已经读过的还在上下文里。',
     tools: ['use_skill', 'import_dsh_skills'],
     defaultOn: true,
+    hidden: true,
   },
   {
     /* 【2026-11-14 补·知识库漏登记】
@@ -142,12 +150,14 @@ export const FEATURES = [
     desc: '所有会话共用的知识卡：做完一件事顺手把「下次怎么做最快」记成一张卡，以后沾边先翻它。目录只看标题，要细节再精读。',
     tools: ['knowledge_browse', 'knowledge_read', 'knowledge_save', 'know_search', 'know_add', 'know_delete'],
     defaultOn: true,
+    hidden: true,
   },
   {
     id: 'note',
     name: '便签',
     desc: '把关键数字、路径、结论记下来，隔几轮还能翻出来。',
     tools: ['note'],
+    hidden: true,
   },
   {
     /**
@@ -219,6 +229,7 @@ export const FEATURES = [
     desc: '让小鱼把做好的东西亲手交过来：图片、视频、压缩包、报告，什么后缀都行。聊天里直接出卡片，图片能看、视频能播、别的点一下就下载。',
     tools: ['send_file'],
     defaultOn: true,
+    hidden: true,
   },
   // 2026-10-29 主人：「删除功能页原来的【开场白】功能」。
   // 开场白不再是这里的一个全局开关，而是每张智能体卡自己的一句话（智能体面板里改），
@@ -321,6 +332,7 @@ export const FEATURES = [
     desc: '把一段短片铺成聊天背景（循环播放），右下角小圆钮调透明度。不想要就关掉。',
     tools: [],
     defaultOn: true,
+    hidden: true,
   },
   {
     // 小鱼的嗓子：念出来给主人听。四档声音在【功能】里挑。
@@ -372,7 +384,7 @@ export const FEATURES = [
   },
   {
     // 会话之间递话：两个我互相能说上句话，不用主人当传话筒。
-    // 默认关着 —— 这是个能跨会话影响别处的开关，得主人自己想开才开。
+    // 默认开着（defaultOn: true 是现状）—— 这是个能跨会话影响别处的开关，主人可以自己关。
     id: 'peerMail',
     name: '会话互递话',
     desc: '让不同会话里的我能互相递话：一个在打包、一个在查东西，可以问一句「你那边好了没」。只递话，互相看不到对方的聊天记录和文件；默认只存信箱、不打断对方手上的活，要立刻回才叫醒。',
@@ -624,6 +636,7 @@ export const FEATURES = [
     desc: '给这次会话起个名字，界面上和会话列表里都能看见，方便过后翻回来找。',
     tools: ['rename_session'],
     defaultOn: true,
+    hidden: true,
   },
   {
     /**
@@ -1179,8 +1192,19 @@ export function getFeatures(sessionId = '') {
      */
     scope: GLOBAL_ONLY_FEATURES.has(f.id) ? 'global' : 'session',
   }));
+  /* 【2026-12-26 加·插件页瘦身】hidden 的功能不再出现在插件页清单里（web/记忆本/跑命令这些都归
+   * 「程序自带能力」，开关搬到各自的去处），但设置面板里的「记忆本」开关还要读 memory 的开关状态，
+   * 所以单独给一份只含 id/name/enabled/scope 的列表。**别把它们塞回 features** ——
+   * 「智能体」还靠 hidden 不出现在清单里（check-simplified-agents 盯着）。 */
+  const hiddenFeatures = allList.filter((f) => f.hidden).map((f) => ({
+    id: f.id,
+    name: f.name,
+    enabled: Boolean(enabled[f.id]),
+    scope: GLOBAL_ONLY_FEATURES.has(f.id) ? 'global' : 'session',
+  }));
   return {
     features,
+    hiddenFeatures,
     total: features.length,
     enabledCount: features.filter((f) => f.enabled).length,
     /** 其中几条是主人自己导进来的（前端显示「其中 N 个是自定义的」） */

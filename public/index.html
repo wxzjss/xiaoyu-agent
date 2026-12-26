@@ -5570,6 +5570,17 @@
           </div>
         </fieldset>
 
+        <!-- 【2026-12-26 加·插件页瘦身】「记忆本」以前在插件页（功能 id=memory），
+             它本就自带，插件页不再列它；开关搬到这里，跟原来那颗完全等价：
+             关掉 = 只读（不往记忆本里写），按会话存（当前页面所在的会话）。 -->
+        <fieldset>
+          <legend>记忆</legend>
+          <div class="field ntRow">
+            <span class="ntText"><b>让她记东西（关掉 = 只读，不往记忆本里写）</b></span>
+            <button type="button" class="ntSwitch" id="memSw" data-on="1">开</button>
+          </div>
+        </fieldset>
+
         <!-- 【2026-11-13 主人钦点删】【花费与用量】整块删除 -->
 
         <fieldset>
@@ -14342,6 +14353,47 @@ async function fetchPredict(sid) {
   };
 })();
 
+/* 【2026-12-26 加·插件页瘦身】设置里的「记忆」开关（关掉 = 只读，不往记忆本里写）。
+ * 这颗以前在插件页（功能 id = memory），现在搬到设置面板；跟插件页那颗完全等价：
+ * 按会话存（featSetFeature → POST /api/features/set 带 featSid()）。
+ * 状态从 /api/features 的 hiddenFeatures 里读 —— hidden 的功能不在 features 清单里。 */
+(function wireMemorySw() {
+  const b = document.getElementById('memSw');
+  if (!b) return;
+  let on = true;
+  const paint = () => {
+    b.dataset.on = on ? '1' : '0';
+    b.classList.toggle('on', on);
+    b.textContent = on ? '开' : '关';
+  };
+  const load = async () => {
+    const sid = featSid();
+    const url = sid ? '/api/features?sessionId=' + encodeURIComponent(sid) : '/api/features';
+    const r = await fetch(url).then((x) => x.json()).catch(() => null);
+    const h = r && Array.isArray(r.hiddenFeatures) ? r.hiddenFeatures.find((x) => x && x.id === 'memory') : null;
+    if (!h) return;
+    on = h.enabled !== false;
+    paint();
+  };
+  load();
+  b.onclick = async () => {
+    on = !on;
+    paint();
+    b.disabled = true;
+    try {
+      const r = await featSetFeature('memory', on);
+      if (!r || r.error) {
+        on = !on;
+        paint();
+        try { toast('记忆开关没存上：' + (r && r.error ? r.error : '网络没通')); } catch (e) {}
+      } else {
+        try { await loadFeatures(); } catch (e) {}
+        await load();
+      }
+    } finally { b.disabled = false; }
+  };
+  window.__xyMemSw = { refresh: load };
+})();
 
 
 // 【2026-10-31 拆掉「清空当前」】主人原话：「把【清空当前】按钮以及对应效果删除，我严重怀疑就是因为这个的原因清空的」。
@@ -16332,6 +16384,8 @@ document.getElementById('openSettings').onclick = async () => {
   closeOtherDialogs('settingsDlg');
   // 系统通知开关跟着打开面板刷一遍（prefs 启动时拉过，这里只重画）
   try { _ntPaint(); } catch {}
+  // 「记忆」开关按会话存，打开面板时带着当前会话现问一次（见 wireMemorySw）
+  try { window.__xyMemSw && window.__xyMemSw.refresh(); } catch {}
   // 花多少钱：打开面板就算一遍这个会话的账（见 paintUsageBox）
   try { paintUsageBox(); } catch {}
   dlg.showModal();
@@ -17662,7 +17716,7 @@ const FEAT_TONE = {
   shell: 'orange', screenSense: 'orange', desktopHands: 'orange', selfRestart: 'orange', qqSense: 'orange',
   // 记忆 / 智能体 / 上下文
   memory: 'violet', skills: 'violet', chronicle: 'violet', foldedBox: 'violet',
-  subagent: 'violet', taskmode: 'violet', plan: 'violet', note: 'violet',
+  plan: 'violet', note: 'violet',
   // 界面外观
   videoBg: 'pink', ttsVoice: 'pink', identity: 'pink',
   // 输出 / 心跳 / 协作
@@ -18054,23 +18108,6 @@ paintFeatNow();
       continue;
     }
 
-    // 智能体：小鱼、小鲸的人设都在这里改（2026-10-29 从【设置 → 人设】搬过来）
-    // 2026-10-29 主人要「新建智能体 / 多开 / 自由切换」→ 改成一张卡一张卡拉的面板
-    if (f.id === 'subagent') {
-      const edit = document.createElement('button');
-      edit.type = 'button';
-      edit.className = 'featEditBtn';
-      edit.textContent = '管理智能体';
-      edit.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        openAgentDlg();
-      });
-      row.append(main, edit, sw);
-      featList.appendChild(row);
-      continue;
-    }
-
     // 2026-10-29 主人：「删除功能页原来的【开场白】功能」——
     // 开场白已经搬到智能体面板里（每张卡自己一句），这里那行「改开场白」入口跟着撤掉。
     //
@@ -18113,9 +18150,13 @@ paintFeatNow();
      *   ③ 总数和「插件目录」混在一起，没法一眼分清「系统插件」和「目录插件」。
      *
      * 现在按来源拆开写，并且**搜索时明确告诉你这是筛选后的数**：
-     *   全态：`38 个插件（系统 35 · 自己加 3）· 3 个关着`
-     *   搜索：`筛出 5 个 / 共 38 个 · 4 个关着`
-     */
+     *   全态：`27 个插件（系统 25 · 管理员 1 · 自己加 1）· 3 个关着`
+     *   搜索：`筛出 5 个 / 共 27 个 · 4 个关着`
+     *
+     * 【2026-12-26 主人：插件页瘦身】web/读文件/跑命令/记忆本/视频背景等 13 条自带能力改成
+     * hidden（不再上插件页，工具仍归它）；插件页卡数 = 系统可见 N + 管理员 1 + 自己加 M。
+     * 以前 hint 漏了管理员卡（adminPaintInto 现插的那张不在 featRows/featApPlugins 里）——
+     * 现在单列 `管理员 1`，跟页面上的卡数对得上。 */
     /* 【关键·必须用全量算总数】这个函数里的 `rows` 是**搜索过滤之后**的，
      * 拿它算 total 会让「共 N 个」跟着搜索一起变小（实测：搜「功能3」时
      * 显示成「共 10 个」，而真实是 39 个）—— 主人一看就以为插件丢了。
@@ -18124,19 +18165,22 @@ paintFeatNow();
     const allOwn = allRows.filter((f) => f.custom).length;
     const sysCount = allRows.length - allOwn;              // 系统自带的功能
     const dirCount = featApPlugins.length;                 // 插件目录里一共几个（不受搜索影响）
-    const total = allRows.length + dirCount;
+    /* 管理员权限卡：adminPaintInto() 拿到 /api/admin-mode 后往列表里 fixed 插一张
+     * （card.dataset.adminCard='1'），不在 featRows / featApPlugins 任何一边 —— 必须单算。 */
+    const adminCount = 1;
+    const total = allRows.length + dirCount + adminCount;
     const offAll = allRows.filter((f) => !f.enabled).length
       + featApPlugins.filter((p) => !p.enabled).length;
-    const filtering = Boolean(featQuery.trim()) && (rows.length + apAll.length) < total;
+    const filtering = Boolean(featQuery.trim()) && (rows.length + apAll.length) < (allRows.length + dirCount);
     let head;
     if (filtering) {
       head = `筛出 ${rows.length + apAll.length} 个 / 共 ${total} 个`;
     } else if (allOwn || dirCount) {
       /* 有自己加的就拆开写，让主人对得上账 */
       const mine = allOwn + dirCount;
-      head = `${total} 个插件（系统 ${sysCount} · 自己加 ${mine}）`;
+      head = `${total} 个插件（系统 ${sysCount} · 管理员 ${adminCount} · 自己加 ${mine}）`;
     } else {
-      head = `${total} 个插件（全是系统自带）`;
+      head = `${total} 个插件（系统 ${sysCount} · 管理员 ${adminCount}）`;
     }
     featHint.textContent = offAll ? `${head} · ${offAll} 个关着` : `${head} · 全开`;
   }
@@ -18916,10 +18960,6 @@ if (featList) {
       // 音乐跟视频背景绑死：这一下必须重新问一遍服务端，否则关掉视频背景
       // 之后音乐还会自顾自地放着（refreshMusic 里会把 bound 抹掉、顺手停播）。
       if (typeof refreshMusic === 'function') refreshMusic().catch(() => {});
-    }
-    // 办事模式关掉之后顶栏那个按钮要立刻消失（开回来再出现）
-    if (id === 'taskmode') {
-      try { loadTaskState(); } catch {}
     }
     const foot = document.getElementById('featFoot');
     if (foot) {
@@ -24241,7 +24281,7 @@ setInterval(async () => {
  * 把两个旋钮写进 CSS 变量、右下角给个能实时调的小面板。
  * 做法照 dsh-video-skin：无声循环 + object-fit: cover，面板半透明让画面透出来。
  */
-const skinState = { on: false, settings: { surface: .2, veil: .14, playbackRate: 1 }, hasVideo: false, allowMobileVideo: false };
+const skinState = { on: false, settings: { surface: .2, veil: .14, playbackRate: 1 }, hasVideo: false, allowMobileVideo: false, enabled: true };
 
 /* 【2026-12-24 加·预设统一】面板暗度 / 蒙版 / 音乐三件套的预设值只在这里写一份：
  * 右下角小面板与【外观 → 背景】共用同一套（主人 12-24 钦点的新数值）。 */
@@ -24315,6 +24355,9 @@ window.__xySkin = {
       surface: Number.isFinite(s) ? s : .2,
       veil: Number.isFinite(v) ? v : .14,
       music: Number.isFinite(mv) ? mv : 0,
+      /* 【2026-12-26 加】视频背景开关（功能 id=videoBg，整台机器的开关）。
+       * 插件页瘦身后它不再列在插件页，开关由外观→背景页那颗调（setEnabled）。 */
+      enabled: skinState.enabled !== false,
     };
   },
   set(key, v, persist) {
@@ -24328,6 +24371,26 @@ window.__xySkin = {
       }
     }
     try { notifySkin(); } catch {}
+  },
+  /* 【2026-12-26 加·外观→背景页的「视频背景」开关】写的是 /api/features/set 的 videoBg
+   * （全局 features.json，机器级开关，不带 sessionId 也放行）。
+   * 改完跟插件页原来那段回调干同样的事：__applySkin 立刻铺/撤短片，refreshMusic 重新问一遍
+   * 服务端把 musState.bound 同步（音乐跟视频背景绑死，关掉视频背景音乐也停）。 */
+  setEnabled(on) {
+    const next = !!on;
+    return fetch('/api/features/set', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'videoBg', enabled: next }),
+    }).then((x) => x.json()).catch(() => null)
+      .then((r) => {
+        if (!r || r.error) return false;
+        skinState.enabled = next;
+        try { if (typeof window.__applySkin === 'function') window.__applySkin(); } catch {}
+        try { if (typeof refreshMusic === 'function') refreshMusic().catch(() => {}); } catch {}
+        try { notifySkin(); } catch {}
+        return true;
+      });
   },
   preset(name) { applySkinPreset(name); },
   on(fn) { if (typeof fn === 'function') skinSubs.add(fn); },
@@ -24429,15 +24492,15 @@ async function refreshSkin() {
   skinState.settings = { ...skinState.settings, ...(r.settings || {}) };
   skinState.hasVideo = Boolean(r.hasVideo);
   skinState.allowMobileVideo = Boolean(r.allowMobileVideo);
+  /* 【2026-12-26 加】视频背景的总开关（features.json 的 videoBg）；外观→背景页那颗开关读它 */
+  skinState.enabled = Boolean(r.enabled);
   /* 【2026-11-13 修·重启慢】媒体版本号 = 文件 mtime（服务端算好）。
    * 文件没变 → URL 不变 → Chromium 缓存直接复用，不再每次开屏重下 10.6MB。 */
   skinState.videoVer = Number(r.videoVer) || 0;
   skinState.musicVer = Number(r.musicVer) || 0;
-  if (!r.enabled || !r.hasVideo) {
-    teardownSkin();
-    return;
-  }
-  await setupSkin();
+  if (!r.enabled || !r.hasVideo) teardownSkin();
+  else await setupSkin();
+  try { notifySkin(); } catch {}
 }
 window.__applySkin = refreshSkin;
 

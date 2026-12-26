@@ -190,7 +190,9 @@ try {
   check('每条都带 custom:boolean', base.features.every((f) => typeof f.custom === 'boolean'));
   check('内置那条 custom=false', base.features.every((f) => f.custom === false));
   check('旧字段一个没少（id/name/desc/tools/enabled/defaultOn）', base.features.every((f) => f.id && f.name && typeof f.desc === 'string' && Array.isArray(f.tools) && typeof f.enabled === 'boolean' && typeof f.defaultOn === 'boolean'));
-  check('内置 id 集合没变（shell 还在）', base.features.some((f) => f.id === 'shell' && f.name === '跑命令'));
+  /* 【2026-12-26】shell 等 13 条自带能力改成 hidden（不上插件页，getFeatures().features 里没有了），
+   * 定义本身还在 FEATURES 里 —— 查定义一律读 F.FEATURES，不读清单。 */
+  check('内置 id 集合没变（shell 还在）', F.FEATURES.some((f) => f.id === 'shell' && f.name === '跑命令'));
 
   // 1) 单个功能文件
   let r = F.importFeatures({ files: [{ name: 'a.feature.json', content: JSON.stringify({ id: 'guard_one', name: '守卫一', desc: 'd', tools: ['read_file'] }) }] }, { knownTools: KNOWN });
@@ -213,8 +215,8 @@ try {
   // 4) 和内置重名
   r = F.importFeatures({ features: [{ id: 'shell', name: '冒充跑命令', tools: ['run_command'] }] }, { knownTools: KNOWN });
   check('和内置重名 → skipped', r.skipped.some((s) => s.id === 'shell'));
-  check('内置定义一个字没被改', F.getFeatures().features.find((f) => f.id === 'shell').name === '跑命令');
-  check('内置那条 custom 仍是 false', F.getFeatures().features.find((f) => f.id === 'shell').custom === false);
+  check('内置定义一个字没被改', F.FEATURES.find((f) => f.id === 'shell')?.name === '跑命令');
+  check('内置那条 custom 仍是 false', F.allFeatures().find((f) => f.id === 'shell')?.custom === false);
 
   // 5) 引用不存在的工具：导入但不拦
   r = F.importFeatures({ features: [{ id: 'guard_ghost', name: '守卫幽灵', tools: ['no_such_tool'] }] }, { knownTools: KNOWN });
@@ -266,9 +268,11 @@ try {
   F.setFeatureFor('sess_A', 'shell', true);           // A 会话：开
   check('① 会话设过 → 听会话的', F.featureOnFor('sess_A', 'shell') === true);
   check('别的会话不受 A 影响', F.featureOnFor('sess_B', 'shell') === false);
-  check('getFeatures(会话) 的 enabled 按会话算', F.getFeatures('sess_A').features.find((f) => f.id === 'shell').enabled === true);
+  /* 【2026-12-26】shell 已 hidden（不在 features 清单里），enabled 改问 featureOnFor —— 跟清单里
+   * 那条 enabled 走的是同一套三级回退（清单里本来就是 resolveEnabled 算出来的）。 */
+  check('getFeatures(会话) 的 enabled 按会话算', F.featureOnFor('sess_A', 'shell') === true && F.getFeatures('sess_A').enabledTools.includes('run_command'));
   check('getFeatures(会话) 标 scope=session', F.getFeatures('sess_A').scope === 'session');
-  check('不带会话退回全局（兼容老前端）', F.getFeatures().scope === 'global' && F.getFeatures().features.find((f) => f.id === 'shell').enabled === false);
+  check('不带会话退回全局（兼容老前端）', F.getFeatures().scope === 'global' && F.featureOnFor('', 'shell') === false);
   check('enabledToolNames 按会话算', F.enabledToolNames('sess_A').includes('run_command') && !F.enabledToolNames('sess_B').includes('run_command'));
   check('isToolEnabled 按会话算', F.isToolEnabled('run_command', 'sess_A') === true && F.isToolEnabled('run_command', 'sess_B') === false);
   let e3 = null;
@@ -282,11 +286,14 @@ try {
    *   ② 白名单 id 直接调 setFeatureFor 必须抛 400（不是「写了再忽略」）
    *   ③ 会话表里永远不出现白名单 id（不留死数据） */
   const GLOBAL_IDS = ['videoBg', 'screenSense', 'ttsVoice', 'selfRestart', 'identity'];
-  const featOf = (r, id) => r.features.find((f) => f.id === id);
+  /* 【2026-12-26】videoBg 等已 hidden（不在 features 清单里）；scope 口径两份清单都带，一起找。 */
+  const featOf = (r, id) => r.features.find((f) => f.id === id) || (r.hiddenFeatures || []).find((f) => f.id === id);
   check('每条功能都带 scope 字段', F.getFeatures('sess_A').features.every((f) => f.scope === 'global' || f.scope === 'session'));
   check('白名单 5 条 scope 恒为 global（带会话）', GLOBAL_IDS.every((id) => featOf(F.getFeatures('sess_A'), id)?.scope === 'global'));
   check('白名单 5 条 scope 恒为 global（不带会话）', GLOBAL_IDS.every((id) => featOf(F.getFeatures(), id)?.scope === 'global'));
-  check('普通功能 scope 恒为 session', ['web', 'shell', 'memory', 'readFile'].every((id) => featOf(F.getFeatures('sess_A'), id)?.scope === 'session'));
+  /* 【2026-12-26】web/shell/memory/readFile 已 hidden：scope 到 hiddenFeatures 里查（同样的 scope 口径）。 */
+  check('普通功能 scope 恒为 session', ['web', 'shell', 'memory', 'readFile'].every((id) => featOf(F.getFeatures('sess_A'), id)?.scope === 'session')
+    && F.getFeatures('sess_A').features.every((f) => f.scope === 'global' || f.scope === 'session'));
   let e4 = null;
   try { F.setFeatureFor('sess_A', 'videoBg', false); } catch (e) { e4 = e; }
   check('setFeatureFor 写白名单 → 抛 400（不是写了再忽略）', e4 && e4.status === 400 && /整台机器的开关/.test(e4.message), e4 && e4.message);

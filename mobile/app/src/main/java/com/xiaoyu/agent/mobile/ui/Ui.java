@@ -404,6 +404,23 @@ public final class Ui {
         return l;
     }
 
+    /**
+     * 【1.1.30 加·主人要求「适配任意屏幕 · 按钮挤的要按钮自适应调整」】
+     *
+     * 会换行的按钮行：一行放得下就跟 Ui.row 一模一样；放不下（窄屏 / 大字号 /
+     * 按钮太多）就自动折到下一行，按钮保持自己文字的自然宽度，不再互相挤或截断。
+     * 默认行内靠右（与原来 flex + 按钮的对话框底栏一致），需要靠左传 lineGravity=Gravity.START。
+     */
+    public static FlowRow flowRow(Context c) {
+        return new FlowRow(c);
+    }
+
+    public static FlowRow flowRow(Context c, int lineGravity) {
+        FlowRow f = new FlowRow(c);
+        f.setLineGravity(lineGravity);
+        return f;
+    }
+
     public static LinearLayout.LayoutParams lp(int w, int h, int weight) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
         p.weight = weight;

@@ -46,6 +46,7 @@ import android.widget.Toast;
 
 import com.xiaoyu.agent.mobile.net.ToolLoop;
 import com.xiaoyu.agent.mobile.ui.Ui;
+import com.xiaoyu.agent.mobile.ui.FlowRow;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -1095,7 +1096,7 @@ public class LocalChatActivity extends Activity {
 
         // ---- 顶栏 ----
         int bp = Ui.dp(this, 14);
-        LinearLayout bar = Ui.row(this);
+        FlowRow bar = Ui.flowRow(this, Gravity.START);
         bar.setPadding(bp, Ui.dp(this, 6), bp, Ui.dp(this, 6));
         bar.setBackgroundColor(0x00FFFFFF);
 
@@ -1126,7 +1127,7 @@ public class LocalChatActivity extends Activity {
         bar.addView(identity, identityParams);
         page.addView(bar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
-        LinearLayout modelBar = Ui.row(this);
+        FlowRow modelBar = Ui.flowRow(this);
         modelBar.setPadding(bp, 0, bp, Ui.dp(this, 7));
         modelBar.setBackgroundColor(0x00FFFFFF);
         /**
@@ -2416,7 +2417,7 @@ public class LocalChatActivity extends Activity {
         card.setBackgroundColor(Ui.PANEL);
 
         // ---- 头：标题 + 新对话 ----
-        LinearLayout head = Ui.row(this);
+        FlowRow head = Ui.flowRow(this, Gravity.START);
         head.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 6));
         TextView title = Ui.text(this, "会话", 19, Ui.TEXT, true);
         head.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -2640,7 +2641,7 @@ public class LocalChatActivity extends Activity {
         LinearLayout foot = Ui.column(this, 0);
         foot.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 12));
 
-        LinearLayout row = Ui.row(this);
+        FlowRow row = Ui.flowRow(this);
         Button settings = compactButton("设置");
         settings.setOnClickListener(v -> openSettingsSheet());
         Button pc = compactButton("连接电脑");
@@ -2664,7 +2665,7 @@ public class LocalChatActivity extends Activity {
     }
 
     private View selectFooter() {
-        LinearLayout foot = Ui.row(this);
+        FlowRow foot = Ui.flowRow(this);
         foot.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 12));
 
         Button pin = compactButton("置顶 (" + picked.size() + ")");
@@ -2739,7 +2740,7 @@ public class LocalChatActivity extends Activity {
         ep.topMargin = Ui.dp(this, 12);
         card.addView(editor, ep);
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
         TextView reset = Ui.text(this, "清空名字", 14, Ui.DIM, false);
         reset.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
@@ -2932,7 +2933,7 @@ public class LocalChatActivity extends Activity {
         mp.topMargin = Ui.dp(this, 8);
         card.addView(body, mp);
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(0, Ui.dp(this, 14), 0, 0);
         buttons.addView(Ui.flex(this));
 
@@ -4345,7 +4346,7 @@ public class LocalChatActivity extends Activity {
         });
         refresh.run();
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
         TextView useDefault = Ui.text(this, "用默认", 14, Ui.DIM, false);
         useDefault.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
@@ -4619,7 +4620,7 @@ public class LocalChatActivity extends Activity {
         card.addView(sendMemory);
 
         /* ── 导入 / 导出 两颗 ── */
-        LinearLayout io = Ui.row(this);
+        FlowRow io = Ui.flowRow(this, Gravity.START);
         io.setPadding(0, Ui.dp(this, 10), 0, 0);
         Button imp = quietChip("导入");
         imp.setContentDescription("从一个 .txt 文件读进这个文本框，保存后生效");
@@ -4634,7 +4635,7 @@ public class LocalChatActivity extends Activity {
         io.addView(exp, expLp);
         card.addView(io);
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
         buttons.addView(Ui.flex(this));
 
@@ -5598,7 +5599,7 @@ public class LocalChatActivity extends Activity {
             }
         });
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 12));
         buttons.addView(Ui.flex(this));
 
@@ -5879,7 +5880,7 @@ public class LocalChatActivity extends Activity {
         bp.topMargin = Ui.dp(this, 12);
         card.addView(box, bp);
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
 
         TextView reset = Ui.text(this, "清除本会话人设", 14, Ui.DIM, false);
@@ -5985,7 +5986,7 @@ public class LocalChatActivity extends Activity {
         bp.topMargin = Ui.dp(this, 12);
         card.addView(box, bp);
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
 
         TextView reset = Ui.text(this, "恢复内置默认", 14, Ui.DIM, false);
@@ -6407,7 +6408,7 @@ public class LocalChatActivity extends Activity {
         card.addView(sv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, maxFormH));
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 12));
         buttons.addView(Ui.flex(this));
 
@@ -7509,7 +7510,7 @@ public class LocalChatActivity extends Activity {
         np.topMargin = Ui.dp(this, 10);
         card.addView(note, np);
 
-        LinearLayout buttons = Ui.row(this);
+        FlowRow buttons = Ui.flowRow(this);
         buttons.setPadding(0, Ui.dp(this, 12), 0, 0);
         buttons.addView(Ui.flex(this));
 

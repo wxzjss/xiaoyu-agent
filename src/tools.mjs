@@ -84,6 +84,21 @@ import { teamOn, dispatchWorker, stopWorker } from './team.mjs';
  * 现在它只负责防爆内存，给模型看多长由 runTool 出口的 clipToolResult 统一决定。
  */
 const LIMIT = 200000;
+/**
+ * 【1.1.33 修·电脑版「一直读文件、看文件，不动手」】
+ *
+ * read_file 一次最多回给模型多少字。原来默认给到 LIMIT（200000），
+ * 但 clipToolResult 又把 read_file 的输出压到 TOOL_OUT_READFILE（20000）——
+ * 头 1200 + 尾 900，中间全没；而截断说明写着「用 read_file 带 offset/limit
+ * 分段读上面那个文件」—— 上面那个文件是落盘的**输出 dump**，不是原文件，
+ * 模型照着读 dump，dump 又超 20000 再被压成头尾，再被叫去读新的 dump……
+ * 死循环：一直在读文件，一个字都没改。
+ *
+ * 现在 read_file 自己分页：单页最多 READ_PAGE_MAX（16000），整段（含页眉 +
+ * 「后面还有 N 字，用 offset=… 继续读」页脚）稳稳落在 20000 以内，
+ * 不会再被 clipToolResult 截断，页脚给的 offset 也正好是下一段真正没看过的起点。
+ */
+const READ_PAGE_MAX = 16000;
 
 /**
  * 【2026-11-18 改·工作区按会话分】
@@ -907,7 +922,7 @@ export const tools = [
   {
     name: 'read_file',
     description:
-      '读一个文件。文本文件给内容；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。默认最多给 200000 字，大文件会截断 —— 要看被跳过的中间那截，带 offset 再来一次（offset 是字符位置，不是行号）。',
+      '读一个文件。文本文件给内容；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。单次最多返回 ' + READ_PAGE_MAX + ' 字；没读完时返回末尾会写明「……后面还有 N 字，用 offset=N 继续读」（offset 是字符位置，不是行号）。只有真需要后面那段时才带 offset 接着读，别为了看全反复读。',
     parameters: {
       type: 'object',
       properties: {
@@ -944,11 +959,19 @@ export const tools = [
       }
       const off = Math.max(0, Math.floor(Number(offset) || 0));
       const limRaw = Math.floor(Number(limit) || 0);
-      const lim = limRaw > 0 ? Math.min(limRaw, LIMIT) : 0;
+      /* 【1.1.33 修】单页夹到 READ_PAGE_MAX：既不再被 clipToolResult 砍成头尾，
+       * 也让页脚给的 offset 就是下一段真正没看过的起点（见 READ_PAGE_MAX 注释）。 */
+      const lim = limRaw > 0 ? Math.min(limRaw, READ_PAGE_MAX) : READ_PAGE_MAX;
       const page = await readTextPage(abs, off, lim, ctxNow().signal || undefined);
-      if (off > 0 || lim > 0) {
-        return `[第 ${off}~${off + page.length} 字 / 全文共 ${page.total} 字]\n${page.content}`;
+      if (off > 0 && off >= page.total) {
+        return `[第 ${off} 字 / 全文共 ${page.total} 字] 已经超过末尾了（不用再往后读了）。`;
       }
+      const end = off + page.length;
+      const head = `[第 ${off}~${end} 字 / 全文共 ${page.total} 字]\n`;
+      if (page.total > end) {
+        return `${head}${page.content}\n\n……后面还有 ${page.total - end} 字，用 offset=${end} 继续读`;
+      }
+      if (off > 0 || limRaw > 0) return `${head}${page.content}`;
       return page.content;
     },
   },

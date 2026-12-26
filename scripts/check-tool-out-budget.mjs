@@ -85,6 +85,23 @@ t.ok('预算闸明说「别为了补这段再读一遍」', /不要为了补这�
 const readTrackCode = stripComments(fs.readFileSync('src/read-track.mjs', 'utf8'));
 t.ok('clipToolResult 的截断提示不再教「分段读」', !/分段读/.test(clipBody));
 t.ok('read-track 的恢复提示不再教「分段读」', !/分段读/.test(readTrackCode));
+/* 【1.1.33 加·「一直读文件不动手」的电脑版真因】
+ * read_file 默认一次给 200000 字 → clipToolResult 再砍成头 1200+尾 900 →
+ * 截断说明叫模型去「分段读 dump 文件」→ 读了又被砍 → 死循环。
+ * 现在 read_file 自己按页返回（READ_PAGE_MAX < TOOL_OUT_READFILE，整段不被砍），
+ * 页脚写明下一个 offset。 */
+const mReadPage = /const READ_PAGE_MAX\s*=\s*(\d+);/.exec(toolsCode);
+const mReadCap = /const TOOL_OUT_READFILE\s*=\s*(\d+);/.exec(toolsCode);
+t.ok('read_file 有独立页长 READ_PAGE_MAX 且小于 TOOL_OUT_READFILE（不被 clipToolResult 再砍）',
+  !!mReadPage && !!mReadCap && Number(mReadPage[1]) + 500 <= Number(mReadCap[1]),
+  'READ_PAGE_MAX=' + (mReadPage && mReadPage[1]) + ' TOOL_OUT_READFILE=' + (mReadCap && mReadCap[1]));
+const atRead = toolsCode.indexOf("name: 'read_file'");
+const readBody = atRead >= 0 ? toolsCode.slice(atRead, toolsCode.indexOf("name: 'write_file'", atRead)) : '';
+t.ok('read_file 调 readTextPage 前把 limit 夹到 READ_PAGE_MAX',
+  /Math\.min\(limRaw,\s*READ_PAGE_MAX\)/.test(readBody), '没夹 limit，仍会被截断');
+t.ok('read_file 页脚给出「后面还有 N 字，用 offset=end 继续读」',
+  /后面还有 \$\{page\.total - end\} 字，用 offset=\$\{end\} 继续读/.test(readBody),
+  '没给续读 offset，模型只能重读或瞎猜');
 t.ok('中小结果不进预算闸（TURN_SQUEEZE_MIN 保底）',
   /TURN_SQUEEZE_MIN\s*=\s*\d+/.test(agentCode)
   && /text\.length <= Math\.max\(TURN_HEAD \+ TURN_TAIL, TURN_SQUEEZE_MIN\)\)\s*return content;/.test(agentCode));

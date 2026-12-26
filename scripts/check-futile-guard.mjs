@@ -38,6 +38,7 @@
  */
 import { makeChecker } from './_harness_util.mjs';
 import { checkFutileResult, noteUserMessage } from '../src/harness/repeat-guard.mjs';
+import fs from 'node:fs';
 
 const t = makeChecker('空转检测（check-futile-guard）');
 
@@ -180,6 +181,16 @@ let hit = (sid, name, out) => checkFutileResult(sid, name, out);
   noteUserMessage('S8');
   const rs = [1, 2, 3, 4, 5].map(() => hit('S8', 'read_file', ''));
   t.ok('⑧ 空结果不参与空转判定（失败有另一条判据）', rs.every((r) => r === null));
+}
+
+/* ───────────────── ⑨ 判据必须真接在主循环里（只定义不调用 = 没有） ───────────────── */
+{
+  /* 【1.1.33 加】2026-11-26 修完判据后它一度从主循环里消失，只定义没人调 ——
+   * 主人再报「一直读文件不动手」时它照样一次不响。这条钉住调用点必须在。 */
+  const agentCode = fs.readFileSync('src/agent.mjs', 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*\/\/.*$/gm, ' ');
+  t.ok('⑨ agent.mjs 主循环真的调用了 checkFutileResult（不是只定义）',
+    /checkFutileResult\s*\(/.test(agentCode), '函数没接回主循环');
 }
 
 t.done();

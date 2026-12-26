@@ -68,6 +68,8 @@ import {
   noteCompaction,
   checkRepeat,
   noteToolResult,
+  /* 【1.1.33 加·接回空转检测】只定义没调用的判据等于没有（见下方调用点注释）。 */
+  checkFutileResult,
   noteUserMessage,
   auditPrefix,
   roughSchemaTokens,
@@ -3244,6 +3246,19 @@ for (let round = 0; round < config.maxRounds; round++) {
       onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot, ms: _durMs });
       /* 【2026-11-27 恢复】把这次成败记进重复检测：近似循环的判据是「失败之后改一点点再试」。 */
       try { noteToolResult(sessionId, call.function.name, Boolean(ok)); } catch { /* 记账失败不影响干活 */ }
+      /**
+       * 【1.1.33 加·把结果指纹空转检测接回主循环】
+       *
+       * checkFutileResult（harness/repeat-guard.mjs）早就写好了：按「会话+工具」记结果指纹，
+       * 窗口内重合 ≥80% 达 4 次就报「你在反复拿同一批东西」。可它**只定义、没调用** ——
+       * 主人报「一直读文件、看文件，不动手」时它一次都没响过。
+       * 现在每跑完一个工具就判一次，命中就并入本批 _repeatHits，跟其他重复提示一起注入
+       * （只提醒不否决，形制同 buildMessage：_internal + _dropRetryHint）。
+       */
+      try {
+        const _fut = checkFutileResult(sessionId, call.function.name, toolContent);
+        if (_fut && _fut.message) _repeatHits.push(_fut.message);
+      } catch { /* 空转检测自己出问题，绝不能拖垮干活 */ }
       /**
        * 一个工具跑完就检查一次「是不是被叫停了」。
        *

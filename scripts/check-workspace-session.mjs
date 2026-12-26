@@ -181,7 +181,9 @@ console.log('\n五、真跑一遍 write_file / read_file（不是看代码，是
   const text = '前😀中\r\n尾';
   fs.writeFileSync(path.join(da, '_unicode.txt'), text, 'utf8');
   const page = await runTool('read_file', { path: '_unicode.txt', offset: 1, limit: 3 }, 'sess-aaa');
-  ok(page.ok && page.output === `[第 1~4 字 / 全文共 ${text.length} 字]\n😀中`, '分页保留 UTF-16 偏移和全文长度');
+  ok(page.ok && String(page.output).startsWith(`[第 1~4 字 / 全文共 ${text.length} 字]\n😀中`)
+    && String(page.output).includes(`……后面还有 ${text.length - 4} 字，用 offset=4 继续读`),
+    '分页保留 UTF-16 偏移和全文长度');
   const aborted = await runTool('read_file', { path: '_unicode.txt' }, 'sess-aaa', AbortSignal.abort());
   ok(aborted.ok === false, '已取消的读取不会返回文件内容');
 
@@ -189,7 +191,11 @@ console.log('\n五、真跑一遍 write_file / read_file（不是看代码，是
   const big = 'x'.repeat(65535) + '😀\r\n中文'.repeat(240000) + '结尾';
   fs.writeFileSync(path.join(da, '_big.txt'), big, 'utf8');
   const bigPage = await runTool('read_file', { path: '_big.txt', offset: 65536, limit: 9 }, 'sess-aaa');
-  ok(bigPage.ok && bigPage.output === `[第 65536~65545 字 / 全文共 ${big.length} 字]\n${big.slice(65536, 65545)}`,
+  /* 【1.1.33 改】没读完时页尾会多一行「……后面还有 N 字，用 offset=end 继续读」（见 tools.mjs READ_PAGE_MAX），
+   * 这里改判「页眉+正文一字不差，且页脚 offset 正确」。 */
+  const bigPageWant = `[第 65536~65545 字 / 全文共 ${big.length} 字]\n${big.slice(65536, 65545)}`;
+  ok(bigPage.ok && String(bigPage.output).startsWith(bigPageWant)
+    && String(bigPage.output).includes(`……后面还有 ${big.length - 65545} 字，用 offset=65545 继续读`),
     '大文件跨 UTF-8 块仍遵守 UTF-16 分页，包括截在代理对中间');
   const endOffset = big.length - 6;
   const endPage = await runTool('read_file', { path: '_big.txt', offset: endOffset }, 'sess-aaa');
@@ -198,9 +204,14 @@ console.log('\n五、真跑一遍 write_file / read_file（不是看代码，是
   const bigAbort = await runTool('read_file', { path: '_big.txt' }, 'sess-aaa', AbortSignal.abort());
   ok(!bigAbort.ok, '大文件读取同样响应取消');
   const readFileTool = tools.find((tool) => tool.name === 'read_file');
+  const READ_PAGE_WANT = 16000;
   const clipped = await runWithToolContext({ sessionId: 'sess-aaa' }, () => readFileTool.run({ path: '_big.txt' }));
-  const expected = `${big.slice(0, 196000)}\n...[中间省略 ${big.length - 200000} 字，尾巴留着（报错通常在这）]...\n${big.slice(-4000)}`;
-  ok(clipped === expected, '大文件默认读取保留原来的头尾截断语义');
+  /* 【1.1.33 改】默认读取不再「200000 字头尾截断」（那个输出还会被 clipToolResult 再砍成头 1200+尾 900，
+   * 再教模型去分段读 dump → 死循环只读不动手，见 tools.mjs READ_PAGE_MAX 注释）；
+   * 现在默认按页返回：页眉 + 16000 字正文 + 页脚写明下一个 offset。 */
+  const expected = `[第 0~${READ_PAGE_WANT} 字 / 全文共 ${big.length} 字]\n${big.slice(0, READ_PAGE_WANT)}`
+    + `\n\n……后面还有 ${big.length - READ_PAGE_WANT} 字，用 offset=${READ_PAGE_WANT} 继续读`;
+  ok(clipped === expected, '大文件默认读取按页返回（不再头尾截断丢中间）');
 
   /**
    * 【管理员权限默认是「开」的】—— src/admin-mode.mjs：没显式关过就当开。

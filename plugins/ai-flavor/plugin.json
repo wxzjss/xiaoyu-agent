@@ -1,8 +1,0 @@
-{
-  "id": "ai-flavor",
-  "type": "feature",
-  "name": "AI味检测",
-  "version": "1.0.0",
-  "description": "给每条回复按朱雀启发式口径打分（句长均匀度、重复串、AI 偏好词、标点痕迹、逻辑明线），超过阈值标黄/标红；点「小鱼」那行看明细。",
-  "entry": "index.js"
-}

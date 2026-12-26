@@ -73,6 +73,11 @@ import {
   roughSchemaTokens,
   classifyToolError,
   DEADLINES,
+  /* 【2026-12-26 加·空转自动停】见 harness/idle-stop.mjs 顶部说明。 */
+  createIdleGuard,
+  idleStopConfig,
+  buildIdleStopNote,
+  IDLE_WRITE_TOOLS,
 } from './harness/index.mjs';
 import {
   compressHistory, estimateTokens, noteRealTokens,
@@ -1403,6 +1408,17 @@ __turn.fillerRetried = false;
 __turn.toolCallCount = 0;
 __turn.turnChars = 0;
 
+/**
+ * 【2026-12-26 加·空转自动停】
+ *
+ * 主人原话：「我希望小鱼Agent电脑版，如果空转就自动停止并提示我」。
+ * 规则见 src/harness/idle-stop.mjs 顶部：连续 ≥ IDLE_STOP_ROUNDS 圈（默认 20）
+ * 且距上次进展 ≥ IDLE_STOP_MINUTES 分钟（默认 10）都没有「进展」
+ * （写类工具成功 / 这一圈吐了正文）→ 判空转，刹停并给主人发一条 notice。
+ * 局部变量（不放进跨会话的 TURN_STATE）：这一轮结束就跟着释放。
+ */
+const _idleGuard = createIdleGuard(idleStopConfig());
+
 for (let round = 0; round < config.maxRounds; round++) {
     /**
      * 【2026-11-27 恢复·P2-1/P2-2】每圈量一次：
@@ -1457,6 +1473,22 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 撞不上；她那边整段还有 try/catch 兜底，说错话也连累不到主人的活。
        */
       try { void Promise.resolve(onRoundTick({ round, messages })).catch(() => {}); } catch {}
+    }
+    // 【空转闸·2026-12-26】见 harness/idle-stop.mjs
+    if (round > 0) {
+      _idleGuard.beginRound();
+      const _idleHit = _idleGuard.check();
+      if (_idleHit) {
+        const idleNote = buildIdleStopNote(_idleHit);
+        try {
+          console.warn('[idle-stop] session=' + sessionId + ' 空转刹停：连 ' + _idleHit.rounds
+            + ' 圈 / ' + _idleHit.minutes + ' 分钟无进展，工具 ' + _idleHit.toolCalls + ' 次');
+        } catch {}
+        onEvent({ type: 'text', text: '\n\n（' + idleNote + '）', notice: true });
+        messages.push({ role: 'assistant', content: idleNote });
+        try { _meter.finish({ outcome: 'idle_stop' }); } catch {}
+        return { text: idleNote, usage: usageTotal, lastUsage, files: outbox, idleStopped: true };
+      }
     }
     // 时间闸：这一轮跑太久就别再转了（见上面 TURN_WALL_LIMIT_MS 的说明）
     if (Date.now() - turnStartedAt > TURN_WALL_LIMIT_MS) {
@@ -2503,6 +2535,9 @@ for (let round = 0; round < config.maxRounds; round++) {
     }
     if (handedOff) break;
 
+    /* 空转闸：这一圈吐了真正文（不是敷衍占位）就算有进展 —— 计时/计圈清零 */
+    if (String(text || '').trim() && !isFillerReply(text)) _idleGuard.progress('text');
+
     if (usage) {
       usageTotal = sumUsage(usageTotal, usage);
       // 最后一次请求的原始用量：它的 prompt_tokens 就是「当前上下文有多大」
@@ -3009,6 +3044,7 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 下一轮主人说话时会重新拼一条新的，所以「下次发消息再出现」天然成立。
        */
       __turn.toolCallCount += 1;
+      try { _idleGuard.noteTool(); } catch {}
       /* 【2026-11-27 加·递话要静默】把工具名记下来，收尾时判「这一轮是不是纯递话」。
        * 记在这里是因为串行 / 并行（executeBatch 内部）/ 命中缓存三条路都会走到这一行。 */
       try { _roundToolNames.push(String(call && call.function && call.function.name || '')); } catch {}
@@ -3121,6 +3157,8 @@ for (let round = 0; round < config.maxRounds; round++) {
           throw e;
         }
       })();
+      /* 【空转闸·2026-12-26】写类工具成功跑完 = 真动手了，计时/计圈清零 */
+      if (ok && IDLE_WRITE_TOOLS.has(String(call.function.name || ''))) _idleGuard.progress('tool:' + call.function.name);
       /**
        * 【工具结果里带图】
        *

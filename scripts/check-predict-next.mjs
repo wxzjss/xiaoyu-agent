@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+/**
+ * 【输入框预测】照 Codex 的 composer prediction 做的那套，跑行为 + 接线双检：
+ *
+ *   · 行为：从会话消息摘上下文（只读、不碰工具消息/程序插入语），
+ *           真发一次到本地假网关（全程不联网），回来的建议被擦成一句干净的话；
+ *           会话对象一个字都没被改；请求里不带 tools。
+ *   · 开关：.state/predict.json 默认开、可关、能存住（隔离在临时目录）。
+ *   · 接线：服务端两条接口都在；前端有预测浮层、Tab 填入（不发送）、打字清掉、设置开关、轮末触发。
+ *
+ * 跑法：node scripts/check-predict-next.mjs
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { dirname, join } from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+
+let pass = 0;
+let fail = 0;
+const ok = (name, cond, extra) => {
+  if (cond) { pass++; console.log('  ✅ ' + name); }
+  else { fail++; console.log('  ❌ ' + name + (extra !== undefined ? ' —— ' + extra : '')); }
+};
+
+const __dir = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(__dir, '..');
+
+/* 隔离数据目录：必须在 import src 之前设好（config.mjs 在加载那一刻就定死 dataDir） */
+const DATA = fs.mkdtempSync(join(os.tmpdir(), 'xy-predict-'));
+process.env.MINI_AGENT_DATA = DATA;
+fs.mkdirSync(join(DATA, '.state'), { recursive: true });
+
+/* 本地假网关：记下收到的请求体，回一句带引号的预测 */
+const REQS = [];
+const srv = http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (c) => { raw += c; });
+  req.on('end', () => {
+    let body = {};
+    try { body = JSON.parse(raw || '{}'); } catch { body = {}; }
+    REQS.push({ url: req.url, body });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: '「继续」' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+    }));
+  });
+});
+const PORT = await new Promise((okListen, bad) => {
+  srv.on('error', bad);
+  srv.listen(0, '127.0.0.1', () => okListen(srv.address().port));
+});
+fs.writeFileSync(join(DATA, '.state', 'models.json'), JSON.stringify({
+  models: [{
+    id: 'fake_pred',
+    name: '假网关',
+    model: 'fake-model',
+    baseURL: 'http://127.0.0.1:' + PORT + '/v1',
+    apiKey: 'sk-test',
+  }],
+  activeId: 'fake_pred',
+  hideEnv: true,
+}, null, 2), 'utf8');
+fs.writeFileSync(join(DATA, '.state', 'thinking.json'), JSON.stringify({ level: 'low', perModel: {} }), 'utf8');
+
+let PASS_ALL = false;
+try {
+  const mod = await import(pathToFileURL(join(ROOT, 'src', 'predict.mjs')).href);
+
+  console.log('〔一、从会话里摘上下文（只读）〕');
+  const sess = {
+    id: 's1',
+    title: '测试',
+    messages: [
+      { role: 'assistant', content: '这是程序摘要，不是真对话', summary: true },
+      { role: 'user', content: '〔程序自动插入〕任务提醒：先列清单' },
+      { role: 'user', content: '帮我看看今天的日志' },
+      { role: 'assistant', content: '看完了，有三个报错，我正在查第二个。' },
+      { role: 'tool', content: '{"ok":true}' },
+      { role: 'tool', content: '日志内容 1000 行…' },
+      { role: 'assistant', content: '查到了，第二个报错是端口被占了。' },
+    ],
+  };
+  const built = mod.buildPredictMessages(sess);
+  ok('能拼出消息', Array.isArray(built) && built.length >= 4);
+  ok('第一条是 system（预测器说明）', built[0].role === 'system' && /预测/.test(built[0].content));
+  ok('最后一条是 user（催它只输出一句话）', built[built.length - 1].role === 'user' && /只输出/.test(built[built.length - 1].content));
+  const mid = built.slice(1, -1);
+  ok('中间是最近的主人/小鱼对话', mid.some((m) => m.role === 'user' && m.content === '帮我看看今天的日志')
+    && mid.some((m) => m.role === 'assistant' && /端口被占了/.test(m.content)));
+  ok('工具消息不进预测上下文', !mid.some((m) => /"ok":true|日志内容 1000 行/.test(m.content)));
+  ok('程序插入的「user」文本不当成主人说的话', !mid.some((m) => /程序自动插入/.test(m.content)));
+  ok('摘要块（summary）不进预测上下文', !mid.some((m) => /这是程序摘要/.test(m.content)));
+  ok('第一条对话是 user（不以 assistant 开头）', mid[0].role === 'user');
+  ok('没东西可预测 → null', mod.buildPredictMessages({ messages: [] }) === null
+    && mod.buildPredictMessages({}) === null
+    && mod.buildPredictMessages({ messages: [{ role: 'tool', content: 'x' }] }) === null);
+  {
+    const long = { messages: [{ role: 'user', content: '啊'.repeat(2000) }, { role: 'assistant', content: '嗯'.repeat(5000) }] };
+    const b = mod.buildPredictMessages(long);
+    const a = b.find((m) => m.role === 'assistant');
+    const u = b.find((m) => m.role === 'user' && m.content !== b[b.length - 1].content);
+    ok('超长消息截尾（assistant ≤ 900 字）', a.content.length <= 900, a.content.length);
+    ok('超长消息截尾（user ≤ 300 字）', u.content.length <= 300, u.content.length);
+  }
+  {
+    const many = { messages: Array.from({ length: 40 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: '第' + i + '句' })) };
+    const b = mod.buildPredictMessages(many);
+    ok('只取最近 maxMsgs 条（不把整本历史都发出去）', b.length <= 12, b.length);
+  }
+
+  console.log('〔二、把模型输出擦成一句干净的话〕');
+  ok('剥掉包裹引号', mod.cleanSuggestion('「继续」') === '继续');
+  ok('剥掉「主人：」前缀', mod.cleanSuggestion('主人：把刚才那个改一下') === '把刚才那个改一下');
+  ok('剥掉「预测：」前缀、只取第一行', mod.cleanSuggestion('预测：再看看日志\n解释一大堆') === '再看看日志');
+  ok('剥掉代码围栏', mod.cleanSuggestion('```\n好的就这样\n```') === '好的就这样');
+  ok('剥掉列表符号', mod.cleanSuggestion('- 继续吧') === '继续吧');
+  ok('「（没有预测）」当没有', mod.cleanSuggestion('（没有预测）') === '');
+  ok('空输入 → 空串', mod.cleanSuggestion('') === '' && mod.cleanSuggestion(null) === '');
+  ok('太长截到 60 字', mod.cleanSuggestion('字'.repeat(200)).length === 60);
+
+  console.log('〔三、真发一遍（本地假网关，不联网）〕');
+  const before = JSON.stringify(sess);
+  const r = await mod.predictNext(sess, { sessionId: 's1' });
+  ok('拿回建议并被擦干净', r.text === '继续', JSON.stringify(r));
+  ok('只发了一次请求', REQS.length === 1, REQS.length);
+  const sent = REQS[0].body || {};
+  ok('请求里没有 tools（不调工具）', sent.tools === undefined && sent.tool_choice === undefined);
+  ok('请求里带上了会话上下文', Array.isArray(sent.messages) && sent.messages.some((m) => /端口被占了/.test(String(m.content))));
+  ok('会话对象一个字节都没被改（不写历史）', JSON.stringify(sess) === before);
+
+  console.log('〔四、开关：默认开、可关、存得住〕');
+  ok('默认开着', mod.getPredictPrefs().enabled === true);
+  ok('关掉能存住', mod.setPredictPrefs({ enabled: false }).enabled === false && mod.getPredictPrefs().enabled === false);
+  ok('不传 enabled 时保持原值', mod.setPredictPrefs({}).enabled === false);
+  ok('再打开', mod.setPredictPrefs({ enabled: true }).enabled === true && mod.getPredictPrefs().enabled === true);
+
+  console.log('〔五、接线：服务端接口 + 前端交互〕');
+  const serverSrc = fs.readFileSync(join(ROOT, 'src', 'server.mjs'), 'utf8');
+  const html = fs.readFileSync(join(ROOT, 'public', 'index.html'), 'utf8');
+  const predictSrc = fs.readFileSync(join(ROOT, 'src', 'predict.mjs'), 'utf8');
+  ok('服务端有 GET /api/predict/prefs', /req\.method === 'GET' && url\.pathname === '\/api\/predict\/prefs'/.test(serverSrc));
+  ok('服务端有 POST /api/predict/prefs', /req\.method === 'POST' && url\.pathname === '\/api\/predict\/prefs'/.test(serverSrc));
+  ok('服务端有 POST /api/predict', /req\.method === 'POST' && url\.pathname === '\/api\/predict'/.test(serverSrc));
+  ok('服务端关掉开关时直接回空（不发请求）', /if \(!getPredictPrefs\(\)\.enabled\) return json\(res, 200, \{ ok: true, text: '', disabled: true \}\)/.test(serverSrc));
+  ok('预测走非流式 chat，且不传 tools', /chat\(\{\s*messages,\s*sessionId: sid,\s*signal: ctl\.signal,?\s*\}\)/.test(predictSrc) && !/chat\(\{[\s\S]{0,120}tools/.test(predictSrc));
+  ok('前端有预测浮层元素', html.includes('id="predictGhost"'));
+  ok('前端有 Tab 接受逻辑', /e\.key === 'Tab' && !e\.shiftKey[\s\S]{0,400}input\.value = t;/.test(html));
+  {
+    const tabSeg = (html.match(/e\.key === 'Tab' && !e\.shiftKey[\s\S]{0,600}?return;\s*\}/) || [''])[0];
+    ok('Tab 接受后只填草稿、不调用 send/interject', tabSeg.length > 0 && !/send\(|interject\(/.test(tabSeg), tabSeg.slice(0, 80));
+  }
+  ok('打字即隐藏预测', /input\.addEventListener\('input', \(\) => \{[\s\S]{0,200}hidePredict\(\)/.test(html));
+  ok('轮末触发了预测请求', /fetchPredict\(_predSid\)/.test(html) && html.includes("fetch('/api/predict'"));
+  ok('设置里有预测开关', html.includes('id="predSw"') && html.includes("fetch('/api/predict/prefs'"));
+  ok('预测失败静默（不弹红条/不 alert）', !/fetchPredict[\s\S]{0,500}alert\(/.test(html));
+  ok('切换会话时清掉旧预测', /__xySetSessionId[\s\S]{0,260}hidePredict\(\)/.test(html));
+
+  PASS_ALL = fail === 0;
+} catch (err) {
+  console.log('  ❌ 检查脚本本身没崩 —— ' + String((err && err.stack) || err));
+  fail++;
+} finally {
+  try { srv.closeAllConnections?.(); } catch {}
+  await new Promise((okClose) => { srv.close(okClose); setTimeout(okClose, 1000).unref?.(); });
+  try { fs.rmSync(DATA, { recursive: true, force: true }); } catch {}
+}
+
+console.log('');
+console.log((PASS_ALL ? '全部通过：' : '有失败：') + pass + ' 过 / ' + fail + ' 挂');
+process.exit(fail === 0 ? 0 : 1);

@@ -8620,6 +8620,55 @@ const server = createServer(async (req, res) => {
     }
   }
 
+  /* 【2026-12-26 加·输入框预测】照 Codex 的 composer prediction 做：
+   *   回复完成后，前端来要一句「主人下一句可能说什么」，淡灰字画在输入框里，按 Tab 填入草稿（不发送）。
+   *   读接口只读会话消息、不写历史、不记用量；失败一律返回空串（静默=没建议）。 */
+  if (req.method === 'GET' && url.pathname === '/api/predict/prefs') {
+    try {
+      const { getPredictPrefs } = await import('./predict.mjs');
+      return json(res, 200, { ok: true, prefs: getPredictPrefs() });
+    } catch (err) {
+      return json(res, 500, { ok: false, error: String(err?.message ?? err) });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/predict/prefs') {
+    let payload;
+    try {
+      payload = await body(req);
+    } catch {
+      return json(res, 400, { error: 'invalid JSON body' });
+    }
+    try {
+      const { setPredictPrefs } = await import('./predict.mjs');
+      return json(res, 200, { ok: true, prefs: setPredictPrefs(payload ?? {}) });
+    } catch (err) {
+      return json(res, err?.status || 500, { ok: false, error: String(err?.message ?? err) });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/predict') {
+    let payload;
+    try {
+      payload = await body(req);
+    } catch {
+      return json(res, 400, { error: 'invalid JSON body' });
+    }
+    const sid = String(payload?.sessionId || '').trim();
+    if (!sid) return json(res, 400, { error: 'missing sessionId' });
+    try {
+      const { getPredictPrefs, predictNext } = await import('./predict.mjs');
+      if (!getPredictPrefs().enabled) return json(res, 200, { ok: true, text: '', disabled: true });
+      const sess = sessions.get(sid) || (() => { try { return loadSession(sid); } catch { return null; } })();
+      if (!sess) return json(res, 404, { error: 'session not found' });
+      const r = await predictNext(sess, { sessionId: sid });
+      return json(res, 200, { ok: true, text: (r && r.text) || '' });
+    } catch (err) {
+      /* 预测是锦上添花：任何失败都当「没有建议」，别给界面甩红条 */
+      return json(res, 200, { ok: true, text: '', error: String(err?.message ?? err) });
+    }
+  }
+
   if (req.method === 'POST' && url.pathname === '/api/qq/start') {
     try {
       const { startQq } = await import('./qq-bridge.mjs');

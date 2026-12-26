@@ -970,7 +970,33 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
         level = lower;
         continue;
       }
-      /* 已经退到最低还不认 —— 那就退到「什么都不发」 */
+      /**
+       * ══ 【2026-12-27 根治·「关了还在想」的最后一条缝】══
+       *
+       * 这里原来无条件 `level = null`。而 null 的语义是「一个思考字段都不发」，
+       * 在这个网关（以及绝大多数兼容网关）上等于**默认开思考** ——
+       * 于是主人明明选了「关」，聊天链里照样有 reasoning_content，
+       * 界面上的「思考中」照转，她看到的就是「改了关却还在想」。
+       *
+       * 更隐蔽的是：`off` 根本走不到 `lower` 那一支（EFFORT_ORDER 里没有 off，
+       * indexOf 返回 -1），所以**第一次被拒就直接落到 null**，一次降档都没试。
+       *
+       * 现在分三种情况：
+       *   · off 被拒 → 真关不掉，这条不许再退。宁可抛一个说人话的错，
+       *     也不能悄悄替主人把思考打开（§thinking.mjs 的 fallbackChain 早就
+       *     写死了这个约定，只有这里漏了）。
+       *   · 强度档被拒到底 → 退到「什么都不发」是可以的（那只是不指定强度，
+       *     不是打开/关闭思考），保持原行为。
+       *   · level 已经是 null → 没得退了，走下面的错误分支。
+       */
+      if (level === 'off') {
+        console.warn('[llm] 网关不接受「关思考」的写法（HTTP ' + r.status + '），不再退化成「什么都不发」——那等于替主人打开思考。');
+        noteUpstreamError(r.status, lastText, ep);
+        if (r.status === 400 || r.status === 422) noteBadRequest(r.status, payload, ep);
+        throw new Error('LLM HTTP ' + r.status + ': 这个接入点不接受「关思考」，'
+          + '但也不会偷偷打开它。换个不思考的模型，或者在模型设置里把思考强度改成「低」。'
+          + '（上游原话：' + humanErrorOfUpstream(r.status, lastText).text + '）');
+      }
       if (level) { level = null; continue; }
     }
     if (!isThinkingUnsupported(r.status, lastText)) {
@@ -980,8 +1006,22 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
       if (r.status === 400 || r.status === 422) noteBadRequest(r.status, payload, ep);
       throw new Error(`LLM HTTP ${r.status}: ${_he.text}`);
     }
-    // 模型不支持思考：退到「什么都不发」
+    /**
+     * 模型不支持思考：退到「什么都不发」。
+     *
+     * 【2026-12-27 修·off 绝不能走这条】`level = null` 在这个网关等于**开思考**。
+     * 强度档退到 null 只是「不指定强度」，语义不变；可 off 退到 null 是
+     * 「把主人关掉的思考偷偷打开」—— 同一句代码，两种档位是两件事。
+     * 所以 off 撞上「不支持思考字段」时不再退，直接按下面的错误分支抛出去。
+     */
     if (!level) throw new Error(`LLM HTTP ${lastStatus}: ${humanErrorOfUpstream(lastStatus, lastText).text}`);
+    if (level === 'off') {
+      console.warn('[llm] 网关说它不认思考字段，而这一轮是「关」—— 不退化成「什么都不发」（那等于开思考）。');
+      noteUpstreamError(lastStatus, lastText, ep);
+      throw new Error('LLM HTTP ' + lastStatus + ': 这个接入点不认「关思考」的写法，'
+        + '也不会偷偷打开它。想要不思考就把这个模型的档位换成「低」，或换个非推理模型。'
+        + '（上游原话：' + humanErrorOfUpstream(lastStatus, lastText).text + '）');
+    }
     level = null;
   }
 
@@ -1448,6 +1488,13 @@ export async function chat({ messages, tools, signal, sessionId = '', model }) {
       const i = EFFORT_ORDER_PUBLIC.indexOf(level);
       const lower = i > 0 ? EFFORT_ORDER_PUBLIC[i - 1] : null;
       if (lower) { console.warn('[llm] 网关不认档位「' + level + '」，降一档重试：' + lower); level = lower; continue; }
+      /* 【2026-12-27 同主路径】off 不许退化成 null（= 偷偷开思考） */
+      if (level === 'off') {
+        console.warn('[llm] chat 路径：网关不接受「关思考」，不退化。');
+        noteUpstreamError(res.status, lastText, ep);
+        throw new Error('LLM HTTP ' + res.status + ': 这个接入点不接受「关思考」，但也不会偷偷打开它。'
+          + '（上游原话：' + humanErrorOfUpstream(res.status, lastText).text + '）');
+      }
       if (level) { level = null; continue; }
     }
     if (!isThinkingUnsupported(res.status, lastText)) {
@@ -1457,6 +1504,13 @@ export async function chat({ messages, tools, signal, sessionId = '', model }) {
       throw new Error(`LLM HTTP ${lastStatus}: ${humanErrorOfUpstream(lastStatus, lastText).text}`);
     }
     if (!level) break;
+    /* 【2026-12-27 同主路径】模型不支持思考字段时，off 不许退化成 null。 */
+    if (level === 'off') {
+      console.warn('[llm] chat 路径：网关不认思考字段，而这一轮是「关」—— 不退化。');
+      noteUpstreamError(lastStatus, lastText, ep);
+      throw new Error('LLM HTTP ' + lastStatus + ': 这个接入点不认「关思考」的写法，也不会偷偷打开它。'
+        + '（上游原话：' + humanErrorOfUpstream(lastStatus, lastText).text + '）');
+    }
     level = null;
   }
   throw new Error(`LLM HTTP ${lastStatus}: ${humanErrorOfUpstream(lastStatus, lastText).text}`);

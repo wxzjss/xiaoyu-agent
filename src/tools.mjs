@@ -10,7 +10,7 @@ import { config } from './config.mjs';
 /* 【2026-11-18】工作区按会话分（主人问「为什么所有工作区都在同一个文件夹下」） */
 import { workspaceFor, sharedWorkspace, runInSession, currentSessionId as wsSessionId } from './workspace.mjs';
 // 读文件记账（供压缩后「刚才看过哪些文件」用，见 read-track.mjs 顶部说明）
-import { noteFileRead, noteFileWrite, lastReadStat } from './read-track.mjs';
+import { noteFileRead, noteFileWrite, lastReadStat, noteReadRange, progressHint } from './read-track.mjs';
 /* 【2026-11-07 harness 重做 · P5】简单命令不进 PowerShell（省约 300ms/次启动）。
  * 直接引子模块，不绕 index —— tools.mjs 和 tools-sendfile 是循环依赖，加载链越短越稳。 */
 import { pickShell } from './harness/exec-shell.mjs';
@@ -968,10 +968,32 @@ export const tools = [
       }
       const end = off + page.length;
       const head = `[第 ${off}~${end} 字 / 全文共 ${page.total} 字]\n`;
+      /**
+       * 【2026-12-27 加·每页都告诉她「这个文件读到哪了」】
+       *
+       * 病根见 read-track.mjs 顶部（smwcwq8lbz3ly 第 525 步起连续 12 次乱序重读
+       * 同一个 9000 字文件）。她那 12 次的 offset 全是瞎猜的，因为她看不到
+       * 自己读到哪 —— 页眉连同内容一起被 L2 瘦身压成了 73 字占位行。
+       *
+       * 这里现算一句进度，附在页脚。它落在**最新一条工具结果**里，
+       * 不会被瘦身擦掉（瘦身只动旧的），所以下一轮她一定看得见。
+       *
+       * 【记账必须先于提示】原来记账写在 runTool 外层（读完之后），
+       * 于是第一页的进度里永远不含刚刚读的这段 —— 首次读一个大文件时
+       * 提示是空的，她第一眼看不到「总共多长、还差多少」，正是最该说的时候。
+       * 现在先记这一页，再算提示。
+       */
+      let _prog = '';
+      try {
+        const _sid = ctxNow()?.sessionId || '';
+        noteReadRange(_sid, path, off, end, page.total);
+        _prog = progressHint(_sid, path, page.total).text;
+      } catch { _prog = ''; }
+      const _progBlock = _prog ? '\n\n' + _prog : '';
       if (page.total > end) {
-        return `${head}${page.content}\n\n……后面还有 ${page.total - end} 字，用 offset=${end} 继续读`;
+        return `${head}${page.content}\n\n……后面还有 ${page.total - end} 字，用 offset=${end} 继续读${_progBlock}`;
       }
-      if (off > 0 || limRaw > 0) return `${head}${page.content}`;
+      if (off > 0 || limRaw > 0) return `${head}${page.content}${_progBlock}`;
       return page.content;
     },
   },
@@ -3934,6 +3956,11 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
           _st = { mtimeMs: _s.mtimeMs, size: _s.size };
         } catch { /* 拿不到 stat 就只记路径 */ }
         noteFileRead(sessionId, p, body ? body.split('\n').length : 0, 'read', _st);
+        /**
+         * 【2026-12-27】读过的区间**不在这里记** —— 已在 read_file 的 run 里、
+         * 返回之前就记好了（那边的顺序是「先记账、再算进度提示」，
+         * 否则第一页的提示里看不到刚读的这段）。这里只留「读过哪个文件」的记账。
+         */
       }
     } catch {
       // 记账失败不该影响工具本身返回什么

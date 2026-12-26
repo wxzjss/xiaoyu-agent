@@ -365,9 +365,31 @@ function slimNote(file, origLen, level, dead = false) {
    *   · 根本没存下  → 「存盘失败」
    * 早前 level=2 一律写「仅留指针」，配上已回收的原文就是**自相矛盾的假话**。
    */
+  /**
+   * ══ 【2026-12-27 改·占位行不许再教她回去读】══
+   *
+   * 原来这里写的是「，要原文用 read_file 读它」。实测后果（会话 smwcwq8lbz3ly
+   * 第 525 步起）：同一个 9000 字的文件被连续读了 12 次，offset 乱序重叠，
+   * 一次都没读完、一个字都没改 —— 因为**占位行本身就写着「去读它」**。
+   * 程序等于每压一次就发一张「请回来重读」的请柬，她照着办了整晚。
+   *
+   * 工具结果的价值是**当时的发现**，而发现早被后来的结论吸收进 assistant 正文
+   * 和记忆本了（这也是 level=2「正文一个字不留」的理由）。既然正文都不留了，
+   * 就该明说「这一条已经看过了、别再翻」—— 而不是给一条通往原文的路。
+   *
+   * 路径仍然留着（人/程序排查要用），但**不配动词**：
+   * 只写「存于 xxx」，不写「用 read_file 读它」。查得到 ≠ 被邀请去读。
+   */
   let tail;
   if (alive) {
-    tail = '，整份 ' + rel + (level >= 2 ? '' : '，要原文用 read_file 读它');
+    /* 【2026-12-27 幂等】1 档必须留一句「这一条已经看过了」的叮嘱，
+     * 2 档只留冷冰冰的路径 —— 两档长度自然拉开，降档才真的变短。
+     * 原来 1 档是「整份 x，要原文用 read_file 读它」、2 档是「整份 x」，
+     * 靠那句动词拉开的差距；把动词删了之后两档等长，连跑两轮才算稳定
+     * （check-slim-dead-pointer ⑥ 当场抓到）。
+     * 现在 1 档换成一句提醒（它本来也该有：近档留着正文残片，最容易被当成完整原文），
+     * 2 档什么都不加。差距保住了，措辞也不再邀请重读。 */
+    tail = '，存于 ' + rel + (level >= 2 ? '' : '（这条已经看过了）');
   } else if (dead) {
     /* 【2026-11-26】死残骸要压到**最短**，别在这行上浪费字数 ——
      * 实测 28 条死残骸只有 256 字，而完整标记约 90 字，压完还剩 90 字；
@@ -405,7 +427,8 @@ function slimNoteTail(file) {
   let alive = false;
   try { alive = existsSync(file); } catch { alive = false; }
   if (!alive) return '，原文已回收';
-  return '，整份 ' + rel + '，要原文用 read_file 读它';
+  /* 【2026-12-27 同正文那条路】不配动词：只写「存于」，不写「用 read_file 读它」。 */
+  return '，存于 ' + rel;
 }
 
 /**
@@ -556,7 +579,15 @@ function slimPointerPath(text) {
   const tail = s.length > 400 ? s.slice(-400) : s;
   const at = tail.lastIndexOf(SLIM_MARK);
   if (at < 0) return '';
-  const m = /整份(?:在)?\s*([^，\]]+)/.exec(tail.slice(at));
+  /**
+   * 【2026-12-27 改】新措辞是「，存于 <路径>」（不再写「整份…要原文用 read_file 读它」，
+   * 理由见 slimNote 注释）。解析必须两种都认 —— 盘上躺着的几十万条老残骸
+   * 全是「整份」形态，只认新措辞会把它们**全部判成死指针**（比不修还糟：
+   * 原文还在，却被清成「原文已回收」）。
+   * 顺序：先认老的「整份」，再认新的「存于」。
+   */
+  const seg = tail.slice(at);
+  const m = /(?:整份(?:在)?|存于)\s*([^，\]]+)/.exec(seg);
   if (!m) return '';
   const p = m[1].trim();
   if (!p || p.includes('存盘失败') || p.includes('已回收')) return '';
@@ -1456,7 +1487,8 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
          * 于是 file 为空、slimNote 写成「存盘失败」—— 指针没了，原文沉底。
          * 现在用 `整份(?:在)?\s*` 两种都能吃。
          */
-        const mRel = /整份(?:在)?\s*([^，\]]+)/.exec(s);
+        /* 【2026-12-27】新措辞是「，存于 <路径>」，两种都要认（见 slimPointerPath） */
+        const mRel = /(?:整份(?:在)?|存于)\s*([^，\]]+)/.exec(s);
         if (mRel) {
           const p = mRel[1].trim();
           /* 三种形态都要认（升级期间历史里会同时存在）：
@@ -1632,7 +1664,8 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
            *
            * 仍用 `_note` 包一层保证是合法 JSON —— 裸标记会被 llm.mjs 整段兜底掉。
            */
-          const mRel2 = /整份(?:在)?\s*([^，\]]+)/.exec(f.arguments);
+          /* 【2026-12-27】同上：认「整份」和新的「存于」 */
+          const mRel2 = /(?:整份(?:在)?|存于)\s*([^，\]]+)/.exec(f.arguments);
           if (!mRel2) continue;   // 拿不到原指针就不许降级，宁可不压
           const p2 = mRel2[1].trim();
           let file2 = '';

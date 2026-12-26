@@ -74,8 +74,13 @@ function wipeSlim(sid) {
   t.ok('① 参数真的被瘦过了（不然下面全是假绿）', a.length < origLen / 2, origLen + ' → ' + a.length);
   t.ok('① 标记里不出现绝对路径（不许把本机盘符用户名写进上下文）',
     !/[A-Za-z]:[\\/]/.test(a), a.slice(-120));
-  t.ok('① 标记里是 .state 短路径', /整份 \.state[\\/]slim/.test(a), a.slice(-120));
-  t.ok('① 活指针要告诉「要原文用 read_file 读它」', a.includes('要原文用 read_file 读它'));
+  /* 【2026-12-27 改】措辞从「整份 x，要原文用 read_file 读它」改成「存于 x」——
+   * 理由见 compact-core 的 slimNote：占位行写着「去读它」等于每压一次就发张
+   * 「请回来重读」的请柬（实测一个 9000 字文件被连续读 12 次，一个字都没改）。
+   * 路径必须还在（排查要用），但不配动词。 */
+  t.ok('① 标记里是 .state 短路径', /(?:整份|存于) \.state[\\/]slim/.test(a), a.slice(-120));
+  t.ok('① 不再写「要原文用 read_file 读它」（不许邀请重读）',
+    !a.includes('要原文用 read_file 读它'), a.slice(-140));
 }
 
 /* ══ ② 活指针不许被误杀：原文还在时，路径和原始大小都得留着 ══ */
@@ -116,7 +121,7 @@ function wipeSlim(sid) {
   t.ok('② 活指针没被误清成「已清空」（原文还在，不许说已回收）',
     !after2.includes('已清空'), after2.slice(-90));
   t.ok('② 指针指向的那份原文路径还在标记里（降档不许把指针丢了）',
-    /整份 \.state[\\/]slim/.test(after2), after2.slice(-120));
+    /(?:整份|存于) \.state[\\/]slim/.test(after2), after2.slice(-120));
   t.ok('② 降档后报的是**原始**参数大小 20029，不是上一版残骸的 433',
     /参数原文 20029 字/.test(after2) && !/参数原文 433 字/.test(after2),
     (after2.match(/参数原文\s*\d+\s*字/) || ['(没有这句)'])[0]);

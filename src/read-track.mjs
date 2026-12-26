@@ -162,8 +162,11 @@ export function restoreHint(sessionId) {
   );
   pushAll(
     reads,
-    '压缩前你在看的文件（原文已随历史折起，接着看就按路径重读，别凭记忆续写）：',
-    '接着看只重读你缺的那段（read_file 带 offset/limit 只取需要的那部分），用已经看到的接着干活，别为了补全把整份再读一遍。',
+    '压缩前你在看的文件（原文已随历史折起）：',
+    /* 【2026-12-27 改】原来写「接着看就按路径重读」—— 一句「重读」正是
+     * 「读文件不干活」的燃料（实测一个 9000 字文件被连读 12 次）。
+     * 现在改成：read_file 的页脚会告诉你缺哪段，只取那段，看够了就动手。 */
+    '真要接着看，read_file 的页脚会写明「已读过 N%、还缺哪几段」，只取缺的那段；够用就直接动手，别整份重读。',
   );
 
   if (!lines.length) return '';
@@ -177,6 +180,134 @@ export function restoreHint(sessionId) {
 /** 测试用：清空整个本子 */
 export function _clearAll() {
   book.clear();
+  ranges.clear();
+}
+
+/**
+ * ══ 【2026-12-27 加·「读文件不干活」的真正病根：她没有「读到哪」的记忆】══
+ *
+ * 实测现场（会话 smwcwq8lbz3ly，第 525 步起连续 12 次 read_file）：
+ *
+ *   offset 序列 2100 → 1000 → 2800 → 4300 → 1600 → 2850 → 4100 → 1900 → 1450 → 2900 …
+ *   目标全是同一个 9000 字的 D:\tmp\novel-now.txt
+ *
+ * 区间互相重叠、来回倒退，12 次都没读完 —— 这不是「懒得动手」，
+ * 是**每次读回来 1200 字，下一轮就被 L2 瘦身压成 73 字的占位行**
+ * （`[已瘦身·仅留指针 1500 字，整份 .state/slim/…]`）。
+ * 于是读过的内容连同**分页页眉 `[第 2100~2800 字 / 全文共 6083 字]`** 一起没了。
+ * 她根本不知道自己刚才读到哪、总共多长，只能瞎猜一个 offset 再来一次。
+ *
+ * 修法：progressHint() 把「这个文件在**本会话**里已经读过哪些区间、还缺哪」
+ * 算成一句话，由 read_file 每页附在页脚。这句话是**现算的**，不占历史、
+ * 也不会被瘦身擦掉（它在最新一条工具结果里）。
+ *
+ * 为什么按区间不按「读到第几个字」：实测她本来就会跳着读（先看结尾、再回中间），
+ * 只记单点会把已经看过的区间算成没看，反而鼓励重读。
+ */
+const ranges = new Map(); // `${sessionId}\u0000${path}` -> [[from,to], ...]
+
+/** 一个文件在历史上会被读很多次，区间数封顶，免得越攒越长 */
+const MAX_RANGE_SEGS = 40;
+
+/**
+ * 记一笔「这次读了 [from, to) 这段」。重叠/相连的区间当场合并 ——
+ * 不合并的话读三次同一个地方，提示里就会列三行「已读 100~200」，看着像有病。
+ */
+function _noteRange(sessionId, path, from, to) {
+  if (!sessionId || !path || !(to > from)) return;
+  const key = sessionId + '\u0000' + path;
+  const list = ranges.get(key) || [];
+  list.push([Math.max(0, from), to]);
+  list.sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const seg of list) {
+    const last = merged[merged.length - 1];
+    if (last && seg[0] <= last[1]) last[1] = Math.max(last[1], seg[1]);
+    else merged.push([seg[0], seg[1]]);
+  }
+  while (merged.length > MAX_RANGE_SEGS) {
+    /* 合并最紧的两段（省空间，但不丢「读过」这个事实） */
+    let bestAt = 0, bestGap = Infinity;
+    for (let i = 1; i < merged.length; i++) {
+      const g = merged[i][0] - merged[i - 1][1];
+      if (g < bestGap) { bestGap = g; bestAt = i; }
+    }
+    merged[bestAt - 1][1] = merged[bestAt][1];
+    merged.splice(bestAt, 1);
+  }
+  ranges.set(key, merged);
+}
+
+/**
+ * 这个文件在本会话里读到了什么程度 —— 给 read_file 的页脚用。
+ *
+ * @param {string} sessionId 会话 id
+ * @param {string} path      文件路径（调用方给的原始形态）
+ * @param {number} total     全文总字数
+ * @returns {{text: string, covered: number, gaps: Array<[number,number]>}}
+ *          text 是要拼在页脚的那句话；没有任何记录时 text 为空串
+ */
+export function progressHint(sessionId, path, total) {
+  const empty = { text: '', covered: 0, gaps: [] };
+  if (!sessionId || !path || !(total > 0)) return empty;
+  const segs = (ranges.get(sessionId + '\u0000' + path) || []).filter((s) => s[0] < total);
+  if (!segs.length) return empty;
+
+  /* 只算落在 [0,total) 里的部分 —— 文件后来被改短了，旧的超界区间不能算数 */
+  const clipped = segs.map(([a, b]) => [Math.min(a, total), Math.min(b, total)]).filter(([a, b]) => b > a);
+  let covered = 0;
+  for (const [a, b] of clipped) covered += b - a;
+
+  /* 缺口：从头到尾扫一遍，没被覆盖的区间 */
+  const gaps = [];
+  let cursor = 0;
+  for (const [a, b] of clipped) {
+    if (a > cursor) gaps.push([cursor, a]);
+    cursor = Math.max(cursor, b);
+  }
+  if (cursor < total) gaps.push([cursor, total]);
+
+  const pct = Math.round((covered / total) * 100);
+  if (!gaps.length) {
+    return {
+      text: '（这个文件你**已经全部读过了**（全文 ' + total + ' 字），不用再读，直接用看到的内容干活。）',
+      covered,
+      gaps,
+    };
+  }
+  /* 缺口最多列 3 段，再多就只说「还有 N 处没读」—— 列一长串反而没法用 */
+  const showGaps = gaps.slice(0, 3)
+    .map(([a, b]) => a + '~' + b)
+    .join('、');
+  const more = gaps.length > 3 ? '（还有 ' + (gaps.length - 3) + ' 处没读完）' : '';
+  return {
+    text: '（这个文件你**已经读过 ' + pct + '%**（' + covered + '/' + total + ' 字）。'
+      + '还没读的只有：' + showGaps + more + '。'
+      + '**别再读已经读过的区间了** —— 要接着看就只取上面这些没读的。'
+      + '已经看到的内容够用的话，就直接动手，不要为了「看全」把整份再读一遍。）',
+    covered,
+    gaps,
+  };
+}
+
+/** 会话删了，区间账一起撕（跟 book 同一个理由：别攒没人认领的 id） */
+export function forgetRanges(sessionId) {
+  if (!sessionId) return;
+  const pre = sessionId + '\u0000';
+  for (const k of [...ranges.keys()]) if (k.startsWith(pre)) ranges.delete(k);
+}
+
+/**
+ * 对外记账入口：read_file 成功之后调一次。
+ *
+ * @param {string} sessionId 会话 id
+ * @param {string} path      文件路径（调用方给的原始形态，必须跟 progressHint 一致）
+ * @param {number} from      这一页的起始字符位置
+ * @param {number} to        这一页的结束字符位置（不含）
+ * @param {number} [_total]  全文总字数（暂未用到，留给以后判「读全了没」）
+ */
+export function noteReadRange(sessionId, path, from, to, _total = 0) {
+  try { _noteRange(sessionId, path, from, to); } catch { /* 记账永不影响主流程 */ }
 }
 
 /** 测试用：看内部结构 */

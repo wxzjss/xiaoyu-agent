@@ -107,12 +107,16 @@ t.ok('主智能体不是小鱼时，A 的话标的是她的名字（不再写死
 const dir = mkdtempSync(path.join(tmpdir(), 'xy-chain-'));
 try {
   mkdirSync(path.join(dir, '.state'), { recursive: true });
+  /* 【2026-12-26 修·判据过时】原来这里塞了一张自建卡 ag_b，期望 alive='ag_b,xiaojing'。
+   * 可 2026-12-22 主人已把自定义智能体卡全删（src/agents.mjs readAll 里 customs 恒为 []），
+   * cleanGroup 会把不在 customs 里的卡剔掉 → ag_b 不算在场，alive 只有 xiaojing。
+   * 改成只用内置两位（小鱼 / 小鲸）：关掉最上面的小鱼，主智能体应挪到小鲸。 */
   writeFileSync(path.join(dir, '.state', 'agents.json'), JSON.stringify({
-    version: 1,
-    customs: [{ id: 'ag_b', name: 'B', kind: 'custom', persona: 'B' }],
+    version: 4,
+    customs: [],
     bySession: {},
-    groupBySession: { s1: ['xiaoyu', 'ag_b', 'xiaojing'] },
-    groupEnabledBySession: { s1: { xiaoyu: false, ag_b: true } },
+    groupBySession: { s1: ['xiaoyu', 'xiaojing'] },
+    groupEnabledBySession: { s1: { xiaoyu: false } },
     quiet: {}, colors: {}, allowedBySession: {},
   }), 'utf8');
   const probe = `
@@ -127,7 +131,7 @@ try {
   let got = null;
   try { got = JSON.parse(String(r.stdout || '').trim().split('\n').pop()); } catch {}
   t.ok('关掉最上面一个，主智能体自动挪到下一个开着的',
-    !!got && got.alive.join(',') === 'ag_b,xiaojing' && got.main === 'ag_b',
+    !!got && got.alive.join(',') === 'xiaojing' && got.main === 'xiaojing',
     JSON.stringify(got) + ' ' + String(r.stderr || '').slice(0, 120));
 } catch (e) {
   t.ok('动态主智能体验证没抛错', false, String(e && e.message ? e.message : e));

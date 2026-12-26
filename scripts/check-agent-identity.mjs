@@ -13,6 +13,15 @@ const chk = (n, c, e = '') => { if (c) { ok++; console.log('  [ok] ' + n + (e ? 
 
 const ag = await (await fetch(BASE + '/api/agents')).json();
 const byName = Object.fromEntries(ag.agents.map((a) => [a.name, a]));
+/* 【2026-12-26 修·前提没了】本脚本全部断言都围绕自建卡「小白曦」。
+ * 2026-12-22 主人已要求「智能体只保留小鱼与小鲸，其他全删」（src/agents.mjs readAll customs=[]），
+ * 线上花名册里不再有自建卡，byName['小白曦'] 不存在 → 原来在这里直接 undefined.id 崩掉。
+ * 自建卡功能已下线，本脚本整体跳过（仍保留：自建卡真回来了还能继续验）。 */
+if (!byName['小白曦']) {
+  console.log('SKIP 自建卡「小白曦」不存在（2026-12-22 起智能体只保留小鱼/小鲸，自建卡已下线）');
+  console.log('\n── 断言：0/0（已跳过）──');
+  process.exit(0);
+}
 const BX = byName['小白曦'].id;
 const made = [];
 const mk = async (agentId) => { const r = await post('/api/agents/new-session', { agentId }); const sid = r.json?.session?.id || r.json?.id; if (sid) made.push(sid); return sid; };

@@ -71,13 +71,24 @@ for (const rel of FILES) {
   console.log('\n' + rel);
 
   if (rel.endsWith('.html')) {
-    const re = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+    /* 【2026-12-26 修·假警报】原来的正则 `<style...>([\s\S]*?)</style>` 会把
+     * **JS 字符串模板里的 `<style>`** 也算进来（index.html 的代码预览函数里
+     * 有 `<style>' + code + '</style>` 这种拼接），匹配到的“块”从 HTML 里的
+     * 那个 `<style>` 一路吃到 JS 里的字符串 —— 中间夹着整段 JS，`}, {` 被当成
+     * CSS 的悬空块，报「style 块 #3 差 2 / 前面是 ,」。
+     *
+     * 修法：`<style>` 必须**整行独立**（行首只有空白、`<style>` 后到行尾只有空白或属性），
+     * 这样 JS 字符串里的 `<style>...</style>` 不会被认成样式块；
+     * 同时跳过 HTML 注释里的 `<style>`（注释里的文字不是样式）。
+     * 真正的 CSS 块在 index.html 里都是顶格 `  <style>` 单独一行的写法。 */
+    const htmlNoComment = raw.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
+    const re = /^[ \t]*<style\b[^>]*>[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*<\/style\s*>[ \t]*$/gim;
     let m;
     let idx = 0;
-    while ((m = re.exec(raw))) {
+    while ((m = re.exec(htmlNoComment))) {
       idx++;
       const body = m[1];
-      const lineBase = (raw.slice(0, m.index).match(/\n/g) || []).length + 1;
+      const lineBase = (htmlNoComment.slice(0, m.index).match(/\n/g) || []).length + 1;
       const orphans = findOrphans(body, rel, lineBase);
       ok(orphans.length === 0,
         'style 块 #' + idx + ' 没有悬空声明块（每个 { 前面都有选择器）',

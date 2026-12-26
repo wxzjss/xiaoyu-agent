@@ -155,13 +155,16 @@ def main():
        "if (v instanceof ViewGroup)" in db
        and "bindDoubleTapTree(g.getChildAt(i), action);" in db)
     rp = body_of(src, "renderPartsMessage")
-    ok("renderPartsMessage：思考框（addBubble 之后才挂）补挂 bindDoubleTapTree",
-       'bindDoubleTapTree(think, () -> showMessageActions(msgIndex, "assistant", thinkCopy));' in rp
+    ok("renderPartsMessage：思考框双击菜单只挂在头部（挂整块会跟「点正文收起」抢手势）",
+       'bindDoubleTapTree(headRef, () -> showMessageActions(msgIndex, "assistant", thinkCopy));' in rp
        and "final String thinkCopy = text;" in rp,
        "思考框双击弹不出菜单")
     ok("renderPartsMessage：工具行不绑双击（详情本身要点一下展开/收起，会冲突）",
-       "bindDoubleTapTree" in rp
-       and "bindDoubleTapTree(box" not in rp.replace("bindDoubleTapTree(think", ""))
+       "bindDoubleTapTree" in rp and "bindDoubleTapTree(box" not in rp)
+    ok("renderPartsMessage：思考链正文单击 = 收起（onSingleTap + keepAnchor 防「弹一下」）",
+       "onSingleTap(bodyRef, () ->" in rp and "keepAnchor(thinkRef, top)" in rp
+       and "int top = viewportTopOf(thinkRef);" in rp,
+       "点思考链正文不收/不收也会跳")
     sa = body_of(src, "showMessageActions")
     ok("showMessageActions：文案「复制」→ copyText、「删除这条」→ deleteMessage，非 user 加「重新生成」",
        'labels.add("复制");' in sa and 'actions.add(() -> copyText(content));' in sa

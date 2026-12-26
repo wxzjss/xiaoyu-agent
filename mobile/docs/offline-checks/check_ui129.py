@@ -94,17 +94,14 @@ def main():
        and "detailFilled[0] = true;" in row
        and "detail.setText(toolDetailText(rec));" in row
        and 'if (open[0] && !detailFilled[0])' in row)
-    ok("buildToolRow：detail 挂 OnTouchListener 自判 tap（DOWN 记位、UP 比 slop/长按时长/选中态）",
-       "detail.setOnTouchListener(new View.OnTouchListener()" in row
-       and "android.view.MotionEvent.ACTION_DOWN" in row
-       and "android.view.MotionEvent.ACTION_UP" in row
-       and "getScaledTouchSlop()" in row and "getLongPressTimeout()" in row
-       and "open[0] && !detail.hasSelection()" in row
-       and "dx <= tapSlop && dy <= tapSlop && held < tapLongPressMs" in row
+    ok("buildToolRow：detail 的 tap 判据走 onSingleTap（DOWN/UP + slop + 长按时长 + 选中态）",
+       "onSingleTap(detail, () ->" in row
+       and "getScaledTouchSlop()" in src and "getLongPressTimeout()" in src
+       and "hasSelection()" in src
        and "toggle.run();" in row,
        "detail 的 tap 判定不全")
-    ok("buildToolRow：touch 监听返回 false 不消费事件（长按/滚动照旧）",
-       "return false;" in row)
+    ok("buildToolRow：onSingleTap 返回 false 不消费事件（长按/滚动照旧）",
+       "return false;" in body_of(src, "onSingleTap"))
     ok("buildToolRow：detail 不再挂 OnClickListener（防双触发），只留 head + 空处兜底",
        "detail.setOnClickListener(v ->" not in row
        and "head.setOnClickListener(v -> toggle.run());" in row

@@ -1201,6 +1201,15 @@ public class LocalChatActivity extends Activity {
             if (activeTurn != null) followBottom(activeTurn);
             scroll.smoothScrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
             updateJumpBottom();
+            /* 【1.1.34 修·主人：思考链还在不断出现时点【最新】回不到最新位置】
+             *
+             * 真因：点下去那一刻 smoothScrollTo 算的目标是**按当时内容高度**算的；
+             * 思考链每 33ms 长高一次，smooth 动画（几百 ms）跑完时内容早又高了一截，
+             * 于是「滚到底 → 立刻又被落下」，看起来就是回不到最新。
+             * 现在按「流式落位」处理：先强制贴底（scrollTo 同帧落位，不走动画），
+             * 再连补两帧（等这一跳的排版落地），只要还在回复中就一直补到真的到底为止。
+             */
+            settleToBottomWhileStreaming();
         });
         FrameLayout.LayoutParams jlp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1609,10 +1618,21 @@ public class LocalChatActivity extends Activity {
                         final TextView headRef = head;
                         final boolean[] open = {false};
                         headRef.setOnClickListener(v -> {
+                            boolean wasOpen = bodyRef.getVisibility() == View.VISIBLE;
                             open[0] = !open[0];
                             bodyRef.setVisibility(open[0] ? View.VISIBLE : View.GONE);
                             headRef.setText(open[0] ? "已思考 ▴" : "已思考 " + past.length() + " 字 ▾");
                             if (open[0]) revealExpanded(thinkRef);
+                            else if (wasOpen) keepAnchor(thinkRef, viewportTopOf(thinkRef));
+                        });
+                        /* 【1.1.34 加·历史里的思考框同样：点正文一下收起，收起不跳 */
+                        onSingleTap(bodyRef, () -> {
+                            if (bodyRef.getVisibility() != View.VISIBLE) return;
+                            int top = viewportTopOf(thinkRef);
+                            open[0] = false;
+                            bodyRef.setVisibility(View.GONE);
+                            headRef.setText("已思考 " + past.length() + " 字 ▾");
+                            keepAnchor(thinkRef, top);
                         });
                     } catch (Exception e) { /* 历史里的思考框画不出就不画，不影响正文 */ }
                 }
@@ -3945,16 +3965,36 @@ public class LocalChatActivity extends Activity {
                     final TextView headRef = head;
                     final boolean[] open = {false};
                     headRef.setOnClickListener(v -> {
+                        boolean wasOpen = bodyRef.getVisibility() == View.VISIBLE;
                         open[0] = !open[0];
                         bodyRef.setVisibility(open[0] ? View.VISIBLE : View.GONE);
                         headRef.setText(open[0] ? "已思考 ▴" : "已思考 " + past.length() + " 字 ▾");
+                        /* 【1.1.34 修】展开时滚到这块顶部（原样保留）；收起时**不许视野乱跳** ——
+                         * 记下这个框在视口里的位置，收完还原回去（见 keepAnchor）。 */
                         if (open[0]) revealExpanded(thinkRef);
+                        else if (wasOpen) keepAnchor(thinkRef, viewportTopOf(thinkRef));
+                    });
+                    /* 【1.1.34 修·主人：点开思考链后点里面的内容，不会闭合，而是弹一下】
+                     *
+                     * ① 正文原先根本没有点击处理（只有头部能点），点正文只会拿到焦点；
+                     * ② 外层又挂了双击菜单（bindDoubleTapTree 会把 touch 挂在 think 和它所有子视图上），
+                     *    单击虽然放行，但焦点切换 + 内容收起时列表高度突变，看起来就是「弹一下」。
+                     * 现在：正文单击 = 收起（跟头部同效，不消费事件，选字/滚动不受影响），
+                     * 双击菜单只留在头部（头部本来就能点，不会跟正文抢手势）。 */
+                    onSingleTap(bodyRef, () -> {
+                        if (bodyRef.getVisibility() != View.VISIBLE) return;
+                        int top = viewportTopOf(thinkRef);
+                        open[0] = false;
+                        bodyRef.setVisibility(View.GONE);
+                        headRef.setText("已思考 " + past.length() + " 字 ▾");
+                        keepAnchor(thinkRef, top);
                     });
                     /* 【1.1.29 加·消息操作改双击】思考框是在 addBubble 之后才挂进气泡的，
                      * 那时 bindDoubleTapTree 已经跑完，这里补挂一次，双击思考框也能弹菜单。
+                     * 【1.1.34 改】只挂头部：挂整块会跟「点正文收起」抢手势。
                      * 工具行不挂：它的详情本身要点一下展开/收起，双击会和单击冲突。 */
                     final String thinkCopy = text;
-                    bindDoubleTapTree(think, () -> showMessageActions(msgIndex, "assistant", thinkCopy));
+                    bindDoubleTapTree(headRef, () -> showMessageActions(msgIndex, "assistant", thinkCopy));
                 }
                 JSONArray tools = part.optJSONArray("tools");
                 if (tools != null && tools.length() > 0) {
@@ -4223,6 +4263,64 @@ public class LocalChatActivity extends Activity {
                 bindDoubleTapTree(g.getChildAt(i), action);
             }
         }
+    }
+
+    /**
+     * 【1.1.34 加·单击手势（自己判 tap，不消费事件）】
+     *
+     * 用在两处「点内容一下收起」：思考链正文、工具调用详情。
+     * 这两个都是 SelTextView（textIsSelectable=true）——第一次点它只拿到焦点、
+     * 走不到 OnClickListener，所以以前要点两下才收起来。
+     *
+     * 判据跟工具行原来那套一致：DOWN 记位置/时刻，UP 时位移 ≤ touchSlop、
+     * 没到长按时长（长按是选字，不算点击）、且没有已选中的文字 → 算一次单击。
+     * 一律 return false：长按选字、框内上下滚都不受影响。
+     */
+    private void onSingleTap(View v, final Runnable action) {
+        if (v == null) return;
+        final int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        final long longPressMs = android.view.ViewConfiguration.getLongPressTimeout();
+        final float[] xy = {0f, 0f};
+        final long[] at = {0L};
+        v.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View view, android.view.MotionEvent ev) {
+                int act = ev.getActionMasked();
+                if (act == android.view.MotionEvent.ACTION_DOWN) {
+                    xy[0] = ev.getX();
+                    xy[1] = ev.getY();
+                    at[0] = SystemClock.uptimeMillis();
+                } else if (act == android.view.MotionEvent.ACTION_UP) {
+                    float dx = Math.abs(ev.getX() - xy[0]);
+                    float dy = Math.abs(ev.getY() - xy[1]);
+                    long held = SystemClock.uptimeMillis() - at[0];
+                    boolean selected = view instanceof TextView && ((TextView) view).hasSelection();
+                    if (!selected && dx <= slop && dy <= slop && held < longPressMs) action.run();
+                }
+                return false;
+            }
+        });
+    }
+
+    /** 某个视图顶边在当前视口里的 y（相对可见区域，可能为负 = 已经滚过去）。 */
+    private int viewportTopOf(View v) {
+        if (scroll == null) return 0;
+        return offsetInList(v) - scroll.getScrollY();
+    }
+
+    /**
+     * 【1.1.34 加·收起时不许「弹一下」】
+     *
+     * 展开的内容一收起，列表整体矮了一大截，可 scrollY 还是原来的值 ——
+     * 视野当场往上跳一屏，看起来就是「点一下内容它弹了一下才闭合」。
+     * 收完把刚才记下的锚点位置还原回去，这块内容就原地不动。
+     */
+    private void keepAnchor(final View anchor, final int beforeTopInViewport) {
+        if (scroll == null || list == null) return;
+        scroll.post(() -> {
+            if (isFinishing() || scroll == null || list == null || anchor == null) return;
+            scroll.scrollTo(0, Math.max(0, offsetInList(anchor) - beforeTopInViewport));
+        });
     }
 
     /** 消息操作面板：复制 / 重新生成 / 删除这条。 */
@@ -9467,6 +9565,34 @@ public class LocalChatActivity extends Activity {
         return list.getHeight() - scroll.getHeight() - scroll.getScrollY();
     }
 
+    /**
+     * 【1.1.34 加·流式过程中「回到底部」要真到底】
+     *
+     * 内容（尤其思考链）在流式过程中每 33ms 长高一次，用 smoothScrollTo 追是追不上的：
+     * 动画跑完时内容又高了一截，看起来就是「点了最新却回不到最新」。
+     * 这里直接同帧 scrollTo 落位，再按帧补（等这一跳引起的排版落地），
+     * 只要这一轮还在跑就继续补 —— 主循环自己每帧也会贴底，两边不冲突。
+     */
+    private void settleToBottomWhileStreaming() {
+        if (scroll == null || list == null) return;
+        Runnable settle = new Runnable() {
+            int round = 0;
+
+            @Override
+            public void run() {
+                if (isFinishing() || scroll == null || list == null) return;
+                scroll.scrollTo(0, Math.max(0, list.getHeight() - scroll.getHeight()));
+                updateJumpBottom();
+                round++;
+                boolean streaming = activeTurn != null && !activeTurn.cancelled;
+                if (streaming && round < 40 && (round <= 3 || bottomGap() > 2)) {
+                    scroll.postOnAnimation(this);
+                }
+            }
+        };
+        scroll.post(settle);
+    }
+
     /** 主人是否还贴在底部（容差 120px：吐字长高/一帧里还没滚到位不算离开）。 */
     private boolean isNearBottom() {
         if (scroll == null || list == null) return true;
@@ -9676,7 +9802,21 @@ public class LocalChatActivity extends Activity {
                  * （getTop 是相对气泡容器的）。展开自己想看全文，结果跳到了很早的消息上。
                  * 统一走 revealExpanded，它会把偏移累加到 list 再滚。 */
                 revealExpanded(box);
+            } else {
+                /* 【1.1.34 修·主人：点思考链里面的内容不会闭合，而是弹一下】
+                 * 这里补的是「流式里那个思考框」：正文原来完全不能点。
+                 * 收起前记位置、收完还原，观感就是原地合上而不是弹一下。 */
+                keepAnchor(box, viewportTopOf(box));
             }
+        });
+        /* 【1.1.34 加】流式/新建的思考框：点正文内容一下也收起（跟头部同效，不消费事件）。 */
+        onSingleTap(body, () -> {
+            if (body.getVisibility() != View.VISIBLE) return;
+            int top = viewportTopOf(box);
+            body.setVisibility(View.GONE);
+            head.setText("已思考 ▾");
+            if (turn != null) turn.thinkClosed = true;
+            keepAnchor(box, top);
         });
 
         if (turn != null) {
@@ -10417,43 +10557,24 @@ public class LocalChatActivity extends Activity {
                     detailFilled[0] = true;
                     detail.setText(toolDetailText(rec));
                 }
+                /* 【1.1.34 修·主人：点正文会「弹一下」才闭合】收起前记下这一行在视口里的位置，
+                 * 收完还原 —— 否则列表一矮，scrollY 不变，视野当场往上跳一屏。 */
+                int top = open[0] ? 0 : viewportTopOf(wrap);
                 sc.setVisibility(open[0] ? View.VISIBLE : View.GONE);
                 head.setText(headText + (open[0] ? " ▾" : " ▸"));
                 if (open[0]) revealExpanded(wrap);
+                else keepAnchor(wrap, top);
             }
         };
         head.setOnClickListener(v -> toggle.run());
-        /* 点内容本身收起：给 detail 挂点击（SelTextView 普通点击照常触发监听） */
+        /* 点内容本身收起：给 detail 挂单击判据（SelTextView 第一次点只拿焦点，走不到 OnClickListener）。 */
+        detail.setContentDescription("点一下收起这个工具的详细内容");
+        onSingleTap(detail, () -> {
+            if (open[0]) toggle.run();
+        });
         /* 【1.1.29 改·一下即闭合】SelTextView 是 textIsSelectable=true 的 TextView：
          * 第一次点它只拿到焦点、走不到 OnClickListener，所以以前要点两下才收起来。
-         * 现在自己判 tap：DOWN 记位置/时刻，UP 时位移 ≤ touchSlop 且没到长按时长
-         * （长按是选字，不算点击）、且当前展开、且没有已选中的文字 → toggle 收起。
-         * 返回 false 不消费事件：长按选字、框内上下滚都不受影响。删掉 OnClickListener 防双触发。 */
-        detail.setContentDescription("点一下收起这个工具的详细内容");
-        final int tapSlop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
-        final long tapLongPressMs = android.view.ViewConfiguration.getLongPressTimeout();
-        final float[] downXY = {0f, 0f};
-        final long[] downAt = {0L};
-        detail.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, android.view.MotionEvent ev) {
-                int act = ev.getActionMasked();
-                if (act == android.view.MotionEvent.ACTION_DOWN) {
-                    downXY[0] = ev.getX();
-                    downXY[1] = ev.getY();
-                    downAt[0] = SystemClock.uptimeMillis();
-                } else if (act == android.view.MotionEvent.ACTION_UP) {
-                    float dx = Math.abs(ev.getX() - downXY[0]);
-                    float dy = Math.abs(ev.getY() - downXY[1]);
-                    long held = SystemClock.uptimeMillis() - downAt[0];
-                    if (open[0] && !detail.hasSelection()
-                            && dx <= tapSlop && dy <= tapSlop && held < tapLongPressMs) {
-                        toggle.run();
-                    }
-                }
-                return false;
-            }
-        });
+         * 【1.1.34】判据抽成 onSingleTap（思考链正文也用同一套，见那个方法），此处不再重复实现。 */
         /* 兜底：点框里空白处（没落到文字上）也能收起 */
         sc.setOnClickListener(v -> {
             if (open[0]) toggle.run();

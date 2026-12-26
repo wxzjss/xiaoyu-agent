@@ -1,0 +1,60 @@
+﻿const G = window.G = window.G || {}; if(!G.ART) G.ART = {};
+/* ============================================================
+ * 鲸落·深渊 —— 11-art-fx.js
+ * 【B 负责】Boss ×3 / 拾取物 ×7 / 场景装饰 ×10 / 武器图标 ×14 / 被动图标 ×12
+ * 只用 SPEC 第 2 节调色板；统一 1px 深色描边 K0；全静态、无随机外部依赖。
+ * ============================================================ */
+(function () {
+  'use strict';
+
+  const A = G.ART;
+
+  /* ---------------- 调色板（SPEC §2，只用这一套） ---------------- */
+  const K0 = '#05070d', K1 = '#0b1020', K2 = '#141d33', K3 = '#1e2c4a', K4 = '#2b4066',
+        K5 = '#3f6394', K6 = '#5b93c9', K7 = '#8fd4f0', K8 = '#cdf1ff', W  = '#ffffff',
+        Y1 = '#ffe6a3', Y2 = '#ffc84a', O1 = '#ff9a3c',
+        R1 = '#ff5a6e', R2 = '#b02a45', M1 = '#ff6ec7', P1 = '#b06cff', P2 = '#5b2e8f',
+        G1 = '#6ee7a0', G2 = '#2ee6c8', B1 = '#a2673f', B2 = '#5c3a24',
+        S1 = '#7b8aa3', S2 = '#3b4657';
+
+  const fa = (typeof G.withAlpha === 'function')
+    ? G.withAlpha
+    : function (c, a) { return c; };
+
+  /* ---------------- 小工具 ---------------- */
+  function S(id, w, h, frames, ax, ay, draw) {
+    A[id] = {
+      w: w, h: h,
+      frames: frames || 1,
+      ax: ax == null ? w / 2 : ax,
+      ay: ay == null ? h / 2 : ay,
+      draw: draw
+    };
+  }
+
+  // 点阵椭圆弧：a0→a1 扫一段
+  function parc(p, cx, cy, rx, ry, a0, a1, c) {
+    const n = Math.max(10, Math.round(Math.abs(a1 - a0) * Math.max(rx, ry) * 1.4));
+    for (let i = 0; i !== n + 1; i++) {
+      const a = a0 + (a1 - a0) * (i / n);
+      p.px(Math.round(cx + Math.cos(a) * rx), Math.round(cy + Math.sin(a) * ry), c);
+    }
+  }
+
+  // 一条会摆的细触须
+  function tentacle(p, x, y0, len, phase, amp, c1, c2) {
+    for (let k = 0; k !== len; k++) {
+      const t = k / len;
+      const xx = Math.round(x + Math.sin(t * 2.6 + phase) * (amp * t));
+      const col = t >= 0.45 ? c2 : c1;
+      p.px(xx, y0 + k, col);
+      if (t > 0.3) p.px(xx + 1, y0 + k, col);
+    }
+  }
+
+  // 图标底板（暗底；1px 深色描边由 outline 统一收）
+  function plate(p) {
+    p.rect(1, 1, 14, 14, K2);
+    p.rect(1, 1, 14, 1, K3);
+    p.rect(1, 13, 14, 1, K1);
+    p.rect(1, 1, 1, 14, K3);

@@ -1,5 +1,17 @@
 # 变更记录
 
+## 1.1.34（2026-12-27）
+
+- **思考链 / 工具调用：点内容一下收起，且不再「弹一下」**
+  - 根因（两条同一个）：① `SelTextView`（`textIsSelectable=true`）第一次点只拿焦点、走不到 `OnClickListener`；② 更要紧的是——内容一收起，列表整体矮了一大截，但 `scrollY` 还是旧值，视野当场往上跳一屏，观感就是「弹一下才闭合」。
+  - 抽 `onSingleTap(view, action)`：判据统一为「位移 ≤ touchSlop、没到长按时长、没有已选中的文字」，一律 `return false`（长按选字、框内滚动都不受影响）。思考链正文、工具详情共用（工具行原来那份内联实现删掉，不重复）。
+  - 抽 `keepAnchor(anchor, beforeTopInViewport)` + `viewportTopOf(view)`：收起前记下这块在**视口**里的位置，收起后按新列表位置还原 —— 原地合上。思考链（流式 `buildThinkBox`、历史 `renderPartsMessage`、以及 `renderOneMessage` 里那份历史思考框）与工具行 `toggle` 全部接上；展开仍走 `revealExpanded`（「展开后移到顶部」这个体验保留）。
+  - 双击菜单只挂思考链**头部**：原来 `bindDoubleTapTree(think, …)` 把 touch 递归挂在整块和所有子视图上，会跟「点正文收起」抢手势。
+- **流式过程中点【↓ 最新】回不到最新**
+  - 根因：点下去那一刻 `smoothScrollTo` 的目标是按**当时**内容高度算的；思考链每 33ms 长高一次，几百毫秒的平滑动画跑完时内容又高了一截，于是「滚到底 → 立刻被落下」。
+  - 新增 `settleToBottomWhileStreaming()`：同帧 `scrollTo` 落位（不走动画），再按帧补（`postOnAnimation`），只要这一轮还在跑就补到 `bottomGap() <= 2` 为止；【↓ 最新】的点击改成调它。
+- 门禁：新增 `check_ui135.py`（23 项），`run.sh` 31 → 32 步；`check_ui125` / `check_ui129`（工具详情 tap 判据改成 `onSingleTap`）、`check_ui130`（双击只挂头部 + 正文单击收起）同步；注入验证 4 处（删工具行收起还原 / 最新退回平滑滚动 / 删历史思考链收起还原 / 删流式思考框正文单击 → 各 1 红）后还原复绿。版本 `1.1.34` / `versionCode 72`。
+
 ## 1.1.33（2026-12-26）
 
 - **根治「一直读文件、看文件，不动手」**

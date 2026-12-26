@@ -1,0 +1,116 @@
+﻿100:     ring(cx, cy, r, c) {
+101:       if (!this._fill(c)) return this;
+102:       cx = Math.round(cx); cy = Math.round(cy); r = Math.max(1, Math.round(r));
+103:       let x = r, y = 0, err = 1 - r;
+104:       while (x >= y) {
+105:         this.ctx.fillRect(cx + x, cy + y, 1, 1);
+106:         this.ctx.fillRect(cx + y, cy + x, 1, 1);
+107:         this.ctx.fillRect(cx - y, cy + x, 1, 1);
+108:         this.ctx.fillRect(cx - x, cy + y, 1, 1);
+109:         this.ctx.fillRect(cx - x, cy - y, 1, 1);
+110:         this.ctx.fillRect(cx - y, cy - x, 1, 1);
+111:         this.ctx.fillRect(cx + y, cy - x, 1, 1);
+112:         this.ctx.fillRect(cx + x, cy - y, 1, 1);
+113:         y++;
+114:         if (err < 0) err += 2 * y + 1;
+115:         else { x--; err += 2 * (y - x) + 1; }
+116:       }
+117:       return this;
+118:     }
+119:     ellipse(cx, cy, rx, ry, c) {
+120:       if (!this._fill(c)) return this;
+121:       cx = Math.round(cx); cy = Math.round(cy);
+122:       rx = Math.max(0, rx); ry = Math.max(1, ry);
+123:       for (let dy = -Math.ceil(ry); dy <= Math.ceil(ry); dy++) {
+124:         const k = 1 - (dy * dy) / (ry * ry);
+125:         if (k < 0) continue;
+126:         const dx = Math.floor(rx * Math.sqrt(k));
+127:         this.ctx.fillRect(cx - dx, cy + dy, dx * 2 + 1, 1);
+128:       }
+129:       return this;
+130:     }
+131:     tri(x0, y0, x1, y1, x2, y2, c) {
+132:       return this.poly([[x0, y0], [x1, y1], [x2, y2]], c);
+133:     }
+134:     poly(pts, c) {
+135:       if (!this._fill(c) || !pts || pts.length < 3) return this;
+136:       let minY = Infinity, maxY = -Infinity;
+137:       for (const p of pts) { if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1]; }
+138:       minY = Math.floor(minY); maxY = Math.ceil(maxY);
+139:       const xs = [];
+140:       for (let y = minY; y <= maxY; y++) {
+141:         xs.length = 0;
+142:         for (let i = 0; i < pts.length; i++) {
+143:           const a = pts[i], b = pts[(i + 1) % pts.length];
+144:           if ((a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y)) {
+145:             xs.push(a[0] + ((y - a[1]) / (b[1] - a[1])) * (b[0] - a[0]));
+146:           }
+147:         }
+148:         xs.sort((p, q) => p - q);
+149:         for (let i = 0; i + 1 < xs.length; i += 2) {
+150:           const x0 = Math.round(xs[i]), x1 = Math.round(xs[i + 1]);
+151:           if (x1 >= x0) this.ctx.fillRect(x0, y, x1 - x0 + 1, 1);
+152:         }
+153:       }
+154:       return this;
+155:     }
+156:     glow(cx, cy, r, c) {
+157:       const g = this.ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(1, r));
+158:       g.addColorStop(0, withAlpha(c, 0.9));
+159:       g.addColorStop(0.45, withAlpha(c, 0.45));
+160:       g.addColorStop(1, withAlpha(c, 0));
+161:       const old = this.ctx.fillStyle;
+162:       this.ctx.fillStyle = g;
+163:       this.ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+164:       this.ctx.fillStyle = old;
+165:       this._c = null;
+166:       return this;
+167:     }
+168:     outline(c) {
+169:       const W = this.w, H = this.h;
+170:       const ctx = this.ctx;
+171:       const img = ctx.getImageData(0, 0, W, H);
+172:       const d = img.data;
+173:       const solid = new Uint8Array(W * H);
+174:       for (let i = 0; i < W * H; i++) solid[i] = d[i * 4 + 3] > 8 ? 1 : 0;
+175:       const rgb = hex2rgb(c);
+176:       for (let y = 0; y < H; y++) {
+177:         for (let x = 0; x < W; x++) {
+178:           const i = y * W + x;
+179:           if (solid[i]) continue;
+180:           let near = 0;
+181:           if (x > 0 && solid[i - 1]) near = 1;
+182:           else if (x < W - 1 && solid[i + 1]) near = 1;
+183:           else if (y > 0 && solid[i - W]) near = 1;
+184:           else if (y < H - 1 && solid[i + W]) near = 1;
+185:           if (near) {
+186:             d[i * 4] = rgb[0];
+187:             d[i * 4 + 1] = rgb[1];
+188:             d[i * 4 + 2] = rgb[2];
+189:             d[i * 4 + 3] = 255;
+190:           }
+191:         }
+192:       }
+193:       ctx.putImageData(img, 0, 0);
+194:       this._c = null;
+195:       return this;
+196:     }
+197:     noise(x, y, w, h, colors, seed, density) {
+198:       let s = (seed || 1) * 9301 + 49297;
+199:       const rnd = () => { s = (s * 9301 + 49297) % 233280; return s / 233280; };
+200:       density = density == null ? 0.35 : density;
+201:       for (let j = 0; j < h; j++) {
+202:         for (let i = 0; i < w; i++) {
+203:           if (rnd() < density) this.px(x + i, y + j, colors[(rnd() * colors.length) | 0]);
+204:         }
+205:       }
+206:       return this;
+207:     }
+208:     get(x, y) {
+209:       const d = this.ctx.getImageData(x, y, 1, 1).data;
+210:       return d[3] < 8 ? null : 'rgb(' + d[0] + ',' + d[1] + ',' + d[2] + ')';
+211:     }
+212:   }
+213:   G.Px = Px;
+214: 
+215:   /* ========== 预烘焙 ========== */

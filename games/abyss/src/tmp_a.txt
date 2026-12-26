@@ -1,0 +1,58 @@
+﻿43:     constructor(w, h) {
+44:       this.w = Math.max(1, w | 0);
+45:       this.h = Math.max(1, h | 0);
+46:       this.cv = document.createElement('canvas');
+47:       this.cv.width = this.w;
+48:       this.cv.height = this.h;
+49:       this.ctx = this.cv.getContext('2d');
+50:       this.ctx.imageSmoothingEnabled = false;
+51:       this._c = null;
+52:     }
+53:     _fill(c) {
+54:       if (c !== undefined && c !== null) {
+55:         if (c !== this._c) {
+56:           this.ctx.fillStyle = c;
+57:           this._c = c;
+58:         }
+59:         return true;
+60:       }
+61:       return this._c !== null;
+62:     }
+63:     px(x, y, c) {
+64:       if (!this._fill(c)) return this;
+65:       this.ctx.fillRect(Math.round(x), Math.round(y), 1, 1);
+66:       return this;
+67:     }
+68:     rect(x, y, w, h, c) {
+69:       if (!this._fill(c)) return this;
+70:       this.ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+71:       return this;
+72:     }
+73:     line(x0, y0, x1, y1, c) {
+74:       if (!this._fill(c)) return this;
+75:       x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+76:       let dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0);
+77:       let sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+78:       let err = dx + dy;
+79:       for (let i = 0; i < 4000; i++) {
+80:         this.ctx.fillRect(x0, y0, 1, 1);
+81:         if (x0 === x1 && y0 === y1) break;
+82:         const e2 = 2 * err;
+83:         if (e2 >= dy) { err += dy; x0 += sx; }
+84:         if (e2 <= dx) { err += dx; y0 += sy; }
+85:       }
+86:       return this;
+87:     }
+88:     circle(cx, cy, r, c) {
+89:       if (!this._fill(c)) return this;
+90:       cx = Math.round(cx); cy = Math.round(cy); r = Math.max(0, Math.round(r));
+91:       for (let dy = -r; dy <= r; dy++) {
+92:         const k = r * r - dy * dy;
+93:         if (k < 0) continue;
+94:         const dx = Math.floor(Math.sqrt(k));
+95:         this.ctx.fillRect(cx - dx, cy + dy, dx * 2 + 1, 1);
+96:       }
+97:       return this;
+98:     }
+99:     disc(cx, cy, r, c) { return this.circle(cx, cy, r, c); }
+100:     ring(cx, cy, r, c) {

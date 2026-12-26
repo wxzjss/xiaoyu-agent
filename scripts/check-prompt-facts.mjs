@@ -54,6 +54,16 @@ t.ok('也写明"不用搜的别搜"（防为显勤快乱搜）', prompt.includes
 t.ok('规矩只在【联网搜索】开着时注入（关了不该催她去搜）',
   src.includes("if (featureOnFor(sessionId, 'web') !== false) parts.push(WEB_FIRST_BLOCK);"));
 
+/* ── 4c. 写给人看的东西先查 AI 味（2026-12-26：AI味检测从插件改内置工具 check_ai_flavor）──
+ * 钉四件事：① 引导段真进了提示词；② 点名的是真注册的工具；③ 只在【AI味检测】开着时注入；
+ * ④ 段落只写「给人看的成品」才查，别让她给闲聊/代码也去打分。 */
+t.ok('提示词里有【写给人看的东西先查 AI 味】那一段', prompt.includes('【写给人看的东西先查 AI 味】'));
+t.ok('引导段点名 check_ai_flavor 且说明传整篇正文', prompt.includes('check_ai_flavor') && prompt.includes('text 传整篇正文'));
+t.ok('引导段限定「给人看的成品」才查（闲聊/代码不用查）',
+  prompt.includes('**给人看**的成品') && prompt.includes('闲聊、代码、给自己看的分析不用查'));
+t.ok('AI味引导只在【AI味检测】开着时注入（关了不该催她查）',
+  src.includes("if (featureOnFor(sessionId, 'aiFlavor') !== false) parts.push(AI_FLAVOR_BLOCK);"));
+
 // ── 5. 提示词里提到的工具，必须真的注册 ────────────────────────────
 const { tools } = await import('../src/tools.mjs');
 const registered = new Set(tools.map((x) => x.name));
@@ -74,6 +84,8 @@ t.ok('提示词里没再抄工具全名单（省了 687 字预算）',
   '提示词里仍有以 read_file、write_file、 开头的名单行');
 /* 【上一条 4b 的收尾】联网那两个工具必须真的注册着，否则「让她去搜」是句空话 */
 t.ok('web_search / fetch_url 真注册着', registered.has('web_search') && registered.has('fetch_url'));
+/* 【4c 收尾·2026-12-26】AI味引导点名的 check_ai_flavor 必须真注册着，否则引导是句空话 */
+t.ok('check_ai_flavor 真注册着（AI味引导不是空话）', registered.has('check_ai_flavor'));
 for (const n of ['send_file', 'video_probe', 'video_sheet', 'video_read', 'use_skill', 'restart_self', 'read_file', 'search_files']) {
   t.ok('手写提到的 ' + n + ' 存在', prompt.includes(n) ? registered.has(n) : true);
 }

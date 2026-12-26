@@ -12,7 +12,8 @@ import { config } from './config.mjs';
 
 const FILE = join(config.dataDir, '.state', 'features.json');
 /** 老文件没有这些键时补写进去，让文件内容和界面显示对得上 */
-const SCHEMA_VERSION = 5;
+/* 【2026-12-26 5→6】新增 aiFlavor（AI味检测）功能键；升版本号才会把缺的键补写回 features.json。 */
+const SCHEMA_VERSION = 6;
 
 /** 功能清单。数组顺序就是界面上的顺序。 */
 export const FEATURES = [
@@ -622,6 +623,21 @@ export const FEATURES = [
     name: '会话起名',
     desc: '给这次会话起个名字，界面上和会话列表里都能看见，方便过后翻回来找。',
     tools: ['rename_session'],
+    defaultOn: true,
+  },
+  {
+    /**
+     * AI味检测（2026-12-26 从功能插件 plugins/ai-flavor 改成内置能力）。
+     *
+     * 原先插件的做法是前端给每条助手回复画徽章；主人要的是「AI 自己会查」：
+     * 写文章/文案等给人看的成品时，调 check_ai_flavor 看看有没有 AI 味，再照着改。
+     * 所以只剩一个工具 + 功能页里一个开关；关掉之后工具从模型手里拿掉，写东西不再被催着自查。
+     * 默认开：不改任何界面、不调 API、不花钱，只在写给人看的东西时多一步自查。
+     */
+    id: 'aiFlavor',
+    name: 'AI味检测',
+    desc: '查一段文字有没有「AI 味」（句长过匀、重复串、偏好词、标点痕迹、逻辑明线），给出分数和怎么改。写文章、文案、通知这类给人看的成品时，她会先自查再交。',
+    tools: ['check_ai_flavor'],
     defaultOn: true,
   },
 ];

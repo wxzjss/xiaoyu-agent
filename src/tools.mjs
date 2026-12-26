@@ -68,6 +68,8 @@ import { askApproval } from './ui-guard.mjs';
 import { makePptxTool, makeDocxTool, makeXlsxTool } from './tools-office.mjs';
 import { adminOn } from './admin-mode.mjs';
 import { isImagePath, readImageDataUrl } from './attach.mjs';
+/* 【2026-12-26 加·AI味检测改内置】核心在 src/ai-flavor.mjs；工具 check_ai_flavor 见 t2s_convert 后面。 */
+import { detectAiFlavor, formatAiFlavorReport } from './ai-flavor.mjs';
 import { postMail, peekMail, takeMail, mailCount, formatMail } from './peer.mjs';
 import { listSessions, getLastSessionId } from './sessions-core.mjs';
 import { addTask, listTasks, removeTask, parseWhen } from './cron.mjs';
@@ -2267,6 +2269,35 @@ export const tools = [
       if (!src.trim()) return 'ERROR：没东西可转，把 text 或 path 给我一个。';
       const out = toSimplified(src, { from });
       return out === src ? `本来就是简体，一字没动：\n${out}` : out;
+    },
+  },
+  /**
+   * 【2026-12-26 加·AI味检测改内置】原先是功能插件 plugins/ai-flavor（前端给每条回复画徽章）；
+   * 主人要求改成内置能力：AI 可手动调用，看写出来的东西有没有 AI 味，再照着改。
+   *
+   * 【什么时候用】主人要你写文章、文案、通知、邮件、讲稿、帖子这类**给人看**的成品时，
+   * 写完先调它查一遍，按返回的「怎么改」改完再交；自己拿不准一段文字像不像 AI 腔时也能随时调。
+   * 闲聊、代码、给自己看的分析不用查。
+   *
+   * 返回：综合分 0~100（越高越像 AI）+ 档位 + 五维分数 + 命中偏好词 + 逐条改法。
+   * 口径搬自 plugins/ai-flavor/index.js 的 detectAiFlavor，数值没动（scripts/check-ai-flavor.mjs 对账）。
+   */
+  {
+    name: 'check_ai_flavor',
+    description:
+      '查一段文字有没有「AI 味」：按朱雀风格启发式给五个维度打分（句长是否过于均匀、重复串、AI 偏好词、破折号/提示语冒号等标点痕迹、逻辑连词/段落同构），返回综合分 0~100（越高越像 AI）、命中词和逐条「怎么改」。'
+      + '【什么时候用】主人要你写文章、文案、通知、邮件、讲稿、帖子这类给人看的成品时，写完先调它（text 传整篇正文），照它给的改法改完再交；分高就改到分低。闲聊、代码、给自己看的分析不用查，分数也不用报给主人。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '要检查的整段文字（传全文，别只传一句；中文少于 60 字时分数只供参考）' },
+      },
+      required: ['text'],
+    },
+    run({ text }) {
+      const raw = String(text == null ? '' : text);
+      if (!raw.trim()) return 'ERROR：text 是空的，把要检查的正文放进 text 再调一次。';
+      return formatAiFlavorReport(detectAiFlavor(raw));
     },
   },
   sayTool,

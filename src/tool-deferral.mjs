@@ -56,6 +56,9 @@ export const CORE_TOOLS = new Set([
   'spawn_workers', 'ask_subagent', 'watch_worker',
   /* 交件 / 技能 */
   'send_file', 'use_skill',
+  /* 【2026-12-26 加】AI味检测：写东西时要随时调，参数就一个 text；收成存根会多一跳 expand_tools，
+   * 引导句「写完先调 check_ai_flavor」就悬空了。schema 很短，常驻成本可忽略。 */
+  'check_ai_flavor',
   /* 元工具：必须先能调它，才捞得回长尾 */
   'expand_tools',
 ]);

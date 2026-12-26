@@ -505,6 +505,24 @@ const WEB_FIRST_BLOCK = [
 ].join(String.fromCharCode(10));
 
 /**
+ * 【2026-12-26 加·写给人看的东西先查 AI 味】
+ *
+ * AI味检测从插件改成内置能力（工具 check_ai_flavor，见 tools.mjs）。工具描述了「什么时候用」，
+ * 但工具 schema 不会被模型逐条细读；这段是恒在的软引导，写文章/文案这类成品时催她先查再改。
+ *
+ * 为什么单独一段、由 buildSystemPrompt 按 featureOnFor(sessionId,'aiFlavor') 决定加不加：
+ * 关掉这个功能后她手里没有 check_ai_flavor，还催她「去查」只会让她编一个动作出来
+ * （与 WEB_FIRST_BLOCK 同一个道理）。
+ *
+ * 字数：约 137 字（含段后空行）。提示词硬预算 8700（scripts/check-prompt-facts.mjs:136），
+ * 加之前 8322 字，加完 8459 字 —— 余量约 240 字，再往提示词里加字前先看还剩多少。
+ */
+const AI_FLAVOR_BLOCK = [
+  '【写给人看的东西先查 AI 味】',
+  '· 主人要你写文章、文案、通知、邮件、讲稿、帖子里这种**给人看**的成品：写完先调 check_ai_flavor（text 传整篇正文），按它给的「怎么改」改完再交；分高就改到分低。闲聊、代码、给自己看的分析不用查；分数不用报给主人。',
+].join(String.fromCharCode(10));
+
+/**
  * 【2026-11-12 加·干完活的收尾必须有格式】
  *
  * 主人原话：「你看你最后一段话，这是你干完活后的总结，又臭又长」。
@@ -706,6 +724,12 @@ const parts = [
     try {
       if (featureOnFor(sessionId, 'web') !== false) parts.push(WEB_FIRST_BLOCK);
     } catch { parts.push(WEB_FIRST_BLOCK); }
+    /* 【2026-12-26 加】写文章/文案等给人看的成品时，先调 check_ai_flavor 查 AI 味再改。
+     * 只在【AI味检测】功能真开着时加 —— 关掉了她手里没这个工具，催她查只会让她编一个动作。
+     * 放在 WEB_FIRST_BLOCK 之后：两段都是「按功能关」的软引导，挨着放，稳定区前缀不变。 */
+    try {
+      if (featureOnFor(sessionId, 'aiFlavor') !== false) parts.push(AI_FLAVOR_BLOCK);
+    } catch { parts.push(AI_FLAVOR_BLOCK); }
     // 会话知识库·手路索引（主人 2026-11-14 钦点）：trigger 常驻，正文 know_search 现翻；空库不占字
     try { const _kidx = knowIndexBlock(); if (_kidx) parts.push(_kidx); } catch (e) {}
     // 「一次发多个工具」已并进 toolBlock，不再单独占一段（避免两处规矩打架）

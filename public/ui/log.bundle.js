@@ -7706,7 +7706,20 @@
         } catch (e) {
           return 0;
         }
-      })()
+      })(),
+      /**
+       * 【2026-12-26 加·折叠/压缩之后还能对上账的锚】
+       *
+       * 主人报「发『继续』后旧消息出现在它上面、历史里有两段一模一样的话、
+       * 一轮结束后我发的那两段又跑到最下面」。现场（裙摆鱼，08:19 发继续时触发折叠）：
+       * 历史被压成 136 条 / 44 turns，两条乐观气泡都没被抱空掉，kept 里带着
+       * 同一个过期的 rewindId，被 buildMerged 拼在清单最末尾画了两遍。
+       *
+       * 病根：pushLen 是**下标**，压缩一折，下标整体重排（继续从末尾挪到第 4 条），
+       * 老的 after(pushLen) 从 44 往后扫永远是空 —— 落盘判不出、孤儿也判不出。
+       * 记下入账那一刻的时间，收账时跟 user turn 自己的 ts 对（同一台机器同一个钟）。
+       */
+      createdAt: Date.now()
     };
     if (notes.length) notes = [];
     pendingUser = pendingUser.concat([item]);
@@ -7774,10 +7787,12 @@
     if (!list.length) return list;
     const arr = Array.isArray(turns) ? turns : [];
     const nz = (t) => norm(t && t.text);
+    const isSysUserText = (s) => /^〔程序自动插入|^（下面是程序自动生成|^【你派出去的 #|^【有别的会话里的我给你递了话】|^（同机伙伴「/.test(String(s || "").trim());
+    const TS_SLACK = 5e3;
     let lastUserText = "";
     for (let i = arr.length - 1; i >= 0; i--) {
       const t = arr[i];
-      if (t && t.role === "user") {
+      if (t && t.role === "user" && !isSysUserText(t.text)) {
         lastUserText = nz(t);
         break;
       }
@@ -7794,6 +7809,27 @@
     const keep = list.filter((p) => {
       const n = norm(p.text);
       if (!n) return false;
+      const createdAt = Number(p.createdAt);
+      if (Number.isFinite(createdAt) && createdAt > 0) {
+        let hit = false;
+        let newer = false;
+        let anyTs = false;
+        for (let i = 0; i < arr.length; i++) {
+          const t = arr[i];
+          if (!t || t.role !== "user" || isSysUserText(t.text)) continue;
+          const tt = nz(t);
+          const tts = Number(t.ts);
+          const hasTs = Number.isFinite(tts) && tts > 0;
+          if (!hasTs) continue;
+          anyTs = true;
+          if (tt && (tt === n || tt.endsWith(n) || n.endsWith(tt)) && tts >= createdAt - TS_SLACK) {
+            hit = true;
+            break;
+          }
+          if (tts >= createdAt + TS_SLACK) newer = true;
+        }
+        if (anyTs) return !(hit || newer);
+      }
       if (lastUserText && (lastUserText === n || lastUserText.endsWith(n))) return false;
       if (texts.some((t) => t === n || t.endsWith(n))) return false;
       const pl = Number(p.pushLen);

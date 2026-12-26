@@ -659,6 +659,19 @@ export function pushPendingUser(o) {
     pushLen: (() => {
       try { const t = logState().turns; return Array.isArray(t) ? t.length : 0; } catch (e) { return 0; }
     })(),
+    /**
+     * 【2026-12-26 加·折叠/压缩之后还能对上账的锚】
+     *
+     * 主人报「发『继续』后旧消息出现在它上面、历史里有两段一模一样的话、
+     * 一轮结束后我发的那两段又跑到最下面」。现场（裙摆鱼，08:19 发继续时触发折叠）：
+     * 历史被压成 136 条 / 44 turns，两条乐观气泡都没被抱空掉，kept 里带着
+     * 同一个过期的 rewindId，被 buildMerged 拼在清单最末尾画了两遍。
+     *
+     * 病根：pushLen 是**下标**，压缩一折，下标整体重排（继续从末尾挪到第 4 条），
+     * 老的 after(pushLen) 从 44 往后扫永远是空 —— 落盘判不出、孤儿也判不出。
+     * 记下入账那一刻的时间，收账时跟 user turn 自己的 ts 对（同一台机器同一个钟）。
+     */
+    createdAt: Date.now(),
   };
   if (notes.length) notes = [];
   pendingUser = pendingUser.concat([item]);
@@ -774,10 +787,14 @@ function dropLandedPending(list, turns) {
   if (!list.length) return list;
   const arr = Array.isArray(turns) ? turns : [];
   const nz = (t) => norm(t && t.text);
+  /* 【2026-12-26】程序自己塞的 user 消息（量线提醒 / 早期摘要 / 子 Agent 汇报）不是主人说的话，
+   * 算「最后一条主人的话」和「后来的主人话」时都要跳过 —— 它 ts 是 0，还会把锚认歪。 */
+  const isSysUserText = (s) => /^〔程序自动插入|^（下面是程序自动生成|^【你派出去的 #|^【有别的会话里的我给你递了话】|^（同机伙伴「/.test(String(s || '').trim());
+  const TS_SLACK = 5000;   // 入账到落盘之间的钟差容忍（同一台机器，正常几十毫秒）
   let lastUserText = '';
   for (let i = arr.length - 1; i >= 0; i--) {
     const t = arr[i];
-    if (t && t.role === 'user') { lastUserText = nz(t); break; }
+    if (t && t.role === 'user' && !isSysUserText(t.text)) { lastUserText = nz(t); break; }
   }
   const texts = arr.slice(-6).map(nz).filter(Boolean);
   /* 【2026-11-12 加·孤儿账收容】push 之后的 user turn（带下标），给两条新规矩用 */
@@ -792,6 +809,34 @@ function dropLandedPending(list, turns) {
   const keep = list.filter((p) => {
     const n = norm(p.text);
     if (!n) return false;
+    /* ── 【2026-12-26 加·按时间对账】压缩/折叠会把 turns 整体重排、下标全变，
+     * pushLen 那套下标判据对不上（裙摆鱼实锤：两条乐观气泡永不被收、每轮被拼到最下面）。
+     * 带 createdAt 的账改拿 user turn 自己的 ts 对（压小后「继续」可能被挤进末尾 6 条，
+     * 所以连末尾窗口那两条也要让位于时间判据；老账没有 createdAt 才走原判据）：
+     *   ① 历史里存在同文 user、且 ts 不早于入账时刻（容 5s 钟差）→ 就是它落盘了 → 收；
+     *      老的同文（更早的「继续」）ts 早于入账时刻 → 不算，不误吞新发的那句。
+     *   ② 历史里已经落了明显更晚的主人话（ts ≥ 入账 + 5s）而自己没对上 → 上一轮/被折叠
+     *      带走的孤儿账 → 收（否则永远挂在最底下）。
+     *   ③ 都对不上 → 还在等落盘，留着（刚发出去那一拍要画乐观气泡）。
+     * 只有历史里一条 user ts 都没有（极老数据）时才退回下面那套下标判据。 */
+    const createdAt = Number(p.createdAt);
+    if (Number.isFinite(createdAt) && createdAt > 0) {
+      let hit = false;
+      let newer = false;
+      let anyTs = false;
+      for (let i = 0; i < arr.length; i++) {
+        const t = arr[i];
+        if (!t || t.role !== 'user' || isSysUserText(t.text)) continue;
+        const tt = nz(t);
+        const tts = Number(t.ts);
+        const hasTs = Number.isFinite(tts) && tts > 0;
+        if (!hasTs) continue;
+        anyTs = true;
+        if (tt && (tt === n || tt.endsWith(n) || n.endsWith(tt)) && tts >= createdAt - TS_SLACK) { hit = true; break; }
+        if (tts >= createdAt + TS_SLACK) newer = true;
+      }
+      if (anyTs) return !(hit || newer);
+    }
     if (lastUserText && (lastUserText === n || lastUserText.endsWith(n))) return false;
     if (texts.some((t) => t === n || t.endsWith(n))) return false;
     /* 新规矩只对带 pushLen 的账生效（老账没有这个字段，走原判据） */

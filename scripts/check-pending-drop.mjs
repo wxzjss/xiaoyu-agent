@@ -121,5 +121,65 @@ ok('⑦ 非数组不出错', drop(pend, null).length === 1);
   ok('⑫ 无 pushLen 的老账走原判据（不误吞）', drop(p, turns).length === 1);
 }
 
+/* ── 2026-12-26 加·折叠/压缩重排下标之后还能对上账（裙摆鱼实锤）──────
+ * 主人报：发「继续」时触发折叠，历史 136 条 / 44 turns 重排，01:45 那句和
+ * 08:19 的「继续」两条乐观气泡一直留在 pendingUser，被拼在清单最末尾画两遍。
+ * 修法：带 createdAt 的账改拿 user turn 的 ts 对（老的同文 ts 早于入账不算）。 */
+
+/* ⑬ 压缩后「继续」被挪到前面、pushLen 比 turns 长度还大 → 仍要收掉 */
+{
+  const p = [{ id: 'p3', text: '继续', pushLen: 70, createdAt: 1798244352200 }];
+  const turns = [
+    { role: 'assistant', text: '旧摘要后的回复' },
+    { role: 'user', text: '继续', ts: 1798244352272 },
+    { role: 'assistant', text: '新回答', ts: 1798244358028 },
+  ];
+  ok('⑬ 折叠后同文 turn 挪到前面（ts 对得上）→ 收掉', drop(p, turns).length === 0, '剩 ' + drop(p, turns).length);
+}
+
+/* ⑭ 旧账：01:45 那句已被折进存档，历史里只剩更晚的主人话 → 当孤儿收掉 */
+{
+  const p = [{ id: 'p2', text: '我希望在我的电脑电量到10%以下后，那么我希望可以准备收工了', pushLen: 200, createdAt: 1798220745000 }];
+  const turns = [
+    { role: 'assistant', text: '收工回复' },
+    { role: 'user', text: '继续', ts: 1798244352272 },
+    { role: 'assistant', text: '接着干', ts: 1798244358028 },
+  ];
+  ok('⑭ 旧账被折叠带走、已有更晚的主人话 → 孤儿收掉（不再挂最底下）', drop(p, turns).length === 0, '剩 ' + drop(p, turns).length);
+}
+
+/* ⑮ 隔了很久又说同一句「继续」→ 旧同文 ts 早于入账，不能把新发的吞掉 */
+{
+  const p = [{ id: 'p9', text: '继续', pushLen: 44, createdAt: 1798249000000 }];
+  const turns = [
+    { role: 'user', text: '继续', ts: 1798244352272 },
+    { role: 'assistant', text: '上一轮回答', ts: 1798244358028 },
+  ];
+  ok('⑮ 隔了很久再发同一句、新句还没落盘 → 留着（不误吞）', drop(p, turns).length === 1, '剩 ' + drop(p, turns).length);
+}
+
+/* ⑯ 新发的那句刚落盘（ts 跟入账几乎同时）→ 收掉 */
+{
+  const p = [{ id: 'p9', text: '继续', pushLen: 44, createdAt: 1798249000200 }];
+  const turns = [
+    { role: 'user', text: '继续', ts: 1798244352272 },
+    { role: 'assistant', text: '上一轮回答', ts: 1798244358028 },
+    { role: 'user', text: '继续', ts: 1798249000272 },
+    { role: 'assistant', text: '新一轮回答', ts: 1798249001028 },
+  ];
+  ok('⑯ 旧同文在前、新同文 ts 对得上 → 收掉', drop(p, turns).length === 0, '剩 ' + drop(p, turns).length);
+}
+
+/* ⑰ 程序塞的「量线提醒」user 消息 ts=0，不能当最后一条主人的话、也不能算更晚 */
+{
+  const p = [{ id: 'p5', text: '再看看', pushLen: 44, createdAt: 1798249000000 }];
+  const turns = [
+    { role: 'user', text: '再看看', ts: 1798249000100 },
+    { role: 'assistant', text: '好', ts: 1798249000500 },
+    { role: 'user', text: '〔程序自动插入的量线提醒 · 不是主人说的话〕〔量线 30%〕xxx', ts: 0 },
+  ];
+  ok('⑰ 量线提醒不干扰收账', drop(p, turns).length === 0, '剩 ' + drop(p, turns).length);
+}
+
 console.log('\n' + pass + ' 过 / ' + fail + ' 挂');
 process.exit(fail ? 1 : 0);

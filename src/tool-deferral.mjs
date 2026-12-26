@@ -37,39 +37,26 @@
 
 /** 常驻工具：这些一轮里随时可能用到，剥掉 schema 得不偿失。 */
 export const CORE_TOOLS = new Set([
-  /* 读 */
-  /* 【2026-11-29 修·两个幽灵名】原来这行写的是
-   *     'read_file', 'list_dir', 'search_files', 'glob_files', 'grep_files', 'find_files'
-   * 其中 `glob_files` / `grep_files` **根本不存在**（真实的叫 `find_files` / `search_files`，
-   * 已经在这一行里了）。留着无害 —— 不存在的名字永远命中不了 —— 但它说明
-   * 这张表从来没跟真实工具表对过一次账。哪天有人照着它去找 `glob_files`，
-   * 会以为工具丢了。现在由 check-tool-deferral 对账钉死。 */
+  /* 【2026-12-26 · Claude Code 化收口】常驻集从 29 个压到 18 个。
+   * 蓝本是 Claude Code 的核心工具面：Read/Edit/Write/Glob/Grep/Bash/Todo/WebFetch/WebSearch/Task/Skill。
+   * 其余能力一个没删，都能用 expand_tools 展开（会多一跳，但每轮省下一大截 schema）。
+   * 移出常驻：note / memory_pin / ask_peer / list_peers / read_peer_mail / spawn_worker /
+   * tell_worker / list_workers / say / restart_self。 */
+  /* 读 / 搜 */
   'read_file', 'list_dir', 'search_files', 'find_files',
-  /* 写 */
-  /**
-   * 【2026-11-29 补·edit_file 必须在常驻里】
-   *
-   * 它是最高频的改文件手段，而 CORE 里原来只有 `write_file`。
-   * 后果不是"不能用"，是**被迫绕路**：模型要改一处，要么先花一轮 expand_tools
-   * 把参数展开，要么退化成 write_file 整份重写 —— 后者既费 token 又容易
-   * 把没打算动的部分改坏，正是这个项目反复骂过的毛病。
-   *
-   * 判据：凡是「一轮里会被反复用到、且参数不看就会写错」的，都该常驻。
-   */
+  /* 写 / 改 */
   'edit_file', 'write_file', 'run_command',
-  /* 进程 */
-  'plan', 'note',
-  /* 记忆 */
-  'memory_add', 'memory_pin', 'memory_search',
+  /* 清单 */
+  'plan',
+  /* 记忆（主人要求每轮都要能随手记一笔） */
+  'memory_add', 'memory_search',
   /* 网 */
   'web_search', 'fetch_url',
-  /* 派活 */
-  'spawn_worker', 'spawn_workers', 'list_workers', 'tell_worker', 'watch_worker', 'ask_subagent',
-  /* 说话 / 交件 */
-  'say', 'send_file',
-  /* 杂 */
-  'use_skill', 'restart_self', 'ask_peer', 'list_peers', 'read_peer_mail',
-  /* 元工具 */
+  /* 派活 / 看进度 */
+  'spawn_workers', 'ask_subagent', 'watch_worker',
+  /* 交件 / 技能 */
+  'send_file', 'use_skill',
+  /* 元工具：必须先能调它，才捞得回长尾 */
   'expand_tools',
 ]);
 

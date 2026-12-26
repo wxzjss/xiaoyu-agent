@@ -40,17 +40,25 @@ import java.nio.charset.StandardCharsets;
 public final class ToolLoop {
 
     /**
-     * 最多几轮「调用工具 → 再问」。
+     * 最多几轮「调用工具 → 再问」；0 = 不限轮。
      *
-     * 【1.1.27 改·主人报「干一段时间就自动停了」】原来是 6 轮 —— 稍微复杂一点的活
-     * （查资料 + 写文件 + 改 + 验证）6 轮根本不够，撞顶后还把最后一段话当结论静默交出去，
-     * 看起来就是「干到一半自己停了」。桌面端默认是不限轮（MAX_ROUNDS=unlimited），
-     * 手机这边放宽到 24 轮（够一轮完整调查），撞顶时给明确交代（见 run() 末尾）。
-     * 真正的死循环保护还在：24 轮、每轮最多 3 个调用、单次请求 180 秒超时。
+     * 【1.1.29 改·主人：不要限制她】原来是 6 → 24 轮，结果还是「干一会儿就自己停了」。
+     * 桌面端本来就不限轮（MAX_ROUNDS=unlimited），手机这边对齐：**不限轮数**。
+     * 死循环不靠死轮数刹，靠空转保护：连续 {@link #IDLE_ROUNDS} 轮 **且**
+     * {@link #IDLE_MS} 毫秒都没有任何进展（没写出/改出东西、也没给出实质正文）才停，
+     * 停的时候明说是空转刹的（不是干完了）。有进展就永远不停。
      */
-    private static final int MAX_ROUNDS = 24;
-    /** 单轮最多执行几个工具调用 */
-    private static final int MAX_CALLS = 3;
+    private static final int MAX_ROUNDS = 0;
+    /** 空转保护：连续这么多轮没有任何进展才算空转 */
+    private static final int IDLE_ROUNDS = 20;
+    /** 空转保护：且至少经过这么久（毫秒）—— 跟桌面 src/harness/idle-stop.mjs 同一口径（20 圈 / 10 分钟，两个条件同时满足） */
+    private static final long IDLE_MS = 10 * 60 * 1000L;
+    /** 算「有进展」的工具：写/改/删/移文件、下载、发给主人、存技能、造工具 */
+    private static final java.util.Set<String> PROGRESS_TOOLS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "write_file", "delete_file", "move_file", "make_dir", "download_file", "send_file",
+            "save_skill", "forge_tool", "drop_forged_tool"));
+    /** 单轮最多执行几个工具调用（超额的只回一条说明，不执行） */
+    private static final int MAX_CALLS = 8;
     /** 单个工具结果回填给模型时的字数上限 */
     private static final int TOOL_RESULT_LIMIT = 4000;
     /** 模型只思考不吐正文时的兜底回复（不是最终答案，调用方会再问一次） */
@@ -201,7 +209,10 @@ public final class ToolLoop {
      */
     public String run() throws Exception {
         String lastText = "";
-        for (int round = 0; round < MAX_ROUNDS; round++) {
+        /* 【1.1.29 加·空转保护】不限轮数之后得有刹车：连续多轮没进展且时间也够了才停 */
+        long lastProgressAt = System.currentTimeMillis();
+        int idleRounds = 0;
+        for (int round = 0; MAX_ROUNDS <= 0 || round < MAX_ROUNDS; round++) {
             if (cancel.cancelled()) throw new CancelledException();
             this.round = round;
             if (listener != null) listener.onRoundStart(round);
@@ -250,6 +261,7 @@ public final class ToolLoop {
             messages.put(assistant);
 
             int executed = 0;
+            boolean progressed = text != null && text.trim().length() > 18;
             for (int i = 0; i < toolCalls.length(); i++) {
                 if (cancel.cancelled()) throw new CancelledException();
                 JSONObject call = toolCalls.optJSONObject(i);
@@ -271,6 +283,8 @@ public final class ToolLoop {
 
                 if (listener != null) listener.onTool(name, summarize(name, rawArgs));
                 String result = execute(name, rawArgs);
+                /* 【1.1.29 加·空转保护】写类工具做成了 = 有进展 */
+                if (PROGRESS_TOOLS.contains(name) && result != null && !result.startsWith("失败")) progressed = true;
                 /* 【1.1.24 改】给界面带原始参数 + 完整结果（灰字点开能看内容） */
                 if (listener != null) listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, result);
 
@@ -280,10 +294,26 @@ public final class ToolLoop {
                         .put("content", result));
             }
             if (listener != null) listener.onRoundDone(round);
+
+            /* 【1.1.29 加·空转保护】有进展就清零；没进展才累计，两个条件都满足才刹停 */
+            if (progressed) {
+                lastProgressAt = System.currentTimeMillis();
+                idleRounds = 0;
+            } else {
+                idleRounds++;
+            }
+            long sinceProgress = System.currentTimeMillis() - lastProgressAt;
+            if (idleRounds >= IDLE_ROUNDS && sinceProgress >= IDLE_MS) {
+                String idleNote = "（这一轮我原地转了一阵子：连续 " + idleRounds + " 圈、约 "
+                        + Math.max(1, sinceProgress / 60000) + " 分钟都没写出东西、也没回你话。"
+                        + "判断是空转，自动停在这儿了 —— 不是干完了。"
+                        + "你回我一句「继续」或者告诉我该往哪走，我就接着来。）";
+                return lastText.isEmpty() ? idleNote : lastText + "\n\n" + idleNote;
+            }
         }
         /**
-         * 轮数用完了还在想调工具 —— 把手上最后一段话交出去，但**明说**是撞了轮数上限，
-         * 不能像以前那样只有一句「我继续」就静默收尾（主人会以为「干一半自己停了」）。
+         * 轮数上限（只有把 MAX_ROUNDS 改回正数才会走到这儿）—— 把手上最后一段话交出去，
+         * 并**明说**是撞了轮数上限，不能静默收尾（主人会以为「干一半自己停了」）。
          */
         String capNote = "（这一轮工具调用已经到上限 " + MAX_ROUNDS + " 轮，先停在这里。"
                 + "要我接着做就回一句「继续」。）";

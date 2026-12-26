@@ -5,7 +5,7 @@
     三个孩子都 gravity=BOTTOM，按钮宽度变化时同步输入框左右让位
   · 短句气泡不再无故折行（「小鱼在呢！」）：tuneBubbleMinWidth 按实际文本兜底，
     挂 TextWatcher 让流式 setText 也重算；长句仍受 82% 屏宽约束
-  · 手机工具循环轮数 6 → 24，撞顶时明确交代（不再「干一半自己停了」）
+  · 手机工具循环轮数不限（原 24，主人：不要限制她）；靠空转保护刹车（20 圈且 10 分钟无进展）
   · 版本号 1.1.27 / versionCode 65
 """
 import re
@@ -169,13 +169,22 @@ ok("长句仍受 82% 屏宽约束（check_ui115 C1 的前提没被破坏）",
 print()
 print("== 三、工具循环不再「干一段时间就自己停」 ==")
 m = re.search(r"MAX_ROUNDS\s*=\s*(\d+)", loop)
-ok("ToolLoop.MAX_ROUNDS 放宽到 ≥ 20（当前 6 轮太容易撞顶）",
-   m is not None and int(m.group(1)) >= 20, "轮数上限还是小的")
-ok("撞顶时明确交代（capNote：已到上限 / 回「继续」）",
-   "capNote" in loop and "已经到上限" in loop and "继续" in loop,
+ok("ToolLoop.MAX_ROUNDS = 0（不限轮；主人：不要限制她）",
+   m is not None and int(m.group(1)) == 0, "还有固定轮数上限")
+ok("不限轮的循环条件写对了（MAX_ROUNDS <= 0 || round < MAX_ROUNDS）",
+   "MAX_ROUNDS <= 0 || round < MAX_ROUNDS" in loop, "轮数闸没真正放开")
+ok("空转保护还在（连续 IDLE_ROUNDS 轮且 IDLE_MS 毫秒没进展才刹停）",
+   "IDLE_ROUNDS = 20" in loop and "IDLE_MS = 10 * 60 * 1000L" in loop
+   and "idleRounds >= IDLE_ROUNDS && sinceProgress >= IDLE_MS" in loop,
+   "不限轮之后没有空转刹车")
+ok("空转刹停时明说是空转（不是干完了）",
+   "空转" in loop and "不是干完了" in loop and "继续" in loop,
+   "空转停得不明不白")
+ok("撞轮数上限时仍明确交代（capNote：已到上限 / 回「继续」）",
+   "capNote" in loop and "已经到上限" in loop,
    "撞顶还是静默收尾，看着像自己停了")
 ok("死循环保护还在（单轮工具上限 + 单请求超时）",
-   "MAX_CALLS = 3" in loop and "setReadTimeout(180000)" in loop,
+   re.search(r"MAX_CALLS\s*=\s*\d+", loop) is not None and "setReadTimeout(180000)" in loop,
    "保护拆没了")
 
 print()

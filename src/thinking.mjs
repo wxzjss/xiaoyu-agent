@@ -47,18 +47,19 @@ const FILE = join(config.dataDir, '.state', 'thinking.json');
  */
 export const LEVELS = [
   /**
-   * 【2026-11-17 主人要求·加「自动」档并设为默认】
+   * 【2026-12-26 主人要求·「自动」改名「默认」，语义改成「按模型上游自带档位」】
    *
-   * 原话：「增加一个自动档，并设置默认思考强度为自动档」
+   * 原话：「把思考强度里的【自动】改为【默认】（如果选这个，会按照该模型上游本身
+   * 给其设置的思考档位来）」
    *
-   * 这一档**不发固定 effort**，而是每轮按「这轮有没有工具」现算：
-   *   · 带工具（要干活、要读文件、要跑回归）→ high，想清楚再动手
-   *   · 纯聊天（没工具）→ low，便宜又快
-   * 算出来的结果才发给网关，所以网关永远看不到 'auto' 这个字面值。
+   * 原来这一档是本地策略：每轮按「这轮有没有工具」现算成 high / low 再发给网关。
+   * 现在改回它本该有的样子 —— **一个字段都不发**，上游收不到 reasoning_effort /
+   * thinking / enable_thinking 时就用它自己给这个模型配的思考档位。
+   * 内部 id 仍叫 'auto'：老会话、老配置盘上存的都是 'auto'，改名会让它们全部失配。
    *
-   * 放在第一位：界面按数组顺序画选项，自动在最上面最顺手。
+   * 放在第一位：界面按数组顺序画选项，最上面最顺手。
    */
-  { id: 'auto', name: '自动', desc: '干活用高，闲聊用低' },
+  { id: 'auto', name: '默认', desc: '按模型上游自带档位' },
   { id: 'off', name: '关', desc: '不思考，最快' },
   { id: 'low', name: '低', desc: '简单对话，省钱快' },
   { id: 'medium', name: '中', desc: '速度深度折中' },
@@ -67,8 +68,8 @@ export const LEVELS = [
   { id: 'max', name: '最高', desc: '重任务，舍得花时间' },
 ];
 
-/** 默认档位。主人 2026-11-17 钦点：默认走自动。 */
-export const DEFAULT_LEVEL = 'auto';
+/** 默认档位。11-17 钦点过「自动」；【2026-12-26 主人改回】新会话默认「低」。 */
+export const DEFAULT_LEVEL = 'low';
 
 /**
  * 老配置里的档位怎么落到这六档上。
@@ -83,12 +84,10 @@ export function normalizeLevel(v) {
   const s = String(v ?? '').trim();
   if (['auto', 'off', 'low', 'medium', 'high', 'xhigh', 'max'].includes(s)) return s;
   if (s === 'minimal') return 'low';
-  /* 【2026-11-15 主人报·新建会话显示「高」、展开勾的却是「关」】
-   * 这里原来把「空 / 认不出的」一律落到 off —— 跟文件头上「默认高」的约定
-   * 自相矛盾：显示读的是默认高，勾选读的是这里回的 off，于是两处对不上。
-   *
-   * 【2026-11-17 改】默认改成 auto（主人钦点），空值/认不出的都落到 auto。
-   * 显式存着 'off' 的不动，那是主人自己选的关。 */
+  /* 【2026-12-26 改】老值 'on' 的语义是「开思考、不指定强度」——
+   * 正好等于现在的「默认」档（什么都不发，听上游自己的档位），归 'auto'。
+   * 空 / 认不出的一律落 DEFAULT_LEVEL（现在 = 低）。 */
+  if (s === 'on') return 'auto';
   return DEFAULT_LEVEL;
 }
 
@@ -427,30 +426,27 @@ function asEndpoint(target) {
 }
 
 /**
- * 把 auto 解析成具体档位。
+ * 把配置里的档位解析成「这一轮真正要发给网关的档位」。
  *
- * 【2026-11-17 主人要求·自动档恢复并设为默认】
+ * 【2026-12-26 主人改·「默认」档 = 按模型上游自带档位】
  *
- * 这一档原来是死的：函数体里 `void ctx` 直接把上下文扔了，只剩 normalizeLevel，
- * 而 LEVELS 里又没有 auto —— 界面上根本选不到，代码里残留的注释和 ctx 参数
- * 是它曾经存在过的痕迹。现在真的把它做出来。
+ * 原话：「把思考强度里的【自动】改为【默认】（如果选这个，会按照该模型上游
+ * 本身给其设置的思考档位来）」
  *
- * 判据（两档，够用且可预测）：
- *   · 这轮要调工具 / 带着工具 → high（干活得想清楚，读文件、跑回归都算）
- *   · 纯聊天                   → low（便宜又快，别为一句闲话烧思考）
+ * 所以 'auto'（界面上的「默认」）解析成 **null** —— 调用方拿到 null 就
+ * 一个思考字段都不发（withEffort(null) → fields 为空），上游用它自己给这个
+ * 模型配的档位。原来「按有没有工具现算成 high/low」的逻辑已经删掉。
  *
- * 显式选了的档位原样返回，auto 只影响「没自己选过」的情况。
+ * 显式选了的档位原样返回。
  *
  * @param {string} level 配置里的档位（可能是 auto）
- * @param {{hasTools?:boolean, toolHeavy?:boolean}} ctx
- * @returns {string} 具体的六档之一（永远不会返回 auto）
+ * @param {{hasTools?:boolean, toolHeavy?:boolean}} [_ctx] 保留参数位（老调用点还在传）
+ * @returns {string|null} 具体档位；'auto'（默认）→ null（什么都不发）
  */
-export function resolveLevel(level, ctx = {}) {
+export function resolveLevel(level, _ctx = {}) {
   const lv = normalizeLevel(level);
-  if (lv !== 'auto') return lv;
-  /* 干活判定：这一轮带工具就算「要动手」。toolHeavy 留给以后想更细地分档时用。 */
-  const working = Boolean(ctx && (ctx.hasTools || ctx.toolHeavy));
-  return working ? 'high' : 'low';
+  if (lv === 'auto') return null;
+  return lv;
 }
 
 /**
@@ -511,10 +507,12 @@ export function fieldsForLevel(level, ep = null) {
    * 剩下的一律先换算成七档之一，别把 on / minimal 这些老值漏给网关。
    * （medium / xhigh 自 11-16 起是真档位，不再是「老值」。）
    *
-   * 【2026-11-17】auto 走到这儿说明调用方没先 resolveLevel —— 不能把字面值
-   * 'auto' 发给网关（没有一家认）。这里按「不知道这轮干不干活」保守当聊天，
-   * 落 low。正常路径都会先 resolveLevel，这里只是兜底。 */
-  const lv = normalizeLevel(level) === 'auto' ? 'low' : normalizeLevel(level);
+   * 【2026-12-26】'auto'（界面上的「默认」）= 什么都不发，让上游用它自己
+   * 给这个模型配的档位。以前这里兜底成 low，现在不能兜了 —— 主人要的就是
+   * 「别替他发，听上游的」。 */
+  const norm = normalizeLevel(level);
+  if (norm === 'auto') return { fields: {}, mode: 'on' };
+  const lv = norm;
   const fmt = thinkingFormatOf(ep);
 
   if (lv === 'off') {

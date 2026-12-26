@@ -32,10 +32,13 @@ const mod = await import('../src/thinking.mjs');
 // ── ① 七档（2026-11-17 加回「自动」） ──────────────────────
 const ids = mod.LEVELS.map((l) => l.id);
 t.ok('档位正好七个', mod.LEVELS.length === 7, ids.join(','));
-t.ok('就是 自动/关/低/中/高/超高/最高', ids.join(',') === 'auto,off,low,medium,high,xhigh,max', ids.join(','));
-/* 自动排第一位：界面按数组顺序画选项，主人最常选的那个放最上面 */
-t.ok('自动排第一个', ids[0] === 'auto', ids[0]);
-t.ok('默认档位就是自动', mod.DEFAULT_LEVEL === 'auto', mod.DEFAULT_LEVEL);
+t.ok('就是 默认/关/低/中/高/超高/最高', ids.join(',') === 'auto,off,low,medium,high,xhigh,max', ids.join(','));
+/* 默认档排第一位：界面按数组顺序画选项，最上面最顺手 */
+t.ok('默认档排第一个', ids[0] === 'auto', ids[0]);
+/* 【2026-12-26 主人改】「自动」改名「默认」（语义=按模型上游自带档位）；新会话默认「低」 */
+t.ok('auto 档的显示名是「默认」', mod.LEVELS[0].name === '默认', mod.LEVELS[0].name);
+t.ok('auto 档的描述写明按上游自带档位', /上游/.test(mod.LEVELS[0].desc), mod.LEVELS[0].desc);
+t.ok('全局默认档位是 low', mod.DEFAULT_LEVEL === 'low', mod.DEFAULT_LEVEL);
 
 const sessionIds = (endpoint) => mod.sessionLevelsFor(endpoint).map(({ id }) => id).join(',');
 const deepSeek = { baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-flash' };
@@ -70,18 +73,33 @@ const CASES = [
   ['auto', 'auto'], ['off', 'off'], ['low', 'low'], ['medium', 'medium'],
   ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max'],
   ['minimal', 'low'],
-  ['on', 'auto'], ['', 'auto'], ['胡说八道', 'auto'],
+  ['on', 'auto'], ['', 'low'], ['胡说八道', 'low'],
 ];
 for (const [input, want] of CASES) {
   const got = mod.normalizeLevel(input);
   t.ok('老值 ' + JSON.stringify(input) + ' → ' + want, got === want, got);
 }
 
-// ── ③ auto 真的会按「干不干活」解析成具体档位 ──────────────────
-t.ok('auto + 有工具 → high', mod.resolveLevel('auto', { hasTools: true }) === 'high');
-t.ok('auto + 没工具 → low', mod.resolveLevel('auto', { hasTools: false }) === 'low');
-t.ok('auto + toolHeavy → high', mod.resolveLevel('auto', { toolHeavy: true }) === 'high');
-t.ok('auto + 空 ctx → low（当聊天）', mod.resolveLevel('auto', {}) === 'low');
+// ── ③ auto（默认）解析成 null = 一个思考字段都不发，听上游自己的档位 ──
+t.ok('auto + 有工具 → null（不发，听上游）', mod.resolveLevel('auto', { hasTools: true }) === null);
+t.ok('auto + 没工具 → null（不发，听上游）', mod.resolveLevel('auto', { hasTools: false }) === null);
+t.ok('auto + toolHeavy → null（不发，听上游）', mod.resolveLevel('auto', { toolHeavy: true }) === null);
+t.ok('auto + 空 ctx → null', mod.resolveLevel('auto', {}) === null);
+for (const fmtEp of [
+  { baseURL: 'https://api.openai.com/v1', model: 'x' },
+  { baseURL: 'https://api.deepseek.com/v1', model: 'x' },
+  { baseURL: 'https://open.bigmodel.cn/api/paas/v4', model: 'x' },
+  { baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'x' },
+]) {
+  const f = mod.fieldsForLevel('auto', fmtEp).fields;
+  t.ok('默认档对 ' + fmtEp.baseURL + ' 一个思考字段都不发', Object.keys(f).length === 0, JSON.stringify(f));
+  const w = mod.withEffort({ model: 'x', messages: [] }, 'auto', fmtEp).body;
+  t.ok('默认档 withEffort 不改请求体', Object.keys(w).join(',') === 'model,messages', Object.keys(w).join(','));
+}
+{
+  const w = mod.withEffort({ model: 'x', messages: [] }, null, { baseURL: 'https://api.openai.com/v1', model: 'x' }).body;
+  t.ok('withEffort(null) 一个字段都不加', Object.keys(w).join(',') === 'model,messages', Object.keys(w).join(','));
+}
 /* 显式选的档位一个字都不许被 auto 逻辑改动 */
 for (const lv of ['off', 'low', 'medium', 'high', 'xhigh', 'max']) {
   t.ok('显式 ' + lv + ' 原样返回', mod.resolveLevel(lv, { hasTools: true }) === lv);
@@ -115,10 +133,13 @@ t.ok('EFFORT_ORDER 是 low→medium→high→xhigh→max',
 const fb = html.slice(html.indexOf('const FALLBACK_LEVELS'), html.indexOf('const FALLBACK_LEVELS') + 800);
 const fbIds = [...fb.matchAll(/id:\s*'([a-z]+)'/g)].map((m) => m[1]);
 t.ok('前端兜底表也是七个', fbIds.join(',') === 'auto,off,low,medium,high,xhigh,max', fbIds.join(','));
-t.ok('前端初始值也是 auto（别先闪一下别的档）', /level:\s*'auto'/.test(html));
+t.ok('前端初始值是 low（跟新会话默认一致，别先闪一下别的档）', /level:\s*'low'/.test(html));
+t.ok('前端「默认」档名与后端一致', fb.includes("name: '默认'"), fb.slice(0, 200));
+t.ok('前端「默认」档描述与后端一致', fb.includes("desc: '按模型上游自带档位'"), fb.slice(0, 200));
+t.ok('前端不再把「自动」当选项名', !fb.includes("name: '自动'"));
 
-// ── ⑧ 新会话默认档位 = auto ──────────────────────────────────
-t.ok('新会话默认档位是 auto', /const NEW_SESSION_DEFAULT_LEVEL = 'auto'/.test(srv));
+// ── ⑧ 新会话默认档位 = low（2026-12-26 主人改回） ─────────────
+t.ok('新会话默认档位是 low', /const NEW_SESSION_DEFAULT_LEVEL = 'low'/.test(srv));
 t.ok('新会话落盘用常量而不是硬编码 low', !/setOverride\(id, \{ level: 'low' \}\)/.test(srv));
 
 // ── ⑨ 「值不被认」能降一档（xhigh 在官方 OpenAI 会 400） ────────

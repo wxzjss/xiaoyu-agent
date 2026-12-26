@@ -10519,7 +10519,7 @@ const server = createServer(async (req, res) => {
      *
      * 注意是**会话级覆盖**（session-overrides.json），不是改全局默认 ——
      * 右上角「模型」面板里给这个模型设的那一档一个字都不动，老会话也都不受影响；
-     * 只有从此以后新建出来的会话，左上角一开是「自动」。
+     * 只有从此以后新建出来的会话，左上角一开是「低」（12-26 起；见 NEW_SESSION_DEFAULT_LEVEL）。
      * 主人当然还能在左上角随手换，换了就按他选的记（下次打开还是他选的那档）。 */
     try { setOverride(id, { level: NEW_SESSION_DEFAULT_LEVEL }); } catch (e) {
       console.warn('[override] 新会话默认思考强度没设上（不影响使用）：', String(e?.message ?? e));
@@ -10672,7 +10672,7 @@ const server = createServer(async (req, res) => {
     } catch (err) {
       console.warn('[memory] 分支记忆没继承成：', String(err?.message ?? err));
     }
-    /* 分支 = 这一段对话接着往下长，思考强度也跟着原会话走（没记过就按新会话默认「自动」） */
+    /* 分支 = 这一段对话接着往下长，思考强度也跟着原会话走（没记过就按新会话默认「低」） */
     try {
       const _ov = getOverride(id);
       setOverride(newId, _ov.level ? { level: _ov.level } : { level: NEW_SESSION_DEFAULT_LEVEL });
@@ -16373,17 +16373,15 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
 });
 
 /**
- * 【2026-11-15 主人钦点】新建会话的默认思考强度「低」。
- * 【2026-11-17 主人改口·改成「自动」】
+ * 新建会话的默认思考强度。
  *
- * 原话：「增加一个自动档，并设置默认思考强度为自动档」
- *
- * 11-15 那次定的是「低」，今天明确要求默认「自动」—— 新指令覆盖旧指令。
- * 自动档的语义见 thinking.mjs 的 resolveLevel：每轮按有没有工具现算
- * （干活→高、闲聊→低），所以它比写死「低」更贴合实际。
+ * 历史：11-15 定「低」→ 11-17 改「自动」→ 【2026-12-26 主人改回「低」】
+ * 原话：「我发现每次开新会话时，左上角的思考强度是【自动】，我希望每次开新会话
+ * 时的思考强度默认为【低】」。
+ * （「自动」这一档同时被改名为「默认」，语义是「按模型上游自带档位」，不再当默认。）
  * 只影响新会话；右上角给模型设的全局档、以及所有老会话都不动。
  */
-const NEW_SESSION_DEFAULT_LEVEL = 'auto';
+const NEW_SESSION_DEFAULT_LEVEL = 'low';
 
 /**
  * 退出前通知外面一声（服务句柄上的 on('exit')）。

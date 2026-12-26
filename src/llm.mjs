@@ -788,8 +788,8 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
   if (temperature !== undefined) body.temperature = temperature;
 
   /**
-   * 思考档位：模型自己的设置优先，否则用全局；auto 按这轮有没有工具现算。
-   * 有工具 = 要干活，给 high；纯聊天给 low。
+   * 思考档位：模型自己的设置优先，否则用全局；「默认」(auto) 解析成 null = 一个思考字段都不发，
+   * 由上游用它自己给这个模型配的档位（见 thinking.mjs 的 resolveLevel）。
    *
    * 关键：**关档位必须显式发 thinking:{type:disabled}**，不能靠省略字段——
    * 这个网关省略字段就是默认开思考（详见 thinking.mjs 的 fieldsForLevel）。

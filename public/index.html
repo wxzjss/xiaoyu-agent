@@ -23453,21 +23453,19 @@ const r429Sw = document.getElementById('r429Sw');
 const r429Now = document.getElementById('r429Now');
 const optHint = document.getElementById('optHint');
 
-/* 【2026-11-17】初始值跟后端一致落到 auto —— 原来写 'off'，接口慢一步时
- * 顶栏会先闪一下「关」，然后才被真实值覆盖，看着像自己变了。 */
-let thinkState = { level: 'auto', perModel: {}, levels: [] };
+/* 【2026-12-26】初始值跟后端默认档位一致落到 low（新会话默认「低」）—— 原来写 'auto'，
+ * 接口慢一步时顶栏会先闪一下「默认」再跳成「低」，看着像自己变了。 */
+let thinkState = { level: 'low', perModel: {}, levels: [] };
 let r429State = { config: { enabled: true, migrateThreshold: 3 }, cooldownLeft: 0, migrating: false };
 
 /* 【2026-11-09 主人定】只留官方四档：关 / 低 / 高 / 最高，默认「高」。
    原来那套八档（minimal/medium/xhigh/auto）实测跟相邻档没区别，选项太多，
    而且「开」在有的接入点上等于不思考，长会话里会退化成只回一句「我在」。
 
-   【2026-11-17 主人要求·把「自动」加回来并设为默认】
-   原话：「增加一个自动档，并设置默认思考强度为自动档」
-   它不发固定档位，而是每轮按「这轮有没有工具」现算（干活→高、闲聊→低），
-   所以永远不会把 'auto' 这个字面值发给网关。放在第一位，最顺手。 */
+   【2026-12-26 主人改】「自动」改名「默认」：选它 = 一个思考字段都不发，
+   按模型上游自带档位来。新会话默认档改成「低」。 */
 const FALLBACK_LEVELS = [
-  { id: 'auto', name: '自动', desc: '干活用高，闲聊用低' },
+  { id: 'auto', name: '默认', desc: '按模型上游自带档位' },
   { id: 'off', name: '关', desc: '不思考，最快' },
   { id: 'low', name: '低', desc: '简单对话，省钱快' },
   { id: 'medium', name: '中', desc: '速度深度折中' },
@@ -23491,7 +23489,7 @@ function paintThink() {
   for (const lv of thinkState.levels) {
     const o = document.createElement('option');
     o.value = lv.id;
-    o.textContent = lv.name + (lv.id === 'auto' ? '（推荐）' : '');
+    o.textContent = lv.name + (lv.id === 'low' ? '（推荐）' : '');
     o.title = lv.desc;
     if (lv.id === eff) o.selected = true;
     thinkSel.appendChild(o);

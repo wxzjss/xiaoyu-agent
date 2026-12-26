@@ -162,14 +162,32 @@ export function argPreview(args) {
   return s.length > REPEAT_ARG_PREVIEW ? s.slice(0, REPEAT_ARG_PREVIEW) + '…' : s;
 }
 
-/** 拼提示正文。形制跟「接着往下写」一致，只是内容不同。 */
+/**
+ * 拼提示正文。形制跟「接着往下写」一致，只是内容不同。
+ *
+ * 【2026-12-27 改·口吻：这是程序说的，不是主人说的】
+ *
+ * 这三条（buildMessage / buildNearMessage / buildFutileMessage）发的都是
+ * `role: 'user'` 的消息 —— 因为工具的调用协议只认 user/tool 这两种位置能插话。
+ * 可 `_internal` 这个标记**只影响落盘和界面，不影响发出去**（见 llm.mjs 的
+ * WIRE_KEYS：它只放行 role/content/name/tool_calls/tool_call_id，其它字段一律剥掉，
+ * 而 content 原样保留）。
+ *
+ * 于是模型看到的是一条**主人刚刚说的话**：
+ *     user: 这已经是你第 4 次用完全相同的参数调它了…
+ * 她分不清这是程序催的、还是主人在催 —— 主人问过这一点
+ * （「系统提醒是以我的名义提示的吗？」），答案是「是」，而这不该是。
+ *
+ * 现在统一成程序口吻：开头写明「（程序提示：」，句尾不再出现「主人」二字。
+ * 手机版 1.1.33 早就是这个写法，两台对齐。
+ */
 function buildMessage(toolName, args, count, threshold) {
   const why = count === threshold
-    ? '这已经是你第 ' + count + ' 次用完全相同的参数调它了。'
-    : '到第 ' + count + ' 次了（第 ' + threshold + ' 次提醒点），参数跟前面一模一样。';
+    ? '你第 ' + count + ' 次用完全相同的参数调这个工具了。'
+    : '已经第 ' + count + ' 次了（第 ' + threshold + ' 次提醒点），参数跟前面一模一样。';
   return {
     role: 'user',
-    content: '（' + why
+    content: '（程序提示：' + why
       + '如果是在反复读同一个东西 ——「' + String(toolName || '') + '」参数：'
       + argPreview(args)
       + ' —— 先停一下：手上的结果是不是已经够用了？够了就往下做事，别一直重读同一个东西。）',
@@ -422,7 +440,7 @@ const _futile = new Map();
 function buildFutileMessage(toolName, count, ratio) {
   return {
     role: 'user',
-    content: '（停一下：你已经连着 ' + count + ' 次用「' + String(toolName || '') + '」拿到了**几乎一样的东西**'
+    content: '（程序提示：你已经连着 ' + count + ' 次用「' + String(toolName || '') + '」拿到了**几乎一样的东西**'
       + '（重合度 ' + Math.round(ratio * 100) + '%）。参数可能每次都不一样，但你**没有拿到新信息**。\n'
       + '这是空转，不是干活。三选一：\n'
       + '① 换个角度 —— 你现在缺的是「结论」还是「更多同类结果」？如果是前者，别再搜了，去读那几处命中的上下文；\n'
@@ -469,14 +487,14 @@ export function noteToolResult(sessionId, toolName, ok) {
 function buildNearMessage(toolName, args, near) {
   return {
     role: 'user',
-    content: '（注意：你已经连着 ' + near.count + ' 次用**几乎一样**的参数调「'
+    content: '（程序提示：你已经连着 ' + near.count + ' 次用**几乎一样**的参数调「'
       + String(toolName || '') + '」了（相似度 '
       + Math.round(near.ratio * 100) + '%）。最近这次参数：' + argPreview(args)
       + '\n这是典型的「改一点点再试，一路磨下去」。**别再磨了** —— 三选一：'
       + '\n① 换工具（比如命令拼路径挂了就换 read_file / list_dir）；'
       + '\n② 换思路（拆小、绕路、找现成脚本）；'
-      + '\n③ 真的都不通了，就用 plan action:"replan" 换路，或者直接跟主人说清卡在哪。'
-      + '\n原样再试第四次是浪费时间，主人明确不希望这样。）',
+      + '\n③ 真的都不通了，就用 plan action:"replan" 换路，或者直接说清卡在哪。'
+      + '\n原样再试第四次是浪费时间。）',
     _internal: true,
     _dropRetryHint: true,
     context: true,

@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { makeChecker } from './_harness_util.mjs';
 import {
   checkRepeat, resetRepeat, noteUserMessage, REPEAT_THRESHOLDS, REPEAT_ARG_PREVIEW,
+  checkFutileResult, noteToolResult,
 } from '../src/harness/repeat-guard.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -106,6 +107,22 @@ const ARGS = JSON.stringify({ path: 'a.txt' });
   t.ok('6d. context 为 true（与「接着往下写」那条同形制）', !!msg && msg.context === true);
   t.ok('6e. 文案不带进历史的内容杂质（只含提示 + 参数摘要）',
     !!msg && typeof msg.content === 'string' && msg.content.length > 0);
+  /**
+   * ── 【2026-12-27 加·口吻：这三条是程序说的，不是主人说的】──
+   *
+   * 三条提醒都发 `role: 'user'`（工具协议只认 user/tool 这两个位置能插话），
+   * 而 `_internal` **只影响落盘和界面、不影响发出去** ——
+   * llm.mjs 的 WIRE_KEYS 只放行 role/content/name/tool_calls/tool_call_id，
+   * 其它字段全剥掉但 content 原样留着。
+   *
+   * 于是模型看到的是一条「主人刚刚说的话」。主人问过这一点
+   * （「系统提醒是以我的名义提示的吗？」），答案曾经是「是」。
+   * 现在三条统一以「（程序提示：」开头，且正文不许出现「主人」二字。
+   */
+  t.ok('6g. 以「（程序提示：」开头（不冒充主人说话）',
+    !!msg && msg.content.startsWith('（程序提示：'), (msg && msg.content.slice(0, 24)));
+  t.ok('6h. 正文里不出现「主人」（第三人称会把程序话写成用户话）',
+    !!msg && !msg.content.includes('主人'));
   /* 参数预览 500 字：超长参数要截断 */
   resetRepeat();
   const huge = JSON.stringify({ path: 'a.txt', blob: 'x'.repeat(2000) });
@@ -116,6 +133,65 @@ const ARGS = JSON.stringify({ path: 'a.txt' });
   t.ok('6f. 超长参数只带 500 字摘要（不把整条 2000 字塞进提示）',
     !!big && previewLen > 400 && previewLen <= REPEAT_ARG_PREVIEW + 2 && big.content.includes('…'),
     '摘要长=' + previewLen + ' 原文长=' + huge.length + ' 上限=' + REPEAT_ARG_PREVIEW);
+}
+
+/* ───────────────── 6i. 另两条提醒也是程序口吻 ─────────────────
+ *
+ * buildNearMessage（近似循环）和 buildFutileMessage（结果指纹空转）
+ * 跟 buildMessage 同形制：role:user + _internal，同样会原样发给模型。
+ * 所以「（程序提示：」和「不许出现主人」这两条对它们一视同仁。
+ *
+ * 走真实入口拿样例（不去 import 内部函数）：空转那条靠 checkFutileResult
+ * 连喂同一份结果、每次都报失败，触发「拿到的东西几乎一样」。
+ */
+{
+  resetRepeat();
+  const FSID = 'test-sid-futile';
+  const sameOut = 'ERROR: 找不到这个文件：D:/tmp/nonexistent-abc.txt（同样的报错）';
+  let futMsg = null;
+  for (let i = 0; i < 8; i++) {
+    const r = checkFutileResult(FSID, 'read_file', sameOut);
+    noteToolResult(FSID, 'read_file', false);
+    if (r && r.message) { futMsg = r.message; break; }
+  }
+  if (futMsg) {
+    t.ok('6i. 空转提醒以「（程序提示：」开头', futMsg.content.startsWith('（程序提示：'),
+      futMsg.content.slice(0, 24));
+    t.ok('6j. 空转提醒里不出现「主人」', !futMsg.content.includes('主人'));
+    t.ok('6k. 空转提醒仍是 role=user + _internal（形制不变）',
+      futMsg.role === 'user' && futMsg._internal === true);
+  } else {
+    t.ok('6i. 空转提醒拿到了样例消息（否则下面两条无从断言）', false, '没触发');
+  }
+}
+
+/* ───────────────── 6l. 近似循环提醒（buildNearMessage）也是程序口吻 ─────────────────
+ *
+ * 【2026-12-27 补】上面 6g/6h 只钉住了 buildMessage、6i/6j 只钉住了 buildFutileMessage，
+ * buildNearMessage 是第三条同类提醒却一直没门禁 —— 把它改成「主人」开头的措辞
+ * 也不会变红（注入验证过）。这里补齐。
+ *
+ * 触发条件比另外两条苛刻：同工具 + 参数高度相似（>NEAR_RATIO）+ **上一次失败了**。
+ * 所以造一条「改一个字符 → 失败 → 再改一个字符 → 失败」的序列，
+ * 而且每次参数都不同，精确计数各自为 1，不会被「完全相同」那条抢先报掉。
+ */
+{
+  resetRepeat();
+  const NSID = 'test-sid-near';
+  let nearMsg = null;
+  for (let i = 0; i < 5 && !nearMsg; i++) {
+    const r = checkRepeat(NSID, 'read_file', { path: 'settings' + i + '.json' });
+    noteToolResult(NSID, 'read_file', false);   // 每次都失败 = 在猜文件名磨
+    if (r.hit && r.near) nearMsg = r.message;
+  }
+  t.ok('6l. 近似循环能触发（否则下面三条无意义）', !!nearMsg, nearMsg ? 'count=' + nearMsg.content.slice(0, 40) : '没触发');
+  if (nearMsg) {
+    t.ok('6m. 近似循环提醒以「（程序提示：」开头', nearMsg.content.startsWith('（程序提示：'),
+      nearMsg.content.slice(0, 24));
+    t.ok('6n. 近似循环提醒里不出现「主人」', !nearMsg.content.includes('主人'));
+    t.ok('6o. 近似循环提醒仍是 role=user + _internal（形制不变）',
+      nearMsg.role === 'user' && nearMsg._internal === true);
+  }
 }
 
 /* ───────────────── 7. 工具照常执行绝不否决 ───────────────── */

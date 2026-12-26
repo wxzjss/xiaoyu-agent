@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.36（2026-12-27·电脑版）
+
+- **「系统提醒是以我的名义提示的吗？」——答案是「是」，现在改成程序自己说话**
+  - 三条只读/空转提醒（`repeat-guard.mjs` 的 `buildMessage` / `buildFutileMessage` / `buildNearMessage`）和「只回了我在」那条重问（`agent.mjs`），全都是 `role: 'user'` 发的。`_internal` 只影响落盘和界面，**不影响发出去** —— `llm.mjs` 的 `WIRE_KEYS` 只放行 role/content/name/tool_calls/tool_call_id，别的字段剥掉，但 `content` 原样送。所以模型看到的就是「主人刚开口说了这句」，它把程序的重问当成了主人又催了一遍。
+  - 四条统一改成 **`（程序提示：…）`** 开头，正文里删掉「主人」二字（`buildNearMessage` 末尾「主人明确不希望这样」、`buildMessage` 的「主人明确不希望这样」、`agent.mjs` 的「主人刚刚说的是：」→「你刚刚收到的那句是：」）。形制不动：仍是 `role:'user'` + `_internal` + `_dropRetryHint` + `context`（工具协议只认 user/tool 两个位置插话）。
+  - 门禁 `check-repeat-guard.mjs` 补到 **32 项**：6g/6h 钉 `buildMessage`、6i/6j/6k 钉 `buildFutileMessage`（连喂 8 次同一份失败结果触发）、**6l/6m/6n/6o 新钉 `buildNearMessage`**（造「改一个字符 → 失败」的序列，每次参数不同、精确计数各自为 1，才不会被「完全相同」抢先报掉）。注入验证三处（去掉 `buildMessage` 前缀 / 去掉 `buildFutileMessage` 前缀 / `buildNearMessage` 冒出「主人」）→ 各 1 红，还原后 32/32 绿。
+  - 说明：上一轮注入时第 3 处没变红，就是因为 `buildNearMessage` 一直没有门禁覆盖 —— 这次补上了。
+
+- **`package.json` 版本号对齐**：从 1.1.28 直接跳到 **1.1.36**（1.1.29~1.1.35 都只写了 CHANGELOG、没动这个字段）。`config.mjs` 的 `version` 就是从这份 JSON 读的，界面/健康检查里显示的版本号此前一直停在 1.1.28。全库搜过 `1.1.28` 只剩 `agent.mjs` 一句注释（`【1.1.28 修】`），没有门禁硬断言这个值。
+
 ## 1.1.35（2026-12-27·电脑版）
 
 - **「思考强度改成关，却还在思考」——先说一句实话：这个模型在网关那头根本关不掉**

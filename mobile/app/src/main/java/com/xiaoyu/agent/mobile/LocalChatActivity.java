@@ -3631,12 +3631,11 @@ public class LocalChatActivity extends Activity {
          * 按住要看得到反馈 —— 长按选中文字（textIsSelectable）本身也会响应长按，
          * 所以这里额外给个震动，让用户知道是「菜单」而不是「选字」。
          */
+        /* 【1.1.29 改·主人 17:11：消息操作菜单（复制 / 删除这条）由长按改成双击触发】
+         * 长按留给可选中文字选词/选句；双击弹菜单。挂在 box 和里面所有子视图上，
+         * 不管双击落在气泡文字还是代码块上都能触发；普通的单击、拖动、长按都不拦。 */
         if (msgIndex >= 0) {
-            box.setOnLongClickListener(v -> {
-                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-                showMessageActions(msgIndex, role, content);
-                return true;
-            });
+            bindDoubleTapTree(box, () -> showMessageActions(msgIndex, role, content));
         }
 
         rowWrap.addView(box, new LinearLayout.LayoutParams(
@@ -3768,6 +3767,11 @@ public class LocalChatActivity extends Activity {
                         headRef.setText(open[0] ? "已思考 ▴" : "已思考 " + past.length() + " 字 ▾");
                         if (open[0]) revealExpanded(thinkRef);
                     });
+                    /* 【1.1.29 加·消息操作改双击】思考框是在 addBubble 之后才挂进气泡的，
+                     * 那时 bindDoubleTapTree 已经跑完，这里补挂一次，双击思考框也能弹菜单。
+                     * 工具行不挂：它的详情本身要点一下展开/收起，双击会和单击冲突。 */
+                    final String thinkCopy = text;
+                    bindDoubleTapTree(think, () -> showMessageActions(msgIndex, "assistant", thinkCopy));
                 }
                 JSONArray tools = part.optJSONArray("tools");
                 if (tools != null && tools.length() > 0) {
@@ -3985,6 +3989,57 @@ public class LocalChatActivity extends Activity {
     /** 老签名：临时气泡 / 错误提示用，默认不在历史里。 */
     private TextView addBubble(String role, String content) {
         return addBubble(role, content, -1);
+    }
+
+    /**
+     * 【1.1.29 加·消息操作改双击】
+     *
+     * 把「双击」挂在 v 和它所有子孙上：第一次按下只记时间/坐标并返回 false
+     * （单击、拖动、长按选词全不受影响）；在双击时限内、位移不超过 touchSlop
+     * 的第二次按下 → 触发 action 并吃掉这一次手势（返回 true），免得同时触发
+     * 可选中文字的「双击选词」。
+     */
+    private void bindDoubleTapTree(View v, final Runnable action) {
+        if (v == null) return;
+        final int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        final long timeout = android.view.ViewConfiguration.getDoubleTapTimeout();
+        final long[] lastDown = {0L};
+        final float[] lastXY = {0f, 0f};
+        final boolean[] swallow = {false};
+        v.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View view, android.view.MotionEvent ev) {
+                int act = ev.getActionMasked();
+                if (act == android.view.MotionEvent.ACTION_DOWN) {
+                    long now = SystemClock.uptimeMillis();
+                    if (lastDown[0] > 0 && now - lastDown[0] <= timeout
+                            && Math.abs(ev.getX() - lastXY[0]) <= slop
+                            && Math.abs(ev.getY() - lastXY[1]) <= slop) {
+                        lastDown[0] = 0L;
+                        swallow[0] = true;
+                        action.run();
+                        return true;
+                    }
+                    lastDown[0] = now;
+                    lastXY[0] = ev.getX();
+                    lastXY[1] = ev.getY();
+                    swallow[0] = false;
+                } else if (swallow[0]) {
+                    if (act == android.view.MotionEvent.ACTION_UP
+                            || act == android.view.MotionEvent.ACTION_CANCEL) {
+                        swallow[0] = false;
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                bindDoubleTapTree(g.getChildAt(i), action);
+            }
+        }
     }
 
     /** 消息操作面板：复制 / 重新生成 / 删除这条。 */
@@ -5399,12 +5454,14 @@ public class LocalChatActivity extends Activity {
 
         final LinearLayout chatPanel = new LinearLayout(this);
         chatPanel.setOrientation(LinearLayout.VERTICAL);
+        /* 【1.1.29 改·主人 17:16：字段顺序统一成「模型名 → 接口地址 → 密钥」，
+         * 跟加号面板、设置页生图模型那两份保持一致。以前这里是「地址 → 密钥 → 模型名」。 */
+        chatPanel.addView(label("默认模型名"));
+        chatPanel.addView(eModel);
         chatPanel.addView(label("接口地址（OpenAI 兼容，一般到 /v1 为止）"));
         chatPanel.addView(eBase);
         chatPanel.addView(label("密钥"));
         chatPanel.addView(eKey);
-        chatPanel.addView(label("默认模型名"));
-        chatPanel.addView(eModel);
         /**
          * 【2026-11-23 加·联开关】
          *
@@ -10096,7 +10153,13 @@ public class LocalChatActivity extends Activity {
         /* 【1.1.25 改·展开后的内容放进框里、限高可上下滑，点内容本身也能收起】
          * 不再限制文字长度（全文都在框里），框最高 42% 屏高，超出就在框内上下滚；
          * 点框里内容一下 = 收起（跟点摘要那一行同效），不抢外层列表的竖向滚动。 */
-        final TextView detail = Ui.selectable(this, toolDetailText(rec), 12f, Ui.DIM, false);
+        /* 【1.1.29 改·切会话不卡：详情等展开时才生成】
+         * 以前每建一行就同步调 toolDetailText(rec)：参数整份 JSON 缩进重排 + 结果全文
+         * （单条最多 4000 字）全算好。一个会话几百次工具调用就是上百万字符、全压在主线程，
+         * 切进这种会话要卡好一会。现在先挂一个空壳，第一次展开才 setText 算一次，
+         * 之后收起再展开不重算。 */
+        final TextView detail = Ui.selectable(this, "", 12f, Ui.DIM, false);
+        final boolean[] detailFilled = {false};
         detail.setLineSpacing(Ui.dp(this, 2), 1f);
         detail.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
         detail.setBackground(Ui.round(Ui.chipBg(), 8, this));
@@ -10118,6 +10181,10 @@ public class LocalChatActivity extends Activity {
             @Override
             public void run() {
                 open[0] = !open[0];
+                if (open[0] && !detailFilled[0]) {
+                    detailFilled[0] = true;
+                    detail.setText(toolDetailText(rec));
+                }
                 sc.setVisibility(open[0] ? View.VISIBLE : View.GONE);
                 head.setText(headText + (open[0] ? " ▾" : " ▸"));
                 if (open[0]) revealExpanded(wrap);

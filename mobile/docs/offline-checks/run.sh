@@ -23,109 +23,113 @@ if [ ! -x "$JAVAC" ] && [ ! -f "$JAVAC.exe" ]; then
     exit 1
 fi
 
-echo "── 1/26 副本与源码一致性 ──"
+echo "── 1/27 副本与源码一致性 ──"
 python check_sync.py
 
 echo
-echo "── 2/26 根层叠放顺序哨兵 ──"
+echo "── 2/27 根层叠放顺序哨兵 ──"
 python check_layers.py
 
 echo
-echo "── 3/26 编译并真跑断言 ──"
+echo "── 3/27 编译并真跑断言 ──"
 rm -rf out
 "$JAVAC" -nowarn -encoding UTF-8 -d out org/json/*.java Pure.java CheckBootLogic.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckBootLogic
 
 echo
-echo "── 4/26 DocText（DOCX / PDF 提取） ──"
+echo "── 4/27 DocText（DOCX / PDF 提取） ──"
 "$JAVAC" -nowarn -encoding UTF-8 -d out ../../app/src/main/java/com/xiaoyu/agent/mobile/net/DocText.java CheckDocText.java
 "$JAVA" -Dfile.encoding=UTF-8 -cp out CheckDocText
 
 echo
-echo "── 5/26 看图 / 文件预览 / 存相册哨兵 ──"
+echo "── 5/27 看图 / 文件预览 / 存相册哨兵 ──"
 python check_media.py
 
 echo
-echo "── 6/26 全盘文件访问 / 权限弹窗哨兵 ──"
+echo "── 6/27 全盘文件访问 / 权限弹窗哨兵 ──"
 python check_fullaccess.py
 
 echo
-echo "── 7/26 看视频 / HLS 下载哨兵 ──"
+echo "── 7/27 看视频 / HLS 下载哨兵 ──"
 python check_video.py
 
 echo
-echo "── 8/26 时间 / 天气 / 精确位置哨兵 ──"
+echo "── 8/27 时间 / 天气 / 精确位置哨兵 ──"
 python check_life.py
 
 
 echo
-echo "── 9/26 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
+echo "── 9/27 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
 python check_ui111.py
 
 echo
-echo "── 10/26 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
+echo "── 10/27 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
 python check_ui112.py
 
 echo
-echo "── 11/26 切后台回复不再停（在途回合接回 + 前台保活）哨兵 ──"
+echo "── 11/27 切后台回复不再停（在途回合接回 + 前台保活）哨兵 ──"
 python check_ui113.py
 
 echo
-echo "── 12/26 发图后正文显示不全 / 超长句折行哨兵 ──"
+echo "── 12/27 发图后正文显示不全 / 超长句折行哨兵 ──"
 python check_ui115.py
 
 echo
-echo "── 13/26 人设面板留白 / 回复中加号与侧边栏 / 全局模型设置分页 / 发送滚动 / 缩放抖动哨兵 ──"
+echo "── 13/27 人设面板留白 / 回复中加号与侧边栏 / 全局模型设置分页 / 发送滚动 / 缩放抖动哨兵 ──"
 python check_ui116.py
 
 echo
-echo "── 14/26 面板滑动误关闭 / 浅色胶囊底色改白哨兵 ──"
+echo "── 14/27 面板滑动误关闭 / 浅色胶囊底色改白哨兵 ──"
 python check_ui117.py
 
 echo
-echo "── 15/26 手机端 DevKit（设备内真编 APK / v2 签名器）哨兵 ──"
+echo "── 15/27 手机端 DevKit（设备内真编 APK / v2 签名器）哨兵 ──"
 python check_ui118.py
 
 echo
-echo "── 16/26 手机端 Office 文档生成（PDF / Word / PPT / Excel）哨兵 ──"
+echo "── 16/27 手机端 Office 文档生成（PDF / Word / PPT / Excel）哨兵 ──"
 python check_ui119.py
 
 echo
-echo "── 17/26 直存下载 / 工作目录按会话 / 自清理 / 发图贴底 / PPT 嵌图哨兵 ──"
+echo "── 17/27 直存下载 / 工作目录按会话 / 自清理 / 发图贴底 / PPT 嵌图哨兵 ──"
 python check_ui120.py
 
 echo
-echo "── 18/26 发送后贴底同步滚动 / 缩略图缓存（不再快速滚一下）哨兵 ──"
+echo "── 18/27 发送后贴底同步滚动 / 缩略图缓存（不再快速滚一下）哨兵 ──"
 python check_ui121.py
 
 echo
-echo "── 19/26 手机版全局人设（主人 12-24 原文 + 旧副本迁移）哨兵 ──"
+echo "── 19/27 手机版全局人设（主人 12-24 原文 + 旧副本迁移）哨兵 ──"
 python check_ui122.py
 
 echo
-echo "── 20/26 分气泡由她决定 / 文件图片各自气泡 / 停止与清后台不失忆哨兵 ──"
+echo "── 20/27 分气泡由她决定 / 文件图片各自气泡 / 停止与清后台不失忆哨兵 ──"
 python check_ui123.py
 
 echo
-echo "── 21/26 工具灰字可点开 / 敷衍闸 / 流式实时分气泡 / 按段思考工具 / 带图不再露[图片] 哨兵 ──"
+echo "── 21/27 工具灰字可点开 / 敷衍闸 / 流式实时分气泡 / 按段思考工具 / 带图不再露[图片] 哨兵 ──"
 python check_ui124.py
 
 echo
-echo "── 22/26 工具详情可收起可滚动 / 清等待占位 / 做完汇报 / 上下文实况（真跑 ContextMeter）哨兵 ──"
+echo "── 22/27 工具详情可收起可滚动 / 清等待占位 / 做完汇报 / 上下文实况（真跑 ContextMeter）哨兵 ──"
 python check_ui125.py
 
 echo
-echo "── 23/26 发图不限张数 / 文件气泡点击直接看 / SVG 渲染 / 用其他应用打开哨兵 ──"
+echo "── 23/27 发图不限张数 / 文件气泡点击直接看 / SVG 渲染 / 用其他应用打开哨兵 ──"
 python check_ui126.py
 
 echo
-echo "── 24/26 输入行按钮贴底 / 短句气泡不折行 / 工具轮数放宽 哨兵 ──"
+echo "── 24/27 输入行按钮贴底 / 短句气泡不折行 / 工具轮数放宽 哨兵 ──"
 python check_ui127.py
 
 echo
-echo "── 25/26 空白气泡（零宽字符 U+200B 当正文）哨兵 ──"
+echo "── 25/27 空白气泡（零宽字符 U+200B 当正文）哨兵 ──"
 python check_ui128.py
 
 echo
-echo "── 26/26 工具详情一下闭合 / 回复中切深浅色延迟重建 / 粘性贴底 / 右下角「↓ 最新」 哨兵 ──"
+echo "── 26/27 工具详情一下闭合 / 回复中切深浅色延迟重建 / 粘性贴底 / 右下角「↓ 最新」 哨兵 ──"
 python check_ui129.py
+
+echo
+echo "── 27/27 工具详情懒生成 / 消息菜单改双击 / 设置页语言模型字段顺序 哨兵 ──"
+python check_ui130.py

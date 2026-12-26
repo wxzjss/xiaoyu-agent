@@ -141,7 +141,17 @@ for (const k of ['SAFE_MODE_FALLBACK', 'PERSONA_WORD', 'safeMode', 'safeWord', '
 // ── 8. 出厂文件没被回退成旧版 ──────────────────────────────────────
 const xiaoyu = fs.readFileSync(path.join(ROOT, 'persona', 'xiaoyu.md'), 'utf8');
 t.ok('出厂人设是定稿（含「对主人的称呼」）', xiaoyu.includes('对主人的称呼：主人'));
-t.ok('出厂人设不含旧的 PERSONA_LOAD 头', !xiaoyu.includes('【PERSONA_LOAD】'));
+/**
+ * 【2026-12-26 改·2026-1.1.11 新版人设的头就是 【PERSONA_LOAD】】
+ *
+ * 老断言写的是「不含…」，可人设文件早就是新版了（752d640 起第 1 行就是 【PERSONA_LOAD】），
+ * 手机版/压缩/agents 那边也都靠这一行认人设正文。真正的意图是「别被旧格式的散乱头污染」，
+ * 所以改判：① 第一行就是这行标记（有且仅有它打头）；② 全篇只出现一次。
+ */
+const xyLines = xiaoyu.split(/\r?\n/).map(s => s.trim());
+t.ok('出厂人设是 【PERSONA_LOAD】 新版格式（首行标记、全篇仅一次）',
+  xyLines[0] === '【PERSONA_LOAD】' && xyLines.filter(s => s === '【PERSONA_LOAD】').length === 1,
+  '首行=' + JSON.stringify(xyLines[0]) + ' 出现次数=' + xyLines.filter(s => s === '【PERSONA_LOAD】').length);
 const { DEFAULT_SETTINGS } = await import('../src/settings.mjs');
 /**
  * 【2026-11-22 改·底线条数从六条变一条】

@@ -87,8 +87,13 @@ def main():
     # ── 一、工具详情：点内容一下即闭合 ──
     print("== 一、工具详情点内容一下即闭合（OnTouchListener 自判 tap） ==")
     row = body_of(src, "buildToolRow")
-    ok("buildToolRow：detail 仍用 Ui.selectable（长按选字不丢）",
-       "Ui.selectable(this, toolDetailText(rec), 12f, Ui.DIM, false)" in row)
+    # 【1.1.29 改·切会话卡顿】detail 改成空壳，首次展开才 setText(toolDetailText(rec))。
+    # 仍用 Ui.selectable（长按选字不丢），"工具：/参数：/结果：" 文案断言在 check_ui124。
+    ok("buildToolRow：detail 仍用 Ui.selectable（长按选字不丢），详情首展开才懒生成",
+       'Ui.selectable(this, "", 12f, Ui.DIM, false)' in row
+       and "detailFilled[0] = true;" in row
+       and "detail.setText(toolDetailText(rec));" in row
+       and 'if (open[0] && !detailFilled[0])' in row)
     ok("buildToolRow：detail 挂 OnTouchListener 自判 tap（DOWN 记位、UP 比 slop/长按时长/选中态）",
        "detail.setOnTouchListener(new View.OnTouchListener()" in row
        and "android.view.MotionEvent.ACTION_DOWN" in row

@@ -80,6 +80,11 @@ t.ok('整轮预算压数组时图片原样保住',
  * 模型照做 → 每轮 read_file 十几次 → 又撞预算闸，循环 714 次只读。 */
 t.ok('预算闸不再教「再调一次 / 分段读」', !/分段读|单独再调一次/.test(agentCode));
 t.ok('预算闸明说「别为了补这段再读一遍」', /不要为了补这段把同一份东西再读一遍/.test(agentCode));
+/* 【1.1.33 加·同一病根的另一半】tools.mjs 的截断提示、read-track.mjs 的恢复提示
+ * 也还写着「分段读」，一样会把模型推进「一直读文件、不动手」的循环。 */
+const readTrackCode = stripComments(fs.readFileSync('src/read-track.mjs', 'utf8'));
+t.ok('clipToolResult 的截断提示不再教「分段读」', !/分段读/.test(clipBody));
+t.ok('read-track 的恢复提示不再教「分段读」', !/分段读/.test(readTrackCode));
 t.ok('中小结果不进预算闸（TURN_SQUEEZE_MIN 保底）',
   /TURN_SQUEEZE_MIN\s*=\s*\d+/.test(agentCode)
   && /text\.length <= Math\.max\(TURN_HEAD \+ TURN_TAIL, TURN_SQUEEZE_MIN\)\)\s*return content;/.test(agentCode));

@@ -61,6 +61,20 @@ public final class ToolLoop {
     private static final int MAX_CALLS = 8;
     /** 单个工具结果回填给模型时的字数上限 */
     private static final int TOOL_RESULT_LIMIT = 4000;
+    /**
+     * 【1.1.33 加·「一直读文件、不动手」】
+     *
+     * read_file 默认一次给 200000 字，但 {@link #execute} 统一在 4000 字处截断，
+     * 而 files/MobileFiles.chunk() 写在**末尾**的「……后面还有 N 字，用 offset=end 继续读」
+     * 正好被切掉 —— 模型只看到「...[结果太长，已截断]」：既不知道还剩多少，也不知道
+     * 下次从哪读，只能从头再读或瞎换 offset，于是一直读文件、不动手。
+     * 现在调 read_file 前把 limit 夹到本上限（给标题/续读提示留出余量），返回的那段
+     * 正好完整落在 TOOL_RESULT_LIMIT 以内：不触发截断，续读提示里的 offset 也正好是
+     * 「模型真正没看过」的位置。
+     */
+    private static final int READ_PASS_LIMIT = 3400;
+    /** 连着这么多圈只在读/看（没写没改）就催一次「该动手了」（对齐电脑版「别拿调查替代行动」） */
+    private static final int READ_ONLY_NUDGE_ROUNDS = 5;
     /** 模型只思考不吐正文时的兜底回复（不是最终答案，调用方会再问一次） */
     public static final String EMPTY_REPLY = "（模型这次只想了想，没有说出回复。可以再发一次试试。）";
 
@@ -212,6 +226,8 @@ public final class ToolLoop {
         /* 【1.1.29 加·空转保护】不限轮数之后得有刹车：连续多轮没进展且时间也够了才停 */
         long lastProgressAt = System.currentTimeMillis();
         int idleRounds = 0;
+        /* 【1.1.33 加·只读不干活】连着几圈只在读/看、没写没改的计数（有进展就清零） */
+        int readOnlyRounds = 0;
         for (int round = 0; MAX_ROUNDS <= 0 || round < MAX_ROUNDS; round++) {
             if (cancel.cancelled()) throw new CancelledException();
             this.round = round;
@@ -262,6 +278,7 @@ public final class ToolLoop {
 
             int executed = 0;
             boolean progressed = text != null && text.trim().length() > 18;
+            JSONObject lastToolMsg = null;
             for (int i = 0; i < toolCalls.length(); i++) {
                 if (cancel.cancelled()) throw new CancelledException();
                 JSONObject call = toolCalls.optJSONObject(i);
@@ -288,10 +305,12 @@ public final class ToolLoop {
                 /* 【1.1.24 改】给界面带原始参数 + 完整结果（灰字点开能看内容） */
                 if (listener != null) listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, result);
 
-                messages.put(new JSONObject()
+                JSONObject toolMsg = new JSONObject()
                         .put("role", "tool")
                         .put("tool_call_id", id)
-                        .put("content", result));
+                        .put("content", result);
+                messages.put(toolMsg);
+                lastToolMsg = toolMsg;
             }
             if (listener != null) listener.onRoundDone(round);
 
@@ -299,8 +318,23 @@ public final class ToolLoop {
             if (progressed) {
                 lastProgressAt = System.currentTimeMillis();
                 idleRounds = 0;
+                readOnlyRounds = 0;
             } else {
                 idleRounds++;
+                if (executed > 0) readOnlyRounds++;
+            }
+            /**
+             * 【1.1.33 加·只读不干活】连着几圈都在读/看、一条都没写，就在最后一条工具结果
+             * 后面加一句程序提示催动手。模型常陷在「再看一点就动手」里，一圈读一个文件，
+             * 读到最后什么也没改。跟电脑版「别拿调查替代行动」同一口径，只提醒不代劳。
+             */
+            if (!progressed && executed > 0 && lastToolMsg != null
+                    && readOnlyRounds >= READ_ONLY_NUDGE_ROUNDS
+                    && readOnlyRounds % READ_ONLY_NUDGE_ROUNDS == 0) {
+                String prev = lastToolMsg.optString("content", "");
+                lastToolMsg.put("content", prev + "\n\n（程序提示：已经连着 " + readOnlyRounds
+                        + " 圈只在读文件/查资料，还没动手改任何东西。信息够做有依据的修改了就立刻停手开始写/改，"
+                        + "别再为了看全重复读同一个文件；剩下的边做边看。）");
             }
             long sinceProgress = System.currentTimeMillis() - lastProgressAt;
             if (idleRounds >= IDLE_ROUNDS && sinceProgress >= IDLE_MS) {
@@ -583,6 +617,11 @@ public final class ToolLoop {
         ToolRegistry.Tool tool = registry == null ? null : registry.find(name);
         if (tool != null) {
             try {
+                /* 【1.1.33 加】read_file 的 limit 先夹到 READ_PASS_LIMIT，保证整段（含末尾续读提示）不被下面截断 */
+                if ("read_file".equals(name)) {
+                    long want = args.optLong("limit", READ_PASS_LIMIT);
+                    args.put("limit", Math.max(1, Math.min(READ_PASS_LIMIT, want)));
+                }
                 result = tool.run(args);
             } catch (Exception e) {
                 /* 工具自己抛了 —— 别让整轮对话挂掉，把它当成一次工具失败回填 */
@@ -596,7 +635,9 @@ public final class ToolLoop {
             result = "失败：没有这个工具（" + name + "）";
         }
         if (result.length() > TOOL_RESULT_LIMIT) {
-            result = result.substring(0, TOOL_RESULT_LIMIT) + "\n...[结果太长，已截断]";
+            /* 【1.1.33 改】截断说明要能指导下一步，别让模型原样重试同一个调用 */
+            result = result.substring(0, TOOL_RESULT_LIMIT)
+                    + "\n...[结果太长，已截断。别原样再调一次同一个工具；缩小范围（加过滤条件，或用 offset/limit 只取需要的那段）再查]";
         }
         return result;
     }

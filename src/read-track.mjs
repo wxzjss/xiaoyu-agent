@@ -163,7 +163,7 @@ export function restoreHint(sessionId) {
   pushAll(
     reads,
     '压缩前你在看的文件（原文已随历史折起，接着看就按路径重读，别凭记忆续写）：',
-    '要看全文用读文件工具带 offset/limit 分段读，别一次全灌。',
+    '接着看只重读你缺的那段（read_file 带 offset/limit 只取需要的那部分），用已经看到的接着干活，别为了补全把整份再读一遍。',
   );
 
   if (!lines.length) return '';

@@ -4428,6 +4428,22 @@ public class LocalChatActivity extends Activity {
             + "最终回答也用中文。\n"
             + "例外：代码、命令行、路径、变量名、报错原文、专有名词照原样，不要翻译也不要音译。";
 
+    /**
+     * 【1.1.33 加·主人：为什么小鱼Agent一直读文件、看文件，不动手？】
+     *
+     * 电脑版 src/persona.mjs 的【干活的速度】——「信息够了就立刻停手只读、进入执行阶段」
+     * 这条反磨蹭规则手机版一直没有。模型（尤其开了工具循环之后）很容易陷进
+     * 「再看一个文件确认一下」的循环里：每轮读一点、读完又想再读，最后只读不干。
+     * 这里照抄电脑版那两段（逐字一致），由 startTurn 拼在 sys 最前（思考语言规则之后），
+     * 人设怎么改都不会丢；用 contains 防重复。
+     */
+    private static final String WORK_PACE_RULE =
+            "【干活的速度】\n"
+            + "当你掌握的信息足以做出一个有依据的修改时，立即停止只读文件的行为，必须立刻进入执行阶段；不要为了追求完美信息而继续调查。"
+            + "同时主人限制了你每轮任务的时间，你所剩时间非常宝贵，所以你必须以最快速度做完每轮的任务，中途发现其他问题不要深究更不要去修，先记着，等做完再一起告知主人就行。"
+            + "【边界·别理解错】\"不要深究\"指的是**别跑去修跟当前任务无关的毛病**，不是禁止你停下来 **重新评估方案**。"
+            + "当前这条路走不通时，判断「该换一条路」不属于深究，属于正事 —— 该换就换，别因为怕被认为在深究而硬撑。";
+
     private void showSessionModel() {
         if (activeTurn != null) {
             Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
@@ -8608,6 +8624,8 @@ public class LocalChatActivity extends Activity {
         String sys = personaFor(activeSession);
         /* 【1.1.31 加·电脑版同款】思考链必须用中文写：规则拼在人设前面，每次请求都带（见 REASONING_LANGUAGE_RULE 注释）。 */
         if (!sys.contains("【思考语言】")) sys = REASONING_LANGUAGE_RULE + "\n\n" + sys;
+        /* 【1.1.33 加·电脑版同款】「信息够了就立刻动手，别一直只读」：拼在人设前面，每次请求都带（见 WORK_PACE_RULE 注释）。 */
+        if (!sys.contains("【干活的速度】")) sys = WORK_PACE_RULE + "\n\n" + sys;
         Session target = activeSession;
         String model = modelFor(target);
         ThinkingSupport support = thinkingSupport(base, model);

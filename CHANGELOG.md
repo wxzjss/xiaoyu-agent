@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.33（2026-12-26）
+
+- **根治「一直读文件、看文件，不动手」**
+  - 手机版根因①：`net/ToolLoop.execute()` 把所有工具结果截到 `TOOL_RESULT_LIMIT = 4000` 字，而 `files/MobileFiles.chunk()` 写在**末尾**的「……后面还有 N 字，用 offset=end 继续读」正好被切掉 —— 模型只看到 `...[结果太长，已截断]`，既不知道还剩多少也不知道下次从哪读，只能从头再读或瞎换 offset。修：调 `read_file` 前把 `limit` 先夹到 `READ_PASS_LIMIT = 3400`（给标题/续读提示留余量），返回的那段完整落在 4000 字内：不触发截断，续读提示里的 offset 也正好是模型真正没看过的位置；通用截断说明也改成能指导下一步（「别原样再调一次同一个工具；缩小范围（加过滤条件，或用 offset/limit 只取需要的那段）再查」）。
+  - 手机版根因②：system 里没有电脑版 `src/persona.mjs` 的 `【干活的速度】`（「信息够了就立即停止只读、进入执行阶段」）。修：`LocalChatActivity` 新增 `WORK_PACE_RULE`（与电脑版逐字一致，含 `【边界·别理解错】`），`startTurn` 拼在 sys 最前（思考语言规则之后），带 `!sys.contains("【干活的速度】")` 防重复；子 Agent（`net/SubAgentTool.java`）的 `systemPrompt` 同样带上。
+  - 手机版根因③：连着几圈只读不写没有任何提示。修：`ToolLoop.run()` 统计连续只读圈数 `readOnlyRounds`（写类工具成功 / 说了实质正文就清零），达到 `READ_ONLY_NUDGE_ROUNDS = 5` 的倍数时，在最后一条工具结果后面追加「（程序提示：已经连着 N 圈只在读文件/查资料，还没动手改任何东西…）」催动手（挂在工具结果上，不另起 user 消息冒充主人）。
+  - 电脑版同一病根的另一半：`src/tools.mjs` 的 `clipToolResult` 截断提示、`src/read-track.mjs` 的 `restoreHint` 恢复提示仍教「用 offset/limit 分段读」，改成「只取你真正需要的那一段，别为了补全把同一份东西再整份读一遍」；`scripts/check-tool-out-budget.mjs` 加两条断言钉住（25 → 27 项）。
+- 门禁：新增 `check_ui134.py`（18 项），`run.sh` 30 → 31 步；注入验证（删 read_file limit 夹取 → 1 红；删 `【干活的速度】` 注入行 → 3 红）后还原复绿。版本 `1.1.33` / `versionCode 71`（`check_ui128.py` 版本断言同步）。
+
 ## 1.1.32（2026-12-26）
 
 - **弹层展开/收起动画（侧边栏、加号面板、所有底部/居中面板、看图与文件预览）**

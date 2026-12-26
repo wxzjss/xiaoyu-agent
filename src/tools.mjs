@@ -3983,7 +3983,7 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
     '',
     '【工具输出太长，已截断】这次 ' + name + ' 一共返回 ' + text.length + ' 字，超过 ' + cap + ' 字的闸门。',
     where,
-    '要看被省略的部分：用 read_file 带 offset/limit 分段读上面那个文件，别一次全读（不然还会超）。',
+    '要看被省略的部分：只取你真正需要的那一段（用 read_file 带 offset/limit 定位到那几行），别为了补全把同一份东西再整份读一遍；不需要的部分就用你已经看到的接着干活。',
   ].join('\n');
   const clipped = head + note;
 

@@ -4596,6 +4596,21 @@ public class LocalChatActivity extends Activity {
             + "【边界·别理解错】\"不要深究\"指的是**别跑去修跟当前任务无关的毛病**，不是禁止你停下来 **重新评估方案**。"
             + "当前这条路走不通时，判断「该换一条路」不属于深究，属于正事 —— 该换就换，别因为怕被认为在深究而硬撑。";
 
+    /**
+     * 【1.1.65 加·主人要求：主观能动性（电脑版同款）】
+     *
+     * 两起实例：① 连接工具连不上只回「连不上」、不查进程/端口/配置；
+     * ② 当初没有 MCP 时直接回「做不到」，没想过去网上下载或自己写一个。
+     * 电脑版 persona.mjs 的 AUTONOMY_BLOCK 已加，手机版照抄同一段（逐字一致），
+     * 由 startTurn 拼在 sys 前面，每次请求都带；contains 防重复。
+     */
+    private static final String AUTONOMY_RULE =
+            "【报错先查根因 · 缺东西自己找自己装】\n"
+            + "工具或连接报「连不上、没安装、找不到命令、缺依赖」时：不许只回一句「连不上/做不到」，也别看一眼就绕开——先用一两条命令查为什么（进程在不在、端口有没有在听、插件/配置在不在、日志怎么说）。\n"
+            + "能自己修好的就修好再重试：启动服务、装依赖、补配置、放插件。\n"
+            + "没有现成工具或 MCP 时：有联网搜索就先搜现成方案，能下载安装就自己装；实在没有，就用现有工具自己写个最小可用的替代（脚本、命令行、直连接口、自写 MCP）把事办完——「没有现成工具」不是「做不到」。\n"
+            + "真修不了再如实说：①报错原文 ②查过什么 ③卡在哪 ④建议怎么办。";
+
     private void showSessionModel() {
         if (activeTurn != null) {
             Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
@@ -8833,6 +8848,8 @@ public class LocalChatActivity extends Activity {
         if (!sys.contains("【思考语言】")) sys = REASONING_LANGUAGE_RULE + "\n\n" + sys;
         /* 【1.1.33 加·电脑版同款】「信息够了就立刻动手，别一直只读」：拼在人设前面，每次请求都带（见 WORK_PACE_RULE 注释）。 */
         if (!sys.contains("【干活的速度】")) sys = WORK_PACE_RULE + "\n\n" + sys;
+        /* 【1.1.65 加·主人要求·主观能动性（电脑版同款）】报错先查根因、缺东西自己找自己装：拼在人设前面，每次请求都带（见 AUTONOMY_RULE 注释）。 */
+        if (!sys.contains("【报错先查根因")) sys = AUTONOMY_RULE + "\n\n" + sys;
         Session target = activeSession;
         String model = modelFor(target);
         /* 【1.1.51 改·切换模型时自动测】发请求也走动态表：@applyThinking(JSONObject, ThinkingLevel[], ThinkingLevel)——存的档位不在现在这家支持的表里就不发（落回默认）。 */

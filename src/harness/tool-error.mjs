@@ -199,3 +199,28 @@ export function formatToolError(cls) {
   const text = String((cls && cls.text) || toolErrorText(code));
   return 'ERROR [' + code + ']: ' + text;
 }
+/**
+ * 【1.1.65 加·主观能动性】「连不上/服务没起来」类报错 → 补一句排查提示。
+ *
+ * 现场（鲸落修复鱼 2026-12-27）：Blender MCP 反复报
+ *   Could not connect to Blender at localhost:9876. Make sure Blender is open...
+ * 报错原文已经说清「Blender 没开/插件没跑」，她没查进程/端口，也没试着把
+ * Blender 开起来，直接绕去本机命令行。根因不是不会，是没人把「先查再修」
+ * 钉进这一条结果里——长上下文里提示词会被冲淡，贴着脸的一句最管用。
+ *
+ * 判据只认「连接/服务没起来」这一类，不扩大到 ENOENT 之类参数错：
+ * 文件找不到补这句只会变成噪音（那种归 isRetryableError 的确定性失败）。
+ * 纯函数，门禁用；绝不抛。
+ *
+ * @param {any} output 工具结果正文
+ * @returns {string} 命中返回一段提示（带换行开头），不命中返回空串
+ */
+export function connectHintFor(output) {
+  try {
+    const s = typeof output === 'string' ? output : String(output ?? '');
+    if (!s) return '';
+    if (!/Could not connect|ECONNREFUSED|connection refused|connect.*timed? ?out|连接超时|连接失败|连不上|无法连接|拒绝连接|MCP server 启动失败|外部工具 server=|不可用（进程没起来/i.test(s)) return '';
+    return '\n\n（排查提示：先查清为什么——进程/服务有没有在跑、端口在不在听、插件/配置在不在、日志怎么说；'
+      + '能自己启动/安装/修好的就修好再重试；修不了再换路或如实说清卡点。别只因「连不上/没装」就回做不到。）';
+  } catch { return ''; }
+}

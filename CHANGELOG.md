@@ -1,5 +1,16 @@
 # 变更记录
 
+## 1.1.65
+
+- **改·主观能动性（电脑版 + 手机版）**：主人点名两起——① Blender MCP 反复连不上，她只探连接不查原因（没查进程/端口/插件，也没试过把 Blender 开起来），直接绕路；② 之前电脑上没有 MCP 时她直接回「做不到」，没想过网上下载或自己写一个。查实根因：ADAPT_BLOCK 只教了「绕开」，没教「先查根因、能自己修就修」；错误提示只分「可重试/确定性失败」，没分「自己能修好」；缺工具被当成既成事实，没有「没有就自己装/自己写」的授权。
+  - **电脑版提示词**：`persona.mjs` 新增 `AUTONOMY_BLOCK`（无条件注入、紧跟 ADAPT_BLOCK 之后）：工具/连接报「连不上、没安装、找不到命令、缺依赖」时先用一两条命令查为什么（进程/端口/插件/配置/日志）；能自己修好的就修好再重试（启动服务、装依赖、补配置、放插件）；没有现成工具或 MCP 时先联网搜现成方案、能下载安装就自己装，实在没有就用现有工具自己写最小可用替代（脚本/命令行/直连接口/自写 MCP），「没有现成工具」不是「做不到」；真修不了再如实说 ①报错原文 ②查过什么 ③卡在哪 ④建议。`check-prompt-sections` 块清单登记 `AUTONOMY_BLOCK`；`persona/FACTORY-PROMPT.md` 出厂快照按门禁约定用 `XY_REGEN_SNAPSHOT=1` 重生成（8322 字）。
+  - **电脑版工具回路**：`harness/tool-error.mjs` 新增纯函数 `connectHintFor`（只认连接/服务没起来类：Could not connect、ECONNREFUSED、连接失败、MCP server 启动失败、外部工具 server 不可用等；普通文件正文、纯 ENOENT 不命中，不制造噪音）；`agent.mjs` 在工具结果拼好后贴脸追加一句排查提示（先查进程/端口/插件/配置/日志，能修就修好重试，别只因「连不上/没装」就回做不到）。
+  - **手机版**：`LocalChatActivity.java` 新增 `AUTONOMY_RULE`（与电脑版逐字一致），startTurn 拼进 sys（contains 防重复），每次请求都带。
+  - 新门禁 `check-autonomy` 18/18（提示词块四层要点 + buildSystemPrompt 真带上 + 预算内 + connectHintFor 命中/不误伤/不抛 + agent 接线位置 + 手机版常量与注入点）；注入验证三段齐（关 `connectHintFor` 返回空 → 15/18 变红 → cp 恢复 → 18/18 复绿）。
+  - 邻近门禁：`check-prompt-facts` 58/58、`check-prompt-sections` 11/11、`check-factory-prompt` 19/19（重生成快照后）、`check-identifiers` 145 文件 0、`check-flex-adapt` 36/36、`check-tool-error-classify` 31/31、`check-enhance-prompt-ui` 14/0。
+- **Blender MCP 连不上的原因（查实，非代码缺陷）**：命令行实查——`blender.exe` 进程不存在、`9876` 端口无监听；Blender 5.3.1 已装、`blender_mcp_addon` 在用户偏好里**已启用**（用 Blender 本体列启用插件确认 `blender_mcp_addon` 在列）；MCP 客户端 `uvx mcp-for-blender` 本身正常（`mcp-for-blender.exe` 在跑）。她当时只以 `-b --factory-startup` 后台模式跑过 Blender——该模式插件不启 socket 服务（插件源码 `if bpy.app.background: return None`），且 `--factory-startup` 跳过用户偏好不加载插件。**修法**：正常打开 Blender 图形界面（不带 `-b`、不带 `--factory-startup`），插件会自动起 `localhost:9876` 服务，MCP 即可连上。
+- **手机版** 版本号对齐（versionCode 91 / 1.1.65）+ 上述 AUTONOMY_RULE。
+
 ## 1.1.64
 
 - **改·plan 状态无变化冷却（修「拦了又犯」）**：主人报夜里【鲸落修复鱼】被拦两次后仍反复整理计划。查真实会话：521「调整步态和发裙随动」太虚 + Blender MCP 连不上，她把「翻清单确认下一步」当进展——1.1.63 的连查窄路只在「中间不夹别的工具」时生效，被拦后插 `list_dir`/探 MCP 巡查一圈链就断，状态没变再查 3 次又拦，循环。本批改判据口径：`checkPlanEmptyStreak` 由「尾部连查」改为「plan 结果指纹轨迹尾部连续 3 笔同指纹」——**中间夹别的工具不再断链解冻**（轨迹按工具分条），只有 plan 写动作改了状态（结果指纹天然不同，另有写动作复位保险）才解冻放行；解冻后同状态再攒满 3 笔重新冷却（可重复触发）。拦截文案与提示改为「状态没变，查了也白查；去执行当前步或说清卡点走替代路径；用 plan 写动作改状态后再查放行」。`progressBlock`（`plan.mjs`）补停则两句：状态前面已给全、没变别再 view（程序会拦单次）；被外部工具卡住先说清卡点、走替代路径，别靠反复刷新清单等思路自己回来。门禁 `check-repeat-guard` 10c 改口径 + 新增第 11 组 6 条（11a 夹工具仍拦 / 11b 写动作解冻 / 11c 重新冷却 / 11d 新指纹不翻旧账 / 11e 清账清冷却 / 11f 停则在岗），61/61；注入验证两段齐（关冷却判据 55/61 变红→恢复复绿；删停则 60/61 红→恢复复绿）。邻近 `check-plan-doing` 17/17、`check-plan-gate` 10/10、`check-context-cache` 18/18、`check-flex-adapt` 36/36、`check-futile-guard` 13/13、`check-idle-stop` 10/10 全绿。

@@ -85,6 +85,7 @@ import {
   auditPrefix,
   roughSchemaTokens,
   classifyToolError,
+  connectHintFor,
   DEADLINES,
 } from './harness/index.mjs';
 import {
@@ -3280,6 +3281,23 @@ for (let round = 0; round < config.maxRounds; round++) {
         // 兜底：万一哪个工具返回了对象却没 images，别把 [object Object] 喂给模型
         toolContent = String(output.text ?? JSON.stringify(output));
       }
+      /**
+       * 【1.1.65 加·主观能动性】连不上/服务没起来类报错，贴脸补一句排查提示。
+       *
+       * 现场：Blender MCP 连不上，报错原文写明「Make sure Blender is open」，
+       * 她没查进程/端口、也没试着开 Blender，直接绕走。提示词那段（AUTONOMY_BLOCK）
+       * 是长上下文里的软规矩，这一句跟着报错一起回来，最不容易被冲淡。
+       * 只认连接类（connectHintFor 判据），不往 ENOENT 等参数错上乱贴。
+       */
+      try {
+        const _ch = connectHintFor(typeof toolContent === 'string'
+          ? toolContent
+          : (Array.isArray(toolContent) ? toolContent.map((x) => (x && x.text) || '').join('\n') : ''));
+        if (_ch) {
+          if (typeof toolContent === 'string') toolContent += _ch;
+          else if (Array.isArray(toolContent)) toolContent.push({ type: 'text', text: _ch });
+        }
+      } catch { /* 提示失败不影响工具结果 */ }
       /**
        * 【2026-11-08 根治·干完活不列清单】
        *

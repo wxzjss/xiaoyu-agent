@@ -1805,15 +1805,37 @@ function saveImageFile(sessionId, b64, mime) {
   }
 }
 
-/** 把一条消息里所有 dataUrl 图换成「图在哪儿」的文字（幂等：换完就不再是 data: 了）。 */
+/**
+ * slimImages 落盘时写进上下文的那一句话。
+ *
+ * 【2026-12-27 修·这句话以前等于在邀请重读】
+ * 原来是「图本身不进上下文，要看得用工具打开这个文件」。问题不只在措辞：
+ * read_image 自己的正文又说「图已经直接给你了，看就行」，两句话自相矛盾 ——
+ * 模型看到「已经给你了」可手里根本没有图，只能再调一次 read_image。
+ * 现在把「为什么没进、该怎么办」说清楚，并且明确「再调一次会进」。
+ */
+function slimImageNote(info) {
+  return '[图片已落盘：'
+    + (info ? info.file + '（' + info.width + '×' + info.height + '，'
+        + Math.round(info.bytes / 1024) + ' KB）' : '存盘失败')
+    + '。这一张没有进上下文（这一轮图太多 / 窗口装不下，只留了最新的几张）。'
+    + '要用它：用 read_image 打开这个路径就会给你看；别反复重调同一个旧文件]';
+}
+
+/** 把一条消息里的 dataUrl 图换成「图在哪儿」的文字（幂等：换完就不再是 data: 了）。 */
 function slimImages(m, sessionId, opts = {}) {
   const arr = m.content;
   if (!Array.isArray(arr)) return 0;
   // maxChars > 0 时只收「大图」：比它小的原样留着（给模型真看）
   const maxChars = Number(opts.maxChars) > 0 ? Number(opts.maxChars) : 0;
+  /* 【2026-12-27 加】slimIdx：只压这一条消息里指定的那几个位置。
+   * 原来要么整条全留、要么整条全压 —— video_sheet 一条带 4 张图，
+   * 只要总长超限就 4 张全没，一张都看不见。现在可以按张挑。 */
+  const only = opts.slimIdx instanceof Set ? opts.slimIdx : null;
   let hit = 0;
   let imgChars = 0;
   for (let k = 0; k < arr.length; k++) {
+    if (only && !only.has(k)) continue;
     const p = arr[k];
     if (!p || p.type !== 'image_url') continue;
     const url = p.image_url && p.image_url.url;
@@ -1823,13 +1845,7 @@ function slimImages(m, sessionId, opts = {}) {
     if (!mm) continue;
     imgChars += url.length;
     const info = saveImageFile(sessionId, mm[2], mm[1]);
-    arr[k] = {
-      type: 'text',
-      text: '[图片已落盘：'
-        + (info ? info.file + '（' + info.width + '×' + info.height + '，'
-            + Math.round(info.bytes / 1024) + ' KB）' : '存盘失败')
-        + '。图本身不进上下文，要看得用工具打开这个文件]',
-    };
+    arr[k] = { type: 'text', text: slimImageNote(info) };
     hit++;
   }
   // 全换成文字之后压平成字符串：数组形态本身也要花钱，能省一点是一点
@@ -1927,25 +1943,64 @@ export function stripImages(messages, sessionId = '', opts = {}) {
   let winSaved = 0;
   /* 【2026-12-20 主人拍板改】工具读进来的图（read_file / read_image 返回的 base64）
    * 当轮也得让模型看见：cut 之前的历史照旧全落盘；本轮内的图按阈值放行，
-   * 单张 ≤ 窗口 50% 且本轮总量 ≤ 窗口 60% 的留给模型看，其余照样落盘。 */
+   * 单张 ≤ 窗口 50% 且本轮总量 ≤ 窗口 60% 的留给模型看，其余照样落盘。
+   *
+   * ══ 【2026-12-27 修·「谁先来谁占座」把最新的图挤掉了】══
+   *
+   * 现场（smy52p38npo4o【装MCP鱼】08:14:28 → 08:24:38 那一轮，47 圈 52 次调用）：
+   *   · 这一轮开头 look_screen（10.4 万字符）+ 图版（14.2 万字符）两张就把
+   *     27.5 万字符的本轮工具图预算吃到只剩 ~3 万；
+   *   · 之后 20 次 read_image 几乎全被压成「图本身不进上下文」—— 模型其实没看到图，
+   *     却读到「图已经直接给你了，看就行」，以为没看见，于是再读一次：f05.jpg 3 次、
+   *     s2.jpg 2 次、sheet_01 3 次…… 20 次读图耗在循环里，一句正文没写、没写盘 →
+   *     空转闸按规则刹停。
+   *   · 根子不是预算太小，是**分配方向反了**：从旧往新发预算，先来的大图占满座位，
+   *     最新这张（她刚刚要看的那一张）反而进不去。她越看不到越要读。
+   *
+   * 修法：从**最新往回**分预算 —— 先给最新那张留座，旧的让位（超预算的旧图落盘成文字）。
+   * 这样「刚调 read_image 就一定能看到这一张」，循环从源头断掉。
+   * 同时改成**按张**分配（不再一条消息一票否决）：video_sheet 一条带 4 张图，
+   * 以前总长超限就 4 张全没；现在装不下几张就留几张最新的，其余落盘。
+   */
   const _imgCtx = Number(process.env.CONTEXT_LIMIT) || 131072;
   const TOOL_IMAGE_CHARS = Math.round(_imgCtx * 0.5 * 3.5);
   const TOOL_IMAGE_BUDGET = Math.round(_imgCtx * 0.6 * 3.5);
-  let toolKeptChars = 0;
+  const _toolImgs = [];               // [msgIndex, partIndex, chars] 按出现顺序
   for (let i = cut; i < messages.length; i++) {
     const m = messages[i];
     if (!m || !Array.isArray(m.content)) continue;
-    if (m.role === 'user') continue;      // 主人的新图走下面 user 那段的 15% 阈值
-    let _imgChars = 0;
-    for (const p of m.content) {
+    if (m.role === 'user') continue;  // 主人的新图走下面 user 那段的 15% 阈值
+    for (let k = 0; k < m.content.length; k++) {
+      const p = m.content[k];
       if (p && p.type === 'image_url' && p.image_url && typeof p.image_url.url === 'string'
-        && p.image_url.url.startsWith('data:')) _imgChars += p.image_url.url.length;
+        && p.image_url.url.startsWith('data:')) {
+        _toolImgs.push([i, k, p.image_url.url.length]);
+      }
     }
-    if (_imgChars > 0 && _imgChars <= TOOL_IMAGE_CHARS && toolKeptChars + _imgChars <= TOOL_IMAGE_BUDGET) {
-      toolKeptChars += _imgChars;        // 本轮工具读的小图：留一眼
-      continue;
+  }
+  const _keepImg = new Set();
+  let toolKeptChars = 0;
+  for (let t = _toolImgs.length - 1; t >= 0; t--) {   // 最新的先分
+    const [i, k, len] = _toolImgs[t];
+    if (len <= TOOL_IMAGE_CHARS && toolKeptChars + len <= TOOL_IMAGE_BUDGET) {
+      toolKeptChars += len;
+      _keepImg.add(i + ':' + k);
     }
-    const n = slimImages(m, sessionId);
+  }
+  const _slimMap = new Map();          // msgIndex -> Set(partIndex) 要落盘的那几张
+  for (const [i, k] of _toolImgs) {
+    if (_keepImg.has(i + ':' + k)) continue;
+    let s = _slimMap.get(i);
+    if (!s) { s = new Set(); _slimMap.set(i, s); }
+    s.add(k);
+  }
+  for (let i = cut; i < messages.length; i++) {
+    const m = messages[i];
+    if (!m || !Array.isArray(m.content)) continue;
+    if (m.role === 'user') continue;  // 主人的新图走下面 user 那段的 15% 阈值
+    const set = _slimMap.get(i);
+    if (!set || !set.size) continue;
+    const n = slimImages(m, sessionId, { slimIdx: set });
     if (n > 0) { changed++; saved += n; winSaved += n; }
   }
   /**

@@ -16,6 +16,10 @@ import { drainSteps, drainTurns } from './inbox.mjs';
 // 得当场把图变成多模态 content 递给模型。只给路径她看不见图 —— 会去 read_file 读 PNG
 // 读成乱码，然后如实说「一片糊」。她没撒谎，是真的没看见。
 import { inflateHistory, readImageDataUrl, composeUserMessage } from './attach.mjs';
+/* 【2026-12-27 加】工具结果里的图（尤其 video_sheet 的 4 张图版 PNG）编码前先量一下：
+ * 单张超「窗口一半」的话 stripImages 会把它压成文字、模型根本看不见。
+ * 先缩一档（同 read_image 那套）再进上下文，别让她对着看不见的图反复调。 */
+import { shrinkImageForContext } from './borrowed-tools.mjs';
 import { slimRoundMessages, measureMessages } from './turn-slim.mjs';
 import { toolSchemas, enabledToolSchemas, runTool, setToolContext, beginOutbox, ctxNow } from './tools.mjs';
 /* 【2026-11-19 加】工具「正在跑」的账 —— 中途被杀时，续跑得知道自己调过什么 */
@@ -3188,9 +3192,21 @@ for (let round = 0; round < config.maxRounds; round++) {
       let imgGot = 0;
       if (ok && output && typeof output === 'object' && Array.isArray(output.images) && output.images.length) {
         const parts = [{ type: 'text', text: String(output.text ?? '') }];
+        /* 【2026-12-27 修】单张图超过「窗口一半」就缩一档再塞。
+         * 以前直接 readImageDataUrl 原样编码 —— video_sheet 的图版是 445 KB PNG，
+         * base64 60~74 万字符，远超单张上限（131072×0.5×3.5＝229,376 字符），
+         * stripImages 只能把它压回文字，模型一张都看不见。 */
+        const _cfgCap = Math.round((Number(process.env.CONTEXT_LIMIT) || 131072) * 0.5 * 3.5);
         for (const p of output.images) {
           try {
-            const img = readImageDataUrl(p);
+            let img = readImageDataUrl(p);
+            if (typeof img.dataUrl === 'string' && img.dataUrl.length > _cfgCap) {
+              let small = null;
+              try { small = await shrinkImageForContext(p); } catch { small = null; }
+              if (small && small.path) {
+                try { img = readImageDataUrl(small.path); } catch { /* 缩完读不了就用原图 */ }
+              }
+            }
             parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
             imgGot += 1;
           } catch { /* 这一张读不了就算了，文字部分还在 */ }

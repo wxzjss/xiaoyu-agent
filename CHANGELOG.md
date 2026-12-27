@@ -1,5 +1,19 @@
 # 变更记录
 
+## 1.1.48（2026-12-27·电脑版；手机版仅版本号对齐）
+
+- **修·【鲸鱼娘建模鱼】空转根因：把行号当字符 offset**
+  - 现场（`smy56vvyu4c0u`，109 条）：她要看 `agent.mjs` 第 3148 行附近，`read_file` 的 `offset` 是字符位置，她却把行号 3140/82000/14000 当字符 offset 传，读回来全是错位的半截话；于是改用 `run_command` 的 `Get-Content $c[3148..3205]` 一截截抠源码，中间连打 18 次，计划卡 3/9，最后憋出一大段重复状态旁白。现有三道重复检测因此都不响：参数不完全相同、近似检测要求上次失败、结果指纹重合不足。
+  - 修法（`src/tools.mjs`）：`read_file` 新增按行读 `start_line`（从第几行开始）+ `line_limit`（读多少行），内部流式换算字符位置；旧字符 `offset/limit` 保持兼容。工具说明写死「offset 是字符不是行号，定位到行号就用 start_line」；字符页脚和按行页脚都同时给出下一段的字符 offset **和**行号锚点（`start_line=末行+1`）。新增 `readTextPageByLines`（流式扫行，不整份读进内存）。
+  - 门禁 `check-cc-read` 新增按行读断言（3i~3m + 4e/4f），29/29；`check-tool-out-budget` 页脚断言放宽为认 offset 半截（30/30）。
+- **加回·空转自动停 v2（按主人 2026-12-27 新口径；旧判据不恢复）**
+  - 新模块 `src/harness/idle-stop.mjs`（`createIdleGuard/idleStopConfig/buildIdleWarnNote/buildIdleStopNote/IDLE_WRITE_TOOLS/readFileOfCommand`），`harness/index.mjs` 重新导出，主循环接线三处：轮首 `check()`、正文 `noteText()`、工具跑完 `noteTool()`。
+  - 触发只认两件：① 长时间多次读同一文件（`read_file` 与 `run_command` 里 `Get-Content`/变量赋值路径都数，默认 6 次）；② 连续多次说一样的话（归一化忽略标点/括号旁白，默认连 3 次）。且期间没写成过文件。单纯熬圈数/熬时间（无反复读、无重复话）不触发 —— 1.1.47 删掉的「25 圈/10 分钟无进展」旧判据不恢复，有门禁钉住（搜 40 个不同词熬 40 分钟不报）。
+  - 检测到先提醒（一次性程序提示注入）：「至少随便写一次文件证明没空转」，提醒间有 4 个工具调用的改正窗口不连环报；成功写一次文件（写类工具成功 / `run_command` 写盘命令）即清零自证。提醒满 3 次仍没写 → 自动停这一轮（`idleStopped:true`，收尾说明原因，回「继续」接着来）。工具照常执行绝不拦截。
+  - 门禁 `check-idle-stop` 从反向守反转为新口径守（37/37）：阈值默认、反复读两条路、写文件清零、重复话断连击、旧判据不复活、提醒满次停、主循环接线。
+- **手机版**仅版本号对齐（versionCode 74 / 1.1.48）；空转自动停的手机口径（只读催动手 `READ_ONLY_NUDGE_ROUNDS`）维持 1.1.47 不变。
+- **回归**：`check-cc-read` 29/29、`check-idle-stop` 37/37、`check-repeat-guard` 32/32、`check-futile-guard` 13/13、`check-read-progress` 26/26、`check-tool-out-budget` 30/30、`check-identifiers` 145 文件 0 未定义、`check-bom` 10/10、`check-gates-isolate` 6/0。`check-workspace-session` 4 项分页失败为既有基线（干净树同样红，与本版无关）。
+
 ## 1.1.47（2026-12-27·电脑版 + 手机版）
 
 - **删·「空转自动停」整道闸（主人实测没空转却被误刹）**

@@ -78,6 +78,13 @@ import {
   noteToolResult,
   /* 【1.1.33 加·接回空转检测】只定义没调用的判据等于没有（见下方调用点注释）。 */
   checkFutileResult,
+  /* 【2026-12-27 按主人新口径加回·空转自动停v2】判据：长时间多次读同一文件、或连续多次说一样的话，
+   * 且期间没写过文件 → 先提醒至少写一次文件自证，提醒满次数仍不写才停这一轮（见 harness/idle-stop.mjs）。 */
+  createIdleGuard,
+  idleStopConfig,
+  buildIdleWarnNote,
+  buildIdleStopNote,
+  IDLE_WRITE_TOOLS,
   noteUserMessage,
   auditPrefix,
   roughSchemaTokens,
@@ -1421,6 +1428,12 @@ __turn.fillerRetried = false;
 __turn.toolCallCount = 0;
 __turn.turnChars = 0;
 
+/* 【2026-12-27 按主人新口径加回·空转自动停v2】每轮一个守卫，用完即弃。
+ * 触发只认两件事：长时间多次读同一个文件（read_file / run_command Get-Content 切片都数）、
+ * 或连续多次说一样的话；且期间没写成过文件。检测到先提醒写文件自证，提醒满次数才停。
+ * 接线三处：轮首 check()（本循环下方时间闸前）、正文流出来 noteText()、工具跑完 noteTool()。 */
+const _idleGuard = createIdleGuard({ config: idleStopConfig() });
+
 for (let round = 0; round < config.maxRounds; round++) {
     /**
      * 【2026-11-27 恢复·P2-1/P2-2】每圈量一次：
@@ -1476,8 +1489,32 @@ for (let round = 0; round < config.maxRounds; round++) {
        */
       try { void Promise.resolve(onRoundTick({ round, messages })).catch(() => {}); } catch {}
     }
-    // 【2026-12-27 删·空转自动停】主人实测没空转却被误判并自动停（连 25 圈 / 10 分钟），
-    // 已整道闸删掉：不再按「圈数 + 时间无进展」猜空转。长任务只留下面的时间闸（TURN_WALL_LIMIT_MS）。
+    /* 【2026-12-27 按主人新口径加回·空转自动停v2】轮首判一次：
+     *   warn → 把「至少写一次文件自证」的提醒塞进历史（一次性提示，工具照常跑）；
+     *   stop → 提醒满次数还没写过文件 → 收尾停这一轮（语义同主人点停止）。
+     * 这道闸的触发在 harness/idle-stop.mjs：只认「反复读同一文件」或「连着说同样的话」，
+     * 单纯干活久、没写文件不会被停（1.1.47 删掉的旧判据是「25 圈/10 分钟无进展」，不恢复）。 */
+    {
+      let _idle = null;
+      try { _idle = _idleGuard.check(); } catch { _idle = null; }
+      if (_idle && _idle.action === 'warn') {
+        try {
+          for (let _i = messages.length - 1; _i >= 0; _i -= 1) {
+            if (messages[_i] && messages[_i]._dropRetryHint) messages.splice(_i, 1);
+          }
+          const _w = buildIdleWarnNote(_idle.info, _idle.warnings, _idleGuard.config.warnings);
+          messages.push({ role: 'user', content: String(_w.content || ''), _internal: true, _dropRetryHint: true, _sysDropped: true, context: true });
+          console.log('[idle-stop] 空转提醒 ' + _idle.warnings + '/' + _idleGuard.config.warnings + '：' + _idle.info.kind);
+        } catch { /* 提醒失败不影响干活 */ }
+      } else if (_idle && _idle.action === 'stop') {
+        const note = buildIdleStopNote(_idle.info, _idle.warnings);
+        onEvent({ type: 'text', text: '\n\n（' + note + '）', notice: true });
+        messages.push({ role: 'assistant', content: note });
+        console.log('[idle-stop] 空转自动停（' + _idle.info.kind + '，提醒 ' + _idle.warnings + ' 次未写文件）');
+        try { _meter.finish({ outcome: 'idle_stop' }); } catch {}
+        return { text: note, usage: usageTotal, lastUsage, files: outbox, idleStopped: true };
+      }
+    }
     // 时间闸：这一轮跑太久就别再转了（见上面 TURN_WALL_LIMIT_MS 的说明）
     if (Date.now() - turnStartedAt > TURN_WALL_LIMIT_MS) {
       const mins = Math.round((Date.now() - turnStartedAt) / 60000);
@@ -2796,6 +2833,8 @@ for (let round = 0; round < config.maxRounds; round++) {
       }
       /* 【2026-11-27 恢复·P2-7】无工具收尾这条也要带 model（最容易漏的一条）；_at 是落盘时刻，只给人看。 */
       if (String(text || '').trim() && !isFillerReply(text) && !_isPureRelayTurn) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId), _at: Date.now(), model: turnModel });
+      /* 【2026-12-27 空转自动停v2】收尾正文也记一笔（连着说同样的话靠下一轮轮首判停）。 */
+      try { if (String(text || '').trim()) _idleGuard.noteText(text); } catch { /* 记账不影响收尾 */ }
       /**
        * 【2026-11-04 修「压缩死循环」的最后一环 · 写进去】
        *
@@ -2908,6 +2947,8 @@ for (let round = 0; round < config.maxRounds; round++) {
     /* 【2026-11-15 修·空壳】没字、也没工具调用 → 这条什么都不画，别往历史里塞。
      * 有工具调用时必须留着（上游要求 tool_calls 与 tool 结果成对）。 */
     if (assistantMsg.tool_calls.length || String(assistantMsg.content || '').trim()) messages.push(assistantMsg);
+    /* 【2026-12-27 空转自动停v2】过程旁白也记一笔：连续重复说同一句要靠它数（过滤在守卫里）。 */
+    try { if (String(text || '').trim()) _idleGuard.noteText(text); } catch { /* 记账不影响干活 */ }
     /* 这一圈的模型响应结束：记下它花了多久、要了几个工具、真实用量 */
     _meter.endRound({
       modelMs: Date.now() - _streamAt,
@@ -3238,6 +3279,9 @@ for (let round = 0; round < config.maxRounds; round++) {
       onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot, ms: _durMs });
       /* 【2026-11-27 恢复】把这次成败记进重复检测：近似循环的判据是「失败之后改一点点再试」。 */
       try { noteToolResult(sessionId, call.function.name, Boolean(ok)); } catch { /* 记账失败不影响干活 */ }
+      /* 【2026-12-27 空转自动停v2】这次调用记进空转账本：反复读同一文件 / 成功写文件自证都看它。
+       * 参数用本批 tool_call 的原文（含 run_command 的 command），ok 是工具成败。 */
+      try { _idleGuard.noteTool(call.function.name, call.function.arguments, Boolean(ok)); } catch { /* 记账失败不影响干活 */ }
       /**
        * 【1.1.33 加·把结果指纹空转检测接回主循环】
        *

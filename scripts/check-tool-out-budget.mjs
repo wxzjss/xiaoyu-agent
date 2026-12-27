@@ -99,8 +99,10 @@ const atRead = toolsCode.indexOf("name: 'read_file'");
 const readBody = atRead >= 0 ? toolsCode.slice(atRead, toolsCode.indexOf("name: 'write_file'", atRead)) : '';
 t.ok('read_file 调 readTextPage 前把 limit 夹到 READ_PAGE_MAX',
   /Math\.min\(limRaw,\s*READ_PAGE_MAX\)/.test(readBody), '没夹 limit，仍会被截断');
+/* 【2026-12-27 放宽】页脚除了 offset=end 还同时给出 start_line=下一行（治行号当字符 offset）。
+ * 正则只认「后面还有 N 字，用 offset=end」这半截，括号注释不受影响。 */
 t.ok('read_file 页脚给出「后面还有 N 字，用 offset=end 继续读」',
-  /后面还有 \$\{page\.total - end\} 字，用 offset=\$\{end\} 继续读/.test(readBody),
+  /后面还有 \$\{page\.total - end\} 字，用 offset=\$\{end\}/.test(readBody),
   '没给续读 offset，模型只能重读或瞎猜');
 t.ok('中小结果不进预算闸（TURN_SQUEEZE_MIN 保底）',
   /TURN_SQUEEZE_MIN\s*=\s*\d+/.test(agentCode)

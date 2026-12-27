@@ -929,21 +929,72 @@ async function readTextPage(path, offset, limit, signal) {
   return { total, length, content, lineStart: nlBefore + 1 };
 }
 
+/**
+ * 【2026-12-27 加·按行读】给 read_file 的 start_line 用：一趟流式扫完，顺手把
+ * 「从第几行到第几行」那一段截出来，字符数夹到 READ_PAGE_MAX。
+ *
+ * 之前只有字符 offset —— 模型在源码里看到的行号（3148）被当字符 offset 传进来，
+ * 读回来的是第 64 行的一截乱字（见【鲸鱼娘建模鱼】那次，全程被迫改用
+ * run_command 的 Get-Content 切片打转）。有了按行入口，定位到行就直接按行读。
+ *
+ * 返回形状对齐 readTextPage 外加 startChar/totalLines：
+ *   total      全文字符数（流式扫完得到，跟字符模式同口径）
+ *   length     这段实际截到的字符数
+ *   content    这段原文
+ *   lineStart  请求的行号（1 开始）
+ *   startChar  这段第一字符在全文的字符位置（-1 = 起始行已过了末尾）
+ *   totalLines 全文总行数（粗口径：换行数 + 1，末尾换行会多算一行，无伤大雅）
+ */
+async function readTextPageByLines(path, startLine, lineLimit, signal) {
+  const wantStart = Math.max(1, Math.floor(Number(startLine) || 1));
+  const wantLines = Math.max(1, Math.floor(Number(lineLimit) || 0) || 200);
+  const wantEnd = wantStart + wantLines - 1;
+  let total = 0;
+  let line = 1;
+  let startChar = -1;
+  let content = '';
+  let done = false;
+  for await (const chunk of createReadStream(path, { encoding: 'utf8', signal })) {
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      if (startChar < 0 && line === wantStart) startChar = total;
+      if (startChar >= 0 && !done && line >= wantStart && line <= wantEnd && content.length < READ_PAGE_MAX) {
+        content += ch;
+      }
+      total++;
+      if (ch === '\n') {
+        if (line === wantEnd) done = true;
+        line++;
+      }
+    }
+  }
+  return {
+    total,
+    length: content.length,
+    content,
+    lineStart: wantStart,
+    startChar,
+    totalLines: line,
+  };
+}
+
 export const tools = [
   {
     name: 'read_file',
     description:
-      '读一个文件。文本文件给内容（每行前面带行号「  12→内容」，Claude Code 风格）；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码；目录会列出里面有什么；二进制会明说不是文本。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。单次最多返回 ' + READ_PAGE_MAX + ' 字；没读完时返回末尾会写明「……后面还有 N 字，用 offset=N 继续读」（offset 是字符位置）。只有真需要后面那段时才带 offset 接着读，别为了看全反复读。',
+      '读一个文件。文本文件给内容（每行前面带行号「  12→内容」，Claude Code 风格）；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码；目录会列出里面有什么；二进制会明说不是文本。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。单次最多返回 ' + READ_PAGE_MAX + ' 字；没读完时返回末尾会写明「……后面还有 N 字，用 offset=N 继续读」。**offset 和 limit 都是字符位置，不是行号**——源码里看到「第 3148 行」别把 3148 当 offset 传（那读回来的是第几十行的乱字）。**定位到行号就用 start_line（从第几行开始读，1 开始）+ line_limit（读多少行）**，页脚也会同时给出下一段的行号锚点。只有真需要后面那段时才接着读，别为了看全反复读。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: '工作区里的相对路径' },
-        offset: { type: 'number', description: '从第几个字符开始读（0 开始），默认 0' },
+        offset: { type: 'number', description: '从第几个字符开始读（0 开始）——是字符不是行号！定位到行时请用 start_line' },
         limit: { type: 'number', description: '这次读多少个字符，默认读到尾，最多 200000' },
+        start_line: { type: 'number', description: '从第几行开始读（1 开始）——按行读时用这个，别拿行号当 offset 传' },
+        line_limit: { type: 'number', description: '按行读时读多少行，默认 200 行' },
       },
       required: ['path'],
     },
-    async run({ path, offset, limit }) {
+    async run({ path, offset, limit, start_line, line_limit }) {
       const abs = safePath(path, { tool: 'read_file' });
       /* 看图·2026-10-31 图片走另一条路。
        * agent.mjs 认的格式是 { text, images: [路径...] } —— 它拿到路径会现读现编码，
@@ -998,6 +1049,33 @@ export const tools = [
       } catch (e) {
         if (e && e.code === 'EISDIR') return '[目录] ' + path + ' —— 要列目录请用 list_dir。';
       }
+      /* 【2026-12-27 加·按行读入口】给了 start_line 就按行读，忽略字符 offset/limit。
+       * 病根：模型把源码行号（3148）当字符 offset 传，读回来全是错位的半截话
+       * （【鲸鱼娘建模鱼】实测），然后被迫改用 run_command 一截截抠源码打转。 */
+      const _wantLine = Math.floor(Number(start_line) || 0);
+      if (_wantLine > 0) {
+        const _sig = ctxNow().signal || undefined;
+        const _lp = await readTextPageByLines(abs, _wantLine, line_limit, _sig);
+        if (_lp.startChar < 0) {
+          return `[第 ${_lp.lineStart} 行 / 全文共 ${_lp.totalLines} 行] 已经超过末尾了（不用再往后读了，全文 ${_lp.total} 字）。`;
+        }
+        const _lend = _lp.startChar + _lp.length;
+        const _lfmt = formatReadPage(_lp.content, _lp.lineStart || 1);
+        let _lprog = '';
+        try {
+          const _lsid = ctxNow()?.sessionId || '';
+          noteReadRange(_lsid, path, _lp.startChar, _lend, _lp.total);
+          _lprog = progressHint(_lsid, path, _lp.total).text;
+        } catch { _lprog = ''; }
+        const _lprogBlock = _lprog ? '\n\n' + _lprog : '';
+        const _lcut = _lfmt.truncatedLines ? '\n（有 ' + _lfmt.truncatedLines + ' 行太长，已截到每行前 ' + READ_LINE_MAX + ' 字）' : '';
+        const _lhead = `[第 ${_lp.startChar}~${_lend} 字 / 全文共 ${_lp.total} 字 · 第 ${_lfmt.startLine}~${_lfmt.endLine} 行]\n`;
+        const _nextLine = _lfmt.endLine + 1;
+        if (_lp.total > _lend) {
+          return `${_lhead}${_lfmt.text}${_lcut}\n\n……后面还有 ${_lp.total - _lend} 字，用 offset=${_lend}（字符）或 start_line=${_nextLine}（从第 ${_nextLine} 行起）继续读${_lprogBlock}`;
+        }
+        return `${_lhead}${_lfmt.text}${_lcut}${_lprogBlock}`;
+      }
       /* 【1.1.33 修】单页夹到 READ_PAGE_MAX：既不再被 clipToolResult 砍成头尾，
        * 也让页脚给的 offset 就是下一段真正没看过的起点（见 READ_PAGE_MAX 注释）。 */
       const lim = limRaw > 0 ? Math.min(limRaw, READ_PAGE_MAX) : READ_PAGE_MAX;
@@ -1035,7 +1113,8 @@ export const tools = [
       /* 【1.1.41】全文都在这一页（没被截）也照样带行号 —— Claude Code 的 Read 就是这样 */
       const _cutNote = _fmt.truncatedLines ? '\n（有 ' + _fmt.truncatedLines + ' 行太长，已截到每行前 ' + READ_LINE_MAX + ' 字）' : '';
       if (page.total > end) {
-        return `${head}${_fmt.text}${_cutNote}\n\n……后面还有 ${page.total - end} 字，用 offset=${end} 继续读${_progBlock}`;
+        /* 【2026-12-27 加·页脚同时给行号锚点】她顺着行号续读不用再算字符 offset。 */
+        return `${head}${_fmt.text}${_cutNote}\n\n……后面还有 ${page.total - end} 字，用 offset=${end}（字符）或 start_line=${_fmt.endLine + 1}（从第 ${_fmt.endLine + 1} 行起）继续读${_progBlock}`;
       }
       if (off > 0 || limRaw > 0) return `${head}${_fmt.text}${_cutNote}${_progBlock}`;
       return _fmt.text + _cutNote;

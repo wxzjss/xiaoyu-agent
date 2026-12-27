@@ -99,6 +99,16 @@ console.log('\n── ③ 真跑 read_file ──');
   const m = p2.match(/^\s*(\d+)→/m);
   t.ok('3h. 第二页行号接着数（不是重头 1）', !!m && Number(m[1]) > 1, m ? '首行号=' + m[1] : p2.slice(0, 120));
 
+  /* ── 【2026-12-27 加·按行读】治「把行号当字符 offset」── */
+  const pLines = pick(await runTool('read_file', { path: bigF, start_line: 100, line_limit: 5 }, '__gate_ccread__'));
+  t.ok('3i. 按行读：start_line=100 → 第一行就是第 100 行', pLines.includes('   100→row-100'), pLines.slice(0, 160));
+  t.ok('3j. 按行读：只给 5 行（99→ 不该出现）', !pLines.includes('    99→') && !pLines.includes('   105→'), pLines.slice(0, 160));
+  const pNext = pick(await runTool('read_file', { path: bigF, start_line: 105, line_limit: 3 }, '__gate_ccread__'));
+  t.ok('3k. 按行读续读：从第 105 行起接着数', pNext.includes('   105→row-105'), pNext.slice(0, 160));
+  const pPast = pick(await runTool('read_file', { path: bigF, start_line: 9999, line_limit: 5 }, '__gate_ccread__'));
+  t.ok('3l. 按行读超过末尾 → 明说超过末尾', pPast.includes('已经超过末尾了'), pPast.slice(0, 160));
+  t.ok('3m. 字符页脚同时给出下一段行号锚点 start_line', p1.includes('start_line=') || pLines.includes('start_line=') || p2.includes('start_line='), (p1.slice(-200) + ' | ' + pLines.slice(-200)));
+
   await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
 }
 
@@ -109,6 +119,8 @@ console.log('\n── ④ 源码层 ──');
   t.ok('4b. read_file 返回用 formatReadPage 的 text', /_fmt\.text/.test(src) && /formatReadPage\(page\.content/.test(src));
   t.ok('4c. 说明写了带行号', src.includes('每行前面带行号'));
   t.ok('4d. 有目录/空文件/二进制三条入口体检', src.includes('[目录]') && src.includes('[空文件]') && src.includes('[二进制文件，不是文本]'));
+  t.ok('4e. 工具说明写明 offset 是字符不是行号、定位用 start_line', /不是行号/.test(src) && /start_line/.test(src));
+  t.ok('4f. 有按行读的实现入口 readTextPageByLines', /readTextPageByLines/.test(src) && /start_line/.test(src));
 }
 
 t.done();

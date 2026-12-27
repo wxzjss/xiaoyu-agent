@@ -400,8 +400,12 @@ public final class DevKit {
         Proc inProc = runInProcess(c, jar, mainClass, args, timeoutMs);
         if (inProc != null) return inProc;
 
+        /* 【1.1.47 加·Android 14+ dalvikvm 只读 dex】主人实测：Android 14+ 要求 dalvikvm 加载的
+         * dex 不可写，写在可写目录里一加载就 abort（退出码 134）。启动前把 jar 复制到只读位置
+         * （文件 0444、目录 0555）再给 dalvikvm -cp，并清掉 code_cache 里旧的 odex/dex 免得读旧缓存。 */
+        File roJar = readOnlyJar(c, jar);
         List<String> base = new ArrayList<>();
-        base.add(jar.getAbsolutePath());
+        base.add(roJar.getAbsolutePath());
         base.add(mainClass);
         base.addAll(args);
 
@@ -426,6 +430,79 @@ public final class DevKit {
         return p;
     }
 
+    private static void chmod(String path, int mode) {
+        try {
+            android.system.Os.chmod(path, mode);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 【1.1.47 加】清掉 code_cache 里旧的 odex / dex / vdex / art 以及 dexopt 目录，
+     * 免得 dalvikvm 读到旧缓存（换过 jar 后旧 odex 没失效的情况）。
+     */
+    private static void clearDexCaches(Context c) {
+        try {
+            File cc = c.getCodeCacheDir();
+            File[] kids = cc == null ? null : cc.listFiles();
+            if (kids != null) {
+                for (File k : kids) {
+                    String n = k.getName();
+                    if (k.isDirectory() && ("dexopt".equals(n) || "code_cache".equals(n) || "odex".equals(n))) {
+                        chmod(k.getAbsolutePath(), 0755);
+                        deleteTree(k);
+                    } else if (n.endsWith(".odex") || n.endsWith(".dex") || n.endsWith(".vdex") || n.endsWith(".art")) {
+                        chmod(k.getAbsolutePath(), 0644);
+                        deleteTree(k);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        for (String sub : new String[]{"dexopt", "code_cache", "tmp/code_cache"}) {
+            try {
+                File d = new File(baseDir(c), sub);
+                if (d.exists()) {
+                    chmod(d.getAbsolutePath(), 0755);
+                    deleteTree(d);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 【1.1.47 加】把 jar 复制到只读位置（文件 0444、目录 0555）再交给 dalvikvm。
+     * Android 14+ 上 dalvikvm 加载可写 dex 会直接 abort(134)；只读位置就不会。
+     */
+    private static File readOnlyJar(Context c, File jar) {
+        clearDexCaches(c);
+        File dir = new File(baseDir(c), "ro");
+        if (dir.exists()) {
+            chmod(dir.getAbsolutePath(), 0755);
+            File[] old = dir.listFiles();
+            if (old != null) {
+                for (File f : old) {
+                    chmod(f.getAbsolutePath(), 0644);
+                    if (f.isDirectory()) { chmod(f.getAbsolutePath(), 0755); }
+                    deleteTree(f);
+                }
+            }
+        } else if (!dir.mkdirs()) {
+            return jar;
+        }
+        File dst = new File(dir, jar.getName());
+        try {
+            copyFile(jar, dst);
+        } catch (Throwable t) {
+            return jar;
+        }
+        chmod(dst.getAbsolutePath(), 0444);
+        dst.setReadOnly();
+        chmod(dir.getAbsolutePath(), 0555);
+        return dst;
+    }
+
     /* ─────────────────────── 状态 ─────────────────────── */
 
     public static String status(Context c) {
@@ -447,7 +524,7 @@ public final class DevKit {
             for (File f : projs) if (f.isDirectory()) sb.append(f.getName()).append(' ');
             sb.append('\n');
         }
-        sb.append("可用工具: devkit_new_project / devkit_build_apk / devkit_install_apk / devkit_status\n");
+        sb.append("可用工具: devkit_new_project / devkit_build_apk / devkit_install_apk / devkit_status / devkit_export_project（另有 run_command 可执行 shell 命令）\n");
         sb.append("流程: devkit_new_project 或自己 write_file 写工程 → devkit_build_apk(dir=\"devkit-projects/xxx\") → 自动 aapt2 compile/link → ecj 编译 → d8 出 classes.dex → zipalign → v2 签名 → 输出 devkit-out/xxx.apk；install=true 时直接拉起安装器。");
         return sb.toString();
     }
@@ -561,6 +638,8 @@ public final class DevKit {
 
         /* 工具链没解就解（第一次可能要等几秒） */
         ensureToolchain(c);
+        /* 【1.1.47 加】构建前清旧 dex 缓存，免得 ecj/d8 读到上一次的 odex */
+        clearDexCaches(c);
 
         File aapt2 = nativeBin(c, "aapt2");
         File zipalign = nativeBin(c, "zipalign");
@@ -598,8 +677,8 @@ public final class DevKit {
             boolean hasRes = resDir.isDirectory() && resDir.listFiles() != null && resDir.listFiles().length > 0;
             if (hasRes) {
                 Proc p = exec(proj, Arrays.asList(aapt2.getAbsolutePath(), "compile", "--dir", resDir.getAbsolutePath(), "-o", resZip.getAbsolutePath()), 120000);
-                log.append("[aapt2 compile] exit=").append(p.code).append('\n');
-                if (p.code != 0) return fail("aapt2 compile", p.out, log);
+                log.append("[aapt2 compile] exit=").append(p.code).append('\n').append(p.out).append('\n');
+                if (p.code != 0) return fail(c, proj, "aapt2 compile", p, log);
             }
 
             /* ── 2. aapt2 link（清单 + 资源 + R.java + 基础 APK） ── */
@@ -614,8 +693,8 @@ public final class DevKit {
                     "--auto-add-overlay"));
             if (hasRes) link.add(resZip.getAbsolutePath());
             Proc lp = exec(proj, link, 120000);
-            log.append("[aapt2 link] exit=").append(lp.code).append('\n');
-            if (lp.code != 0 || !baseApk.isFile()) return fail("aapt2 link", lp.out, log);
+            log.append("[aapt2 link] exit=").append(lp.code).append('\n').append(lp.out).append('\n');
+            if (lp.code != 0 || !baseApk.isFile()) return fail(c, proj, "aapt2 link", lp, log);
 
             /* ── 3. 收集 java 源文件（工程 src 下所有 .java + 生成的 R.java） ── */
             List<File> javaFiles = new ArrayList<>();
@@ -636,8 +715,8 @@ public final class DevKit {
                     "-d", classesDir.getAbsolutePath()));
             for (File f : javaFiles) ecjArgs.add(f.getAbsolutePath());
             Proc cp = runJava(c, ecjJar, "org.eclipse.jdt.internal.compiler.batch.Main", ecjArgs, proj, 240000);
-            log.append("[ecj] exit=").append(cp.code).append('\n').append(tail(cp.out, 3000)).append('\n');
-            if (cp.code != 0) return fail("ecj 编译", cp.out, log);
+            log.append("[ecj] exit=").append(cp.code).append('\n').append(cp.out).append('\n');
+            if (cp.code != 0) return fail(c, proj, "ecj 编译", cp, log);
 
             /* ── 5. d8 → classes.dex ── */
             List<String> d8Args = new ArrayList<>(Arrays.asList(
@@ -646,10 +725,10 @@ public final class DevKit {
                     "--output", dexDir.getAbsolutePath(),
                     classesDir.getAbsolutePath()));
             Proc dp = runJava(c, d8Jar, "com.android.tools.r8.D8", d8Args, proj, 300000);
-            log.append("[d8] exit=").append(dp.code).append('\n').append(tail(dp.out, 3000)).append('\n');
+            log.append("[d8] exit=").append(dp.code).append('\n').append(dp.out).append('\n');
             File dex = new File(dexDir, "classes.dex");
             if (dp.code != 0 || !dex.isFile()) {
-                return fail("d8 转 dex", dp.out, log);
+                return fail(c, proj, "d8 转 dex", dp, log);
             }
 
             /* ── 6. 打包：base.apk 的条目 + classes.dex ── */
@@ -658,8 +737,8 @@ public final class DevKit {
             /* ── 7. zipalign -p 4 ── */
             Proc zp = exec(proj, Arrays.asList(zipalign.getAbsolutePath(), "-f", "-p", "4",
                     unsignedApk.getAbsolutePath(), alignedApk.getAbsolutePath()), 120000);
-            log.append("[zipalign] exit=").append(zp.code).append('\n');
-            if (zp.code != 0 || !alignedApk.isFile()) return fail("zipalign", zp.out, log);
+            log.append("[zipalign] exit=").append(zp.code).append('\n').append(zp.out).append('\n');
+            if (zp.code != 0 || !alignedApk.isFile()) return fail(c, proj, "zipalign", zp, log);
 
             /* ── 8. v2 签名（进程内纯 Java） ── */
             PrivateKey key = ApkSigner.loadPrivateKey(keyDer);
@@ -692,7 +771,14 @@ public final class DevKit {
                     + installNote
                     + "\n\n构建日志:\n" + tail(log.toString(), 1200);
         } catch (Exception e) {
-            return "构建失败：" + e + "\n\n" + tail(log.toString(), 1500);
+            String full = "构建失败：" + e + "\n\n完整构建日志:\n" + log;
+            try {
+                File lf = new File(outDir(c), proj.getName() + "-build-error.log");
+                writeText(lf, full);
+                full += "\n\n（完整日志已存到 " + lf.getAbsolutePath() + "）";
+            } catch (Throwable ignored) {
+            }
+            return full;
         } finally {
             /* 清掉临时构建目录（产物已经拷到 devkit-out） */
             try {
@@ -702,8 +788,30 @@ public final class DevKit {
         }
     }
 
+    /**
+     * 【1.1.47 改·失败给完整输出】主人要求：devkit_build_apk 失败时把 ecj/aapt2/d8 的
+     * stdout、stderr、退出码完整交出来，不能只有「exit=134」四个字。
+     * 这里给出：失败阶段、退出码、完整输出（stdout+stderr，不截尾）、已跑完阶段日志，
+     * 并把整份日志落到 devkit-out/&lt;工程名&gt;-build-error.log 方便她/主人翻。
+     */
+    private static String fail(Context c, File proj, String stage, Proc p, StringBuilder log) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("构建失败（").append(stage).append("）：退出码 exit=").append(p.code).append('\n');
+        sb.append("\n===== 完整输出（stdout+stderr） =====\n");
+        sb.append(p.out == null ? "" : p.out).append('\n');
+        sb.append("===== 构建日志（截至失败） =====\n").append(log);
+        try {
+            File lf = new File(outDir(c), proj.getName() + "-build-error.log");
+            writeText(lf, sb.toString());
+            sb.append("\n（完整日志已存到 ").append(lf.getAbsolutePath()).append("，文件区相对路径 devkit-out/")
+              .append(lf.getName()).append("）\n");
+        } catch (Throwable ignored) {
+        }
+        return sb.toString();
+    }
+
     private static String fail(String stage, String detail, StringBuilder log) {
-        return "构建失败（" + stage + "）：\n" + tail(detail, 2500) + "\n\n前序日志:\n" + tail(log.toString(), 800);
+        return "构建失败（" + stage + "）：\n" + detail + "\n\n构建日志:\n" + log;
     }
 
     private static void assembleApk(File baseApk, File dexFile, File out) throws IOException {
@@ -1030,7 +1138,110 @@ public final class DevKit {
             }
         });
 
+        out.add(new ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return "devkit_export_project";
+            }
+
+            @Override
+            public JSONObject definition() {
+                JSONObject props = new JSONObject();
+                try {
+                    props.put("project", ToolRegistry.str("工程目录（文件区相对路径，如 devkit-projects/demo）"));
+                } catch (Exception ignored) {
+                }
+                return ToolRegistry.define("devkit_export_project",
+                        "把一个 DevKit 工程打包成 zip（源码 + AndroidManifest + res + build.sh 构建脚本 + README-termux.txt），"
+                                + "存到文件区 devkit-out/<工程名>-src.zip，可用 send_file 发给主人 —— 即使手机上的编译器垮了，"
+                                + "也能拿到 Termux 里按 build.sh 一行出 APK。",
+                        props, "project");
+            }
+
+            @Override
+            public String run(JSONObject args) throws Exception {
+                return exportProject(ctx, args.optString("project"));
+            }
+        });
+
         return out;
+    }
+
+    /**
+     * 【1.1.47 加·保底出路】把工程打成 zip（含 build.sh 与 Termux 说明），
+     * 编译器在手机上编不动时，主人/她仍能把工程交给 Termux 或电脑编。
+     */
+    public static String exportProject(Context c, String projectArg) throws Exception {
+        if (TextUtils.isEmpty(projectArg)) return "失败：没给工程路径（比如 devkit-projects/demo）。";
+        File proj = resolveProject(c, projectArg);
+        if (proj == null || !proj.isDirectory()) return "失败：找不到工程目录 " + projectArg;
+        if (!new File(proj, "AndroidManifest.xml").isFile()) {
+            return "失败：工程里缺 AndroidManifest.xml（" + proj.getAbsolutePath() + "）";
+        }
+        String name = safeName(proj.getName());
+        if (name.isEmpty()) name = "project";
+        File out = new File(outDir(c), name + "-src.zip");
+        String buildSh = "#!/data/data/com.termux/files/usr/bin/bash\n"
+                + "# 在 Termux 里构建本工程（不依赖小鱼 App 的 DevKit）\n"
+                + "# 依赖：pkg install openjdk-17 aapt2 zipalign apksigner unzip\n"
+                + "# 可选：设 D8_JAR=/path/to/d8.jar（Android build-tools 里的 d8.jar），否则用 PATH 里的 d8\n"
+                + "set -e\n"
+                + "cd \"$(dirname \"$0\")\"\n"
+                + "ANDROID_JAR=\"${ANDROID_JAR:-$PREFIX/share/aapt2/android.jar}\"\n"
+                + "[ -f \"$ANDROID_JAR\" ] || { echo \"找不到 android.jar，请设 ANDROID_JAR=...\"; exit 1; }\n"
+                + "TMP=build_tmp; rm -rf \"$TMP\"; mkdir -p \"$TMP/gen\" \"$TMP/classes\" \"$TMP/dex\"\n"
+                + "aapt2 compile --dir res -o \"$TMP/res.zip\" || true\n"
+                + "aapt2 link -o \"$TMP/base.apk\" -I \"$ANDROID_JAR\" --manifest AndroidManifest.xml --java \"$TMP/gen\" \\\n"
+                + "  --min-sdk-version 24 --target-sdk-version 34 --auto-add-overlay \"$TMP/res.zip\"\n"
+                + "find src \"$TMP/gen\" -name '*.java' > \"$TMP/sources.txt\"\n"
+                + "javac -source 1.8 -target 1.8 -encoding UTF-8 -bootclasspath \"$ANDROID_JAR\" -d \"$TMP/classes\" @\"$TMP/sources.txt\"\n"
+                + "if [ -n \"$D8_JAR\" ]; then\n"
+                + "  dalvikvm -cp \"$D8_JAR\" com.android.tools.r8.D8 --release --min-api 24 --lib \"$ANDROID_JAR\" --output \"$TMP/dex\" \"$TMP/classes\"\n"
+                + "else\n"
+                + "  d8 --release --min-api 24 --lib \"$ANDROID_JAR\" --output \"$TMP/dex\" \"$TMP/classes\"\n"
+                + "fi\n"
+                + "cp \"$TMP/base.apk\" \"$TMP/unsigned.apk\"\n"
+                + "(cd \"$TMP\" && zip -q unsigned.apk dex/classes.dex && unzip -p unsigned.apk >/dev/null)\n"
+                + "zipalign -f -p 4 \"$TMP/unsigned.apk\" \"$TMP/aligned.apk\"\n"
+                + "apksigner sign --ks debug.keystore --ks-pass pass:android --out \"" + name + ".apk\" \"$TMP/aligned.apk\" \\\n"
+                + "  || apksigner sign --ks debug.keystore --out \"" + name + ".apk\" \"$TMP/aligned.apk\"\n"
+                + "echo \"OK -> " + name + ".apk\"\n";
+        String termuxReadme = "# " + name + "（Termux 构建说明）\n\n"
+                + "1. `pkg install openjdk-17 aapt2 zipalign apksigner unzip`\n"
+                + "2. 解压本 zip，进入目录\n"
+                + "3. `bash build.sh`（需要 d8：可 `pkg install d8`，或设 `D8_JAR=` 指向 d8.jar）\n"
+                + "4. 首次签名需先生成 debug.keystore：`keytool -genkey -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android -dname CN=Debug`\n";
+        try (ZipOutputStream zout = new ZipOutputStream(new FileOutputStream(out))) {
+            zipDir(proj, "", zout);
+            zout.putNextEntry(new ZipEntry("build.sh"));
+            zout.write(buildSh.getBytes("UTF-8"));
+            zout.closeEntry();
+            zout.putNextEntry(new ZipEntry("README-termux.txt"));
+            zout.write(termuxReadme.getBytes("UTF-8"));
+            zout.closeEntry();
+        }
+        return "已导出工程 zip\n"
+                + "路径: " + out.getAbsolutePath() + "（" + human(out.length()) + "）\n"
+                + "文件区相对路径: devkit-out/" + out.getName() + "\n"
+                + "内含: 源码 + AndroidManifest.xml + res/ + build.sh（Termux 构建脚本）+ README-termux.txt\n"
+                + "可以用 send_file 发出去：send_file(path=\"devkit-out/" + out.getName() + "\")";
+    }
+
+    private static void zipDir(File dir, String prefix, ZipOutputStream zout) throws IOException {
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        Arrays.sort(kids, (a, b) -> a.getName().compareTo(b.getName()));
+        for (File f : kids) {
+            String rel = prefix + f.getName();
+            if (f.isDirectory()) {
+                zipDir(f, rel + "/", zout);
+            } else {
+                zout.putNextEntry(new ZipEntry(rel));
+                byte[] data = readFile(f);
+                zout.write(data);
+                zout.closeEntry();
+            }
+        }
     }
 
     /* ─────────────────────── 配方技能 ─────────────────────── */

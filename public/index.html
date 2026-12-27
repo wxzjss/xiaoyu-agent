@@ -2248,13 +2248,22 @@
        整排一起收一档 —— 间隙、按钮内距、配置钮下限同步收紧，
        实测 849px 的总需求降到 700 出头，740 起的窗口都装得下。
        按钮内距/字号抄的是已有的 720px 那套（第 4398 行），不新增设计语言。 */
-    @media (max-width: 900px) and (min-width: 721px) {
+    /* 【2026-12-27 扩·上限 900 → 940】1.1.39 顶栏新加【持续模式】按钮（persistBtn）后，
+       整排需求多了约 60px：901~940px 区间变成「.topCfg 子项溢出、topThink 糊到 persistBtn 上」。
+       把收紧凑的区间顺势扩到 940，桌面 ≥941px 不受影响。 */
+    @media (max-width: 940px) and (min-width: 721px) {
       header { gap: 8px; }
       header button { padding: 4px 7px; font-size: 12px; }
       .topCfg { gap: 6px; }
       .topCfg .cfgBox { min-width: 72px; padding: 4px 7px; }
       /* 父盒下限跟着子项走：72+72+6=150 */
       header .topCfg { min-width: calc(72px + 72px + 6px); }
+    }
+    /* 【2026-12-27 补·721~760 还差 3px】新增【持续模式】后 721px 上整排顶出视口 3px：
+       这一段再收一档间隙/内距（384px 同类手机规则之外的最小让位），只影响 721~760。 */
+    @media (max-width: 760px) and (min-width: 721px) {
+      header { gap: 5px; }
+      header button { padding: 4px 6px; }
     }
     /* 【同条·窄窗时前缀让位，只留值本身】760px 那种「中间地带」宽度下，
        96px 装不下前缀+值，前缀会把值挤成 0 —— 前缀直接藏掉。 */

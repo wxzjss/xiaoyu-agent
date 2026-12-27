@@ -44,19 +44,11 @@ public final class ToolLoop {
      *
      * 【1.1.29 改·主人：不要限制她】原来是 6 → 24 轮，结果还是「干一会儿就自己停了」。
      * 桌面端本来就不限轮（MAX_ROUNDS=unlimited），手机这边对齐：**不限轮数**。
-     * 死循环不靠死轮数刹，靠空转保护：连续 {@link #IDLE_ROUNDS} 轮 **且**
-     * {@link #IDLE_MS} 毫秒都没有任何进展（没写出/改出东西、也没给出实质正文）才停，
-     * 停的时候明说是空转刹的（不是干完了）。有进展就永远不停。
+     * 死循环不靠死轮数刹，也不搞「圈数 + 时间猜空转」：2026-12-27 主人实测没空转却被
+     * 先前的 20 圈 / 10 分钟闸误刹，把整道空转闸删了。只留只读提醒（READ_ONLY_NUDGE_ROUNDS）
+     * ——只提醒不断活。
      */
     private static final int MAX_ROUNDS = 0;
-    /** 空转保护：连续这么多轮没有任何进展才算空转 */
-    private static final int IDLE_ROUNDS = 20;
-    /** 空转保护：且至少经过这么久（毫秒）—— 跟桌面 src/harness/idle-stop.mjs 同一口径（20 圈 / 10 分钟，两个条件同时满足） */
-    private static final long IDLE_MS = 10 * 60 * 1000L;
-    /** 算「有进展」的工具：写/改/删/移文件、下载、发给主人、存技能、造工具 */
-    private static final java.util.Set<String> PROGRESS_TOOLS = new java.util.HashSet<>(java.util.Arrays.asList(
-            "write_file", "delete_file", "move_file", "make_dir", "download_file", "send_file",
-            "save_skill", "forge_tool", "drop_forged_tool"));
     /** 单轮最多执行几个工具调用（超额的只回一条说明，不执行） */
     private static final int MAX_CALLS = 8;
     /** 单个工具结果回填给模型时的字数上限 */
@@ -223,11 +215,8 @@ public final class ToolLoop {
      */
     public String run() throws Exception {
         String lastText = "";
-        /* 【1.1.29 加·空转保护】不限轮数之后得有刹车：连续多轮没进展且时间也够了才停 */
-        long lastProgressAt = System.currentTimeMillis();
-        int idleRounds = 0;
         /* 【1.1.33 加·只读不干活】连着几圈只在读/看、没写没改的计数（有进展就清零） */
-        int readOnlyRounds = 0;
+        int readOnlyRounds = 0; // 1.1.47：空转闸已删，只留只读催动手
         for (int round = 0; MAX_ROUNDS <= 0 || round < MAX_ROUNDS; round++) {
             if (cancel.cancelled()) throw new CancelledException();
             this.round = round;
@@ -300,8 +289,6 @@ public final class ToolLoop {
 
                 if (listener != null) listener.onTool(name, summarize(name, rawArgs));
                 String result = execute(name, rawArgs);
-                /* 【1.1.29 加·空转保护】写类工具做成了 = 有进展 */
-                if (PROGRESS_TOOLS.contains(name) && result != null && !result.startsWith("失败")) progressed = true;
                 /* 【1.1.24 改】给界面带原始参数 + 完整结果（灰字点开能看内容） */
                 if (listener != null) listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, result);
 
@@ -314,13 +301,12 @@ public final class ToolLoop {
             }
             if (listener != null) listener.onRoundDone(round);
 
-            /* 【1.1.29 加·空转保护】有进展就清零；没进展才累计，两个条件都满足才刹停 */
+            /* 【1.1.47 删·空转自动停】以前这里按「连续 20 圈且 10 分钟没进展」返回一段
+             * 「判断是空转，自动停在这儿了」——主人实测在干活也被误刹，整道闸删掉。
+             * 这里只保留只读催动手的计数清零。 */
             if (progressed) {
-                lastProgressAt = System.currentTimeMillis();
-                idleRounds = 0;
                 readOnlyRounds = 0;
             } else {
-                idleRounds++;
                 if (executed > 0) readOnlyRounds++;
             }
             /**
@@ -335,14 +321,6 @@ public final class ToolLoop {
                 lastToolMsg.put("content", prev + "\n\n（程序提示：已经连着 " + readOnlyRounds
                         + " 圈只在读文件/查资料，还没动手改任何东西。信息够做有依据的修改了就立刻停手开始写/改，"
                         + "别再为了看全重复读同一个文件；剩下的边做边看。）");
-            }
-            long sinceProgress = System.currentTimeMillis() - lastProgressAt;
-            if (idleRounds >= IDLE_ROUNDS && sinceProgress >= IDLE_MS) {
-                String idleNote = "（这一轮我原地转了一阵子：连续 " + idleRounds + " 圈、约 "
-                        + Math.max(1, sinceProgress / 60000) + " 分钟都没写出东西、也没回你话。"
-                        + "判断是空转，自动停在这儿了 —— 不是干完了。"
-                        + "你回我一句「继续」或者告诉我该往哪走，我就接着来。）";
-                return lastText.isEmpty() ? idleNote : lastText + "\n\n" + idleNote;
             }
         }
         /**

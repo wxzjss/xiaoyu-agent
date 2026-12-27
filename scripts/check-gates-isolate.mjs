@@ -129,7 +129,11 @@ for (const f of all) {
    * 反过来，上面 `WRITE_RE` / `WRITE_API_RE`（判「真的写盘了」）必须用 `code` ——
    * 那两条是在判「有没有执行」，字符串里的样本不执行。两组判据方向相反，别混。 */
   const safeSrc = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  const isolates = /MINI_AGENT_DATA/.test(safeSrc);
+  /* 【2026-12-27 补·`import './_isolate-env.mjs'` 也算隔离】
+   * 隔离引导会在静态 import 之前就建临时目录覆写 MINI_AGENT_DATA；门禁源码里只有那一行
+   * import，没有显式的 MINI_AGENT_DATA 字样 → 原来判成「没隔离」。真实例子：check-cc-image.mjs
+   * （1.1.42 新加的）只写了 `import './_isolate-env.mjs'`，被 ③ 判红。 */
+  const isolates = /_isolate-env\.mjs/.test(safeSrc) || /MINI_AGENT_DATA/.test(safeSrc);
   const tempDir = /mkdtemp|mkdtempSync|tmpdir\(|makeTempDir|tmpRoot\(/.test(safeSrc);
   /* 用隔离实例（_test-instance 的 startIsolated）也算隔离 —— 它自己起临时数据目录 + 无头浏览器，
    * 测试结束时全杀；这类脚本不需要再手写 MINI_AGENT_DATA。 */

@@ -76,8 +76,11 @@ function findPlainWhiteInDynamicControls(code) {
 const plainWhiteHits = findPlainWhiteInDynamicControls(html);
 ok('动态控件内联样式里没有明文亮白背景',
   plainWhiteHits.length === 0, plainWhiteHits.length ? plainWhiteHits.join(', ') : '');
-/* 静态 CSS 里的明文亮白：允许的例外（纸面设计/二维码可读性）逐一列名单，名单外不许有 */
-const WHITE_ALLOW = [/\.kbForm input, \.kbForm textarea/, /\.kbForm input, body\.skin/, /\.kbBtns button/, /\.qqQrShot/, /#mobQr svg/];
+/* 静态 CSS 里的明文亮白：允许的例外（纸面设计/二维码可读性）逐一列名单，名单外不许有
+ * 【2026-12-27 补·.mdmodal-body iframe】代码框「预览」里塞的是别人 HTML 文档的沙箱 iframe，
+ * 文档默认按白纸排版（黑字白底），给它亮白底是「纸面设计」同类，不属控件亮白框；
+ * 1.1.11 起就在，门禁名单里一直漏登记（check-no-plain-white 长年 7/8 假红）。 */
+const WHITE_ALLOW = [/\.kbForm input, \.kbForm textarea/, /\.kbForm input, body\.skin/, /\.kbBtns button/, /\.qqQrShot/, /#mobQr svg/, /\.mdmodal-body iframe/];
 {
   const cssWhite = [];
   const lines = stripComments(html).split('\n');

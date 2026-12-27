@@ -1,5 +1,20 @@
 # 变更记录
 
+## 1.1.47（2026-12-27·电脑版 + 手机版）
+
+- **删·「空转自动停」整道闸（主人实测没空转却被误刹）**
+  - 电脑版：删除 `src/harness/idle-stop.mjs`、`harness/index.mjs` 导出与 `src/agent.mjs` 里 `_idleGuard` 全部接线（`createIdleGuard/idleStopConfig/buildIdleStopNote/IDLE_WRITE_TOOLS`、`beginRound/check/progress/noteTool`、`idleStopped` 返回、`idle_stop` 计量结局）。不再按「圈数 + 时间无进展」猜空转；长任务时间闸 `TURN_WALL_LIMIT_MS` 保留。
+  - 手机版：`ToolLoop.java` 删除 `IDLE_ROUNDS/IDLE_MS/PROGRESS_TOOLS/idleRounds/lastProgressAt` 与「判断是空转，自动停在这儿了」返回；只留只读催动手（`READ_ONLY_NUDGE_ROUNDS`，只提醒不断活）。
+  - 门禁 `scripts/check-idle-stop.mjs` 改为反向守（8 条：模块已删、不再导出/接线、src/public 不再出现空转文案、时间闸仍在）；手机哨兵 `check_ui127.py` 同步改断言 21/0、`check_ui134.py` 18/0。
+- **手机版 DevKit 修（主人转达的小鱼 9 条要求，本版先落前 4 条）**
+  - ① Android 14+ dalvikvm 只读 dex：启动前清 `code_cache` 旧 odex/dex/vdex/art 与 dexopt 目录，把 ecj/d8 的 jar 复制到 `filesDir/devkit/ro/`（文件 0444、目录 0555）再 `-cp`；每次构建前也先清缓存。
+  - ② `devkit_build_apk` 失败给完整输出：返回失败阶段、退出码、完整 stdout+stderr（不截尾）、各阶段日志，并把整份日志写到 `devkit-out/<工程名>-build-error.log`。
+  - ③ 新增 `run_command(command, cwd, timeout_ms)`（`self/ShellTools.java`）：`/system/bin/sh -c` 以 App 自身 uid 执行，默认工作目录文件区，合并输出带退出码，超时杀掉。
+  - ④ 新增 `devkit_export_project(project)`：把工程源码 + Manifest + res + `build.sh`（Termux 构建脚本）+ `README-termux.txt` 打成 `devkit-out/<名>-src.zip`，可 `send_file` 发出去。
+  - ⑤ 停止落盘补洞：`stopTurn` 只要有思考/工具/正文任一段痕迹就落盘（不再因为正文为空整轮丢掉）。
+- **电脑版上一轮全量门禁修复并入**
+  - `check-cc-image.mjs` 补 `_isolate-env.mjs`、`check-gates-isolate.mjs` 认 `_isolate-env.mjs` 为隔离（6/0）；`check-ctx-live.mjs` 正则兼容 `_persist`；`persona/xiaoyu.md` 补回【同族】小鲸句（`check-release-agents` 22/22）；`check-no-plain-white.mjs` 白名单登记 `.mdmodal-body iframe`（8/0）；`public/index.html` 顶栏紧凑媒体查询 900→940 并补 721~760 收口（390px 浮层项仍红）。
+
 ## 1.1.46（2026-12-27·电脑版）
 
 - **修·审批门禁 `check-ask-approval` 夹具两处卡死（门禁 9/9 转绿）**

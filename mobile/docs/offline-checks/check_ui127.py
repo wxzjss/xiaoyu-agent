@@ -173,13 +173,13 @@ ok("ToolLoop.MAX_ROUNDS = 0（不限轮；主人：不要限制她）",
    m is not None and int(m.group(1)) == 0, "还有固定轮数上限")
 ok("不限轮的循环条件写对了（MAX_ROUNDS <= 0 || round < MAX_ROUNDS）",
    "MAX_ROUNDS <= 0 || round < MAX_ROUNDS" in loop, "轮数闸没真正放开")
-ok("空转保护还在（连续 IDLE_ROUNDS 轮且 IDLE_MS 毫秒没进展才刹停）",
-   "IDLE_ROUNDS = 20" in loop and "IDLE_MS = 10 * 60 * 1000L" in loop
-   and "idleRounds >= IDLE_ROUNDS && sinceProgress >= IDLE_MS" in loop,
-   "不限轮之后没有空转刹车")
-ok("空转刹停时明说是空转（不是干完了）",
-   "空转" in loop and "不是干完了" in loop and "继续" in loop,
-   "空转停得不明不白")
+ok("空转自动停已整道删掉（1.1.47 主人实测没空转却被误刹）",
+   "IDLE_ROUNDS" not in loop and "IDLE_MS" not in loop
+   and "idleRounds" not in loop and "判断是空转" not in loop,
+   "按圈数 + 时间猜空转的自动停又回来了")
+ok("只读催动手还在（只提醒，不断活）",
+   "READ_ONLY_NUDGE_ROUNDS" in loop and "readOnlyRounds" in loop,
+   "只读催动手被连带删了")
 ok("撞轮数上限时仍明确交代（capNote：已到上限 / 回「继续」）",
    "capNote" in loop and "已经到上限" in loop,
    "撞顶还是静默收尾，看着像自己停了")

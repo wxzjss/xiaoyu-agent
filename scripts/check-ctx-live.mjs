@@ -207,8 +207,9 @@ const src = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 const agent = src('src/agent.mjs');
 
 /* 8.1 contextMessage 的返回数组里必须有实况块 —— 不做这一步，模块写得再好她也看不见 */
+/* 【2026-12-27 修·1.1.39 持续模式在 _plan 与 _now 之间插了 _persist 块，老正则假红】 */
 ok('contextMessage 把 _ctxLive 拼进返回',
-  /_memT,\s*_plan,\s*_now,\s*_ctxLive\]/.test(agent));
+  /_memT,\s*_plan,\s*(?:_persist,\s*)?_now,\s*_ctxLive\]/.test(agent));
 /* 8.2 量线必须优先用真数，不能回去只认估算；
  *     而且必须是 **fresh** 那个 —— 用 realUsageOf 会在压缩完之后拿旧真值
  *      再喊一嗓子最高档（「连续提醒压缩好几次」正是这个）。 */

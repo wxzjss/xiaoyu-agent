@@ -8802,7 +8802,8 @@ public class LocalChatActivity extends Activity {
             String devCap = "手机端开发/编译/打包签名能力（DevKit，设备内真编 APK）：这台手机自己就能把 Java 安卓工程编成可安装的 APK，"
                     + "不依赖电脑。工具：devkit_status 看环境/已有工程；devkit_new_project(name, package, app_name) 新建最小安卓工程骨架；"
                     + "devkit_build_apk(project, out_name, install) 真编（aapt2 compile/link → ecj 编译 Java → d8 出 classes.dex → "
-                    + "zipalign 对齐 → v2 签名）；devkit_install_apk(path) 拉起系统安装界面。"
+                    + "zipalign 对齐 → v2 签名）；devkit_install_apk(path) 拉起系统安装界面；devkit_export_project(project) 把工程打成 zip（带 build.sh，Termux 也能编）；"
+                    + "另有 run_command(command, cwd, timeout_ms) 可直接执行 shell 命令（修工具链/手动编译/翻私有目录）。"
                     + "工程放在文件区 devkit-projects/<名>/（AndroidManifest.xml + src/**/*.java + res/），产物在 devkit-out/<名>.apk。"
                     + "只能用 Android 框架自带的 android.* / java.*，Java 1.8 语法，没有 gradle/Kotlin/第三方库。"
                     + "更细的流程和踩坑看技能 devkit-build-apk（use_skill 翻正文）。主人要「在手机上做个 App/小程序/APK」时，先 devkit_status，再按这套做。";
@@ -9444,8 +9445,12 @@ public class LocalChatActivity extends Activity {
         String partial = turn.assembledText();
         if (partial.isEmpty() && turn.replyTarget != null) partial = turn.replyTarget;
         if (partial.isEmpty() && turn.finalReply != null) partial = turn.finalReply;
+        /* 【1.1.47 改】以前只看正文/图/文件，只调了工具、文本还没吐出来时点停止就什么都不存；
+         * 现在只要任何一段有思考/工具/正文痕迹就落盘，停止后重画不会把过程整批抹掉。 */
+        JSONArray _partsKeep = turn.partsJson();
         boolean hasSomething = !TextUtils.isEmpty(partial.trim())
-                || !turn.producedImages.isEmpty() || !turn.producedFiles.isEmpty();
+                || !turn.producedImages.isEmpty() || !turn.producedFiles.isEmpty()
+                || (_partsKeep != null && _partsKeep.length() > 0);
         if (hasSomething) {
             try {
                 appendAssistantReply(turn.session,
@@ -10182,11 +10187,17 @@ public class LocalChatActivity extends Activity {
          */
         reg.addAll(com.xiaoyu.agent.mobile.self.SkillBook.tools(this));
         reg.addAll(com.xiaoyu.agent.mobile.self.ToolForge.forgeTools(this));
-        /* 【1.1.19 加·手机端 DevKit】设备内真编 APK：status / new_project / build_apk / install_apk */
+        /* 【1.1.19 加·手机端 DevKit】设备内真编 APK：status / new_project / build_apk / install_apk / export_project */
         try {
             reg.addAll(com.xiaoyu.agent.mobile.self.DevKit.tools(this));
         } catch (Throwable ignored) {
             /* DevKit 挂不上不能影响整轮对话 */
+        }
+        /* 【1.1.47 加·run_command】DevKit 之外留一条能自己执行命令的路（修工具链、手动编译、翻私有目录） */
+        try {
+            reg.addAll(com.xiaoyu.agent.mobile.self.ShellTools.tools(this));
+        } catch (Throwable ignored) {
+            /* 挂不上不能影响整轮对话 */
         }
         /* 【1.1.20 加·Office 文档写出】PDF / Word / PPT / Excel 都能真生成文件 */
         try {

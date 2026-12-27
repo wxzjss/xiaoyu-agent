@@ -20,7 +20,7 @@ import { dirname } from 'node:path';
 const here = dirname(fileURLToPath(import.meta.url));
 process.env.MINI_AGENT_DATA = process.env.MINI_AGENT_DATA || join(here, '..', '.tmp-check-slim');
 
-const { slimHistory, sweepDeadPointers } = await import('../src/compact-core.mjs');
+const { slimHistory, sweepDeadPointers, SLIM_AGE_MS } = await import('../src/compact-core.mjs');
 
 let pass = 0, fail = 0;
 const ok = (name, cond, extra = '') => {
@@ -344,6 +344,112 @@ const deadNote = (origLen, fakeIdx) =>
   ok('⑪本轮（最后一条真人 user 之后）刚读的结果一个字不动', curUntouched,
     '被掐了 ' + msgs.slice(turnStart).filter((m, i) => m.content !== beforeTurn[i]).length + ' 条');
   ok('⑪本轮之前的旧消息照常瘦身', oldShrunk);
+}
+
+/* ── ⑫ 【2026-12-27 加·TimeBased 确定性降档】时间戳判老 ──
+ *
+ * 索引比例判老有个盲区：只有一轮工作（短历史）时，前四成之外全是「近档」，
+ * 哪怕是三天前跑完的也压不到 2 档。新增时间判老：消息戳（at ?? _at，数字毫秒）
+ * 超过 SLIM_AGE_MS（30 分钟）没更新 → 按老档降（工具结果直接 2 档仅留指针）。
+ * 这组全靠 opts.now 喂假时钟，断言纯函数确定性，不碰真实时钟。
+ *
+ * 形状设计：一条目标工具结果放在索引比例的「近档」（oldLine 之后、stop 之前），
+ * 只靠时间戳决定它落老档还是近档 —— 同形状只改戳/只改 now，差分即证据。
+ */
+{
+  const NOW0 = 1800000000000; /* 假时钟原点（固定毫秒，地基不用 Date.now()） */
+  const mk = (ts) => ({ role: 'tool', content: 'M'.repeat(3000), ...(ts ? { at: ts } : {}) });
+  /* 同形状 builder：head=0（首条非 system）；60 条里放 1 条目标在下标 45（近档）；
+   * keepTail 默认 14 → stop=46；span=46，oldLine=18 → 目标在近档。
+   * 填充条短到不触发瘦身（各 10 字），目标唯一变量。 */
+  const build = (targetTs, extraTail) => {
+    const msgs = Array.from({ length: 60 }, () => mkTool('f'));
+    msgs[45] = mk(targetTs);
+    if (extraTail) msgs.push(...extraTail());
+    return msgs;
+  };
+
+  /* ⑫a 未达年龄线（戳距 now 仅 1 分钟）→ 不按老档降，只到近档 1 档（保留残片+指针） */
+  {
+    const msgs = build(NOW0 - 60 * 1000);
+    slimHistory(msgs, { sessionId: '__age_a__', now: NOW0 });
+    const c = msgs[45].content;
+    ok('⑫时间判老·未达线不降老档（只到近档1档，残片还在）',
+      c.includes('[已瘦身·原文') && c.length > 200,
+      'len=' + c.length + ' head=' + JSON.stringify(c.slice(0, 40)));
+  }
+
+  /* ⑫b 喂 now 越过线（戳距 now 31 分钟）→ 降到老档 2 档指针（正文不留） */
+  {
+    const msgs = build(NOW0 - 31 * 60 * 1000);
+    slimHistory(msgs, { sessionId: '__age_b__', now: NOW0 });
+    const c = msgs[45].content;
+    ok('⑫时间判老·越线降到老档2档（仅留指针，正文清空）',
+      c.includes('[已瘦身·仅留指针') && c.length < 200,
+      'len=' + c.length + ' head=' + JSON.stringify(c.slice(0, 40)));
+  }
+
+  /* ⑫c 无时间戳 → 回退索引比例：同下标近档行为与改前一致（1 档，不误降 2 档） */
+  {
+    const msgs = build(0);
+    slimHistory(msgs, { sessionId: '__age_c__', now: NOW0 + 10 * SLIM_AGE_MS });
+    const c = msgs[45].content;
+    ok('⑫时间判老·无戳消息回退索引判老（近档仍1档，不误降）',
+      c.includes('[已瘦身·原文'),
+      'len=' + c.length + ' head=' + JSON.stringify(c.slice(0, 40)));
+  }
+
+  /* ⑫d index 老但时间新 → 仍按索引老降（OR 语义，时间新不能把索引老救回来） */
+  {
+    const msgs = Array.from({ length: 60 }, () => mkTool('f'));
+    msgs[5] = mk(1800000000000 - 1000); /* 下标 5 < oldLine(18) = 索引老；戳距 now 仅 1 秒 */
+    slimHistory(msgs, { sessionId: '__age_d__', now: 1800000000000 });
+    const c = msgs[5].content;
+    ok('⑫时间判老·索引老时间新仍降老档（OR语义）',
+      c.includes('[已瘦身·仅留指针'),
+      'len=' + c.length + ' head=' + JSON.stringify(c.slice(0, 40)));
+  }
+
+  /* ⑫e 本轮保护区内时间再老也不降（守 turnStart 红线，先于判老） */
+  {
+    const msgs = Array.from({ length: 30 }, () => mkTool('old ' + 'a'.repeat(3000)));
+    msgs.push({ role: 'user', content: '改一下那个文件' });
+    const ts = 1800000000000 - 3 * 24 * 60 * 60 * 1000; /* 三天前 */
+    msgs.push({ role: 'tool', content: 'M'.repeat(3000), at: ts });
+    msgs.push(mk(ts));
+    const beforeA = msgs[msgs.length - 2].content;
+    const beforeB = msgs[msgs.length - 1].content;
+    slimHistory(msgs, { sessionId: '__age_e__', now: 1800000000000 });
+    ok('⑫时间判老·本轮保护区内三天前的戳也不降（turnStart 红线优先）',
+      msgs[msgs.length - 2].content === beforeA && msgs[msgs.length - 1].content === beforeB,
+      'lenA=' + msgs[msgs.length - 2].content.length + ' lenB=' + msgs[msgs.length - 1].content.length);
+  }
+
+  /* ⑫f 纯函数确定性：同输入同 now 跑两遍，判老结果一致（喂假时钟可复现）。
+   * 注：原文落盘文件名带 Date.now() 毫秒戳，逐字比对会差在文件名上 ——
+   * 那是落盘副作用不是判老不确定性，所以比档位与字数口径（剥掉文件名比）。 */
+  {
+    const tag = (c) => String(c).replace(/\.state\/slim\/[^，\]]+/g, 'P');
+    const b1 = build(NOW0 - 31 * 60 * 1000);
+    const b2 = build(NOW0 - 31 * 60 * 1000);
+    slimHistory(b1, { sessionId: '__age_f__', now: NOW0 });
+    slimHistory(b2, { sessionId: '__age_f__', now: NOW0 });
+    const lvlOf = (c) => (c.includes('仅留指针') ? 2 : (c.includes('[已瘦身') ? 1 : 0));
+    ok('⑫时间判老·同输入同now两次判老一致（纯函数确定性）',
+      lvlOf(b1[45].content) === lvlOf(b2[45].content) && tag(b1[45].content) === tag(b2[45].content),
+      'L1=' + lvlOf(b1[45].content) + ' L2=' + lvlOf(b2[45].content));
+  }
+
+  /* ⑫g _at 兜底口径：只有 _at 没有 at 也要认（与仓内 at ?? _at 一个口径） */
+  {
+    const msgs = Array.from({ length: 60 }, () => mkTool('f'));
+    msgs[45] = { role: 'tool', content: 'M'.repeat(3000), _at: NOW0 - 31 * 60 * 1000 };
+    slimHistory(msgs, { sessionId: '__age_g__', now: NOW0 });
+    const c = msgs[45].content;
+    ok('⑫时间判老·只有_at的越线消息也降老档（at ?? _at 口径）',
+      c.includes('[已瘦身·仅留指针'),
+      'len=' + c.length + ' head=' + JSON.stringify(c.slice(0, 40)));
+  }
 }
 
 fs.rmSync(join(here, '..', '.tmp-check-slim'), { recursive: true, force: true });

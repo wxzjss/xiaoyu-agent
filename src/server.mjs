@@ -7,6 +7,10 @@ import { createHash } from 'node:crypto';
 import { join, resolve, relative, extname, isAbsolute as isAbsolutePath } from 'node:path';
 import { config } from './config.mjs';
 import { createArchiveWork } from './archive-work.mjs';
+/* 【#478-丙】每轮收尾补发 turn/end 影子日志（排查旁路，不进上下文）。journal 自身
+ * 契约就是「坏掉不拖主流程」：appendJournal 全程 try/catch 不抛，这里再包一层吞错，
+ * 双保险保证发事件失败不拖收尾落盘顺序。 */
+import { appendJournal } from './harness/journal.mjs';
 /* 【2026-11-08 加·整轮空闲看门狗】以前只有「等模型」那层有超时，卡在别处没人管 */
 import { createTurnWatchdog } from './harness/turn-watchdog.mjs';
 /* 【2026-11-27 加·B1-4】首字延迟 / 整轮耗时打点（只写指标文件，不进对话、不上屏）。 */
@@ -62,6 +66,23 @@ import { backupSummary, buildBackup, restoreBackup } from './backup.mjs';
 import { saveDraft, readDraft, draftAsMessage, dropDraft, makeDraftThrottle } from './turn-draft.mjs';
 // 中途投递信箱：主人一边看她干活一边插的话排在这里（照 dsh 的 steering，见 inbox.mjs）
 import { steer, clearInbox, inboxCount, peekInbox, purgeStale as purgeStaleInbox, dropAlreadyLanded, forgetInbox } from './inbox.mjs';
+/* 【#478-丙】每轮收尾的影子日志 turn/end。四路收尾共用这一份拼装：
+ * 只带机械事实（会话、轮次、成败、耗时），不抄正文、不调模型、不看记忆开关
+ * （它是排查旁路，关记忆时照样记）。turnId/startedAt 在场（live 柜子）才带，
+ * 取不到就不硬造。ts 实现在这里：既进载荷、也当幂等去重的区分量——
+ * 同轮同载荷连发两次（收尾被重走）会撞 journal 的幂等键被吞，正合预期。 */
+function emitTurnEndJournal(sessionId, phase, extra = {}) {
+  try {
+    const ts = Date.now();
+    const payload = { ts, phase, ok: extra.ok === true };
+    if (extra.turnId != null && extra.turnId !== '') payload.turnId = extra.turnId;
+    if (Number.isFinite(extra.startedAt) && extra.startedAt > 0) {
+      payload.ms = Math.max(0, ts - Number(extra.startedAt));
+    }
+    appendJournal(sessionId, 'turn/end', payload);
+  } catch { /* 旁路吞错：发事件失败绝不拖收尾落盘 */ }
+}
+
 /* 【2026-11-15 加】后台任务跑完叫醒（主人：「回归类全改成后台跑，跑完自动叫醒该会话ai」） */
 /* 【2026-11-17】删掉 6 条旧书架路由后，只剩 initKnowledge 还在用 ——
  * 启动时建一次索引（server.mjs 里 initKnowledge() 那行）。
@@ -4913,6 +4934,7 @@ async function startQueuedTurn(sessionId, queue = null) {
     saveSession(session);
     /* 【2026-12-20 加】续跑轮干完也要记进会话记忆本（原来只有主轮记，重启后本子缺这一段） */
     try { noteTurnDigest(sessionId, session); } catch {}
+    emitTurnEndJournal(sessionId, 'queued', { ok: true, turnId: live && live.turnId, startedAt: live && live.startedAt });
     // 跟主轮同一种收尾事件，前端才认得出「这一轮完了」
     send({
       type: 'done',
@@ -5733,6 +5755,7 @@ async function resumeInterruptedTurn(onlySessionId) {
     try { dropDraft(sessionId); } catch {}
     /* 【2026-12-20 加】续跑轮干完也要记进会话记忆本（原来只有主轮记，重启后本子缺这一段） */
     try { noteTurnDigest(sessionId, session, info && (info.taskLine || lastUserLine(sessionId))); } catch {}
+    emitTurnEndJournal(sessionId, 'resume', { ok: true, turnId: live && live.turnId, startedAt: live && live.startedAt });
     /* 【2026-11-05 修·续跑那一轮没有用量】
      *
      * 主人报「自动重启后没显示这一轮时长」。查下来是：续跑这条路跑完只打了日志、
@@ -14121,6 +14144,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           session.messages.push(_msg);
           try { saveSession(session); } catch {}
           try { noteTurnDigest(sessionId, session); } catch {}
+          emitTurnEndJournal(sessionId, 'media-fail', { ok: false, turnId: live && live.turnId, startedAt: live && live.startedAt });
           try { send({ type: 'done', usage: null, at: _doneAt, model: _mEp.model || '', turnTexts: [_say] }); } catch {}
           try { res.end(); } catch {}
           return;
@@ -14796,6 +14820,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
          * 不再在这里内联第二份——两处口径一漂移就会变成「主轮记的和续跑记的不一样」。
          * 开关、主人原话过滤、工具摘要都在 helper 里；抛错照旧落到下面的 flush 兜底。 */
         noteTurnDigest(sessionId, session);
+        /* 【#478-丙·保守边界】全局主记忆本（my-memory）保持模型主动写，不做程序自动摘——防污染：程序机械摘要只进会话本（noteTurnDigest），全局本的 appendRolling 查重/截断在 my-memory.mjs 现成、刻意不启用自动路。 */
+        emitTurnEndJournal(sessionId, 'main', { ok: true, turnId: live && live.turnId, startedAt: live && live.startedAt });
       } catch (e) {
           if (!e?.__skip) console.warn('[memory] 这一轮没记进本子：', String(e?.message ?? e));
           /* 【2026-11-02 修·显示不全】上面那个大 try 里攒着的碎片（_opAcc），

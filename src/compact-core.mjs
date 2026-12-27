@@ -158,6 +158,17 @@ const SLIM_ARGS_NEAR = 500;
 const SLIM_ARGS_FAR = 150;
 /** 越靠前越狠的界线：历史前四成算「老」。 */
 const SLIM_OLD_SHARE = 0.4;
+/**
+ * 【TimeBased·2026-12-27 加】光看索引比例判老有个盲区：一整轮工作只有十几条、
+ * 又是三天前跑完的 —— 按比例全在「近档」里，永远压不到 2 档，只能留着残片每轮重发。
+ * 所以补一条按真实时间的判定（OR）：消息没有更新超过这么久，就算「老」，直接按老档降。
+ *
+ * 30 分钟这个数：仓里没有现成的「多久算旧」时间口径可对齐 —— slim 原文回收走的是
+ * 体积(128MB)+条数上限，不是时间窗（见 pruneSlimDir）；所以自定一条，理由是
+ * 「一轮干活中途不会空等半小时」—— 超过半小时没再碰过这条结果，它就只剩档案价值了。
+ * 本轮保护区（turnStart 之后）不受这条影响，红线在 slimHistory 里先判、这里只是放宽判老。
+ */
+export const SLIM_AGE_MS = 30 * 60 * 1000;
 /** 近况区默认按窗口的两成半留 —— 到线时 55%，留 25%，压完落回 30% 上下。 */
 export const SLIM_KEEP_TOKENS_RATIO = 0.25;
 
@@ -1321,7 +1332,10 @@ function slimArgsKeepingJson(orig, { head, tail, note }) {
  *
  * @returns {{changed:number, before:number, after:number, saved:string[], keepFrom:number}}
  */
-export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAIL, keepTokens = 0 } = {}) {
+export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAIL, keepTokens = 0, now } = {}) {
+  /* TimeBased 判老的「现在」：生产缺省真实时钟；门禁传 opts.now 喂假时钟做纯函数断言。
+   * 只认有限正数，传坏了（NaN/字符串/负数）退回 Date.now()，不让调用方一个错参把判老打哑。 */
+  const _now = Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now();
   const before = estTokens(messages, sessionId);
   const head = headLength(messages);
 
@@ -1410,7 +1424,24 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
       continue; // 数组形态的正文不走下面那三条（它们都是针对纯字符串的）
     }
 
-    const isOld = i < oldLine;
+    /* 【TimeBased·2026-12-27】判老 = 索引比例老 OR 时间戳老（OR 关系，两条并存）：
+     *   · 索引老：前四成历史（oldLine 之前）—— 长会话靠它一直成立；
+     *   · 时间老：这条消息落盘后超过 SLIM_AGE_MS（30 分钟）没再被动过 —— 补索引比例的盲区：
+     *     一整轮工作只有十几条、又是几小时前跑完的，按比例全在近档里压不下去，
+     *     时间一到就按老档降（工具结果直接 2 档只留指针）。
+     * 时间戳口径只认 bot 落盘真实字段（数字毫秒）：`at`（server 给 user/assistant 盖的）
+     * 与 `_at`（agent 给 assistant 收尾盖的）二选一，取先有的那个 —— 同仓 edit.mjs:78、
+     * server.mjs:594 都是 `at ?? _at` / `at || _at` 一个口径，这里跟它们对齐。
+     * 读回经 sessions-core.sanitizeLoadedMessages 时是整条透传（只洗 content、不删字段），
+     * 所以落盘的 at/_at 读回还在。ISO 字符串不在口径里（仓内落盘从不用 ISO 当消息戳），
+     * 非数字一律当无戳。
+     *
+     * 无戳回退：没有 at/_at 的消息（工具结果在 agent.mjs push 时根本不盖戳、老存量、
+     * 合成历史）时间判老直接不成立，只按索引比例判 —— 语义与改前逐字一致，不误降。
+     * 注意这条只放宽「判老」一格：head..stop 作用域、本轮保护区、降档动作本身全不动，
+     * 本轮刚产生的时间再老（假时钟/老消息被本轮引用）也进不来——stop 已在 turnStart 切断。 */
+    const _msgTs = Number.isFinite(Number(m.at ?? m._at)) && Number(m.at ?? m._at) > 0 ? Number(m.at ?? m._at) : 0;
+    const isOld = (i < oldLine) || (_msgTs > 0 && _now - _msgTs >= SLIM_AGE_MS);
     const toolLimit = isOld ? SLIM_TOOL_FAR : SLIM_TOOL_NEAR;
     const argsLimit = isOld ? SLIM_ARGS_FAR : SLIM_ARGS_NEAR;
 

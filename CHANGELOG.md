@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.60（2026-12-28·电脑版；手机版仅版本号对齐）
+
+- **改·压缩/落盘/记忆一组收口（审计处置④，前三项硬地基→权限→压缩记忆之后的一批）**：本批四路并行取证后定口径，取证推翻了几条旧印象——压缩本就在每轮调模型前查、L3 本就只认模型自写或机械摘录（不调模型）、每轮机械摘要本就已存在并四路接齐（`noteTurnDigest`），「缺位」主要在步级检查、时间判老、逐条 id 与 journal 事件接线几处真缺口上。
+  - **步级水位复查（轮中就地瘦 L2）**：工具批跑完、回下一轮之前新增一次水位复查——量纲与轮首完全一致（真值优先、拿不到用 `estTokens`；分母真窗口；`decideCompact` 单份判据 ratio≥0.45 或 abs≥120000），过 SOFT 才调 `slimHistory` 瘦一档，瘦完走现成 `onCompressed` 回调立刻落盘。红线：批末只瘦 L2、绝不跑 L3（配对没齐时折叠会动条数且要动模型摘要，留轮首原路）；每轮只查一次（`slimmedAtStepEnd` 护栏，免每批改历史废缓存）；全段 try/catch 吞错，复查失败绝不带崩主循环。新门禁 `check-compact-step-gate` 14/14。
+  - **TimeBased 时间判老**：`slimHistory` 判老从纯索引比例（前四成算老）补一条 OR 关系的时间判老——消息戳（`at ?? _at`，数字毫秒，跟仓内 `edit.mjs:78`/`server.mjs:594` 同口径）超过 30 分钟没动过即算老，按老档降。补「一整轮工作只有十几条、又是几小时前」的盲区（按比例全在近档、永远压不到 2 档）。无戳消息（工具结果 push 时本就不盖戳）回退索引判老，行为与改前逐字一致；本轮保护区、降档动作、铁闸全不动，只放宽判老一格。`opts.now` 可喂假时钟做纯函数测试，生产不传。门禁 `check-slim-dead-pointer` ⑫组新增 7 条（35/35）。
+  - **每轮收尾事件补发（#478-丙）**：`noteTurnDigest` 每轮机械摘要（主人原话+工具名+参数，不抄正文、不调模型）经取证确认已四路接齐（主轮/续跑/叫醒/媒体失败），Claude 补充篇「自动维护缺位」与代码不符，已订正口径；真缺口是 journal 的 `turn/end` 事件无任何调用点——现四路收尾在 `noteTurnDigest` 同段补发 `emitTurnEndJournal`（载荷只放 ts/phase/ok/turnId/ms 机械事实，ts 兼幂等区分量，全程吞错不拖落盘顺序）。全局主记忆本保持模型主动写、不做程序自动摘（防污染，注释写进主轮收尾）。新门禁 `check-journal-turn-end` 15/15（含隔离实例真发一轮验落盘）。
+  - **逐条消息稳定 `_id`（#478-丁1）**：此前只有轮次级 `_turn` 与工具级现算指纹，普通消息无逐条身份（#117 当年的「服务端落盘生成 id」在代码里并未留存，实测订正）。现 `saveSession` 落盘前统一盖 `_id`：形状学 `newTurnId` 再加单调计数段（实测同款形状同毫秒连发 20 万个撞 64 次，逐条 id 撞了代价远大于轮次 id）；**已有绝不重盖**（续接对齐的命门）；读回缺 id 的老消息在内存视图补发、下次整份落盘自然带上；payload 加独立 `_idv:1` 标记、SCHEMA_VERSION 不动（=2 被判读，升常量会误判存量文件）。副作用三处现查无影响：`sanitizeLoadedMessages` 无字段白名单、`messageKey`/`messageIdentity` 都不读 `_id`、合流比指纹不比整对象。新门禁 `check-msg-id` 15/15。整份 JSON→JSONL 逐条 append 是存储格式迁移，单独开 #488 设计，不冒充本批已做。
+  - 门禁汇总：`check-compact-step-gate` 14/14、`check-slim-dead-pointer` 35/35（⑫组 7 条新增）、`check-journal-turn-end` 15/15、`check-msg-id` 15/15、邻近 `check-compact-decide` 26/26、`check-compact-unify` 22/22、`check-args-pointer` 73/73、`check-workspace-session` 53/53、`check-journal-append` 54/54、`check-journal-verify` 59/59、`check-identifiers` 145 文件 0；四路均完成注入验证三段（改坏→变红→cp 恢复→复绿）。
+- **手机版** 仅版本号对齐（versionCode 86 / 1.1.60），逻辑无改。
+
 ## 1.1.59（2026-12-28·电脑版；手机版仅版本号对齐）
 
 - **改·权限规则层收口（审计处置③：forbidden 真拦 + 自定义规则接线 + 批准三作用域记忆）**：Codex/Claude 对照审计最重的一条是「分类归分类、执行归执行」——`exec-policy` 的 forbidden（5 类不可逆）以前只在命令**跑完之后**给成功结果贴一句「只提示没有拦你」，等于把「绝不执行」写成了「执行了记得提醒」；`loadUserRules` 全仓零调用（主人写了规则文件也没人读）；`askApproval` 无任何缓存，同一类命令每轮都弹窗。这版三件一起收：

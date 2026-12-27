@@ -99,7 +99,7 @@ import { effectiveContextLimit } from './settings.mjs';
 // 【2026-11 全面重做压缩】内核：到线就动手，不再等我看见提示才想起来压。
 // 老的那套 `thinHistory`（trim-tools.mjs）不再用了 —— 它只在「这一轮的工具过程」里擦，
 // 历史里几百条旧工具结果碰都不碰，而后者才是大头。slimHistory 是它的超集。
-import { planTurnCompact, slimHistory, sweepDeadPointers, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages } from './compact-core.mjs';
+import { planTurnCompact, slimHistory, sweepDeadPointers, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages, decideCompact } from './compact-core.mjs';
 import { currentSegId } from './folded.mjs';
 import { projectDocsBlock } from './harness/project-docs.mjs';
 // 清单：压缩记忆里要带「做到第几步」，所以得把清单读进来。
@@ -1100,6 +1100,9 @@ const _truncIds = new Map();
    */
   const COMPRESS_AGAIN_COOLDOWN_MS = 60 * 1000;
   let compressedThisTurn = false;
+  /* 【#478-甲 步级复查护栏】本轮（一句话）内批末 L2 瘦身只做一次：工具批可能连发多轮，
+   * slimHistory 虽幂等，但每做一次就改一次历史、废一次提示缓存，护栏小布尔量拦住反复做。 */
+  let slimmedAtStepEnd = false;
   let _lastCompressAt = 0;
   let _lastCompressTokens = 0;
   /**
@@ -3486,6 +3489,62 @@ for (let round = 0; round < config.maxRounds; round++) {
       } catch { /* 摘旧提示失败不影响这一轮 */ }
       for (const _m of _repeatHits) {
         messages.push({ role: 'user', content: String(_m.content || ''), _internal: true, _dropRetryHint: true, _sysDropped: true, context: true });
+      }
+    }
+    /**
+     * 【#478-甲 步级水位复查 · 只在工具批末尾瘦 L2】
+     *
+     * 为什么只在批末：轮首（1610 起）那段量纲在 round 开头，本轮工具批跑完后，
+     * 本批结果已全部 push 进 messages（3270），此时 tool 配对齐全——这时做 L2
+     * （只把旧工具结果内容替换成占位行，不改条数/顺序/id）安全且不破坏配对；
+     * 批中做 L3 折叠会动条数、且可能要调模型生成摘要，配对没齐会直接被网关拒，
+     * 所以红线：批末绝不跑 L3 compressHistory，只瘦 L2，L3 留给下一 round 轮首原路。
+     *
+     * 为什么每轮只查一次（slimmedAtStepEnd 护栏）：一个 turn 内可能连发很多工具批
+     * （每次模型回 tool_calls 就一轮 round），水位过 SOFT 的每一批都触发瘦身的话，
+     * 虽然 slimHistory 幂等（瘦过的跳过），但每做一次都会改历史、废提示缓存、
+     * 多一次落盘 IO——护栏保证一轮最多批末瘦一次，轮首下一 round 仍照常复查。
+     *
+     * 水位口径与轮首完全一致：先用 freshUsageOf 的真值（须 lastUsage 仍代表当前历史，
+     * 与 _freshTokensForGate 同判据：回执之后历史没被改小过才算真值），
+     * 拿不到就 estTokens 估算；ratio 分母用 win（contextWindowOf(turnModel)，真窗口，
+     * 与轮首 planTurnCompact 的 limit 同口径）；判 tier 走 decideCompact 单份判据
+     * （ratio≥0.45 或 abs≥120000 → slim 才动手）。本轮保护区沿用 slimHistory 自身
+     * turnStart 豁免（1329 起），本段不另造保护逻辑。
+     *
+     * 瘦完 changed 了必须立刻落盘：沿用轮首 onCompressed 回调（server.mjs:14430
+     * commitCompression + saveSession），否则这一轮中途退出，磁盘上还是瘦前那坨。
+     * try/catch 全吞：复查只是「早一点瘦身」的优化路径，量不准/瘦不动最多多背一轮
+     * 旧正文，绝不能因为这一步把正在干活的主循环带崩（沿用本文件 slimHistory 失败
+     * 只 warn 不抛的既有风格，见 1626-1628）。
+     */
+    if (!slimmedAtStepEnd && !signal?.aborted) {
+      slimmedAtStepEnd = true;
+      try {
+        let _stepReal = 0;
+        try {
+          if (lastUsage && Number(lastUsage.prompt_tokens) > 0) {
+            const _f = freshUsageOf(sessionId);
+            if (_f && _f.tokens > 0) _stepReal = _f.tokens;
+          }
+        } catch { _stepReal = 0; }
+        const _stepTokens = _stepReal > 0 ? _stepReal : estTokens(messages, sessionId);
+        const _stepRatio = win > 0 ? _stepTokens / win : 0;
+        const _stepTier = decideCompact({ ratio: _stepRatio, absTokens: _stepTokens }).tier;
+        if (_stepTier === 'slim' || _stepTier === 'hard') {
+          const _ss = slimHistory(messages, { sessionId });
+          if (_ss && _ss.changed > 0) {
+            console.log('[compact] 批末步级 L2 瘦身 ' + _ss.changed + ' 处：'
+              + _ss.before + ' → ' + _ss.after + ' tok，原文本在 .state/slim/');
+            if (typeof onCompressed === 'function') {
+              try { await onCompressed(_ss); } catch (e) {
+                console.warn('[compact] 批末瘦身落盘失败：', String(e?.message ?? e));
+              }
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[compact] 批末步级复查失败（不影响这一轮）：', String(e?.message ?? e));
       }
     }
   }

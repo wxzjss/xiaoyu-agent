@@ -167,6 +167,64 @@ export function newTurnId() {
 }
 
 /**
+ * 【2026-12-27 #478-丁1·逐条消息稳定 id】
+ *
+ * 形状学 newTurnId：'m' + 时间戳36进制 + 随机尾巴。但多一段单调计数：
+ * 实测 newTurnId 同款（时间戳 + 4 位随机）在同毫秒紧连发 20 万个撞了 64 次
+ * —— 逐条 id 要拿来当唯一身份（续接对齐、后续 JSONL append 定位），撞一次就是
+ * 两条消息共用一个 id，比轮次 id 撞了的代价大得多，所以加进程内单调计数段
+ * （36 进制、至少 3 位），同毫秒连发也绝不相同。计数溢出回绕要 46656×36^k 量级，
+ * 实际用不到；就算回绕，时间戳 + 随机段还会变。
+ *
+ * 这个 id 只盖在落盘那一刻（saveSession）与读回补齐（shapeSession）两处，
+ * 且**已有 _id 绝不重盖**——稳定是命门：续接对齐（直播↔历史）、后续逐条 append
+ * 定位都靠「同一条消息在内存、磁盘、重读之后还是同一个 id」。重盖一次，
+ * 这些对齐全断。老会话没有 _id，读回时在内存副本里补发（见 backfillMsgIds），
+ * 下次 saveSession 从内存整份序列化时自然带上落盘，不需要读时立刻写盘。
+ */
+let _msgIdSeq = 0;
+export function newMsgId() {
+  _msgIdSeq += 1;
+  const seq = _msgIdSeq.toString(36).padStart(3, '0');
+  return `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}${seq}`;
+}
+
+/** 一条消息有没有可用的 _id：非空字符串才算数（空串/数字/缺失都当没有）。 */
+function hasMsgId(m) {
+  return !!(m && typeof m === 'object' && typeof m._id === 'string' && m._id);
+}
+
+/**
+ * 落盘前统一盖章：给缺 _id 的消息就地补 _id，已有的原样保留（绝不重盖，理由见 newMsgId）。
+ * 就地改是对的：saveSession 本来就要从 session.messages 序列化写盘（payload.messages），
+ * 盖在内存对象上同-process 后续引用（getSession 缓存、下一轮续接）拿到的就是同一个 id，
+ * 不会出现「盘上一个、内存一个」。对合流/去重无副作用：messageKey（role+tool_call_id+
+ * tool_calls id+正文）与 messageIdentity（只看 tool_call_id/tool_calls id）都不读 _id，
+ * 合流比的是指纹不是整对象 JSON，见 messageKey/messageIdentity 定义处。
+ */
+function stampMissingMsgIds(ms) {
+  if (!Array.isArray(ms)) return 0;
+  let n = 0;
+  for (const m of ms) {
+    if (m && typeof m === 'object' && !hasMsgId(m)) { m._id = newMsgId(); n++; }
+  }
+  return n;
+}
+
+/**
+ * 读回补齐：老会话文件里的消息没有 _id，读进内存视图时补发一套（副本 {...m}，
+ * 不动调用方手里的 raw 对象——raw 本就是刚 JSON.parse 的本地对象，但保持副本
+ * 风格跟 sanitizeLoadedMessages 一致）。已有 _id 原样保留。补的 id 不立即写盘：
+ * shapeSession 只产出内存视图，下次 saveSession 整份重写 messages 时随盖章路径
+ * （stampMissingMsgIds 见到已有 _id 就跳过）自然落盘。sanitizeLoadedMessages
+ * 没有字段白名单（清洗只做 `{...m, content}` 展开），_id 不会被 strip。
+ */
+function backfillMsgIds(ms) {
+  if (!Array.isArray(ms)) return ms;
+  return ms.map((m) => (m && typeof m === 'object' && !hasMsgId(m) ? { ...m, _id: newMsgId() } : m));
+}
+
+/**
  * 读历史时剔掉「伪装成主人说话的报错」。
  *
  * 【为什么要有】
@@ -327,7 +385,7 @@ function shapeSession(id, raw) {
     title: cleanTitle(raw.title) || '新会话',
     createdAt: Number(raw.createdAt) || 0,
     updatedAt: Number(raw.updatedAt) || 0,
-    messages: sanitizeLoadedMessages(Array.isArray(raw.messages) ? raw.messages : []),
+    messages: backfillMsgIds(sanitizeLoadedMessages(Array.isArray(raw.messages) ? raw.messages : [])),
     // 回退点跟着会话一起落盘：只追加、从不改写老消息。
     rewinds: Array.isArray(raw.rewinds) ? raw.rewinds : [],
     // 【2026-11-15 修·撤销修改的栈也跟着落盘】（见 saveSession 里 edits 那段）
@@ -581,6 +639,9 @@ export function saveSession(session, _attempt = 0) {
   try { if (session && Array.isArray(session.messages)) dropRepeatedTurns(session.messages); } catch {}
   // 【2026-12-27 修·同一 tool_call_id 的工具结果只留一份】见 dropDupToolResults 上的说明
   try { if (session && Array.isArray(session.messages)) dropDupToolResults(session.messages); } catch {}
+  // 【2026-12-27 #478-丁1·逐条稳定 id 盖章】落盘前给缺 _id 的消息就地补 id，已有绝不重盖
+  // （稳定是续接对齐的命门，见 newMsgId）。盖在去重之后：被删的副本不浪费 id。
+  try { if (session && Array.isArray(session.messages)) stampMissingMsgIds(session.messages); } catch {}
   // 【2026-11-15】同一个文件重复发，更早的卡片全部摘掉，只留最新那张
   try { if (session && Array.isArray(session.messages)) dropStaleFileCards(session.messages); } catch {}
   /**
@@ -612,6 +673,12 @@ export function saveSession(session, _attempt = 0) {
     /* 格式版本放最前面 —— 人和脚本打开文件第一眼就能看到这是哪一版。
      * 老程序读到这个字段会忽略，所以加了它也不破坏向后兼容。 */
     v: SCHEMA_VERSION,
+    /* 【2026-12-27 #478-丁1·逐条 _id 的版本标记】独立字段 _idv，不动 SCHEMA_VERSION：
+     * SCHEMA_VERSION(=2) 在 readSchemaVersion 里被判读（v>2 视为更新版本程序写的，
+     * shapeSession 只取 schemaVersion 给上层判断）。若把常量升到 3，老程序/老判读会把
+     * 现有 v=2 文件误判成「旧格式」，平滑升级口就断了。_idv 只做「这份文件起盖了逐条 id」
+     * 的标记，老 loader 忽略未知字段照常读（shapeSession 按字段名取数、不做白名单校验）。 */
+    _idv: 1,
     id: session.id,
     title: cleanTitle(session.title) || '新会话',
     createdAt: session.createdAt,

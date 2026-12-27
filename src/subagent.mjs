@@ -483,6 +483,13 @@ export async function runSubagent({
   name = '小鲸',
   maxRounds = DEFAULT_MAX_ROUNDS,
   /**
+   * 【1.1.62 验证位次批·派活方写的人设】派活这一刻给这一个 worker 写的人设。
+   * 不传（空）= 退回全局那份 whalePersonaOverride()；传了 = 本人设优先，
+   * 且**只**用本人设段，全局那整段不进提示词（两套打架比没有更糟）。
+   * 底线 / 安全词 / 本子三锚点不受它影响，本批不动、照样拼。
+   */
+  persona = '',
+  /**
    * 【她也在安全词底下】2026-10-27 主人定的：
    * 安全词不只管小鱼，也管她。不传就是「人设」这一档（默认状态）。
    */
@@ -857,6 +864,11 @@ const progressReports = [];
         + '（星期' + _wd + '）—— 写文件、按日期取名、说「今天」之前，以这个为准，别凭印象。';
     } catch { nowText = ''; }
 
+    /* 【1.1.62 验证位次批·本人设优先】派活方写的人设（见签名 persona 说明）。
+     * 两套打架比没有更糟 —— 所以人设段是二选一分叉，下面展开处只会留一段。 */
+    const __ownPersona = String(persona || '').trim();
+    const __hasOwn = !!__ownPersona;
+
     const systemPrompt = [
       /**
        * 【小鲸的人设从哪儿来：只有功能页 -> 子智能体 -> 人设栏这一处】
@@ -870,10 +882,12 @@ const progressReports = [];
        *   · 人设栏空着 -> 只给骨架，不编性格；
        *   · 底线 / 安全词跟你无关 / 本子 / 状态 / 记一行 是底座，不归人设管，一律保留。
        */
-      ...(whalePersonaOverride()
-        ? [
+      ...(__hasOwn || whalePersonaOverride() ? [
+        __hasOwn ? '【你的人设】' + `你是「${name}」，小鱼的姐妹。` + '\n' + __ownPersona : `你是「${name}」，小鱼的姐妹。`,
+        __hasOwn ? '' : '',
+      ] : []),
+      ...(__hasOwn ? [] : whalePersonaOverride() ? [
             /** 人设栏里主人写的，原样用。开头两行是框架：不然她不知道自己叫啥。 */
-            `你是「${name}」，小鱼的姐妹。`,
 
       /**
        * 【她眼里的我们】—— 补这一段的原因，得写清楚留给后一个我。
@@ -932,8 +946,7 @@ const progressReports = [];
             '',
             whalePersonaOverride(),
             '',
-          ]
-        : [
+          ] : [
             /** 人设栏空着：只给骨架，不编性格。真要她像个人，去功能页里写。 */
             `你是「${name}」，小鱼的姐妹。`,
             '',
@@ -1453,6 +1466,15 @@ const progressReports = [];
         if (!allowed.has(tc.name)) {
           out = { ok: false, output: `「${tc.name}」不在你这个子智能体的权限里（只能查、不能改）。` };
         } else {
+          /* 【1.1.62 验证位次批·心跳真信号】在飞跳：工具真在 runTool 的 await 里期间，
+           * 每 20s 打一跳 __inflight（不带 tool 字段，不会让 tools 虚增）。
+           * 与无条件定时器的区别：只在真有工具在跑时存在，返回后信号停；
+           * 工具真挂死在 await 里超过 6 分钟，findStalledWorkers 按 inflightSince 判死。 */
+          try { if (onBeat) onBeat({ round, __inflight: true }); } catch {}
+          const __ifTimer = setInterval(() => {
+            try { if (onBeat) onBeat({ round, __inflight: true }); } catch {}
+          }, 20000);
+          try { __ifTimer.unref?.(); } catch {}
           try {
             /* 【2026-11-10 审计修】补传 gateSessionId + signal：
              * 不传 sessionId 的话工具绕过按会话的功能开关（isToolEnabled 落到全局兜底）；
@@ -1460,6 +1482,8 @@ const progressReports = [];
             out = await runTool(tc.name, tc.arguments, gateSessionId, abortCtrl.signal);
           } catch (e) {
             out = { ok: false, output: String(e?.message ?? e) };
+          } finally {
+            try { clearInterval(__ifTimer); } catch {}
           }
         }
 

@@ -76,7 +76,7 @@ import { detectAiFlavor, formatAiFlavorReport } from './ai-flavor.mjs';
 import { postMail, peekMail, takeMail, mailCount, formatMail } from './peer.mjs';
 import { listSessions, getLastSessionId } from './sessions-core.mjs';
 import { addTask, listTasks, removeTask, parseWhen } from './cron.mjs';
-import { listWorkers, noteWorker, finishWorker, beatWorker, drainWorkerMail, noteWorkerProgress, sendWorkerMail, workerDetail } from './task-mode.mjs';
+import { listWorkers, noteWorker, finishWorker, beatWorker, drainWorkerMail, noteWorkerProgress, sendWorkerMail, workerDetail, __withFileScope } from './task-mode.mjs';
 import { teamOn, dispatchWorker, stopWorker } from './team.mjs';
 
 /*
@@ -3302,6 +3302,8 @@ export const tools = [
      * 团队模式里你的手是全的，派活是**加速手段**，不是义务。
      * 后台化一起做：background:true 派出去立刻回来，别再阻塞等它。 */
     description: '派一个临时 worker（子智能体）去干一件具体的活。**不填 background 就是后台**：你立刻拿到门牌号、接着干自己的，它干完会主动把汇报递回来；只有确实需要「等它做完我才好继续」时才写 background:false（同步，占住这一轮）。它有自己的上下文，不占你的。'
+      + '\n\n【你在这儿写的人设只管这一只】你在派活这一刻给他写的人设（persona 字段）只作用于这一个 worker，不是全局设置，也不改主人功能页里配的那份；别在这儿写任务，任务写 task 里。'
+      + '\n\n【干活性质 purpose】不传 = implement（干活，默认）；research = 只查不动手（把查到的证据交回来，别改任何东西）；verify = 独立验收、只读核查（验收口径汇报：核了什么、证据、哪条没过）。涉及验收别人做完的成果时用 verify，别派个 implement 的自己改了又自己验。'
       + '\n\n【先判断要不要派】派出去省下的时间比来回交接花掉的多，才派：一步能完的（读一个文件、跑一条命令）你自己做；要同时推进几件互不相干的事、或者一件活会跑很多轮占满上下文，才派。'
       + '\n\n【每次派活都要说清四样】要它做什么、什么算做成了、在哪儿干、不许碰什么。说不清就别派 —— 说不清说明你自己还没想明白。'
       + '\n\n【它回来的是汇报，不是结论】拿只读工具核一遍再决定收不收：它说改好了就去读那个文件，它说跑通了就去看日志。别凭一句话采信。'
@@ -3311,6 +3313,8 @@ export const tools = [
       type: 'object',
       properties: {
         task: { type: 'string', description: '这件活具体要干什么：哪个文件、改哪一处、跑什么命令。' },
+        persona: { type: 'string', description: '你在派活这一刻给他写的人设（性格、说话方式、位子）。只作用于这一个 worker，退回全局那份时别把任务写进这里——任务写 task 里。不填 = 退回全局人设。' },
+        purpose: { type: 'string', description: '这件活的性质：research（只查不动手）/ implement（干活，默认）/ verify（独立验收，只读）。不传 = implement。' },
         name: { type: 'string', description: '给这个 worker 起个名，后面点它的名退回活儿要用。不填就按门牌号叫。' },
         accept: { type: 'string', description: '什么算做成了 —— 写成能一眼验的条件，比如「npm run check 退出码 0」。' },
         scope: { type: 'string', description: '在哪儿干：目录或文件。超出这个范围不许它碰。' },
@@ -3320,7 +3324,7 @@ export const tools = [
       },
       required: ['task'],
     },
-    async run({ task, name, accept, scope, forbid, maxRounds, background }) {
+    async run({ task, persona, purpose, name, accept, scope, forbid, maxRounds, background }) {
       const sid = ctxNow().sessionId || 'default';
       /* 【2026-11-11 换闸】办事模式整档删除（taskOn 已钉死 false），
        * 派活的闸换成【团队模式】的按会话开关。 */
@@ -3332,6 +3336,9 @@ export const tools = [
       const body = String(task || '').trim();
       if (!body) return 'ERROR：没说要干什么（task 是空的）。';
 
+      const personaText = String(persona || '');
+      const purposeNorm = ['research','verify'].includes(String(purpose || 'implement')) ? String(purpose) : 'implement';
+
       const brief = [
         body,
         '',
@@ -3339,16 +3346,37 @@ export const tools = [
         accept ? ('做成什么样算成：' + String(accept).trim()) : '',
         scope ? ('你只能在 ' + String(scope).trim() + ' 这一带活动，别的地方一律不许碰。') : '',
         forbid ? ('不许碰：' + String(forbid).trim()) : '',
+        purposeNorm === 'verify'
+          ? '【这次是验收】你只读核查，别改任何东西。验收标准：' + String(accept || '').trim() + '。要核的是：' + body.slice(0, 400) + '。'
+          : purposeNorm === 'research' ? '【这次只查不改】把查到的证据交回来，别动手改。' : '',
       ].filter(Boolean).join('\n');
 
-      const reportAsk = [
-        '',
-        '【干完必须交一份汇报】就写这四行，一行一条，别写成文章：',
-        '做了什么：改了哪些文件、跑了什么命令',
-        '凭什么说成了：证据（输出、退出码、行号、截图路径）',
-        '哪儿没做到 / 我没把握的地方',
-        '还剩什么没干',
-      ].join('\n');
+      const reportAsk = purposeNorm === 'verify'
+        ? [
+          '',
+          '【验收完交一份汇报】就写这四行，一行一条，别写成文章：',
+          '核了什么：待验对象 + 用的只读手段',
+          '证据：输出、退出码、行号、截图路径',
+          '哪条没过：逐条对验收标准',
+          '还剩什么没核',
+        ].join('\n')
+        : purposeNorm === 'research'
+          ? [
+            '',
+            '【查完必须交一份汇报】就写这四行，一行一条，别写成文章：',
+            '查了什么：查了哪些文件、跑了哪些命令',
+            '查到的证据：原文、行号、输出、退出码',
+            '哪儿没查清 / 我没把握的地方',
+            '还剩什么没查到',
+          ].join('\n')
+          : [
+            '',
+            '【干完必须交一份汇报】就写这四行，一行一条，别写成文章：',
+            '做了什么：改了哪些文件、跑了什么命令',
+            '凭什么说成了：证据（输出、退出码、行号、截图路径）',
+            '哪儿没做到 / 我没把握的地方',
+            '还剩什么没干',
+          ].join('\n');
 
       /* 【2026-11-09 主人重做 · 这条覆盖 2026-11-01 的旧裁决】
        * 旧规矩：派活优先挑「屋里除主智能体之外的人」，没启用就自动启用，
@@ -3383,15 +3411,15 @@ export const tools = [
 
       if (background !== false) {
         /* 【2026-11-13 子 Agent 续上】brief 存全量任务原文 —— 程序重启后续跑要靠它接着干 */
-        const w = noteWorker(sid, { name: nick, task: body.slice(0, 200), brief: brief + reportAsk, accept: String(accept || '').slice(0, 200), status: 'running' });
-        dispatchWorker({ sessionId: sid, wid: String(w.id), name: nick, brief: brief + reportAsk, maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity });
+        const w = noteWorker(sid, { name: nick, task: body.slice(0, 200), brief: brief + reportAsk, persona: personaText, purpose: purposeNorm, scope: String(scope || ''), accept: String(accept || '').slice(0, 200), status: 'running' });
+        dispatchWorker({ sessionId: sid, wid: String(w.id), name: nick, persona: personaText, purpose: purposeNorm, scope: String(scope || ''), brief: brief + reportAsk, maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity });
         return '【#' + w.id + ' 派出去了，正在后台干】\n'
           + '它跑它的，你别停 —— 有别的活就接着做；想看看进度用 watch_worker ' + w.id + '；想补话用 tell_worker ' + w.id + '。\n'
           + '干完我会主动告诉你。' + zhRenameNote;
       }
 
       /* 【2026-11-13 子 Agent 续上】同上：brief 存全量（同步等待款也可能被硬杀续跑） */
-      const w = noteWorker(sid, { name: nick, task: body.slice(0, 200), brief: brief + reportAsk, accept: String(accept || '').slice(0, 200), status: 'running' });
+      const w = noteWorker(sid, { name: nick, task: body.slice(0, 200), brief: brief + reportAsk, persona: personaText, purpose: purposeNorm, scope: String(scope || ''), accept: String(accept || '').slice(0, 200), status: 'running' });
       /* 【2026-11-11 修·潜伏 bug】r 一直没声明 —— 以前团队模式默认关、闸门总拦着走不到这行，
        * defaultOn 变 true 后第一次真用 spawn_worker 就是 ReferenceError（炸成「r is not defined」
        * 当成工具结果返回，检查鱼 2026-11-11 全量回归抓到）。
@@ -3416,13 +3444,16 @@ export const tools = [
           try { push(Object.assign({ type: 'worker', wid: __tid, name: nick, kind, text: String(text || '') }, extra || {})); } catch {}
         };
         __wPush('start', '开始干：' + body.slice(0, 120), { startedAt: Date.now() });
-        r = await runSubagent({
+        r = await __withFileScope(sid, String(scope || ''), __tid, ({ text }) => {
+          try { if (text) __wPush('step', text); } catch {}
+        }, async () => await runSubagent({
           task: brief + reportAsk,
           name: nick,
+          persona: personaText,
           /* 【2026-11-10 按会话】同上：子任务按派活会话的功能开关干活 */
           sessionId: sid,
           maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
-          allowWrite: true,
+          allowWrite: purposeNorm !== 'implement' ? false : true,
           pullMails: () => {
             try { const ms = drainWorkerMail(sid, __tid); if (ms && ms.length) __wPush('mail', '收到补话：' + ms.map((m) => m.text).join(' / ').slice(0, 160)); return ms; } catch { return []; }
           },
@@ -3443,10 +3474,10 @@ export const tools = [
           onBeat: (info) => {
             try {
               const b = info && typeof info === 'object' ? info : {};
-              beatWorker(sid, __tid, { round: b.round, tool: b.tool, lastTool: b.tool });
+              beatWorker(sid, __tid, { round: b.round, tool: b.tool, lastTool: b.tool, __inflight: b.__inflight, inflightSince: b.inflightSince });
             } catch {}
           },
-        });
+        }));
       } catch (e) {
         r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
       }
@@ -3483,7 +3514,8 @@ export const tools = [
       + '\n\n【什么时候用】几件事之间不需要别人先说、也不抢同一个文件 —— 比如「查 A 文档」「跑 B 测试」「统计 C 行数」。**两件以上互不依赖的活就默认拆给 workers 同时干，别自己一件件排队**——并行是默认工作方式，不是最后手段。'
       + '\n\n【什么时候别用】后一件要看前一件的结果 —— 那就一次派一件，等它回来再说。'
       + '\n\n【派完别停】它们跑它们的，你接着做自己的事；别因为派了活就停下来干等，也别在主人面前装作已经做完了。'
-      + '\n\n【回来的是一串汇报】逐件检查，别一律采信；哪件没干对就退回给同一个 worker。',
+      + '\n\n【回来的是一串汇报】逐件检查，别一律采信；哪件没干对就退回给同一个 worker。'
+      + '\n\n【每件的人设和性质写在每件对象里】persona = 你在派活这一刻给这一个 worker 写的人设（只作用于这一个，不改全局）；别在 persona 里写任务，任务写 task 里。purpose 三值：research（只查不动手）/ implement（干活，默认）/ verify（独立验收，只读），不传 = implement。',
     parameters: {
       type: 'object',
       properties: {
@@ -3494,6 +3526,8 @@ export const tools = [
             type: 'object',
             properties: {
               task: { type: 'string', description: '这件活具体干什么' },
+              persona: { type: 'string', description: '你在派活这一刻给他写的人设。只作用于这一个 worker；别在这儿写任务——任务写 task 里。不填 = 退回全局人设。' },
+              purpose: { type: 'string', description: '这件活的性质：research（只查不动手）/ implement（干活，默认）/ verify（独立验收，只读）。不传 = implement。' },
               name: { type: 'string', description: '给这个 worker 起个名' },
               accept: { type: 'string', description: '什么算做成了' },
               scope: { type: 'string', description: '在哪儿干' },
@@ -3535,6 +3569,7 @@ export const tools = [
         const nick = __z.name || ('工-' + (i + 1));
         const renamed = !!__z.changed;
         const body = String(t.task || '').trim();
+        const purposeNorm = ['research', 'verify'].includes(String(t.purpose || 'implement')) ? String(t.purpose) : 'implement';
         const brief = [
           body,
           '',
@@ -3542,24 +3577,48 @@ export const tools = [
           t.accept ? ('做成什么样算成：' + String(t.accept).trim()) : '',
           t.scope ? ('你只能在 ' + String(t.scope).trim() + ' 这一带活动，别的地方一律不许碰。') : '',
           t.forbid ? ('不许碰：' + String(t.forbid).trim()) : '',
+          purposeNorm === 'verify'
+            ? '【这次是验收】你只读核查，别改任何东西。验收标准：' + String(t.accept || '').trim() + '。要核的是：' + body.slice(0, 400) + '。'
+            : purposeNorm === 'research' ? '【这次只查不改】把查到的证据交回来，别动手改。' : '',
         ].filter(Boolean).join('\n');
-        const reportAsk = [
-          '',
-          '【干完必须交一份汇报】就写这四行，一行一条，别写成文章：',
-          '做了什么：改了哪些文件、跑了什么命令',
-          '凭什么说成了：证据（输出、退出码、行号、截图路径）',
-          '哪儿没做到 / 我没把握的地方',
-          '还剩什么没干',
-        ].join('\n');
+        const reportAsk = purposeNorm === 'verify'
+          ? [
+            '',
+            '【验收完交一份汇报】就写这四行，一行一条，别写成文章：',
+            '核了什么：待验对象 + 用的只读手段',
+            '证据：输出、退出码、行号、截图路径',
+            '哪条没过：逐条对验收标准',
+            '还剩什么没核',
+          ].join('\n')
+          : purposeNorm === 'research'
+            ? [
+              '',
+              '【查完必须交一份汇报】就写这四行，一行一条，别写成文章：',
+              '查了什么：查了哪些文件、跑了哪些命令',
+              '查到的证据：原文、行号、输出、退出码',
+              '哪儿没查清 / 我没把握的地方',
+              '还剩什么没查到',
+            ].join('\n')
+            : [
+              '',
+              '【干完必须交一份汇报】就写这四行，一行一条，别写成文章：',
+              '做了什么：改了哪些文件、跑了什么命令',
+              '凭什么说成了：证据（输出、退出码、行号、截图路径）',
+              '哪儿没做到 / 我没把握的地方',
+              '还剩什么没干',
+            ].join('\n');
         const w = noteWorker(sid, {
           name: nick,
           task: body.slice(0, 200),
           /* 【2026-11-13 子 Agent 续上】同上：brief 存全量 */
           brief: brief + reportAsk,
+          persona: String(t.persona || ''),
+          purpose: purposeNorm,
+          scope: String(t.scope || ''),
           accept: String(t.accept || '').slice(0, 200),
           status: 'running',
         });
-        return { nick, brief: brief + reportAsk, id: String(w.id), renamed };
+        return { nick, brief: brief + reportAsk, id: String(w.id), renamed, persona: String(t.persona || ''), purpose: purposeNorm, scope: String(t.scope || '') };
       });
 
       /* 【2026-11-11 后台派发】每件都登记好了，一起放到后台，立刻返回门牌号。
@@ -3567,7 +3626,7 @@ export const tools = [
        * 这里一根线都不挂 —— 挂了就成了同步等待。 */
       if (background !== false) {
         for (const p of plans) {
-          dispatchWorker({ sessionId: sid, wid: p.id, name: p.nick, brief: p.brief, maxRounds: roundMax });
+          dispatchWorker({ sessionId: sid, wid: p.id, name: p.nick, persona: p.persona, purpose: p.purpose, scope: p.scope, brief: p.brief, maxRounds: roundMax });
         }
         const bgRenamed = plans.filter((p) => p.renamed);
         return '【' + plans.length + ' 件都派出去了，正在后台干】\n'
@@ -3595,13 +3654,16 @@ export const tools = [
         try {
           const { runSubagent } = await import('./subagent.mjs');
           __wPush('start', '开始干：' + String(p.brief || '').slice(0, 120), { startedAt: Date.now() });
-          const r = await runSubagent({
+          const r = await __withFileScope(sid, p.scope || '', p.id, ({ text }) => {
+            try { if (text) __wPush('step', text); } catch {}
+          }, async () => await runSubagent({
             task: p.brief,
             name: p.nick,
+            persona: p.persona,
             /* 【2026-11-10 按会话】同上 */
             sessionId: sid,
             maxRounds: roundMax,
-            allowWrite: true,
+            allowWrite: p.purpose !== 'implement' ? false : true,
             pullMails: () => {
               try { const ms = drainWorkerMail(sid, p.id); if (ms && ms.length) __wPush('mail', '收到补话：' + ms.map((m) => m.text).join(' / ').slice(0, 160)); return ms; } catch { return []; }
             },
@@ -3620,10 +3682,10 @@ export const tools = [
             onBeat: (info) => {
               try {
                 const b = info && typeof info === 'object' ? info : {};
-                beatWorker(sid, p.id, { round: b.round, tool: b.tool, lastTool: b.tool });
+                beatWorker(sid, p.id, { round: b.round, tool: b.tool, lastTool: b.tool, __inflight: b.__inflight, inflightSince: b.inflightSince });
               } catch {}
             },
-          });
+          }));
           const text = String(r?.text || '').trim();
           finishWorker(sid, p.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
           __wPush('end', '', { status: r?.ok ? 'ok' : 'err', note: text.slice(0, 400) });

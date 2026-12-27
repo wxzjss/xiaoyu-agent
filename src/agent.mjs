@@ -1571,16 +1571,17 @@ for (let round = 0; round < config.maxRounds; round++) {
      *   · 幂等：瘦过的带标记，下一轮不会再动它 —— 历史不变，提示缓存就不白废。
      */
     /**
-     * 【图片永不进上下文】2026-11-01
+     * 【工具回图预算护栏】（原名「图片永不进上下文」2026-11-01，1.1.62 改叙事）
      *
-     * 这一条**不看闸门**：不管现在占了多少窗口，图都先落到 .state/images/ 去，
-     * 上下文里只留一行「图在哪儿、多大」。
+     * 2026-12-27 复核：当年生图结果把 base64 当正文灌进来这条病已在生成侧修好——
+     * gen-image.mjs 落盘存文件、媒体轮只挂路径，内联 base64 的模型还有流式收集器
+     * +落盘前剥离挡着；主人发的图本来就只存路径、发送前现场编码，都不经这条闸。
+     * 现在唯一现场制造大 base64 的是工具回图（read_image / video_sheet / 截图），
+     * 仍需这道预算护栏：本轮按预算留给模型看，超预算和历史图落盘成指针。
+     * 函数名 stripImages 与三支图片门禁（maxchars / protect-window / turn-budget）
+     * 守的都是这层预算，整删会复活 12-03/12-27 修过的三个坑，故只改注释不改行为。
      *
-     * 为什么不并进下面的 slimHistory：那个只在超 55% 时才跑。
-     * 生图那个会话 8 条消息 601K token、99% 是 base64 图 —— 等它涨到 55% 再清，
-     * 等于让超载车先上路再卸货，中途随便一次请求就撞 400。
-     *
-     * 失败只记一笔、绝不连累这一轮（图片多是「刚才画的那张」，清不掉顶多费点钱）。
+     * 失败只记一笔、绝不连累这一轮（清不掉顶多费点钱）。
      */
     try {
       const _img = stripImages(messages, sessionId);
@@ -3242,8 +3243,19 @@ for (let round = 0; round < config.maxRounds; round++) {
             if (typeof img.dataUrl === 'string' && img.dataUrl.length > _cfgCap) {
               let small = null;
               try { small = await shrinkImageForContext(p); } catch { small = null; }
+              let shrunkOk = false;
               if (small && small.path) {
-                try { img = readImageDataUrl(small.path); } catch { /* 缩完读不了就用原图 */ }
+                try {
+                  const _si = readImageDataUrl(small.path);
+                  if (typeof _si.dataUrl === 'string' && _si.dataUrl.length <= _cfgCap) { img = _si; shrunkOk = true; }
+                } catch { /* 缩完读不了就走下面落盘说明 */ }
+              }
+              /* 【1.1.62 修·缩不进去就别塞】原来缩完仍超上限也照塞 image_url，
+               * 随后被 stripImages 当场落盘成指针、图没进上下文，模型却以为已给。
+               * 现在缩不进上限就只留路径说明（指向原文件），不塞超限图段。 */
+              if (!shrunkOk) {
+                parts.push({ type: 'text', text: '\n[这张图超过本轮单图上限（约窗口 50%），没有进上下文。原图路径：' + String(p) + '。要用它：用 read_image 或 read_file 打开这个路径（会先缩一档再给）；若仍超限，说明这张图实在太大，只能看到落盘指针——别猜图里画了什么。]' });
+                continue;
               }
             }
             parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });

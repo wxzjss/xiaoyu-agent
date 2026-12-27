@@ -202,13 +202,17 @@ export async function shrinkImageForContext(path) {
   const outDir = join(config.dataDir, '.state', 'images', 'ctx-small');
   mkdirSync(outDir, { recursive: true });
   const stem = basename(p).replace(/\.[^.]+$/, '').replace(/[^\w\u4e00-\u9fa5-]/g, '_').slice(0, 40);
-  const tries = [[768, 82], [640, 78], [512, 70], [384, 62]];
+  const tries = [[768, 82], [640, 78], [512, 70], [384, 62], [256, 55]];
   for (let i = 0; i < tries.length; i++) {
     const [w, q] = tries[i];
     try {
       const buf = await sharp(p).rotate().resize({ width: w, withoutEnlargement: true }).jpeg({ quality: q }).toBuffer();
       const chars = Math.ceil(buf.length * 4 / 3);
-      if (chars <= cap * 0.85 || i === tries.length - 1) {
+      /* 【1.1.62 修·最后一档也不许超上限】原来最后一档无条件返回，缩完仍超
+       * 窗口 50% 的图会被 stripImages 当场落盘成文字、模型一张看不见，
+       * 类似「调了看图工具却只收到文字」。现在多一档 256px 兜底，
+       * 且最后一档仍超 cap 就返回 null（调用方走原图/落盘说明，不骗模型已给）。 */
+      if (chars <= cap * 0.85 || (i === tries.length - 1 && chars <= cap)) {
         const out = join(outDir, stem + '-' + w + '.jpg');
         writeFileSync(out, buf);
         const meta = await sharp(buf).metadata();

@@ -709,7 +709,24 @@ export function flattenOldToolTurns(list) {
   for (let i = 0; i < arr.length; i += 1) {
     const m = arr[i];
     if (i >= keepFrom) { out.push(m); continue; }
-    if (m && m.role === 'tool') continue;   // 旧的工具结果：整条丢掉
+    if (m && m.role === 'tool') {
+      /* 【1.1.62 修·旧工具轮留文字丢真图，不整条丢】原来整条丢——下一轮调用时
+       * 上一轮看图的结果连文字带图一起消失，模型以为没调过、又调一次
+       * （装MCP鱼 2026-12-27 反复 read_image 只收到文字的成因之一）。
+       * 改成：文字段保留（拼回字符串），image_url 段丢弃并注明已落盘，
+       * 既不涨上下文，也不让模型对着「图已经直接给你了」猜图。
+       * 普通旧工具结果（纯文字）行为不变，仍整条丢（省钱口径不动）。 */
+      if (Array.isArray(m.content) && m.content.some((p) => p && p.type === 'image_url')) {
+        const txt = m.content.filter((p) => p && p.type === 'text').map((p) => p.text).join('\n').trim();
+        /* ★ 1.1.62 续修：上面那版只改 content、仍挂 role:'tool' 出去了——
+         * 对应的 assistant(tool_calls) 在上一分支已被压成纯正文（或整条去掉），
+         * 下游 normalizeToolPairing 里这条 tool 没有任何 open 认领，仍被当孤儿
+         * 丢弃。改成 role:'assistant' 纯文本：它本来就是 flatten「压成一句
+         * 人话」的目标形态，正文里已注明图片已落盘，模型读得懂。 */
+        out.push({ role: 'assistant', content: (txt ? txt + '\n' : '') + '[图片已落盘，本轮不再重复发送；要再看用 read_image/read_file 打开原路径]', _flatToolImg: true });
+      }
+      continue;
+    }
     if (m && m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
       const body = String(m.content || '').trim();
       if (body) out.push({ role: 'assistant', content: body });
@@ -738,6 +755,13 @@ export function wireMessages(messages) {
       out.push({ role: 'user', content: attachments });
       attachments = [];
     }
+  }
+  /* 【1.1.62 修·尾巴就是工具段时附件别丢】上面附件只在下一条非 tool 时 flush，
+   * 历史以工具结果结尾（刚调完 read_image、正等模型看图那一次调用）时附件
+   * 还挂在变量里出不去，图被静默吞掉——模型只收到「图已经直接给你了」的文字。
+   * 循环后补 flush 一次，附件挂在末尾。 */
+  if (attachments.length) {
+    out.push({ role: 'user', content: attachments });
   }
   return out;
 }

@@ -31,7 +31,7 @@ function workerTraceDir(sessionId) {
 }
 import { featureOnFor } from './features.mjs';
 import { followup, peekInbox, drainTurns, dropWorkerNote } from './inbox.mjs';
-import { drainWorkerMail, finishWorker, listWorkers, noteWorker, noteWorkerProgress, workersPath, beatWorker, findStalledWorkers, reapStalledWorker } from './task-mode.mjs';
+import { drainWorkerMail, finishWorker, listWorkers, noteWorker, noteWorkerProgress, workersPath, beatWorker, findStalledWorkers, reapStalledWorker, __withFileScope } from './task-mode.mjs';
 import { enforceZhWorkerName } from './name-zh.mjs';
 
 /** 这个会话现在开没开团队模式。读盘失败 = 没开（fail-closed，跟 taskOn 同一口径）。 */
@@ -160,7 +160,7 @@ function clampWorkerRounds(n) {
   return Math.floor(v);
 }
 
-export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeoutMs }) {
+export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeoutMs, persona, purpose, scope }) {
   const sid = String(sessionId || 'default');
   const key = String(wid);
   /* 【2026-11-13 主人钦点】名字必须是中文：这里兜底也走同一套规矩 */
@@ -182,21 +182,25 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
 
   const run = (async () => {
     let r = null;
-    /* 【防误杀·2026-11-16】进轮/工具落地那两个心跳不够：跑一条 11 分钟的长命令期间
-     * 心跳不动，而 STALL_MS 才 6 分钟 —— 必然被当成死掉。这里再挂一个定时器：
-     * 只要这个 worker 进程还活着就按时踩一脚，真死了脚自然就停了。 */
-    const __hb = setInterval(() => { try { beatWorker(sid, key); } catch {} }, 20000);
-    try { __hb.unref?.(); } catch {}
+    /* 【1.1.62 验证位次批·删无条件心跳定时器】原来这里每 20s 无条件 beatWorker——
+     * 进程活着就踩心跳，卡死的 worker 也踩，task-mode ①号判死对存活进程永不触发，
+     * 后台 worker 卡死只能靠天。改成真信号（subagent 里两处）：进轮 onBeat({round})、
+     * 工具落地 onBeat({round, tool})、在飞 onBeat({round, __inflight:true})。
+     * 长工具不会误杀挂在 subagent 的在飞跳上，判死豁免在 task-mode 的 inflight。 */
+    const purposeNorm = ['research', 'verify'].includes(String(purpose || 'implement')) ? String(purpose) : 'implement';
     try {
       const { runSubagent } = await import('./subagent.mjs');
       pushEv('start', '开始干：' + String(brief || '').slice(0, 120), { startedAt: Date.now() });
-      r = await runSubagent({
+      r = await __withFileScope(sid, scope, key, ({ text }) => {
+        try { if (text) pushEv('step', text); } catch {}
+      }, async () => await runSubagent({
         task: String(brief || ''),
         name: nick,
+        persona: String(persona || ''),
         sessionId: sid,
         maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
         timeoutMs: Number(timeoutMs) > 0 ? Number(timeoutMs) : undefined,
-        allowWrite: true,
+        allowWrite: purposeNorm === 'implement',
         signal: ac.signal,
         pullMails: () => {
           try { const ms = drainWorkerMail(sid, key); if (ms && ms.length) pushEv('mail', '收到补话：' + ms.map((m) => m.text).join(' / ').slice(0, 160)); return ms; } catch { return []; }
@@ -207,7 +211,7 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
         onBeat: (info) => {
           try {
             const p = info && typeof info === 'object' ? info : {};
-            beatWorker(sid, key, { round: p.round, tool: p.tool, lastTool: p.tool });
+            beatWorker(sid, key, { round: p.round, tool: p.tool, lastTool: p.tool, __inflight: p.__inflight, inflightSince: p.inflightSince });
           } catch {}
         },
         onProgress: (line) => {
@@ -219,11 +223,10 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
            * （主人 2026-11-23 报的「子Agent干活时点开看不到内容」就是这么来的）。 */
           try { noteWorkerProgress(sid, key, line); } catch { /* 写名册失败不影响干活 */ }
         },
-      });
+      }));
     } catch (e) {
       r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
     }
-    try { clearInterval(__hb); } catch {}
     /* 【落盘】轨迹无条件写一份，谁想复查都能查到它到底干了啥 */
     try { mkdirSync(workerTraceDir(sid), { recursive: true }); writeFileSync(traceFile, trace.join('\n'), 'utf8'); } catch {}
     let text = String((r && r.text) || '').trim();
@@ -556,6 +559,9 @@ export function resumeInterruptedWorkers({ delayMs = 12000 } = {}) {
           name: w.name,
           task: w.task,
           brief: w.brief,
+          persona: String(w.persona || ''),
+          purpose: String(w.purpose || 'implement'),
+          scope: String(w.scope || ''),
           accept: w.accept,
           status: 'running',
           startedAt: w.startedAt,   // 保留原开工时间 —— 界面上「跑了多久」从这算
@@ -582,7 +588,7 @@ export function resumeInterruptedWorkers({ delayMs = 12000 } = {}) {
       ids.push(sid + '#' + w.id);
       setTimeout(() => {
         try {
-          dispatchWorker({ sessionId: sid, wid: String(w.id), name: w.name, brief: resumeBrief, maxRounds: Infinity });
+          dispatchWorker({ sessionId: sid, wid: String(w.id), name: w.name, brief: resumeBrief, maxRounds: Infinity, persona: String(w.persona || ''), purpose: String(w.purpose || 'implement'), scope: String(w.scope || '') });
         } catch (e) {
           /* 续跑派发失败：老实标中断，别让界面停在「干活中」 */
           try { finishWorker(sid, w.id, { status: 'interrupted' }); } catch {}

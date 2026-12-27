@@ -1,5 +1,11 @@
 # 变更记录
 
+## 1.1.66
+
+- **删·按主人要求从「看手艺」（use_skill）里删掉两个技能**：`coding-discipline`（改代码的规矩）和 `align-before-start`（开工前先对齐）——仓库 `skills/` 与正式数据目录（`data/skills/`、`data/code/skills/`）里的副本一并删掉，出厂的技能索引里不再出现（实读确认只剩：改坏了怎么查、卡住了别硬顶、说"做完了"之前、写周报、找几个脑子一起看）。**备份**留在 `D:\临时\removed-skills-20261227\`（四份拷贝 + 原文），随时可恢复；`docs/归档-改代码的规矩.md` 存了原技能正文。
+- 连带：`check-feature-readpaths.mjs` 的规则文档改读归档文件 `docs/归档-改代码的规矩.md`（门禁 63/63）；`check-ordered-doc-slim.mjs` 的真实技能样本从已删的 `coding-discipline` 换成 `skills/before-claiming-done/SKILL.md`（门禁 14/14）；`docs/技能本-怎么用.md` 表格同步；`persona/FACTORY-PROMPT.md` 出厂快照重生成（`check-factory-prompt` 19/19）。其余门禁复跑：`check-skill-frontmatter` 23/23、`check-copy-quality` 16/0、`check-rescue-note` 20/0、`check-autonomy` 18/18、`check-prompt-facts` 58/58、`check-prompt-sections` 11/11 全过。
+- **手机版** 仅版本号对齐（versionCode 92 / 1.1.66），逻辑无改。
+
 ## 1.1.65
 
 - **改·主观能动性（电脑版 + 手机版）**：主人点名两起——① Blender MCP 反复连不上，她只探连接不查原因（没查进程/端口/插件，也没试过把 Blender 开起来），直接绕路；② 之前电脑上没有 MCP 时她直接回「做不到」，没想过网上下载或自己写一个。查实根因：ADAPT_BLOCK 只教了「绕开」，没教「先查根因、能自己修就修」；错误提示只分「可重试/确定性失败」，没分「自己能修好」；缺工具被当成既成事实，没有「没有就自己装/自己写」的授权。

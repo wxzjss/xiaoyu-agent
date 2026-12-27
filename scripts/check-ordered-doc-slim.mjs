@@ -69,7 +69,8 @@ const runNear = (content, sid, minLen = 300) => {
 
 /* ══ ① 真实技能正文 ══ */
 group('① 真实技能正文（有章节标题的步骤文档）');
-const realPath = 'D:/小鱼Agent/skills/coding-discipline/SKILL.md';
+/* 【2026-12-27】原样本 coding-discipline 按主人要求已从看手艺删掉，换成 before-claiming-done。 */
+const realPath = 'D:/小鱼Agent/skills/before-claiming-done/SKILL.md';
 ok(existsSync(realPath), '① 找得到真实技能做样本', realPath);
 if (existsSync(realPath)) {
   const raw = readFileSync(realPath, 'utf8');

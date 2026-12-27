@@ -85,7 +85,9 @@ function stripComments(src) {
 console.log('=== 1. 静态：白名单与文档一致，三级回退没被简化 ===');
 
 const featSrc = readSrc('src/features.mjs');
-const docSrc = readSrc('skills/coding-discipline/SKILL.md');
+/* 【2026-12-27】原技能 skills/coding-discipline 按主人要求已从看手艺删掉，
+ * 规则正文存档到 docs/归档-改代码的规矩.md；门禁继续拿它核白名单（只读文档，不再是技能）。 */
+const docSrc = readSrc('docs/归档-改代码的规矩.md');
 check('src/features.mjs 读得到', featSrc.length > 1000, `${featSrc.length} 字`);
 check('规则文档读得到', docSrc.length > 1000, `${docSrc.length} 字`);
 

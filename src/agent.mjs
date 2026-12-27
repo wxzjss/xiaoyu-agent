@@ -886,6 +886,19 @@ export async function runAgent({
   onRoundTick = null,
   /** 【2026-11-01 主人：谁排第一谁就是主智能体】这一轮用哪张卡的身份干活。空=小鱼。 */
   agentId = '',
+  /**
+   * 【2026-12-27 加·重复计数清零口径】这一轮是不是「主人真发了新话」。
+   *
+   * 病灶：以前 `runAgent` 开头**无条件** `noteUserMessage` 清零三道账。自动续轮
+   * （断流重续 / 排队接续 / 重启续答 / peer 叫醒）每起一次就把账清光，跨子轮次
+   * 打转永远攒不到阈值（鲸落实测：39 次一字不差叠加，离线重放该响 25 次，运行期一次没响）。
+   *
+   * 口径：只有主人真发新话这一条路传 true 才清零（server 的 /api/chat 主轮）；
+   * 其余自动轮默认 false，不清账 —— 它们接着的是同一件活，不是新任务。
+   * 默认 false 是安全的：忘了传的自动轮不会误清，忘了传的主轮顶多多记几轮，
+   * 下一次真发新话立刻清掉。判据/提示文案一字不动（repeat-guard 三道照旧只提醒不否决）。
+   */
+  freshUserTurn = false,
 } = {}) {
   let usageTotal = null;
 
@@ -953,8 +966,11 @@ const _truncIds = new Map();
    * usageTotal 是累加值（这一轮一共灌进去多少），lastUsage 是最后那一次
    * （当前上下文多大）。两个数意思不同，都得留着 —— 界面上要分开写清楚。
    */
-  /* 【2026-11-27 恢复】主人发了新话：重复计数从 0 开始（同一轮内的重试才累加）。 */
-  try { noteUserMessage(sessionId); } catch { /* 记账失败不影响干活 */ }
+  /* 【2026-12-27 改·清零只认主人真发新话】自动续轮起轮不清账（账本跨子轮次累加）。
+   * 口径全在 freshUserTurn 参数注释 + repeat-guard.mjs 的 noteUserMessage 头上。 */
+  if (freshUserTurn) {
+    try { noteUserMessage(sessionId); } catch { /* 记账失败不影响干活 */ }
+  }
   let lastUsage = null;
 
   setToolContext(sessionId, snap, signal);

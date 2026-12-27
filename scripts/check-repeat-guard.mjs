@@ -21,6 +21,7 @@ import { makeChecker } from './_harness_util.mjs';
 import {
   checkRepeat, resetRepeat, noteUserMessage, REPEAT_THRESHOLDS, REPEAT_ARG_PREVIEW,
   checkFutileResult, noteToolResult,
+  _flushLedgerForTest, _repeatLedgerPaths,
 } from '../src/harness/repeat-guard.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -244,6 +245,86 @@ const ARGS = JSON.stringify({ path: 'a.txt' });
   const b2 = checkRepeat('sid-B', TOOL, ARGS);
   t.ok('8c. 清 A 的计数不影响 B（B 接着数到 2）', b2.hit === false && b2.count === 2,
     'B=' + JSON.stringify({ hit: b2.hit, count: b2.count }));
+}
+
+/* ───────────────── 9. 【2026-12-27】落盘账本：跨「进程」续数（鲸落根治） ─────────────────
+ *
+ * 病灶（鲸落修复鱼 smy2hl9xqiqak，531 条）：`use_skill{"name":"改代码的规矩"}` 一字不差
+ * 刷 39 次、`know_search"优化 WhaleMeadow 角色模型"` 36 次、`read_file` 无参重读 22 次，
+ * 全部跨子轮次（153 个批次、同一指纹每批只出现 1 次）。离线按落盘顺序重放当前生效代码，
+ * 精确命中 25 次、结果指纹命中 243 次 —— 可运行期一 次 没响、落盘里连一条重复提示都没有。
+ * 断点不在判据在「账」：计数纯驻内存 + runAgent 开头无条件 noteUserMessage 清零，
+ * 自动续轮一起轮就清光，跨子轮次打转永远攒不到阈值。
+ *
+ * 根治三件（本段逐条钉住）：
+ *   ① 计数/窗口/轨迹落盘账本，模块重载（＝进程重启）后还接着数；
+ *   ② 自动续轮起轮不清账，只有 freshUserTurn=true（主人真发新话）才调 noteUserMessage；
+ *   ③ 每次命中往 .state/repeat-hits.jsonl 追一行，以后查「为什么没响」有据可对。
+ */
+{
+  const LSID = 'ledger-cross-restart';
+  resetRepeat();
+  const h1 = checkRepeat(LSID, TOOL, ARGS);
+  const h2 = checkRepeat(LSID, TOOL, ARGS);              // 已 2 次，凑到阈值前
+  t.ok('9. 账本起步计数正常（未命中）', h1.hit === false && h2.count === 2,
+    'h2=' + JSON.stringify({ hit: h2.hit, count: h2.count }));
+  _flushLedgerForTest();
+
+  /* 账本文件真的写出来了、且带这个会话的计数 2 */
+  const lp = _repeatLedgerPaths().ledger;
+  let ledgerDoc = null;
+  try { ledgerDoc = JSON.parse(fs.readFileSync(lp, 'utf8')); } catch {}
+  /* 键落盘转义成 `工具名::RG::参数`（读盘要看清边界）；这里只取本会话第一个计数核对 */
+  const ledCount = ledgerDoc && ledgerDoc.tables && ledgerDoc.tables[LSID]
+    ? Object.values(ledgerDoc.tables[LSID])[0] : null;
+  const ledKey = ledgerDoc && ledgerDoc.tables && ledgerDoc.tables[LSID]
+    ? Object.keys(ledgerDoc.tables[LSID])[0] : '';
+  t.ok('9b. 账本已落盘且记着 2 次', fs.existsSync(lp) && ledCount === 2,
+    'path=' + lp + ' count=' + ledCount + ' key=' + ledKey);
+
+  /* 模拟进程重启：给模块 URL 加 cache-bust 重新 import，模块级表从零开始、
+   * loadLedger 读回账本。续数第 3 次必须命中（改前这里从 1 数起，永远数不到位）。 */
+  const fresh = await import(
+    new URL('../src/harness/repeat-guard.mjs?ledger=' + Date.now(), import.meta.url).href
+  );
+  const h3 = fresh.checkRepeat(LSID, TOOL, ARGS);
+  t.ok('9c. 跨「进程」续数到第 3 次触发（账本读回生效）',
+    h3.hit === true && h3.count === 3,
+    'h3=' + JSON.stringify({ hit: h3.hit, count: h3.count }) + '（改前纯内存这里会是 count=1 不触发）');
+  fresh.resetRepeat(LSID);
+
+  /* 命中留痕：.state/repeat-hits.jsonl 里应当有一行 kind=exact 的记录（sessionId 对得上） */
+  const hp = _repeatLedgerPaths().hits;
+  let hitLines = [];
+  try {
+    hitLines = fs.readFileSync(hp, 'utf8').split(/\r?\n/).filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  } catch {}
+  /* count>2 即可：续数那 次 的 count 应是 3（2 次历史读回 + 这一次）；放宽到 >=3 免得
+   * 本段上游改阈值口径时这条跟着假红 —— 关键是「有 exact 留痕、会话对得上、次数续上了」。 */
+  const exactHit = hitLines.find((r) => r.sessionId === LSID && r.kind === 'exact' && Number(r.count) >= 3);
+  t.ok('9d. 命中已落痕到 repeat-hits.jsonl（可查为什么响/没响）', !!exactHit,
+    'hits 文件=' + hp + ' 行数=' + hitLines.length + ' 找到=' + JSON.stringify(exactHit || null));
+}
+
+/* ───────────────── 9e. 接线口径：只有主人真发新话才清零 ───────────────── */
+{
+  const asrc = fs.readFileSync(path.join(ROOT, 'src', 'agent.mjs'), 'utf8');
+  /* runAgent 参数表里有 freshUserTurn 形参（默认 false） */
+  t.ok('9e. runAgent 有 freshUserTurn 参数（默认不清账）',
+    /(\{\s*)?freshUserTurn\s*=\s*false/.test(asrc));
+  /* 清零被 if(freshUserTurn) 包着，不再无条件执行 */
+  const clearSeg = (() => {
+    const i = asrc.indexOf('noteUserMessage(sessionId)');
+    return i < 0 ? '' : asrc.slice(Math.max(0, i - 300), i + 60);
+  })();
+  t.ok('9f. noteUserMessage 调用被 if (freshUserTurn) 包着（自动轮不清账）',
+    /if\s*\(\s*freshUserTurn\s*\)/.test(clearSeg),
+    '调用点附近=' + clearSeg.replace(/\s+/g, ' ').slice(-140));
+  /* 全仓只有 agent.mjs 这一处在 runAgent 里清零（server 侧不直接调 noteUserMessage） */
+  const ssrc = fs.readFileSync(path.join(ROOT, 'src', 'server.mjs'), 'utf8');
+  t.ok('9g. server.mjs 只在主轮传 freshUserTurn:true（正是主人真发话这一条路）',
+    /freshUserTurn:\s*true/.test(ssrc) && !/noteUserMessage\s*\(/.test(ssrc.split('freshUserTurn')[0].slice(-2000) || ''));
 }
 
 t.done();

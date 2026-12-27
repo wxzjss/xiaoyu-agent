@@ -14413,6 +14413,9 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         messages: wireMessages,
         sessionId,
         snap,
+        /* 【2026-12-27】主轮 = 主人真发新话这一条路：重复计数从零开始（repeat-guard）。
+         * 自动续轮（peer/排队/续答）不传 freshUserTurn，账本跨子轮次累加不断。 */
+        freshUserTurn: true,
         // 压完立刻落盘。压缩是就地改 wireMessages（= session.messages 的浅拷贝，
         // 里面是同一批消息对象），不存的话这一轮中途退出，下次打开还是压缩前那一大坨。
         onCompressed: async () => {

@@ -16,7 +16,15 @@
  *      `{ role:'user', content, _internal:true, _dropRetryHint:true, context:true }`
  *      —— `_internal` 不进历史，`_dropRetryHint` 是一次性的，下一轮重试前会被摘掉，
  *      所以「读 8 次」不会在历史里攒出 8 条提示。
- *   3. 仅驻留内存，不落盘。进程重启就清零 —— 这不是长期记忆，是这一阵子的状态。
+ *   3. 【2026-12-27 改·落盘账本】原来纯驻内存，进程重启就清零。每起一轮计数归零，
+ *      自动续轮/断流重续把账清光，跨轮次打转永远攒不到阈值（三道全哑）。
+ *      改成落盘账本（`.state/repeat-ledger.json`）：计数、近似窗口与结果指纹跨轮次/
+ *      跨重启都不丢，由 `noteUserMessage` 在主人真发新话时整段清零（见下）。
+ *
+ * 【根治边界 · 这一刀只做「账不断」，不碰别的】：
+ *   · 阈值、判据、提示文案一字不动；提示照样只在下一轮以一次性 `_dropRetryHint` 出现，不落历史。
+ *   · 不恢复任何自动停轮 —— 账本只是「记得连续刷了几次」，提醒满次停轮的那套（1.1.47/1.1.52 已删）不回来。
+ *   · 落盘是旁路铁律：账本写坏、读不到、打不开目录，一律退回纯内存计数继续跑，绝不抛、绝不拖垮干活。
  *
  * 纯函数 + 一个模块级内存表，方便单测（见 scripts/check-repeat-guard.mjs）。
  */
@@ -57,22 +65,261 @@ export const NEAR_RATIO = 0.86;
 export const REPEAT_ARG_PREVIEW = 500;
 
 /**
- * sessionId → Map(调用指纹 → 已出现次数)。
- * 按会话分键：两个会话各读各的同一个文件，互不干扰。
+ * 【2026-12-27 加·落盘账本与命中留痕】
+ *
+ * 病灶（鲸落修复鱼 smy2hl9xqiqak 实测，531 条消息）：
+ *   · `use_skill{"name":"改代码的规矩"}` 一字不差刷 **39 次**、`know_search "优化 WhaleMeadow 角色模型"` **36 次**、
+ *     `read_file{"path":"WhaleMeadow/交接说明.md"}` 无参从头重读 **22 次**，全部跨多个子轮次
+ *     （153 个批次，每批最多 7 个，同一指纹每批只出现 1 次）。
+ *   · 离线用当前生效代码按落盘顺序重放，三道判据全该响：精确命中 **25 次**、结果指纹命中 **243 次**。
+ *   · 可运行期一次都没响，落盘里连一条「（程序提示：…重复」都没有。
+ *
+ * 断点不在判据，在「账」：计数纯驻内存，而 `runAgent` 开头无条件 `noteUserMessage` 清零。
+ * 自动续轮 / 断流重续 / 排队接续 / 重启续答每起一次就把三道账清光，跨子轮次打转永远攒不到阈值。
+ * 叠加计数不落盘，进程一重启更是一笔勾销 —— 离线重放能数到、运行期数不到，正是这个形状。
+ *
+ * 根治（本节三件，只动「账」不动判据）：
+ *   ① 计数表 `_tables`、近似窗口 `_recent`、结果指纹轨迹 `_futile` 落盘到
+ *      `.state/repeat-ledger.json`（节流写 + 命中强制写），启动时读回，跨轮次/跨重启都不丢。
+ *   ② 清零收回 `noteUserMessage` 本身：只有**主人真发新话**这一条路能清（`runAgent` 的
+ *      `freshUserTurn` 参数，见 agent.mjs）；自动轮起轮不再清账 —— 它们动的本就不是新任务。
+ *   ③ 每次命中往 `.state/repeat-hits.jsonl` 追一行（sessionId/工具/次数/判据），
+ *      再出「一直刷却没人管」直接翻这行对账，不用再靠离线重放猜。
+ *
+ * 守则（与 journal.mjs 同规矩，旁路）：
+ *   · 一切落盘整体 try/catch，坏账/读不到/写不进一律退回纯内存，绝不抛；
+ *   · 账本是**账**不是历史：整份覆盖写（量小），单文件上限 2MB，超了整段重置从零数；
+ *   · 命中日志 append 有上限：单文件 8MB 滚动最多 3 份（同 journal 口径）；
+ *   · 结果指纹的 token 集合可能很大（整本读几千词），落盘只存**哈希指纹**逐条比对，
+ *      不存原文 token 全集 —— 见 `fingerprintTokens`。
  */
-const _tables = new Map();
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { config } from '../config.mjs';
+
+/* 【2026-12-27 修·声明顺序】三道账表与近似窗口必须声明在 loadLedger() 调用之前。
+ * 原先这三张表声明在本节末尾之后，启动时 loadLedger() 先跑、碰到未初始化的 const
+ * 直接抛错，又被 loadLedger 自己的「坏账当空账」吞错接住 —— 账本文件写得好好的
+ * 却永远读不回来（门禁 9c 实测：重载后 count 从 1 数起）。挪到这里：表先就位，
+ * 第 302 行附近的 loadLedger() 才能真正把跨重启的账读回来。下面各判据原先声明
+ * 位置只留说明注释，不再重复声明。 */
+const _tables = new Map();   // sessionId → Map(调用指纹 → 出现次数)
+const _recent = new Map();   // sessionId → 最近几次「工具名+参数原文」（近似检测窗口）
+const _futile = new Map();   // 「会话\0工具」→ 最近几次结果指纹轨迹
+const NEAR_WINDOW = 5;       // 近似检测看最近几条（留 5 条够判「连续 3 次都差不多」）
+
+/** 账本与命中日志的路径（每次现算，方便测试换 dataDir） */
+function ledgerPath() {
+  return path.join(config.dataDir, '.state', 'repeat-ledger.json');
+}
+function hitsPath() {
+  return path.join(config.dataDir, '.state', 'repeat-hits.jsonl');
+}
+
+/** 账本写盘节流：合并同轮多次记账，200ms 内至多写一次；命中时强制写（见 flushLedger）。
+ * 【2026-12-27 修·进程重启丢最后一批】节流窗口内的记账若进程在此刻被杀就丢了。
+ * 判据全在内存里跑，丢的只是「最近 200ms 内那几笔」—— 可跨重启续数正是为重启丢账而设，
+ * 窗口内丢的那几笔恰好是最新的。改成同步直写：账本身小（整本序列化也就几十 KB），
+ * 每笔工具调用多一次同步写盘的代价远小于「重启后从零数」这个真 bug。节流常量删掉，
+ * 不留一个看着在生效、其实没人读的陷阱。 */
+let _ledgerDirty = false;
+
+/** 账本单文件上限（字节）。超了就整段重置：账本是「这一阵子的状态」，宁可从零数也不让它无限长 */
+const LEDGER_MAX_BYTES = 2 * 1024 * 1024;
+/** 命中日志单文件上限 8MB（与 journals 同口径），滚动最多 3 份 */
+const HITS_MAX_BYTES = 8 * 1024 * 1024;
+const HITS_MAX_FILES = 3;
+
+function ensureStateDir() {
+  try {
+    const dir = path.dirname(ledgerPath());
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  } catch { /* 建目录失败不致命：退回纯内存 */ }
+}
+
+/** 把内存三道账序列化成账本对象（键里的 \u0000 用 _K 转义，JSON 键本身也支持 \u0000，但落盘可读性差） */
+/* 账本键里的 \u0000 落盘转义：一串可读标记，读回时原样还原（JSON 键本身支持 \u0000，
+ * 但肉眼读盘文件时是个看不见的字符，排查时分不出工具名与参数边界）。 */
+const LEDGER_SEP = '::RG::';
+function ledgerKeyEncode(k) {
+  return String(k).split('\u0000').join(LEDGER_SEP);
+}
+function ledgerKeyDecode(k) {
+  return String(k).split(LEDGER_SEP).join('\u0000');
+}
+
+function serializeLedger() {
+  const tables = {};
+  for (const [sid, table] of _tables) {
+    const o = {};
+    for (const [k, v] of table) o[ledgerKeyEncode(k)] = v;
+    tables[sid] = o;
+  }
+  const recent = {};
+  for (const [sid, arr] of _recent) {
+    recent[sid] = arr.map((e) => ({ tool: e.tool, args: e.args, failed: e.failed }));
+  }
+  const futile = {};
+  for (const [key, arr] of _futile) {
+    futile[key] = arr.map((e) => ({
+      fp: e.fp || fingerprintTokens(e.tokens),
+      at: e.at || 0,
+      ...(e.target ? { target: e.target } : {}),
+    }));
+  }
+  return { v: 1, savedAt: Date.now(), tables, recent, futile };
+}
+
+/** 读回账本进内存表。坏账/缺字段一律当空账，绝不抛。返回读回的会话数（给日志/门禁看）。 */
+function loadLedger() {
+  try {
+    const file = ledgerPath();
+    if (!fs.existsSync(file)) return 0;
+    const raw = fs.readFileSync(file, 'utf8');
+    if (!raw.trim()) return 0;
+    const doc = JSON.parse(raw);
+    if (!doc || doc.v !== 1) return 0;
+    let n = 0;
+    if (doc.tables && typeof doc.tables === 'object') {
+      for (const [sid, o] of Object.entries(doc.tables)) {
+        if (!o || typeof o !== 'object') continue;
+        const m = new Map();
+        for (const [k, v] of Object.entries(o)) {
+          const c = Number(v);
+          if (Number.isFinite(c) && c > 0) m.set(ledgerKeyDecode(k), Math.floor(c));
+        }
+        if (m.size) { _tables.set(String(sid), m); n++; }
+      }
+    }
+    if (doc.recent && typeof doc.recent === 'object') {
+      for (const [sid, arr] of Object.entries(doc.recent)) {
+        if (!Array.isArray(arr)) continue;
+        const a = arr.slice(-NEAR_WINDOW).map((e) => ({
+          tool: String((e && e.tool) || ''),
+          args: String((e && e.args) || ''),
+          failed: (e && e.failed) ? true : (e && e.failed === null ? null : false),
+        }));
+        if (a.length) { _recent.set(String(sid), a); n++; }
+      }
+    }
+    if (doc.futile && typeof doc.futile === 'object') {
+      for (const [key, arr] of Object.entries(doc.futile)) {
+        if (!Array.isArray(arr)) continue;
+        const a = arr.slice(-8).map((e) => ({
+          tokens: null,               // 读回时没有原文 token 集，只留指纹（见 fingerprintTokens 比对口径）
+          fp: String((e && e.fp) || ''),
+          at: Number((e && e.at) || 0),
+          ...((e && e.target) ? { target: String(e.target) } : {}),
+        })).filter((e) => e.fp || e.target);
+        if (a.length) { _futile.set(String(key), a); n++; }
+      }
+    }
+    return n;
+  } catch {
+    return 0;
+  }
+}
 
 /**
- * 【2026-11-25 加·P1-8】sessionId → 最近几次调用的「工具名 + 参数原文」。
+ * 同步直写账本（记账后调；force 参数保留只为调用点语义，实际不再节流）。
+ * 写失败就标 dirty 留在内存里下次再试，绝不抛。
  *
- * 为什么不复用上面的 `_tables`：那张表的 key 是**指纹**（一字不差才算同一个），
- * 而近似检测要看的是「最近几次到底长什么样」—— 指纹表天然丢掉了「写法上的差异」，
- * 恰恰是我们要找的东西。所以单开一个滑动窗口，只留最近 NEAR_WINDOW 条。
+ * 【为什么去掉节流】节流窗口（200ms）里被杀进程 = 最后那几笔丢了，而续数要的
+ * 恰恰是最新那几笔。账本整本才几十 KB，同步写一次的代价可忽略；用节流换
+ * 「重启后从零数」这个真 bug 不划算。（门禁 9c 实测抓到：节流下重载读不到最新账。）
  */
-const _recent = new Map();
+function flushLedger(force = false) {
+  void force;
+  try {
+    ensureStateDir();
+    const file = ledgerPath();
+    const text = JSON.stringify(serializeLedger());
+    if (Buffer.byteLength(text, 'utf8') > LEDGER_MAX_BYTES) {
+      /* 超限：整段重置。账本量取决于活跃会话数与工具种类，正常永远到不了；
+       * 真到了说明有异常在猛涨，宁可清零重数也不让账本变成第二个吃磁盘的东西。 */
+      _tables.clear(); _recent.clear(); _futile.clear();
+      try { fs.writeFileSync(file, JSON.stringify(serializeLedger()), 'utf8'); } catch {}
+      _ledgerDirty = false;
+      return;
+    }
+    fs.writeFileSync(file, text, 'utf8');
+    _ledgerDirty = false;
+  } catch {
+    /* 旁路：写坏不影响判据继续在内存里数 */
+    _ledgerDirty = true;
+  }
+}
 
-/** 近似检测看最近几条。留 5 条够判断「连续 3 次都差不多」，又不至于把很久前的翻出来。 */
-const NEAR_WINDOW = 5;
+/**
+ * 【指纹比对口径 · 落盘后没有原文 token 集，怎么比重合度】
+ *
+ * 结果指纹判据比的是「当前这批 token 有多少在历史几条里出现过」（overlapRatio = |cur ∩ prev| / |cur|）。
+ * 落盘时若存每条的 token 全集，整本读结果几千个词，账本会爆。所以只存每条的
+ * **指纹**（排序后 token 串的 sha256 前 16 hex）。读回后历史条没有 token 集，
+ * 只能退化成「指纹相等才算重合」—— 这是保守口径：漏报一点，绝不误报。
+ * 内存里尚未落盘的条仍走精确集合比对；一旦落盘读回（重启后），用指纹相等近似。
+ * 这条权衡写死在这里：账本的目标是「跨重启至少记得刷了几次」，精确重合度是内存里的事。
+ */
+function fingerprintTokens(tokens) {
+  try {
+    if (!tokens) return '';
+    const arr = tokens instanceof Set ? [...tokens] : (Array.isArray(tokens) ? tokens : []);
+    if (!arr.length) return '';
+    arr.sort();
+    return createHash('sha256').update(arr.join('\u0001')).digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+/** 一条历史指纹与当前结果的重合判定：优先内存精确比对，读回的条（无 token 集）走指纹相等。 */
+function futileOverlap(entry, curTokens, curFp) {
+  try {
+    if (entry && entry.tokens && entry.tokens.size && curTokens && curTokens.size) {
+      return overlapRatio(entry.tokens, curTokens);
+    }
+    if (entry && entry.fp && curFp && entry.fp === curFp) return 1;
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** 命中留痕：往 `.state/repeat-hits.jsonl` 追一行。append-only，带滚动上限，整体吞错不抛。 */
+function noteRepeatHit(payload) {
+  try {
+    ensureStateDir();
+    const file = hitsPath();
+    /* 滚动：超 8MB 就把旧份挪 .1/.2，最老的丢掉（与 journals 同口径） */
+    try {
+      if (fs.existsSync(file)) {
+        const st = fs.statSync(file);
+        if (st.size > HITS_MAX_BYTES) {
+          for (let i = HITS_MAX_FILES - 1; i >= 1; i--) {
+            try { fs.unlinkSync(file + '.' + i); } catch {}
+            try { fs.renameSync(file + '.' + (i - 1), file + '.' + i); } catch {}
+          }
+          try { fs.renameSync(file, file + '.1'); } catch {}
+        }
+      }
+    } catch { /* 滚动失败不影响追加 */ }
+    const rec = { ts: Date.now(), ...payload };
+    fs.appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8');
+  } catch { /* 留痕失败绝不连累干活 */ }
+}
+
+/* 启动时把账本读回来（进程刚起来三道表是空的；读不到就从零数，行为与改前一致） */
+loadLedger();
+
+/* _tables / _recent / NEAR_WINDOW 已在文件上方账本节开头统一声明（见「声明顺序」注解），
+ * 这里不再重复声明 —— 它们必须在 loadLedger() 执行前就位，读回的账才有地方落。 */
+
+/**
+ * 【2026-11-25 加·P1-8】近似窗口为什么不复用 `_tables`：那张表的 key 是**指纹**
+ * （一字不差才算同一个），而近似检测要看的是「最近几次到底长什么样」——
+ * 指纹表天然丢掉了「写法上的差异」，恰恰是我们要找的东西。
+ * 所以单开一个滑动窗口（`_recent`，只留最近 NEAR_WINDOW 条），按会话分键，互不干扰。
 
 /**
  * 字符二元组 Dice 相似度。纯函数，O(n)。
@@ -386,6 +633,7 @@ export function checkFutileResult(sessionId, toolName, output) {
    */
   const isWrite = WRITE_TOOLS.has(name);
   const curTarget = isWrite ? writtenTarget(output) : '';
+  const curFp = fingerprintTokens(cur);
   let same = 0;
   let worst = 1;
   for (let i = arr.length - 1; i >= 0; i--) {
@@ -394,7 +642,7 @@ export function checkFutileResult(sessionId, toolName, output) {
       if (curTarget && arr[i].target && arr[i].target === curTarget) { same++; worst = Math.min(worst, 1); }
       continue;
     }
-    const r = overlapRatio(arr[i].tokens, cur);
+    const r = futileOverlap(arr[i], cur, curFp);
     if (r >= FUTILE_RATIO) {
       same++;
       worst = Math.min(worst, r);
@@ -402,10 +650,13 @@ export function checkFutileResult(sessionId, toolName, output) {
   }
   const count = same + 1;   /* 算上这一次自己 */
 
-  arr.push({ tokens: cur, at: Date.now(), ...(isWrite ? { target: curTarget } : {}) });
+  arr.push({ tokens: cur, fp: curFp, at: Date.now(), ...(isWrite ? { target: curTarget } : {}) });
   while (arr.length > FUTILE_WINDOW) arr.shift();
+  flushLedger();   /* 【2026-12-27】记账落盘（节流）：轨迹跨轮次/跨重启不丢 */
 
   if (count >= need) {
+    noteRepeatHit({ sessionId: sid, tool: name, kind: 'futile', count, ratio: worst });
+    flushLedger(true);   /* 命中立刻把账写死，下次起轮/读回能续上 */
     return { count, ratio: worst, message: buildFutileMessage(toolName, count, worst) };
   }
   return null;
@@ -434,8 +685,7 @@ const FUTILE_EXEMPT = new Set(['plan', 'watch_worker']);
 const FUTILE_REPEAT_EXEMPT = 6;
 
 
-/** sessionId → 最近几次调用各自的结果指纹。 */
-const _futile = new Map();
+/* _futile 已在文件上方账本节开头统一声明（见「声明顺序」注解），这里不再重复声明。 */
 
 function buildFutileMessage(toolName, count, ratio) {
   return {
@@ -453,12 +703,13 @@ function buildFutileMessage(toolName, count, ratio) {
   };
 }
 
-/** 往滑动窗口里记一条（给下一次判定用）。failed 先留空，等结果回来再补。 */
+/** 往滑动窗口里记一条（给下一次判定用）。failed 先留空，等结果回来再补。记完落盘（节流）。 */
 function pushRecent(sid, toolName, argsStr) {
   const arr = _recent.get(sid) || [];
   arr.push({ tool: String(toolName || ''), args: String(argsStr ?? ''), failed: null });
   while (arr.length > NEAR_WINDOW) arr.shift();
   _recent.set(sid, arr);
+  flushLedger();
 }
 
 /**
@@ -473,7 +724,7 @@ export function noteToolResult(sessionId, toolName, ok) {
   if (!arr || !arr.length) return;
   const name = String(toolName || '');
   for (let i = arr.length - 1; i >= 0; i--) {
-    if (arr[i].tool === name) { arr[i].failed = !ok; return; }
+    if (arr[i].tool === name) { arr[i].failed = !ok; flushLedger(); return; }
   }
 }
 
@@ -534,14 +785,26 @@ export function checkRepeat(sessionId, toolName, args) {
      * 「改一点点再试」，交给精确那条路去管，这里闭嘴。
      */
     if (near && count < NEAR_THRESHOLD) {
+      noteRepeatHit({ sessionId: sid, tool: String(toolName || ''), kind: 'near', count, threshold: NEAR_THRESHOLD, ratio: near.ratio });
+      flushLedger(true);
       return { hit: true, count, threshold: NEAR_THRESHOLD, near: true, message: buildNearMessage(toolName, args, near) };
     }
     return { hit: false, count };
   }
+  noteRepeatHit({ sessionId: sid, tool: String(toolName || ''), kind: 'exact', count, threshold });
+  flushLedger(true);
   return { hit: true, count, threshold, message: buildMessage(toolName, args, count, threshold) };
 }
 
-/** 主人发新话：这个会话的计数从头来过（她换了任务，旧账不再算）。 */
+/**
+ * 主人发新话：这个会话的计数从头来过（她换了任务，旧账不再算）。
+ *
+ * 【2026-12-27 改·清零收口】这一刀之后**只有这条路能清账**：
+ * `runAgent` 开头那句无条件 `noteUserMessage` 已改成「只在 `freshUserTurn` 时才调」
+ * （见 agent.mjs）。自动续轮（断流重续 / 排队接续 / 重启续答 / peer 叫醒）起轮不走这里，
+ * 账本跨子轮次累加 —— 这正是鲸落那种「每子轮一个、跨轮刷几十次」要的口径。
+ * 清是真清：内存删 + 账本立刻重写（force），读回也不会把旧账复活。
+ */
 export function noteUserMessage(sessionId) {
   const sid = String(sessionId || 'default');
   _tables.delete(sid);
@@ -552,6 +815,7 @@ export function noteUserMessage(sessionId) {
    * 不清的话「换个任务接着搜另一个词」会被算成「还在搜同一批」。
    * 【2026-11-26 改】键已改成 `sid\0工具名`，一个会话有多条轨迹，得按前缀全清。 */
   dropFutileOf(sid);
+  flushLedger(true);
 }
 
 /** 【2026-11-26 加】按会话前缀清掉结果指纹轨迹（键是 `sid\0工具名`，不能只删裸 sid）。 */
@@ -562,7 +826,8 @@ function dropFutileOf(sid) {
   }
 }
 
-/** 测试 / 收尾用：不给 sessionId 就全清，给了就清那一个会话。 */
+/** 测试 / 收尾用：不给 sessionId 就全清，给了就清那一个会话。清内存的同时强制落盘，
+ *  免得下次 loadLedger 又把旧账读回来串到别的测试上。 */
 export function resetRepeat(sessionId) {
   if (sessionId === undefined || sessionId === null) {
     _tables.clear();
@@ -574,4 +839,15 @@ export function resetRepeat(sessionId) {
     _recent.delete(sid);
     dropFutileOf(sid);
   }
+  flushLedger(true);
+}
+
+/** 【测试/收尾用】把当前内存账强制落盘（与 resetRepeat 的 flush 同一口气，给门禁断言用） */
+export function _flushLedgerForTest() {
+  try { flushLedger(true); } catch {}
+}
+
+/** 【测试/收尾用】账本与命中日志的绝对路径（门禁要核对落盘实况） */
+export function _repeatLedgerPaths() {
+  return { ledger: ledgerPath(), hits: hitsPath() };
 }

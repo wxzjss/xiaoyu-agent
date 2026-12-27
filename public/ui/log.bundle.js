@@ -33,9 +33,9 @@
     mod
   ));
 
-  // D:/小鱼Agent/node_modules/react/cjs/react.production.min.js
+  // node_modules/react/cjs/react.production.min.js
   var require_react_production_min = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/react/cjs/react.production.min.js"(exports) {
+    "node_modules/react/cjs/react.production.min.js"(exports) {
       "use strict";
       var l = /* @__PURE__ */ Symbol.for("react.element");
       var n = /* @__PURE__ */ Symbol.for("react.portal");
@@ -306,9 +306,9 @@
     }
   });
 
-  // D:/小鱼Agent/node_modules/react/index.js
+  // node_modules/react/index.js
   var require_react = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/react/index.js"(exports, module) {
+    "node_modules/react/index.js"(exports, module) {
       "use strict";
       if (true) {
         module.exports = require_react_production_min();
@@ -318,9 +318,9 @@
     }
   });
 
-  // D:/小鱼Agent/node_modules/scheduler/cjs/scheduler.production.min.js
+  // node_modules/scheduler/cjs/scheduler.production.min.js
   var require_scheduler_production_min = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/scheduler/cjs/scheduler.production.min.js"(exports) {
+    "node_modules/scheduler/cjs/scheduler.production.min.js"(exports) {
       "use strict";
       function f(a, b) {
         var c = a.length;
@@ -571,9 +571,9 @@
     }
   });
 
-  // D:/小鱼Agent/node_modules/scheduler/index.js
+  // node_modules/scheduler/index.js
   var require_scheduler = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/scheduler/index.js"(exports, module) {
+    "node_modules/scheduler/index.js"(exports, module) {
       "use strict";
       if (true) {
         module.exports = require_scheduler_production_min();
@@ -583,9 +583,9 @@
     }
   });
 
-  // D:/小鱼Agent/node_modules/react-dom/cjs/react-dom.production.min.js
+  // node_modules/react-dom/cjs/react-dom.production.min.js
   var require_react_dom_production_min = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/react-dom/cjs/react-dom.production.min.js"(exports) {
+    "node_modules/react-dom/cjs/react-dom.production.min.js"(exports) {
       "use strict";
       var aa = require_react();
       var ca = require_scheduler();
@@ -7188,9 +7188,9 @@
     }
   });
 
-  // D:/小鱼Agent/node_modules/react-dom/index.js
+  // node_modules/react-dom/index.js
   var require_react_dom = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/react-dom/index.js"(exports, module) {
+    "node_modules/react-dom/index.js"(exports, module) {
       "use strict";
       function checkDCE() {
         if (typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ === "undefined" || typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.checkDCE !== "function") {
@@ -7214,9 +7214,9 @@
     }
   });
 
-  // D:/小鱼Agent/node_modules/react-dom/client.js
+  // node_modules/react-dom/client.js
   var require_client = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/react-dom/client.js"(exports) {
+    "node_modules/react-dom/client.js"(exports) {
       "use strict";
       var m = require_react_dom();
       if (true) {
@@ -7245,9 +7245,9 @@
     }
   });
 
-  // D:/小鱼Agent/node_modules/react/cjs/react-jsx-runtime.production.min.js
+  // node_modules/react/cjs/react-jsx-runtime.production.min.js
   var require_react_jsx_runtime_production_min = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/react/cjs/react-jsx-runtime.production.min.js"(exports) {
+    "node_modules/react/cjs/react-jsx-runtime.production.min.js"(exports) {
       "use strict";
       var f = require_react();
       var k = /* @__PURE__ */ Symbol.for("react.element");
@@ -7270,9 +7270,9 @@
     }
   });
 
-  // D:/小鱼Agent/node_modules/react/jsx-runtime.js
+  // node_modules/react/jsx-runtime.js
   var require_jsx_runtime = __commonJS({
-    "D:/\u5C0F\u9C7CAgent/node_modules/react/jsx-runtime.js"(exports, module) {
+    "node_modules/react/jsx-runtime.js"(exports, module) {
       "use strict";
       if (true) {
         module.exports = require_react_jsx_runtime_production_min();
@@ -7282,15 +7282,15 @@
     }
   });
 
-  // D:/小鱼Agent/src-ui/main.jsx
+  // src-ui/main.jsx
   var import_react17 = __toESM(require_react());
   var import_client = __toESM(require_client());
   var import_react_dom = __toESM(require_react_dom());
 
-  // D:/小鱼Agent/src-ui/LogView.jsx
+  // src-ui/LogView.jsx
   var import_react16 = __toESM(require_react());
 
-  // D:/小鱼Agent/src-ui/store.js
+  // src-ui/store.js
   var store_exports = {};
   __export(store_exports, {
     applyLiveDelta: () => applyLiveDelta,
@@ -7892,7 +7892,7 @@
   } catch {
   }
 
-  // D:/小鱼Agent/src-ui/items.js
+  // src-ui/items.js
   var WINDOW = 40;
   function trimTurnsForLive(turns, opts = {}) {
     if (!Array.isArray(turns) || !turns.length) return turns;
@@ -8581,10 +8581,10 @@
     };
   }
 
-  // D:/小鱼Agent/src-ui/UserBubble.jsx
+  // src-ui/UserBubble.jsx
   var import_react2 = __toESM(require_react());
 
-  // D:/小鱼Agent/src-ui/bridge.js
+  // src-ui/bridge.js
   function mdInto(el, text) {
     if (!el) return;
     const raw = String(text == null ? "" : text);
@@ -8800,7 +8800,7 @@
     }
   }
 
-  // D:/小鱼Agent/src-ui/EditArea.jsx
+  // src-ui/EditArea.jsx
   var import_react = __toESM(require_react());
   var import_jsx_runtime = __toESM(require_jsx_runtime());
   function EditArea({ text, at, msgAt }) {
@@ -8936,7 +8936,7 @@
     ] });
   }
 
-  // D:/小鱼Agent/src-ui/UserBubble.jsx
+  // src-ui/UserBubble.jsx
   var import_jsx_runtime2 = __toESM(require_jsx_runtime());
   function mediaKindOf(a) {
     const ext = String(a && a.path || "").split(".").pop().toLowerCase();
@@ -9044,10 +9044,10 @@
     );
   }
 
-  // D:/小鱼Agent/src-ui/AssistantBubble.jsx
+  // src-ui/AssistantBubble.jsx
   var import_react4 = __toESM(require_react());
 
-  // D:/小鱼Agent/src-ui/MdDiv.jsx
+  // src-ui/MdDiv.jsx
   var import_react3 = __toESM(require_react());
   var import_jsx_runtime3 = __toESM(require_jsx_runtime());
   function MdDiv({ className, text, style, divRef, attrs }) {
@@ -9062,7 +9062,7 @@
     return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className, style, ref: setRef, ...attrs || {} });
   }
 
-  // D:/小鱼Agent/src-ui/AssistantBubble.jsx
+  // src-ui/AssistantBubble.jsx
   var import_jsx_runtime4 = __toESM(require_jsx_runtime());
   var __seenSegs = /* @__PURE__ */ new Set();
   function TypedText({ text, animate, streaming, segKey, className, attrs }) {
@@ -9295,7 +9295,7 @@
     );
   }
 
-  // D:/小鱼Agent/src-ui/MateBubble.jsx
+  // src-ui/MateBubble.jsx
   var import_react5 = __toESM(require_react());
   var import_jsx_runtime5 = __toESM(require_jsx_runtime());
   function MateBubble({ it, ask }) {
@@ -9364,10 +9364,10 @@
     );
   }
 
-  // D:/小鱼Agent/src-ui/ThinkBlock.jsx
+  // src-ui/ThinkBlock.jsx
   var import_react8 = __toESM(require_react());
 
-  // D:/小鱼Agent/src-ui/useOpen.js
+  // src-ui/useOpen.js
   var import_react6 = __toESM(require_react());
   var listeners2 = /* @__PURE__ */ new Map();
   function closeOpenKeys(keys) {
@@ -9414,7 +9414,7 @@
     return [open, onToggle];
   }
 
-  // D:/小鱼Agent/src-ui/GrayText.jsx
+  // src-ui/GrayText.jsx
   var import_react7 = __toESM(require_react());
   var import_jsx_runtime6 = __toESM(require_jsx_runtime());
   function peekOf(text) {
@@ -9433,7 +9433,7 @@
     return /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "thinkMeta", children: n + " \u5B57" });
   });
 
-  // D:/小鱼Agent/src-ui/ThinkBlock.jsx
+  // src-ui/ThinkBlock.jsx
   var import_jsx_runtime7 = __toESM(require_jsx_runtime());
   function titleOf(text) {
     const flat = String(text || "").replace(/\s+/g, " ").trim();
@@ -9460,10 +9460,10 @@
     ] });
   }
 
-  // D:/小鱼Agent/src-ui/WorkerCard.jsx
+  // src-ui/WorkerCard.jsx
   var import_react10 = __toESM(require_react());
 
-  // D:/小鱼Agent/src-ui/sharedTick.js
+  // src-ui/sharedTick.js
   var import_react9 = __toESM(require_react());
   var subs = /* @__PURE__ */ new Set();
   var timer = null;
@@ -9501,7 +9501,7 @@
     return tick;
   }
 
-  // D:/小鱼Agent/src-ui/WorkerCard.jsx
+  // src-ui/WorkerCard.jsx
   var import_jsx_runtime8 = __toESM(require_jsx_runtime());
   var PREFIX = { mail: "  \u2709 ", start: "  \u25B6 " };
   function isToolStep(s) {
@@ -9640,7 +9640,7 @@
     ] });
   }
 
-  // D:/小鱼Agent/src-ui/TeamBar.jsx
+  // src-ui/TeamBar.jsx
   var import_react11 = __toESM(require_react());
   var import_jsx_runtime9 = __toESM(require_jsx_runtime());
   async function teamStopWorker(sid, wid) {
@@ -9795,7 +9795,7 @@
     ] });
   }
 
-  // D:/小鱼Agent/src-ui/SysNote.jsx
+  // src-ui/SysNote.jsx
   var import_react12 = __toESM(require_react());
   var import_jsx_runtime10 = __toESM(require_jsx_runtime());
   function SysNote({ it, sid }) {
@@ -9844,7 +9844,7 @@
     ] });
   }
 
-  // D:/小鱼Agent/src-ui/FileCard.jsx
+  // src-ui/FileCard.jsx
   var import_react13 = __toESM(require_react());
   var import_jsx_runtime11 = __toESM(require_jsx_runtime());
   function fileUrl(f, download) {
@@ -10095,10 +10095,10 @@
   }
   var FileCard_default = (0, import_react13.memo)(FileCardInner);
 
-  // D:/小鱼Agent/src-ui/ToolCard.jsx
+  // src-ui/ToolCard.jsx
   var import_react14 = __toESM(require_react());
 
-  // D:/小鱼Agent/src-ui/hubSub.js
+  // src-ui/hubSub.js
   function hubSubTxt(tools) {
     const list = Array.isArray(tools) ? tools : [];
     const ok = list.filter((x) => x && x.status === "ok").length;
@@ -10110,7 +10110,7 @@
     return bits.join(" \xB7 ");
   }
 
-  // D:/小鱼Agent/src-ui/ToolCard.jsx
+  // src-ui/ToolCard.jsx
   var import_jsx_runtime12 = __toESM(require_jsx_runtime());
   function statusText(s, ms) {
     const dur = fmtDur(Number(ms) || 0);
@@ -10250,7 +10250,7 @@
     ] });
   }
 
-  // D:/小鱼Agent/src-ui/RowBoundary.jsx
+  // src-ui/RowBoundary.jsx
   var import_react15 = __toESM(require_react());
   var import_jsx_runtime13 = __toESM(require_jsx_runtime());
   var RowBoundary = class extends import_react15.default.Component {
@@ -10276,7 +10276,7 @@
     }
   };
 
-  // D:/小鱼Agent/src-ui/LogView.jsx
+  // src-ui/LogView.jsx
   var import_jsx_runtime14 = __toESM(require_jsx_runtime());
   function turnTagOf(it) {
     const k = String(it && it.key || "");
@@ -10724,7 +10724,7 @@
     }
   }
 
-  // D:/小鱼Agent/src-ui/main.jsx
+  // src-ui/main.jsx
   var import_jsx_runtime15 = __toESM(require_jsx_runtime());
   function mount() {
     const el = document.getElementById("log");

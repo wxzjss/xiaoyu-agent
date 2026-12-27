@@ -174,6 +174,11 @@
       color: var(--accent); border-color: var(--accent);
       background: color-mix(in srgb, var(--accent) 10%, transparent);
     }
+    /* 【2026-12-28 加·持续模式】开着就亮着（跟原来办事模式那颗同一套珊瑚橙） */
+    header button#persistBtn.on {
+      color: #1a0f06; background: #f0b06a; border-color: #f0b06a; font-weight: 600;
+    }
+    header button#persistBtn.on:hover { background: #f6c489; border-color: #f6c489; color: #1a0f06; }
     /* 办事模式：珊瑚橙。开着就亮着，一眼看得出来她这会儿只动嘴不动手 */
     header button#taskBtn.on {
       color: #1a0f06; background: #f0b06a; border-color: #f0b06a; font-weight: 600;
@@ -5260,6 +5265,10 @@
     -->
     <!-- 【2026-11-13 删·主人钦点】顶栏【管理员】按钮已删——管理员档改成卡片放进【插件】
          面板（adminPaintInto），且默认开启（admin-mode.mjs 默认档语义）。 -->
+    <!-- 【2026-12-28 加·持续模式】（从 Codex persistent mode 移植）按会话开关：
+         开着时干完活没新消息，程序自动再叫她跟进（有次数/时间预算，可写「【持续模式·收工】」收工）。
+         放在【打开工作目录】左边；两端可见（手机版共用这份页面）。 -->
+    <button id="persistBtn" title="持续模式：干完活没新消息时，自动再叫她看看还有什么对刚完成的工作有用的后续">持续模式</button>
     <button id="openDir" hidden>打开工作目录</button>
     <button id="openSessions">会话</button>
     <button id="todoBtn" title="任务清单：我们俩一起看着办的活。小鱼开工前会先把步骤写在这儿，办完一步勾一步">清单</button>
@@ -9088,6 +9097,7 @@ const healthOnce = fetch('/api/health').then(r => r.json()).then(paintHealth).ca
 
 // 启动后把左上角的模型/思考强度拉一次（此时 sessionId 一般已经有了）
 setTimeout(() => { if (sessionId) loadTopCfg(); }, 300);
+setTimeout(() => { try { refreshPersistBtn(String(sessionId || '')); } catch {} }, 350);
 
 // Desktop-only affordance (Electron preload exposes window.desktop).
 if (window.desktop) {
@@ -9115,6 +9125,38 @@ if (window.desktop) {
   btn.oncontextmenu = (e) => { e.preventDefault(); openDirNow(true); };
   btn.title = '打开这个会话自己的工作目录（右键：打开共享区，老文件都在那儿）';
 }
+
+/* 【2026-12-28 加·持续模式】顶栏【持续模式】按钮：按会话开关，状态存服务端（.state/persistent.json）。 */
+function paintPersistBtn(on) {
+  const btn = document.getElementById('persistBtn');
+  if (!btn) return;
+  btn.classList.toggle('on', !!on);
+  btn.title = on
+    ? '持续模式：开着。干完活没新消息时，程序会自动再叫她跟进（有预算，可收工）'
+    : '持续模式：关着。点一下开：干完活没新消息时，自动再叫她看看还有什么对刚完成的工作有用的后续';
+}
+async function refreshPersistBtn(sid) {
+  const id = String(sid || '');
+  try {
+    const r = await fetch('/api/persist?sessionId=' + encodeURIComponent(id)).then((x) => x.json());
+    if (String(sessionId || '') !== id) return;
+    paintPersistBtn(!!(r && r.on));
+  } catch { /* 拉不到就保持现状 */ }
+}
+(function bindPersistBtn() {
+  const btn = document.getElementById('persistBtn');
+  if (!btn) return;
+  btn.onclick = async () => {
+    const want = !btn.classList.contains('on');
+    try {
+      const r = await fetch('/api/persist', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: String(sessionId || ''), on: want }),
+      }).then((x) => x.json());
+      if (r && !r.error) paintPersistBtn(r.on === true);
+    } catch { /* 没切成，保持原样 */ }
+  };
+})();
 
 /**
  * 「小鲸」按钮：按下去就是「她上岗了」。
@@ -21048,6 +21090,8 @@ async function loadTopCfg() {
   if (!isCurrent()) return;
   // 左上角那竖列「屋里的人」也是跟着会话走的
   try { refreshWhoRail(); } catch { /* 忽略 */ }
+  // 持续模式按钮：跟着会话刷开关态（按会话存）
+  try { refreshPersistBtn(selectedId || ''); } catch { /* 忽略 */ }
   if (!selectedId) return;
   /**
    * 【2026-11-25 加·切会话之后「打开工作目录」那个 title 还是上一条会话的路径】

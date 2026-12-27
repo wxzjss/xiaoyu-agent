@@ -53,6 +53,8 @@ import { currentIdentity, retargetOwnerText, retargetOwnerWords } from './identi
 import { adminPromptBlock } from './admin-mode.mjs';
 // 办事模式：主智能体不自己动手，只派活/检查/验收/压上下文。
 import { taskOn, KEEP_TOOLS as TASK_KEEP_TOOLS } from './task-mode.mjs';
+/* 【2026-12-28 加·持续模式（从 Codex persistent mode 移植）】按会话开关，开着才拼规矩块。 */
+import { persistBlock } from './persist.mjs';
 import { plan as planToolLayers } from './harness/scheduler.mjs';
 /* 【2026-11-27 修·identifiers 抓到的真 bug】appendJournal 用了却没导入 —— 截断记账那条路会 ReferenceError。 */
 import { appendJournal } from './harness/journal.mjs';
@@ -691,7 +693,11 @@ export function contextMessage(sessionId = 'default', opts = {}) {
     try { console.warn('[ctx-live] 实况块拼失败（不影响这一轮）：' + String((e && e.message) || e)); } catch {}
     _ctxLive = '';
   }
-  return [_head, _tail, _silent, _docs, _memT, _plan, _now, _ctxLive].filter(Boolean).join('\n\n');
+  /* 【2026-12-28 加·持续模式规矩块】没开就是空串（不影响任何既有缓存断言）；
+   * 开了才拼，放在【现在】之前（【现在】必须是最后一块，门禁 check-context-cache 守着）。 */
+  let _persist = '';
+  try { _persist = persistBlock(sessionId); } catch { _persist = ''; }
+  return [_head, _tail, _silent, _docs, _memT, _plan, _persist, _now, _ctxLive].filter(Boolean).join('\n\n');
 }
 
 /**

@@ -18,6 +18,13 @@ import { whaleOn, setWhaleOn, markWhaleSpoke, whaleSpokeThisTurn, forgetWhaleSes
 import { spectatorsOf, isSpectator, setSpectators, forgetSpectatorSession } from './spectator.mjs';
 // 顶栏那个「小鱼」按钮：默认在场，禁用后这个会话后面的话她一个字都不发。
 import { fishOn, setFishOn, forgetFishSession } from './fish-presence.mjs';
+/* 【2026-12-28 加·持续模式（从 Codex persistent mode 移植）】按会话开关 + 自动跟进链条。
+ * 必须顶层导入：轮末收尾 / 上下文拼接 / 接口分支都在用。 */
+import {
+  persistOn, setPersistOn, forgetPersistSession, persistResetChain,
+  persistDecide, persistMarkContinue, persistContinuePrompt,
+  persistTakeExhaustedNote, persistExhaustedNote, persistChainInfo,
+} from './persist.mjs';
 import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
 /* 【2026-12-06 加】删会话要清「压缩史」那本账（按会话 id 一个文件）。
  * 不清就是孤儿，且 id 复用时会串到新会话头上（见 forgetCtxLive 的注释）。 */
@@ -399,6 +406,7 @@ function forgetEverythingAboutSession(id) {
   step('override', () => clearOverride(id));             // 模型 / 思考强度覆盖（原来从没清过）
   step('fish-on', () => forgetFishSession(id));          // 小鱼在不在（原来从没清过）
   step('whale-on', () => forgetWhaleSession(id));        // 叫不叫小鲸（原来从没清过）
+  step('persist-on', () => forgetPersistSession(id));    // 持续模式开关 + 自动跟进链条账
   /**
    * 【2026-12-03 加·第二批漏网的四张表】—— 都是「以 sessionId 为键、只增不减」，
    * 实测死键率 99% / 50% / 37 / 100%：不修的话 id 一旦被复用就跨会话串账，
@@ -2680,6 +2688,90 @@ function maybeAutoContinueAfterSilentTurn(sessionId, ac, finalText) {
     return true;
   } catch (e) { return false; }
 }
+/**
+ * 【2026-12-28 加·持续模式】一轮正常收尾之后，决定要不要自动再叫一次。
+ *
+ * 对应 Codex 的 persistent mode：「干完活给了终答之后，如果没有新的用户请求
+ * 又被采样一次，就去找对刚完成的工作直接有用的后续」。
+ * 这里复用 startQueuedTurn 起「新一轮」（前端照常收到 done、落盘/压缩/停止都不乱），
+ * 并在历史里塞一条程序提示（role:user + context + _sysNote，口吻是「（程序提示：…）」
+ * 不冒充主人）。规矩、预算、收工信号都在 persist.mjs 里。
+ *
+ * 不接的情况：没开 / 这轮被主人点了停止 / 这轮没说话（空文本，归 autoContinue 管）
+ * / 模型写了收工信号 / 次数或时间到顶（到顶只留一条可见提示，不吵）。
+ */
+function maybePersistContinue(sessionId, ac, finalText) {
+  try {
+    if (!sessionId || !ac || ac.signal?.aborted) return false;
+    if (!persistOn(sessionId)) return false;
+    const txt = String(finalText || '');
+    if (!txt.trim()) return false;
+    const d = persistDecide(sessionId, txt);
+    if (!d.go) {
+      if (d.reason === 'max' || d.reason === 'budget') {
+        if (persistTakeExhaustedNote(sessionId)) {
+          try {
+            const _s = getSession(sessionId);
+            if (_s && Array.isArray(_s.messages)) {
+              _s.messages.push({
+                role: 'assistant', note: true,
+                content: persistExhaustedNote(sessionId),
+                at: Date.now(), _persistExhausted: true,
+              });
+              saveSession(_s);
+            }
+          } catch {}
+          diagLog('persist-exhausted', sessionId + ' reason=' + d.reason + ' n=' + d.n);
+        }
+      } else if (d.reason === 'done') {
+        diagLog('persist-done', sessionId + ' n=' + d.n);
+      }
+      return false;
+    }
+    // 子 Agent 还在跑：这轮先不续（别在别人干活时又起一轮），等它回来那轮收尾再判
+    let _busy = false;
+    try { _busy = (listWorkers(sessionId) || []).some((w) => w && w.status === 'running'); } catch {}
+    if (_busy) return false;
+    const rawDelay = Number(process.env.PERSIST_DELAY_MS);
+    const delay = Number.isFinite(rawDelay) && rawDelay >= 0 ? rawDelay : 2500;
+    setTimeout(() => {
+      try {
+        if (!persistOn(sessionId)) return;
+        if (ac.signal?.aborted) return;
+        if (runningTurns.has(sessionId)) return;
+        const _s = getSession(sessionId);
+        if (!_s || !Array.isArray(_s.messages)) return;
+        const d2 = persistDecide(sessionId, '');
+        if (!d2.go) {
+          if ((d2.reason === 'max' || d2.reason === 'budget') && persistTakeExhaustedNote(sessionId)) {
+            _s.messages.push({
+              role: 'assistant', note: true,
+              content: persistExhaustedNote(sessionId),
+              at: Date.now(), _persistExhausted: true,
+            });
+            saveSession(_s);
+          }
+          return;
+        }
+        const info = persistMarkContinue(sessionId);
+        _s.messages.push({
+          role: 'user',
+          content: persistContinuePrompt(sessionId, info),
+          context: true,
+          _sysNote: true,
+          _persistAuto: true,
+        });
+        saveSession(_s);
+        diagLog('persist-continue', sessionId + ' n=' + info.count + '/' + info.maxRounds + ' leftMin=' + info.leftMin);
+        startQueuedTurn(sessionId, null).catch((e) => {
+          try { diagLog('persist-continue-FAIL', sessionId + ' ' + String((e && e.message) || e)); } catch {}
+        });
+      } catch (e) { /* 续不上不影响这一轮已经落盘的结果 */ }
+    }, delay).unref?.();
+    return true;
+  } catch (e) { return false; }
+}
+
 /* 【2026-11-16 加】每个会话上次清花名册的时间（60 秒一次，见 /api/team/workers） */
 const _pruneAt = new Map();
 
@@ -4437,6 +4529,8 @@ async function startPeerTurn(sessionId) {
     saveSession(session);
     /* 【2026-11-16 晚】递话轮也走同一道闸：工具跑完没接话就自动续清单 */
     maybeAutoContinueAfterSilentTurn(sessionId, ac, out && out.text);
+    /* 【2026-12-28】持续模式：正常收尾后再看一眼要不要自动跟进 */
+    maybePersistContinue(sessionId, ac, out && out.text);
     return { ok: true, text: out && out.text };
   } catch (e) {
     console.warn('[peer] 这一轮没跑成：', String(e?.message ?? e), 'sessionId =', sessionId);
@@ -4823,6 +4917,8 @@ async function startQueuedTurn(sessionId, queue = null) {
     });
     /* 【2026-11-16 晚】叫醒/接续轮也走同一道闸：工具跑完没接话就自动续清单 */
     maybeAutoContinueAfterSilentTurn(sessionId, ac, out && out.text);
+    /* 【2026-12-28】持续模式：正常收尾后再看一眼要不要自动跟进 */
+    maybePersistContinue(sessionId, ac, out && out.text);
     return { ok: true, text: out && out.text, rest: rest() };
   } catch (e) {
     console.warn('[queued] 这一轮没跑成：', String(e?.message ?? e), 'sessionId =', sessionId);
@@ -5669,6 +5765,8 @@ async function resumeInterruptedTurn(onlySessionId) {
     diagLog('resume-done', `session=${sessionId} textLen=${out && out.text ? String(out.text).length : 0}`);
     /* 【2026-11-16 晚】续跑轮也走同一道闸（和主路/叫醒轮口径一致） */
     maybeAutoContinueAfterSilentTurn(sessionId, ac, out && out.text);
+    /* 【2026-12-28】持续模式：正常收尾后再看一眼要不要自动跟进 */
+    maybePersistContinue(sessionId, ac, out && out.text);
     return { ok: true, sessionId, text: out && out.text };
   } catch (e) {
     console.warn('[resume] 续跑这一轮没跑成：', String(e?.message ?? e), 'sessionId =', sessionId);
@@ -8168,6 +8266,28 @@ const server = createServer(async (req, res) => {
       const sid = String(payload?.sessionId || url.searchParams.get('sessionId') || '') || getLastSessionId() || '';
       const next = typeof payload?.on === 'boolean' ? payload.on : !whaleOn(sid);
       return json(res, 200, { on: setWhaleOn(sid, next), sessionId: sid });
+    } catch (err) {
+      return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
+    }
+  }
+
+  /* 【2026-12-28 加·持续模式】（从 Codex persistent mode 移植）
+   * GET  看这个会话开没开 + 当前链条状态
+   * POST 开/关：{ sessionId, on? } 不传 on 就是取反
+   * 状态存盘子（.state/persistent.json），跟小鲸在场 / 小鱼按钮一个待遇。 */
+  if (req.method === 'GET' && url.pathname === '/api/persist') {
+    const sid = String(url.searchParams.get('sessionId') || '') || getLastSessionId() || '';
+    return json(res, 200, { on: persistOn(sid), sessionId: sid, chain: persistChainInfo(sid) });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/persist') {
+    let payload = {};
+    try { payload = await body(req); } catch {}
+    try {
+      const sid = String(payload?.sessionId || url.searchParams.get('sessionId') || '') || getLastSessionId() || '';
+      const next = typeof payload?.on === 'boolean' ? payload.on : !persistOn(sid);
+      const on = setPersistOn(sid, next);
+      return json(res, 200, { on, sessionId: sid, chain: persistChainInfo(sid) });
     } catch (err) {
       return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
     }
@@ -12178,6 +12298,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
     try { noteReplied(sessionId); } catch {}
     /* 【2026-11-16 晚】主人亲自发话 = 人工接管，自动续工计数清零重新算 */
     try { autoContinueBook.delete(sessionId); } catch {}
+    /* 【2026-12-28】主人亲自发话 = 新一轮指令，持续模式的自动跟进链条从零重算 */
+    try { if (!resume) persistResetChain(sessionId); } catch {}
 
     /**
      * 「小鱼」按钮禁用着 = 她不在这个屋。
@@ -15349,6 +15471,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       } catch {}
       /* 【2026-11-16 晚·根治「做着做着自己停了」】统一走公用闸（三个轮次入口同一套） */
       maybeAutoContinueAfterSilentTurn(sessionId, ac, turnTexts.join(' '));
+      /* 【2026-12-28】持续模式：主轮正常收尾后再看一眼要不要自动跟进 */
+      maybePersistContinue(sessionId, ac, turnTexts.join(' '));
       send({ type: 'done', usage, at: doneAt, model: turnModel || modelUsedThisTurn(sessionId), turnTexts });
     } catch (err) {
       /* 【2026-11-13 加·上游 408/5xx 静默收尾降级】主人报「每次她说一句就停了，

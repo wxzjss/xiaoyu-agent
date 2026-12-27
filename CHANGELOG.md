@@ -1,5 +1,17 @@
 # 变更记录
 
+## 1.1.39（2026-12-28·电脑版）
+
+- **持续模式：从 Codex 的 persistent mode 移植（主人要求）**
+  - 入口：顶栏【打开工作目录】**左侧**新增【持续模式】按钮（`#persistBtn`），按会话开关，状态存 `.state/persistent.json`（跟小鲸在场同一套写法：mtime 缓存 + 临时文件改名原子写），换设备一致；手机版共用这份页面，按钮没设 `hidden` 两端都看得到。
+  - 规矩块（`src/persist.mjs` 的 `persistBlock`，译自 Codex `prompts/templates/persistent_mode.md`）：开着时 `contextMessage` 注入【持续模式（开着）】—— 主动跟进但别瞎忙（只找对刚完成工作**直接有用**的后续）、范围不变（**不扩大授权**，范围外的先请示）、别重复说话、有始有终（不自定提前收工点）、等待要有节奏、有事才说话、收工信号「【持续模式·收工】」；并附当前预算状态行。**没开时返回空串**，不碰既有上下文缓存断言；排在【现在】之前（【现在】必须最后一块）。
+  - 自动跟进（`server.mjs` 的 `maybePersistContinue`）：四个轮次收尾点（主轮 `/api/chat`、排队/叫醒轮 `startQueuedTurn`、递话轮 `startPeerTurn`、重启续跑 `resumeInterruptedTurn`）正常收尾（没被点停止、这轮有正文）后，`persistDecide` 判「可续」就延时 2.5 秒（`PERSIST_DELAY_MS` 可调）复用 `startQueuedTurn` 再起一轮；历史里塞一条程序提示（`role:'user'` + `context:true` + `_sysNote:true`，口吻「（程序提示：…）」不冒充主人）。
+  - 停止条件：模型正文最后单独写一行「【持续模式·收工】」→ 链条停；主人亲自发话 → 链条 `persistResetChain` 从零重算（`/api/chat`，`resume` 除外）；次数到顶（`PERSIST_MAX_ROUNDS`，默认 20）或时间到顶（`PERSIST_BUDGET_MINUTES`，默认 30 分钟）→ 停，并只留一条可见提示（assistant note，`persistTakeExhaustedNote` 只提醒一次）；这轮被点停止 / 子 Agent 还在跑 → 不续。
+  - 接口：`GET/POST /api/persist`（`{sessionId, on?}`，仿 `/api/fish`、`/api/whale`）；删会话清理步骤新增 `persist-on` → `forgetPersistSession(id)`。
+  - 前端：按钮 `.on` 珊瑚橙高亮（仿原办事模式）；点击 `POST /api/persist` 切换；`loadTopCfg` 切会话时调 `refreshPersistBtn` 随会话刷新；开机 350ms 补一次初始画态。
+  - 新门禁 `scripts/check-persist.mjs`（52/52）：开关存取/清会话清理、规矩块关键规矩与未开空串、contextMessage 位置、`persistDecide` 六档（off/go/done/max/budget）、记账/重置/到顶只提醒一次、文案口吻、server 接线与前端按钮在 openDir 左侧（源码层钉死）。
+  - 回归：`check-context-cache` 18/18、`check-identifiers` 144 文件 0 未定义、`check-bom` PASS、`check-forget-presence` 44/44。
+
 ## 1.1.38（2026-12-28·电脑版）
 
 - **读文件分流：小文件直读，大文件派 1~N 个子 Agent 分块读完再总结汇报（主人要求）**

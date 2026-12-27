@@ -1,5 +1,19 @@
 # 变更记录
 
+## 1.1.45（2026-12-27·电脑版）
+
+- **修·会话里同一个 `tool_call_id` 出现两份（smy52p38npo4o 实测 94 对）**
+  - 现场：170 个 tool_call_id 里 94 个出现两次 —— 前面的（位置正确）是 `[已瘦身·仅留指针…]` 占位，末尾又堆了 94 条同一 tool 结果的**原文**。
+  - 病根：`slimHistory` 把内存里旧工具结果的正文原地换成占位，磁盘那份还是原文；`saveSession` 合流只按 `messageKey`（role + tool_call_id + **正文**）去重，正文一改指纹就不同了 → 磁盘原文被当成「磁盘独有的新消息」接回末尾，一份变两份，上游按 OpenAI 协议判非法（重复 id）。
+  - 修法（同一判据：`tool_call_id` 全局唯一）：
+    1. 合流：新增不看正文的 `messageIdentity()`（tool 按 `tool_call_id`，assistant 带 tool_calls 按 id 列表），内存里已有同身份 → 磁盘那份不接；
+    2. 读盘：`sanitizeLoadedMessages` 按 `tool_call_id` 去重，留先出现的那份（位置合法、紧跟 assistant tool_calls）——存量脏会话读出来就干净了；
+    3. 落盘：新增 `dropDupToolResults()` 在 `saveSession` 里再兜一层。
+  - 新门禁 `scripts/check-dup-tool-call-id.mjs`（21/21）：合流不重复/负向照旧接回/读盘去重/落盘兜底/身份函数/源码层/真会话现场确认。
+  - 顺手修：`check-slim-pointer-readable.mjs` 里还认旧措辞「整份」的正则，跟上 12-27 的「存于」新措辞（4 项假红转绿，19/19）。
+  - 回归：`check-delete-no-resurrect` 7/7、`check-deleted` 10/10、`check-history-no-loss` 6/6、`check-msg-ops-forget` 45/45、`check-slim-archive` 16/16、`check-slim-dead-pointer` 28/28、`check-slim-level-format` 15/15、`check-tool-call-slim` 12/12、`check-ordered-doc-slim` 14/14、`check-context-cache` 18/18、`check-bom` PASS、`check-identifiers` 145 文件 0 未定义。
+  - 真会话验证：读 `smy52p38npo4o.json`（只读）422 条 → 306 条，重复 `tool_call_id` 94 → 0。
+
 ## 1.1.44（2026-12-27·电脑版）
 
 - **显示修正：四个工具卡补中文名（check-tool-naming 一直红的最后一条转绿）**

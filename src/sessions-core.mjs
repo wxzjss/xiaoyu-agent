@@ -267,6 +267,7 @@ function cleanContentOf(m) {
 function sanitizeLoadedMessages(list) {
   if (!Array.isArray(list) || !list.length) return list || [];
   const out = [];
+  const _seenToolIds = new Set();
   /* 【2026-11-05 修·const 被重新赋值，整个会话读不出来】
    *
    * 症状：重启后某个会话从列表里凭空消失（主人报「检查鱼不见了」）。
@@ -279,6 +280,19 @@ function sanitizeLoadedMessages(list) {
    * 改成 let。另外那个 catch 也一并改成会打日志，别再让这种事查半天。
    */
   for (let m of list) {
+    /**
+     * 【2026-12-27 修·同一个 tool_call_id 只留一份】
+     *
+     * 存量会话里已经有「瘦身指针版在前、原文版在末尾」两份同 id 的工具结果
+     * （合流把被瘦身改写正文的磁盘原文当「新消息」接回，见 messageIdentity）。
+     * 读盘时按身份去重：留先出现的那一份（位置合法、紧跟它的 assistant tool_calls），
+     * 丢掉后补的副本（尾部孤立 tool 消息，上游也会拒）。不动物理文件，落盘时再清。
+     */
+    if (m && m.role === 'tool' && m.tool_call_id) {
+      const _tid = String(m.tool_call_id);
+      if (_seenToolIds.has(_tid)) continue;
+      _seenToolIds.add(_tid);
+    }
     /* 【2026-11-13 修·null content 兜底】历史里已有 content:null 的 assistant 消息
      * （旧版 subagent 落盘留下的），整份重发给 glm-5.3 会报
      * 「missing type field in content item」→ 400 拒收。读盘时统一规整：
@@ -360,6 +374,33 @@ export async function loadSessionAsync(id) {
     }
     return null;
   }
+}
+
+/**
+ * 【2026-12-27 修·落盘前清掉「同一个 tool_call_id 的第二份工具结果」】
+ *
+ * 存量会话（smy52p38npo4o）里已有 94 对：前面是瘦身指针版、末尾是被合流
+ * 误接回来的原文版。读盘（sanitizeLoadedMessages）已经按身份去重，这里再兜一层
+ * 落盘：不管内存怎么绕，同一个 tool_call_id 只留先出现的那一份。
+ * 只动 role==='tool'，先出现的保留（位置紧跟 assistant tool_calls）。
+ */
+function dropDupToolResults(ms) {
+  if (!Array.isArray(ms) || ms.length < 2) return 0;
+  const seen = new Set();
+  const kill = [];
+  for (let i = 0; i < ms.length; i++) {
+    const m = ms[i];
+    if (!m || m.role !== 'tool' || !m.tool_call_id) continue;
+    const id = String(m.tool_call_id);
+    if (seen.has(id)) { kill.push(i); continue; }
+    seen.add(id);
+  }
+  kill.sort((a, b) => b - a);
+  for (let n = 0; n < kill.length; n++) ms.splice(kill[n], 1);
+  if (kill.length) {
+    try { console.log('[dedupe] 落盘前清掉 ' + kill.length + ' 条重复 tool_call_id 的工具结果'); } catch {}
+  }
+  return kill.length;
 }
 
 /**
@@ -458,6 +499,32 @@ export function messageKey(m) {
 }
 
 /**
+ * 消息的「身份」（不看正文）：role + 工具调用 id。
+ *
+ * 【2026-12-27 修·同一 tool_call_id 在会话里重复两遍】
+ *
+ * 现场（smy52p38npo4o，170 个 tool_call_id 里 94 个出现两次，早的 74 字是
+ * `[已瘦身·仅留指针 …]`，末尾迟到的 2815 字是原文）：slimHistory 会把内存里
+ * 旧工具结果的正文原地换成 `[已瘦身…]` 占位，而磁盘上那一份还是原文。
+ * 合流按 messageKey（含正文）去重时，「瘦身版」和「原文版」指纹不同 →
+ * 磁盘原文被当成「磁盘独有的新消息」接回末尾，同一个 tool_call_id 成了两份，
+ * 上游按 OpenAI 协议判非法。tool_call_id 全局唯一，同一个 id 只能是同一条消息
+ * 被改写过正文 —— 所以合流时要用不看正文的身份再判一次。
+ */
+export function messageIdentity(m) {
+  if (!m || typeof m !== 'object') return null;
+  const role = String(m.role || '');
+  if (!role) return null;
+  const callId = m.tool_call_id ? String(m.tool_call_id) : '';
+  if (role === 'tool') return callId ? 'tool|' + callId : null;
+  if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+    const tcId = m.tool_calls.map((x) => String(x && x.id ? x.id : '')).join(',');
+    return tcId ? 'assistant|' + tcId : null;
+  }
+  return null;
+}
+
+/**
  * 【写完前先验内存还在不在】
  *
  * saveSession 会拿磁盘那份来合流（见下面「合流」那段）：磁盘上有、内存里没有的
@@ -512,6 +579,8 @@ function readSchemaVersion(raw) {
 export function saveSession(session, _attempt = 0) {
   // 落盘前最后一道：清掉同一次生成被接入多份的重复回复（见 dropRepeatedTurns 上的说明）
   try { if (session && Array.isArray(session.messages)) dropRepeatedTurns(session.messages); } catch {}
+  // 【2026-12-27 修·同一 tool_call_id 的工具结果只留一份】见 dropDupToolResults 上的说明
+  try { if (session && Array.isArray(session.messages)) dropDupToolResults(session.messages); } catch {}
   // 【2026-11-15】同一个文件重复发，更早的卡片全部摘掉，只留最新那张
   try { if (session && Array.isArray(session.messages)) dropStaleFileCards(session.messages); } catch {}
   /**
@@ -637,7 +706,26 @@ export function saveSession(session, _attempt = 0) {
        * system 和 context 是每轮重算的框架，不属于对话内容，一律不补。
        */
       const isFraming = (m) => m && (m.role === 'system' || m.context);
-      const diskOnly = diskMsgs.filter((m) => { if (isFraming(m)) return false; const k = key(m); return k && !memKeys.has(k); });
+      /**
+       * 【2026-12-27 修·同一个 tool_call_id 不许接回第二份】
+       *
+       * slimHistory 把内存里旧工具结果的正文换成「[已瘦身…]」占位后，磁盘那份还是原文，
+       * messageKey（含正文）两边不同 → diskOnly 把原文当「磁盘独有新消息」接回来，
+       * 同一个 tool_call_id 出现两次（smy52p38npo4o 实测 94 对）。
+       * tool_call_id 全局唯一：内存里已有同身份的，磁盘那份只是被改写过正文的同一件事，不接。
+       */
+      const memIdent = new Set();
+      for (const m of memMsgs) {
+        const idn = messageIdentity(m);
+        if (idn) memIdent.add(idn);
+      }
+      const diskOnly = diskMsgs.filter((m) => {
+        if (isFraming(m)) return false;
+        const idn = messageIdentity(m);
+        if (idn && memIdent.has(idn)) return false;
+        const k = key(m);
+        return k && !memKeys.has(k);
+      });
       /**
        * 【两边都接：内存的打底，磁盘独有的补在后面】
        *

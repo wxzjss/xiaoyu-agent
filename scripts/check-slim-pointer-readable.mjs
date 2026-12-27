@@ -43,9 +43,11 @@ const t = makeChecker('压缩占位指针 / 路径可读');
 const DATA = process.env.MINI_AGENT_DATA;
 console.log('  隔离数据目录：' + DATA);
 
-/** 从一段文本里抠出占位里写的那个路径 */
+/** 从一段文本里抠出占位里写的那个路径
+ *  【2026-12-27】措辞改成「存于 <路径>」（不再写「整份 … 要原文用 read_file 读它」），
+ *  这里两种都得认，否则门禁会红在措辞上、而不是红在路径上。 */
 function pathFromNote(text) {
-  const m = /整份\s+([^\s，,\]]+)/.exec(text);
+  const m = /(?:整份(?:在)?|存于)\s+([^\s，,\]]+)/.exec(text);
   return m ? m[1] : '';
 }
 
@@ -75,7 +77,7 @@ function pathFromNote(text) {
    */
   const promisesRead = note.includes('要原文用 read_file 读它');
   t.ok('① 占位措辞与档位自洽（level<2 才承诺能读）',
-    promisesRead ? note.includes('整份') : note.includes('整份'), note.slice(0, 60));
+    promisesRead ? /(?:整份|存于)/.test(note) : /(?:整份|存于)/.test(note), note.slice(0, 60));
 
   /* 真拿这个路径去 safePath 解析 + 真读，不许靠"我猜它能读到" */
   const { safePath } = await import('../src/tools.mjs');

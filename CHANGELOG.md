@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.41（2026-12-27·电脑版）
+
+- **文件读取工具对标 Claude Code（Read 风格）**
+  - 文本输出逐行带行号（`     1→内容`，右对齐 6 位 + →），翻页读（offset/limit）行号接着全文真实行号数，不重头来；页眉补上 `第 X~Y 行`。
+  - 超长单行截到 2000 字并留话（Claude Code 同款上限，`src/cc-read.mjs` 的 `READ_LINE_MAX`）。
+  - 入口体检给能读懂的人话：空文件 → `[空文件] … 0 字节`；目录 → 列出前 200 项并提示 `list_dir`；二进制（按扩展名 + NUL 字节比例判断）→ 明说不是文本，不再吐乱码。
+  - 图片照旧走多模态（返回 `images`，不套行号）。
+  - 新门禁 `scripts/check-cc-read.mjs`（22/22）：行号格式/起始行号/末尾空行、超长行截断、真跑 read_file 翻页行号续数、空/目录/二进制/图片四条路径、源码层接线。
+  - 回归：`check-read-progress` 26/26、`check-tool-out-budget` 30/30、`check-identifiers` 144 文件 0 未定义、`check-bom` PASS、`check-args-pointer` 73/73、`check-oversize-cap` 23/23、`check-ordered-doc-slim` 14/14。
+
 ## 1.1.40（2026-12-27·电脑版）
 
 - **回滚 1.1.38 的「读文件自动派子 Agent」：改回由模型自己决定要不要派（主人要求）**

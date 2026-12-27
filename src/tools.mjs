@@ -1,5 +1,5 @@
 // Built-in tools. Each tool: { name, description, parameters(JSON Schema), run(args) }
-import { readFile, writeFile, readdir, mkdir, stat } from 'node:fs/promises';
+import { readFile, writeFile, readdir, mkdir, stat, open as fsOpen } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, createReadStream } from 'node:fs';
 import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, lstatSync, rmSync } from 'node:fs';
@@ -40,6 +40,8 @@ function decodeCmdOutput(v) {
   } catch (e) { return String(v); }
 }
 import { planAction, noteAction } from './plan.mjs';
+/* 【1.1.41 加·Claude Code 风格读文件呈现】行号 / 超长行截断 / 目录 / 二进制人话（见 cc-read.mjs 顶部） */
+import { formatReadPage, looksBinary, READ_LINE_MAX } from './cc-read.mjs';
 import { isToolEnabled, featureOnFor, featureNameOfTool, enabledToolNames } from './features.mjs';
 import { snapshotBeforeWrite } from './rewind.mjs';
 import { validateArgs, formatArgError, argValidateEnabled } from './harness/tool-args.mjs';
@@ -892,7 +894,10 @@ async function readTextPage(path, offset, limit, signal) {
   if ((await stat(path)).size <= 2 * 1024 * 1024) {
     const text = await readFile(path, { encoding: 'utf8', signal });
     const part = text.slice(offset, limit ? offset + limit : undefined);
-    return { total: text.length, length: part.length, content: clip(part) };
+    /* 【1.1.41】这一页第一行对应全文的第几行（Claude Code 风格行号用） */
+    let lineStart = 1;
+    if (offset > 0) { const pre = text.slice(0, Math.min(offset, text.length)); for (let i = 0; i < pre.length; i++) if (pre.charCodeAt(i) === 10) lineStart++; }
+    return { total: text.length, length: part.length, content: clip(part), lineStart };
   }
 
   // Count decoded UTF-16 units, including across UTF-8 chunk boundaries.
@@ -900,9 +905,15 @@ async function readTextPage(path, offset, limit, signal) {
   let length = 0;
   let head = '';
   let tail = '';
+  let nlBefore = 0;
   const end = limit ? offset + limit : Infinity;
   for await (const chunk of createReadStream(path, { encoding: 'utf8', signal })) {
     const chunkEnd = total + chunk.length;
+    /* 统计 offset 之前有多少个换行（跨块的半个字不会影响 \n 计数） */
+    if (total < offset) {
+      const pre = chunk.slice(0, Math.max(0, Math.min(chunk.length, offset - total)));
+      for (let i = 0; i < pre.length; i++) if (pre.charCodeAt(i) === 10) nlBefore++;
+    }
     if (chunkEnd > offset && total < end) {
       const part = chunk.slice(Math.max(0, offset - total), end - total);
       length += part.length;
@@ -915,14 +926,14 @@ async function readTextPage(path, offset, limit, signal) {
   const content = length <= LIMIT
     ? head + tail
     : `${head}\n...[中间省略 ${length - LIMIT} 字，尾巴留着（报错通常在这）]...\n${tail}`;
-  return { total, length, content };
+  return { total, length, content, lineStart: nlBefore + 1 };
 }
 
 export const tools = [
   {
     name: 'read_file',
     description:
-      '读一个文件。文本文件给内容；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。单次最多返回 ' + READ_PAGE_MAX + ' 字；没读完时返回末尾会写明「……后面还有 N 字，用 offset=N 继续读」（offset 是字符位置，不是行号）。只有真需要后面那段时才带 offset 接着读，别为了看全反复读。',
+      '读一个文件。文本文件给内容（每行前面带行号「  12→内容」，Claude Code 风格）；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码；目录会列出里面有什么；二进制会明说不是文本。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。单次最多返回 ' + READ_PAGE_MAX + ' 字；没读完时返回末尾会写明「……后面还有 N 字，用 offset=N 继续读」（offset 是字符位置）。只有真需要后面那段时才带 offset 接着读，别为了看全反复读。',
     parameters: {
       type: 'object',
       properties: {
@@ -959,6 +970,34 @@ export const tools = [
       }
       const off = Math.max(0, Math.floor(Number(offset) || 0));
       const limRaw = Math.floor(Number(limit) || 0);
+      /* 【1.1.41 加·Claude Code 风格入口体检】目录 / 二进制 / 空文件：
+       * 以前目录会报 EISDIR 这种英文错、二进制会吐乱码。现在给能读懂的人话。 */
+      try {
+        const _st = await stat(abs);
+        if (_st.isDirectory()) {
+          const _ents = await readdir(abs, { withFileTypes: true });
+          const _names = _ents.slice(0, 200).map((e) => (e.isDirectory() ? e.name + '/' : e.name));
+          return '[目录] ' + path + '（共 ' + _ents.length + ' 项'
+            + (_ents.length > 200 ? '，只列前 200 项' : '') + '）\n' + _names.join('  ')
+            + '\n\n（要看单个文件用 read_file，要按名字找用 find_files / search_files，也可以用 list_dir 列得更细）';
+        }
+        if (_st.isFile()) {
+          if (_st.size === 0) return '[空文件] ' + path + ' —— 0 字节，里面什么都没有。';
+          if (_st.size <= 2 * 1024 * 1024) {
+            const _fh = await fsOpen(abs, 'r');
+            try {
+              const _buf = Buffer.alloc(Math.min(4096, _st.size));
+              await _fh.read(_buf, 0, _buf.length, 0);
+              if (looksBinary(path, _buf)) {
+                return '[二进制文件，不是文本] ' + path + '（' + _st.size + ' 字节）—— 不按文本读，免得给你一堆乱码。'
+                  + '如果是图片用 read_file 本来会直接给你看；别的格式用专门的工具（如 video_probe / make_* / run_command）。';
+              }
+            } finally { await _fh.close(); }
+          }
+        }
+      } catch (e) {
+        if (e && e.code === 'EISDIR') return '[目录] ' + path + ' —— 要列目录请用 list_dir。';
+      }
       /* 【1.1.33 修】单页夹到 READ_PAGE_MAX：既不再被 clipToolResult 砍成头尾，
        * 也让页脚给的 offset 就是下一段真正没看过的起点（见 READ_PAGE_MAX 注释）。 */
       const lim = limRaw > 0 ? Math.min(limRaw, READ_PAGE_MAX) : READ_PAGE_MAX;
@@ -967,7 +1006,10 @@ export const tools = [
         return `[第 ${off} 字 / 全文共 ${page.total} 字] 已经超过末尾了（不用再往后读了）。`;
       }
       const end = off + page.length;
-      const head = `[第 ${off}~${end} 字 / 全文共 ${page.total} 字]\n`;
+      /* 【1.1.41 Claude Code 风格】带行号输出：`     1→内容`。行号从这一段第一行在全文的
+       * 真实行号开始（readTextPage 算了 lineStart）。超长单行截到 READ_LINE_MAX 字。 */
+      const _fmt = formatReadPage(page.content, page.lineStart || 1);
+      const head = `[第 ${off}~${end} 字 / 全文共 ${page.total} 字 · 第 ${_fmt.startLine}~${_fmt.endLine} 行]\n`;
       /**
        * 【2026-12-27 加·每页都告诉她「这个文件读到哪了」】
        *
@@ -990,11 +1032,13 @@ export const tools = [
         _prog = progressHint(_sid, path, page.total).text;
       } catch { _prog = ''; }
       const _progBlock = _prog ? '\n\n' + _prog : '';
+      /* 【1.1.41】全文都在这一页（没被截）也照样带行号 —— Claude Code 的 Read 就是这样 */
+      const _cutNote = _fmt.truncatedLines ? '\n（有 ' + _fmt.truncatedLines + ' 行太长，已截到每行前 ' + READ_LINE_MAX + ' 字）' : '';
       if (page.total > end) {
-        return `${head}${page.content}\n\n……后面还有 ${page.total - end} 字，用 offset=${end} 继续读${_progBlock}`;
+        return `${head}${_fmt.text}${_cutNote}\n\n……后面还有 ${page.total - end} 字，用 offset=${end} 继续读${_progBlock}`;
       }
-      if (off > 0 || limRaw > 0) return `${head}${page.content}${_progBlock}`;
-      return page.content;
+      if (off > 0 || limRaw > 0) return `${head}${_fmt.text}${_cutNote}${_progBlock}`;
+      return _fmt.text + _cutNote;
     },
   },
   {

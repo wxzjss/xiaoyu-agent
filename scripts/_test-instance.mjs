@@ -222,6 +222,17 @@ function startMockModel() {
       return Array.isArray(arr) ? arr.filter((s) => s && s.name) : [];
     } catch { return []; }
   };
+  /**
+   * 【2026-12-27 修·mock 每次工具调用都复用同一个 tool_call_id('qa_tc')】
+   *
+   * OpenAI 协议的 tool_call_id 是全局唯一的：真模型每调一次工具都会给新 id。
+   * mock 老写死 'qa_tc'，于是一轮里 observe + key 两个工具结果同 id ——
+   * 任何按 tool_call_id 去重的逻辑（sessions-core 的 sanitizeLoadedMessages /
+   * dropDupToolResults）都会把第二个当成重复删掉，多步脚本门禁平白变红。
+   * 这里改成每个请求生成的唯一 id（自增），跟真网关形态对齐。
+   */
+  let _tcSeq = 0;
+  const nextTcId = () => 'qa_tc_' + (++_tcSeq) + '_' + Date.now().toString(36);
   return createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       res.setHeader('Content-Type', 'application/json');
@@ -253,9 +264,21 @@ function startMockModel() {
       if (toolScript.length) {
         let step = 0;
         const msgs = Array.isArray(body.messages) ? body.messages : [];
+        /* 【2026-12-27 修·步骤计数被中途插入的 user 消息归零】
+         * agent 每轮都会往消息里插 role:'user' 的程序消息（每轮开始提示、程序提示、
+         * 重复调用告警等），它们不是真人插话；而且 wireMessage 会把 context/_sysNote
+         * 这些标记剥掉再发给上游，这里根本分不出真假 user。
+         * 老代码见到任何 role==='user' 就 break → 这些消息出现在尾部时 step 永远归 0
+         * → 多步脚本卡死在第一步（实测 check-ask-approval 里 ui_observe 重复 173 次，
+         * 永远到不了 ui_key）。
+         * 新判据：一条**不带 tool_calls 的正文 assistant 回复**才是上一轮真正结束
+         * （脚本用完时 mock 回的就是这种）。从尾部往前数，越过它的 tool 消息都属本轮。 */
         for (let i = msgs.length - 1; i >= 0; i--) {
-          if (msgs[i] && msgs[i].role === 'user') break;
-          if (msgs[i] && msgs[i].role === 'tool') step += 1;
+          const m = msgs[i];
+          if (!m) continue;
+          if (m.role === 'assistant' && !(Array.isArray(m.tool_calls) && m.tool_calls.length)
+            && String(m.content || '').trim()) break;
+          if (m.role === 'tool') step += 1;
         }
         const next = toolScript[step];
         if (next) {
@@ -303,13 +326,15 @@ function startMockModel() {
        * 真模型手上没工具只能写字，这里对齐：body 里没工具就别回 tool_calls。
        */
       if (!(Array.isArray(body.tools) && body.tools.length)) useTools = false;
+      /* 每次请求一个唯一 id（见 nextTcId 的说明） */
+      const tcId = nextTcId();
 
       if (!body.stream) {
         res.setHeader('Content-Type', 'application/json');
         const msg = useTools
           ? {
               role: 'assistant', content: '',
-              tool_calls: [{ id: 'qa_tc', type: 'function', function: { name: toolName, arguments: toolArgs } }],
+              tool_calls: [{ id: tcId, type: 'function', function: { name: toolName, arguments: toolArgs } }],
             }
           : { role: 'assistant', content: parts.join('') };
         res.end(JSON.stringify({ choices: [{ message: msg, finish_reason: useTools ? 'tool_calls' : 'stop' }] }));
@@ -320,7 +345,7 @@ function startMockModel() {
         /* 一整帧 tool_calls —— 跟真网关的形态一致（finish_reason: 'tool_calls'） */
         res.write('data: ' + JSON.stringify({
           id: 'qa-reply',
-          choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'qa_tc', type: 'function', function: { name: toolName, arguments: toolArgs } }] } }],
+          choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: tcId, type: 'function', function: { name: toolName, arguments: toolArgs } }] } }],
         }) + '\n\n');
         res.end('data: ' + JSON.stringify({
           id: 'qa-reply',

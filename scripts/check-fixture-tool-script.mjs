@@ -168,6 +168,39 @@ if (mock) {
   });
   t.ok('新的一句话从第 0 步重来（不是接着上轮的步数）', r4.name === 'ui_observe', '拿到 ' + (r4.name || '(空)'));
 
+  /* 【2026-12-27 加·工具结果后面跟着程序插的 user 消息时步数不归零】
+   * agent 每轮会插 role:'user' 的程序消息（每轮开始提示/重复调用告警等），
+   * 而且 wireMessage 把 context/_sysNote/_internal 标记剥掉后才发出去。
+   * 老代码见到任何 role==='user' 就 break → step 归 0 → 无限重复第一步。
+   * check-ask-approval 实测 ui_observe 重复 173 次、永远到不了 ui_key。
+   * 新判据：带 tool_calls 的 assistant 不算收尾，只有纯正文 assistant 才断轮。 */
+  const r5 = await ask(port, {
+    stream: true, tools: TOOLS,
+    messages: [
+      ...BASE_MSGS,
+      { role: 'user', content: '做两件事' },
+      { role: 'user', content: '【每轮开始·第一条】程序插的' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ui_observe', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '看到了' },
+      { role: 'user', content: '（程序提示：你第 3 次用完全相同的参数调这个工具了…）' },
+    ],
+  });
+  t.ok('尾部插了程序 user 消息，步数仍算到第 1 步', r5.name === 'ui_key', '拿到 ' + (r5.name || '(空)'));
+
+  /* 负向：上一轮已经以纯正文 assistant 收尾，新的一句话从第 0 步重来 */
+  const r6 = await ask(port, {
+    stream: true, tools: TOOLS,
+    messages: [
+      ...BASE_MSGS,
+      { role: 'user', content: '做两件事' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ui_observe', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '看到了' },
+      { role: 'assistant', content: '（纯正文收尾）做完了' },
+      { role: 'user', content: '（程序提示：再来一遍）' },
+    ],
+  });
+  t.ok('纯正文 assistant 收尾后，新请求从第 0 步重来', r6.name === 'ui_observe', '拿到 ' + (r6.name || '(空)'));
+
   delete process.env.XY_TEST_TOOL_SCRIPT;
   await new Promise((r) => mock.close(r));
 }

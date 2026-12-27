@@ -132,6 +132,21 @@ check("B5", "private void beginLiveTurn(Turn turn)" in src and "private void end
       "开始/结束/取消/失败/生图 都同步维护 sLiveTurn 与保活服务", "生命周期维护有漏点")
 check("B6", "!isFinishing() && !destroyed" in is_cur,
       "isCurrentTurn 加上 !destroyed，旧界面回调收手", "isCurrentTurn 没挡旧界面")
+# 【1.1.53 修·主人报「图出来了，正在改图…还挂在那儿」】生图成功收尾必须显式摘占位气泡：
+# 成功分支以前只靠 render() 整列重画清场，但 render() 有增量追加快路，只补画最后一条、
+# 不整列重画，占位气泡（不在 renderedCount 账上）被留在列表里。失败分支本来就摘了，
+# 成功分支必须同样摘(removeReplyBubble) 且要在成功分支的 endLiveTurn 之前 —— 两处 endLiveTurn
+# 各自前面都得有 removeReplyBubble(turn);（失败分支在前、成功分支在后）。
+fit_body = strip_comments(body_of(raw, "finishImageTurn"))
+ferr_i = fit_body.find("addErrorBubble")
+fend_i = fit_body.find("endLiveTurn(turn);", ferr_i if ferr_i >= 0 else 0)
+# 成功分支的 endLiveTurn = 第二个 endLiveTurn(turn);
+first_end = fit_body.find("endLiveTurn(turn);")
+second_end = fit_body.find("endLiveTurn(turn);", first_end + 1) if first_end >= 0 else -1
+check("B7", fit_body.count("removeReplyBubble(turn);") >= 2
+      and second_end > 0 and "removeReplyBubble(turn);" in fit_body[first_end:second_end] if second_end > 0 else False,
+      "生图收尾成败两分支都先 removeReplyBubble 再 endLiveTurn（不靠 render 整列重画清占位）",
+      "成功分支没显式摘「正在画图…/正在改图…」占位气泡，增量 render 会把它留下")
 
 # ── C. 网络线程投递不绑死 Activity ──
 check("C1", "ui.post(" not in run_turn and "postPump(turn);" in run_turn

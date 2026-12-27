@@ -9294,6 +9294,13 @@ public class LocalChatActivity extends Activity {
                         .put("content", reply).put("images", new JSONArray().put(savedName)));
             } catch (Throwable ignored) {}
         }
+        /* 【1.1.53 修·主人报「图出来了，『正在改图…』还挂在那儿」】
+         * 成功路径以前不删占位气泡、只靠下面 render() 整列重画清场；但 render() 有
+         * 「增量追加」快路（本会话、只多一条新消息时只补画最后一条、不整列重画），
+         * 占位气泡不在 renderedCount 的账上，于是被留在了列表里。
+         * 失败分支早就显式 removeReplyBubble 了，这里跟失败分支同一个口径：
+         * 先把「正在画图…/正在改图…」占位摘掉，再落结果图。 */
+        removeReplyBubble(turn);
         endLiveTurn(turn);
         setBusy(false);
         boolean atBottom = isNearBottom();

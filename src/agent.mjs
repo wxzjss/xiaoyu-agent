@@ -79,6 +79,8 @@ import {
   noteToolResult,
   /* 【1.1.33 加·接回空转检测】只定义没调用的判据等于没有（见下方调用点注释）。 */
   checkFutileResult,
+  /* 【1.1.63·plan 条件豁免】连续空查执行前拦单次（鲸落 19 次 plan view 复发口子）。 */
+  checkPlanEmptyStreak,
   noteUserMessage,
   auditPrefix,
   roughSchemaTokens,
@@ -3021,6 +3023,17 @@ for (let round = 0; round < config.maxRounds; round++) {
       const _r = checkRepeat(sessionId, _c.function.name, _c.function.arguments);
       if (_r && _r.hit && _r.message) _repeatHits.push(_r.message);
       if (_r && _r.blocked) _repeatBlocked.set(String(_c.id), String(_r.blockReason || ''));
+      /* 【1.1.63·plan 条件豁免】plan 精确道豁免不拦，但连续空查（中间不夹别的
+       * 工具、返回没变、只读查看动作）攒满阈值要在执行前拦下这一次 ——
+       * 控制面在 repeat-guard 里，这里只收结论。必须在 parallelLayers 划分前
+       * 算好（同 _repeatBlocked 一样剥掉，防批内跑掉）。 */
+      try {
+        const _pb = checkPlanEmptyStreak(sessionId, _c.function.name, _c.function.arguments);
+        if (_pb && _pb.blocked) {
+          if (_pb.message) _repeatHits.push(_pb.message);
+          _repeatBlocked.set(String(_c.id), String(_pb.blockReason || ''));
+        }
+      } catch { /* 空查判定自己出问题，绝不能连累干活 */ }
     }
     const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
       .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id)) && !_repeatBlocked.has(String(c.id))))
@@ -3327,6 +3340,8 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 现在每跑完一个工具就判一次，命中就并入本批 _repeatHits，跟其他重复提示一起注入
        * （本道只提醒不拦，形制同 buildMessage：_internal + _dropRetryHint）。
        * 【1.1.57】拦截面只挂精确命中那一道，这道维持只提醒。
+       * 【1.1.63 例外】plan 连续空查另走执行前判定（checkPlanEmptyStreak，收集段），
+       * 本道对 plan 仍是只提醒（指纹轨迹照常记，是上面那条窄路的数据来源）。
        */
       try {
         const _fut = checkFutileResult(sessionId, call.function.name, toolContent);

@@ -14,7 +14,10 @@
  *      39 次的局面里，提醒（还有每次被合成结果冲动留痕的本批）根本改不了循环。
  *      现在精确命中时额外返回 `blocked:true + blockReason`，调用方**只拦下这一次**
  *      （不执行、合成对应 tool_call_id 的结果明说已重复 N 次、整轮继续往下走）；
- *      近似与结果指纹两道仍只提醒不拦；整轮自动停（1.1.47/1.1.52 已删）不许回来。
+ *      近似这道仍只提醒不拦；结果指纹这道大多只提醒，但 1.1.63 起 plan 有
+ *      一条条件豁免窄路（checkPlanEmptyStreak）：连续空查只读计划、中间不夹
+ *      别的工具、返回指纹一点没变时，第 4 次执行前拦单次并让她去执行当前步。
+ *      整轮自动停（1.1.47/1.1.52 已删）不许回来。
  *      拦单次的前提是它真的是「一字不差」—— 参数一字不差第 3 次，正常工程里
  *      几乎不存在误伤口子（改文件再读核对是第 2 次，阈值点之后才拦）。
  *   2. 提示的形制复用现有的「接着往下写」那条：
@@ -80,6 +83,47 @@ export const REPEAT_ARG_PREVIEW = 500;
  * 这两个工具就算真打转，也靠结果指纹那道（只提醒）去兜，不在这里拦。
  */
 export const REPEAT_BLOCK_EXEMPT = new Set(['plan', 'watch_worker']);
+
+/**
+ * 【2026-12-27 加·1.1.63·plan 条件豁免：连续空查拦单次】
+ *
+ * 鲸落修复鱼实测复发：21:47–21:52 同一轮内连调 19 次 `plan{"action":"view"}`，
+ * 返回文本一字不差。精确道被上面的豁免名单放行，结果指纹道只提醒不拦，
+ * 于是提醒刷了 10 行、循环照转。豁免的理由（plan 天然反复查状态）成立，
+ * 但「完全豁免」不成立 —— 正常查计划是「查一次、夹着别的工具干活、隔几步再查」，
+ * 磨的是「连着查、中间不夹别的、拿到的东西一点没变」。
+ *
+ * 所以给 plan 单开一条窄路（不走 checkFutileResult 的窗口重合，那道是全局轨迹、
+ * 中间夹别的工具也不断链，拿来拦会误伤正常隔步查计划）：
+ *   · 只认 plan 的只读查看动作（action 缺省/view/show/list）—— create/update/add/
+ *     clear 是记账动作，天然要连调更新状态，本路不碰；
+ *   · 「连续」看**最近执行成功的调用序列**（_recent 窗口）：从尾往前数，
+ *     必须全是 plan、且动作仍是只读查看、且每一笔的**结果指纹**都与最近一笔
+ *     相同（fp 有值才比，读不回来就没有指纹、宁可漏报不误报）。中间只要
+ *     夹了任何别的工具，就从那儿断链 —— 那是有在干活，不拦；
+ *   · 已执行满 FUTILE_BLOCK_PLAN_STREAK（3）笔仍在空转时，这一次**不执行**，
+ *     合成提示让她去执行当前步。注意这是执行前判定（第 4 次被拦），
+ *     checkFutileResult 的第 6 次提醒门槛是执行后判定，两条不冲突。
+ *
+ * watch_worker 不进这条路：它等的是子工回执、没回执时反复问是它唯一的活，
+ * 结果没变恰恰是因为对方没动，拦它等于逼她去干别的正事 —— 不对口。
+ * 红线不变：只拦单次、合成配对结果、整轮继续；绝不终止整轮。
+ */
+const FUTILE_BLOCK_PLAN = new Set(['plan']);
+/** plan 只读查看动作（缺省 action 时 plan.mjs 自己也当 view，见 plan.mjs: action 默认 'view'） */
+const PLAN_READONLY_ACTIONS = new Set(['view', 'show', 'list']);
+/** 连续空查已执行几笔之后拦下一次：3 = 第 4 次同形只读查看被拦（前 3 次正常跑完）。 */
+export const FUTILE_BLOCK_PLAN_STREAK = 3;
+
+/** plan 的参数是不是「只读查看」：解析不出 action 就当缺省查看（与 plan.mjs 同口径）。 */
+function isPlanReadonlyView(args) {
+  try {
+    let a = args;
+    if (typeof a === 'string') { try { a = JSON.parse(a); } catch { return true; } }
+    const act = String((a && a.action) || '').trim().toLowerCase();
+    return !act || PLAN_READONLY_ACTIONS.has(act);
+  } catch { return true; }
+}
 
 /**
  * 【2026-12-27 加·落盘账本与命中留痕】
@@ -700,6 +744,70 @@ const FUTILE_REPEAT = 4;
  */
 const FUTILE_EXEMPT = new Set(['plan', 'watch_worker']);
 const FUTILE_REPEAT_EXEMPT = 6;
+
+/**
+ * 【1.1.63·plan 条件豁免的执行前判定】执行前看：这一次 plan 只读查看，
+ * 在最近调用序列里是不是已经连着空查了。
+ *
+ * 判定三条全满足才拦（缺一放行）：
+ *   ① 工具是 plan 且参数是只读查看（action 缺省/view/show/list）；
+ *      create/update/add/clear 等写动作直接放行 —— 它们是记账，本职就是连调；
+ *   ② `_recent` 尾部连续 FUTILE_BLOCK_PLAN_STREAK 笔全是 plan、且每笔参数
+ *      都是只读查看，中间不夹任何别的工具（夹别的 = 在干活，断链放行）；
+ *   ③ 这几笔的**结果指纹**（_futile 轨迹里记的 fp）全都有值、且彼此相同
+ *      （读不回来就没有指纹，宁可漏报不误报，不拿「没记着」当「没变」）。
+ * 满足 → blocked:true + blockReason（合成配对结果由 agent.mjs 做）；
+ * 命中留痕 kind='planEmptyStreak'。
+ * 只查状态、不记账（指纹轨迹只在 checkFutileResult 跑完时记，拦下这一次
+ * 不执行、也不喂指纹，和精确道拦单次同先例）。
+ */
+export function checkPlanEmptyStreak(sessionId, toolName, args) {
+  try {
+    const sid = String(sessionId || 'default');
+    const name = String(toolName || '');
+    if (!FUTILE_BLOCK_PLAN.has(name)) return null;
+    if (!isPlanReadonlyView(args)) return null;
+    const recent = _recent.get(sid) || [];
+    if (recent.length < FUTILE_BLOCK_PLAN_STREAK) return null;
+    let streak = 0;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const e = recent[i];
+      if (!e || e.tool !== name) break;
+      if (!isPlanReadonlyView(e.args)) break;
+      streak++;
+    }
+    if (streak < FUTILE_BLOCK_PLAN_STREAK) return null;
+    /* 结果指纹：轨迹键是「会话\0工具」，最近 streak 笔必须全有 fp 且全相同 */
+    const traj = (_futile.get(sid + '\u0000' + name) || []).filter((e) => e && e.fp);
+    if (traj.length < streak) return null;
+    const lastFp = traj[traj.length - 1].fp;
+    for (let i = traj.length - streak; i < traj.length; i++) {
+      if (traj[i].fp !== lastFp) return null;
+    }
+    noteRepeatHit({ sessionId: sid, tool: name, kind: 'planEmptyStreak', count: streak + 1, threshold: FUTILE_BLOCK_PLAN_STREAK + 1, blocked: true });
+    return {
+      hit: true,
+      blocked: true,
+      count: streak + 1,
+      blockReason: '这一次没执行：你已经连着 ' + streak + ' 次只读查看计划（「' + name + '」view），'
+        + '中间没夹任何别的工具，返回的东西一点没变 —— 计划状态没变，空查解决不了问题。'
+        + '当前步该干什么就去干当前步：读文件、改文件、跑验证都可以，别再对着清单空转。',
+      message: buildPlanEmptyMessage(streak + 1),
+    };
+  } catch { return null; }
+}
+
+/** plan 空查被拦时同批注入的提醒（一次性形制，与 buildMessage 同款，不落历史）。 */
+function buildPlanEmptyMessage(count) {
+  return {
+    role: 'user',
+    content: '（程序提示：你已经连着第 ' + count + ' 次只读查看计划了，返回内容一点没变。'
+      + '刚才那一次已经拦下没执行。计划状态没变就别再查了 —— 去执行当前步（读文件、改文件、跑验证），做完一步再查一次。）',
+    _internal: true,
+    _dropRetryHint: true,
+    context: true,
+  };
+}
 
 
 /* _futile 已在文件上方账本节开头统一声明（见「声明顺序」注解），这里不再重复声明。 */

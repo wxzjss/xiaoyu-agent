@@ -236,25 +236,65 @@ try {
 }
 
 
-/* ══ ⑭ 结果提示（reviewer-b R1-21：必须真有消费者）═════════════════ */
+/* ══ ⑭ 结果提示（reviewer-b R1-21：必须真有消费者）═════════════════
+ * 【2026-12-28 改·forbidden 前置真拦后的文案分档】：forbidden 命令在 tools.mjs
+ * 执行前就被拒绝、根本跑不到「成功追加提示」那一步；riskNoteFor 对 forbidden
+ * 返回的文本只保留作防御留痕，文案必须是「已被拒绝执行」，绝不许写「没有拦你」。
+ * ask 档（git push --force 等）才用「只提示，没有拦你」。 */
 {
   const good = P.riskNoteFor('ls -la');
   ok('日常命令不生成提示（一个字都不加）', good === '', JSON.stringify(good));
   const bad = P.riskNoteFor('format C: /q');
-  ok('灾难命令生成提示，且写明"只提示没有拦你"', bad.includes('只提示') && bad.includes('没有拦你'), String(bad).slice(0, 80));
-  const r1 = P.applyRiskNote({ ok: true, output: 'done' }, 'format C: /q');
+  ok('灾难命令提示明说「已被拒绝执行」、不许再写「没有拦你」',
+    bad.includes('已被拒绝执行') && !bad.includes('没有拦你'), String(bad).slice(0, 80));
+  const askNote = P.riskNoteFor('git push --force');
+  ok('ask 档提示写明「只提示，没有拦你」', askNote.includes('只提示') && askNote.includes('没有拦你'), String(askNote).slice(0, 80));
+  /* applyRiskNote 走 enforce=false 分类（与 tools.mjs 出口同口径）：ask 档才追加 */
+  const r1 = P.applyRiskNote({ ok: true, output: 'done' }, 'git push --force', { enforce: false });
   ok('applyRiskNote 追加到字符串结果末尾', String(r1.output).startsWith('done') && String(r1.output).includes('只提示'));
   const r2 = P.applyRiskNote({ ok: true, output: 'done' }, 'ls');
   ok('allow 时 applyRiskNote 原样返回（引用都不换）', r2.output === 'done');
-  const r3 = P.applyRiskNote({ ok: true, output: { text: 'obj' } }, 'format C: /q');
+  const r3 = P.applyRiskNote({ ok: true, output: { text: 'obj' } }, 'git push --force', { enforce: false });
   ok('对象结果也只改 text，其它字段不动', r3.output.text.includes('只提示') && typeof r3.output === 'object');
-  const twice = P.applyRiskNote(r1, 'format C: /q');
+  const twice = P.applyRiskNote(r1, 'git push --force', { enforce: false });
   ok('幂等：再套一次不重复追加', String(twice.output) === String(r1.output));
   /* 消费点存在性：tools.mjs 必须真的 import 并调用，否则模块又是"零接线" */
   const fs = await import('node:fs');
   const toolsSrc = fs.readFileSync(new URL('../src/tools.mjs', import.meta.url), 'utf8');
   ok('tools.mjs 真的接了这个模块（不是零接线）',
     toolsSrc.includes('harness/exec-policy.mjs') && toolsSrc.includes('applyRiskNote('));
+}
+
+/* ══ ⑮ 【2026-12-28·批A/B】forbidden 前置真拦 + loadUserRules 真接线 ════════
+ * 钉三件事：
+ *   ① tools.mjs 在执行命令前先 classifyCommand，命中 forbidden 直接 return
+ *      （拒绝文案含「已被拒绝执行」），且这一步在 cmd-guard 弹窗**之前**
+ *      （forbidden 不弹窗——弹窗等于给了「点同意就毁机器」的口子）；
+ *   ② 前置拦不看管理员档（管理员开着也拦，与 memoryLocked 同级硬规则）；
+ *   ③ loadUserRules 真被 tools.mjs 调用（不再是零调用死接线）。 */
+{
+  const fs = await import('node:fs');
+  const toolsSrc = fs.readFileSync(new URL('../src/tools.mjs', import.meta.url), 'utf8');
+  const idxClassify = toolsSrc.indexOf("classifyCommand(rawForGuard");
+  const idxForbidden = toolsSrc.indexOf("_policy.decision === 'forbidden'");
+  const idxAskApproval = toolsSrc.indexOf("askApproval({");
+  ok('run_command 前置分类在位（classifyCommand 先于 askApproval）',
+    idxClassify > 0 && idxAskApproval > 0 && idxClassify < idxAskApproval,
+    'classify@' + idxClassify + ' ask@' + idxAskApproval);
+  ok('forbidden 命中直接拒绝（拒绝文案写明「已被拒绝执行」）',
+    idxForbidden > 0 && toolsSrc.includes('已被拒绝执行（不开口子，不弹窗问）'),
+    'forbidden@' + idxForbidden);
+  ok('forbidden 前置拦不看管理员档（硬规则，管理员开着也拦）',
+    />\s*0[\s\S]{0,400}forbidden 前置真拦/.test(toolsSrc) || toolsSrc.includes('管理员档也不放行'),
+    '');
+  ok('loadUserRules 真接线（tools.mjs 调用它读 exec-policy.json）',
+    toolsSrc.includes('loadUserRules(') && toolsSrc.includes('userRulesPath('),
+    '');
+  /* 行为层：分类本身对灾难命令必须判 forbidden（前置拦的前提） */
+  const r = P.classifyCommand('format C: /q');
+  ok('行为：format C: /q → forbidden（前置拦的前提成立）', r.decision === 'forbidden' && r.rule === 'disk-format', JSON.stringify(r.rule));
+  const safe = P.classifyCommand('echo hello && ls -la');
+  ok('行为：日常命令 → allow（前置拦不误伤）', safe.decision === 'allow', JSON.stringify(safe.decision));
 }
 /* ══ 汇总 ═════════════════════════════════════════════════════════ */
 console.log('');

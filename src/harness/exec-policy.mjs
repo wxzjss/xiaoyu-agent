@@ -1,17 +1,26 @@
 /**
- * 【声明式命令策略 · 只分类，不拦截】（对标 Codex execpolicy 的 prefix_rule）
+ * 【声明式命令策略 · 分类三档：allow / ask / forbidden】（对标 Codex execpolicy 的 prefix_rule）
  *
- * 模块职责
+ * 模块职责（2026-12-28 修订：头注释原写「只分类不拦截」，与现行接线对齐）
  *   把一条命令切成若干段、切成 token，再用「token 前缀序列」去匹配一张规则表，
  *   产出 { segments, decision: allow|ask|forbidden, risk, rule, matched }。
- *   **只回答「这条命令属于哪一类」：不否决、不弹窗、不抛错、不写盘、不改任何状态。**
- *   真正要不要问人，是主控接线（tools.mjs / cmd-guard.mjs 那一侧）的事，本模块管不着。
+ *   三档的去向（在 tools.mjs 的 run_command 接线）：
+ *     · allow      —— 直接执行；
+ *     · ask        —— 归 cmd-guard 那一侧审批（弹窗问主人、管理档免问）；
+ *     · forbidden  —— **前置真拦**：直接拒绝、不弹窗、不执行，管理员档也不放行
+ *                     （规格：与 memoryLocked 同级硬规则，只挡 5 类不可逆，
+ *                      见下面 BUILTIN_RULES 的注释）。
+ *   本模块自己仍然只做纯分类：不执行命令、不弹窗、不写盘、**不 import cmd-guard**；
+ *   「拦」是调用方消费 forbidden 的动作，模块只负责把结论说清。
  *
  * 为什么不放进现有文件
  *   ① cmd-guard.mjs 的语义是「审批」（judgeCommand + needAsk），它的返回值直接决定要不要
  *      弹窗问主人。往那个文件里再塞一张分类表，下一个人读代码会分不清「谁在决定问不问」
  *      —— 这是最坏的一种误会。（2026-11-26 注：needAsk 在 19:3x 的 HEAD 里已被另一会话
- *      恢复成真实判断，所以这条独立性更重要了：本模块**绝不参与审批决策**。）
+ *      恢复成真实判断，所以这条独立性更重要了。）
+ *      本模块与 cmd-guard 的分工：本模块判「不可逆否决线」（forbidden 前置拦），
+ *      cmd-guard 判「要不要问人」（high/mid 弹窗）—— 两条线并行、互不替代，
+ *      审计（2026-12-28 Codex/Claude 对照）把这点钉成了明确契约。
  *   ② 那边是 200 行正则的「拼写识别」，没有 token 概念；Codex 这套是 token 前缀。
  *      两套世界观混在一个文件里，改一条规则要同时按两种思路推演，必踩。
  *   ③ 分类要被 enum / JSON 覆盖、要被检查脚本直接 import，天生该是独立纯函数模块。
@@ -249,6 +258,11 @@ export function classifyCommand(command, options = {}) {
   const segments = splitSegments(command);
   const result = { segments, decision: 'allow', risk: 'low', rule: '', matched: [] };
   if (!segments.length) return result;
+  /* 【2026-12-28·总开关】EXEC_POLICY=0 关掉整个策略层（含 forbidden 前置拦）：
+   * 关分类 = 主控照常跑命令（开关语义头注释早已写明）。call 方想保留分类光提示
+   * 而不真拦时，不碰这个开关，用 opts.enforce=false（见 options 形参）。 */
+  if (options && options.enforce === false) { /* enforce=false：分类照常算（给 riskNoteFor 用） */ }
+  else if (!isExecPolicyEnabled()) return result;
   const table = buildTable(options && options.rules);
   let worst = null;
   for (let i = 0; i < segments.length; i++) {
@@ -324,11 +338,16 @@ export function userRulesPath(dataDir) {
 
 /** 一行中文，给界面 / 日志用：必须能直接看出是哪条规则、为什么。 */
 /**
- * 【2026-11-26 加·给调用方用的"结果提示"】
+ * 【2026-11-26 加·给调用方用的"结果提示"；2026-12-28 改文案分档】
  *
  * reviewer-b R1-21：分类模块如果没人消费，就等于给仓库多留一套危险命令真相。
  * 这里把"提示文本"做成纯函数，tools.mjs 只在 run_command 成功时追加一句 ——
  * 提示归模块所有（措辞要改只改这一处），调用方只负责拼。
+ *
+ * 2026-12-28 起 forbidden 前置真拦：命令根本不会执行到「成功追加提示」那一步，
+ * 这句提示只对 ask 档有意义（「命令跑了，但它属于需要留意的类别」）。
+ * forbidden 档保留返回文本只是防御：万一将来有调用方在拦截后仍想留痕，
+ * 文案必须明说「已拒绝执行」，绝不许再写「没有拦你」这种与真拦矛盾的话。
  *
  * @param {string} command
  * @param {object} [opts] { rules }
@@ -338,6 +357,9 @@ export function riskNoteFor(command, opts) {
   try {
     const cls = classifyCommand(command, opts);
     if (!cls || cls.decision === 'allow') return '';
+    if (cls.decision === 'forbidden') {
+      return '⚠️ ' + describeDecision(cls) + '（这类命令已被拒绝执行；这条已记账）';
+    }
     return '⚠️ ' + describeDecision(cls) + '（只提示，没有拦你；这条已记账）';
   } catch (e) {
     console.warn('[exec-policy] 生成提示失败，按无风险处理：' + String((e && e.message) || e));

@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.59（2026-12-28·电脑版；手机版仅版本号对齐）
+
+- **改·权限规则层收口（审计处置③：forbidden 真拦 + 自定义规则接线 + 批准三作用域记忆）**：Codex/Claude 对照审计最重的一条是「分类归分类、执行归执行」——`exec-policy` 的 forbidden（5 类不可逆）以前只在命令**跑完之后**给成功结果贴一句「只提示没有拦你」，等于把「绝不执行」写成了「执行了记得提醒」；`loadUserRules` 全仓零调用（主人写了规则文件也没人读）；`askApproval` 无任何缓存，同一类命令每轮都弹窗。这版三件一起收：
+  - **forbidden 前置真拦**：`run_command` 执行前先 `classifyCommand`，中等 `forbidden` 直接拒绝、不弹窗、不执行，**管理员档也不放行**（与记忆本锁定同级硬规则——管理员是授权「干活别问」，不是授权「毁机器」，两类授权分开）。ask 档行为不变（仍走 cmd-guard 弹窗、管理档免问）。需要提醒的是：这只拦命令文本层面的 5 类不可逆，`run_command` 本身仍是宿主全权限，挡不住绕写法（审计 H4 的真沙箱仍是后续项，本版不冒充已解决）。
+  - **自定义规则真接线**：`<dataDir>/.state/exec-policy.json` 现在被 `tools.mjs` 真正读取（`loadUserRules` 不再零调用），前置拦与事后提示共用同一张表；读失败/坏 JSON 按空表降级（内置表照常），1 秒缓存防同一命令链重复读盘。总开关 `EXEC_POLICY=0` 仍可整层关掉。
+  - **批准三作用域记忆**（新增 `src/harness/approval-memory.mjs`）：主人点「允许」时确认框多两个勾选——「本会话同类命令不再问」（内存，进程重启即忘）、「永久不再问」（落盘 `.state/approvals.json` 标 forever）；都不勾 = 只批这一次（老行为）。下次同类命令（同 cmd-guard rule id）回查命中直接放行、不再弹窗。铁律：**只缓存批准、拒绝永不缓存**；文件损坏按未批降级去弹窗（fail-closed 不变）；注入验证（把 ui-guard 白名单 `'session'` 改掉）断言如期变红后已恢复。
+  - 门禁：`check-exec-policy` 71/71、`check-cmd-guard` 83/83、`check-ask-approval` 9/9 真链路全通、`check-workspace-session` 53/53、新增 `check-approval-memory` 26/26、`check-identifiers` 145 文件 0。
+- **手机版**仅版本号对齐（versionCode 85 / 1.1.59），逻辑无改。
+
 ## 1.1.58（2026-12-28·电脑版；手机版仅版本号对齐）
 
 - **修·`edit_file` 接工作区围栏（审计 H4：两条写口子一个有闸一个没有）**：Codex 对照五维审计指出 `edit_file` 的实现（`src/borrowed-tools2.mjs`）自己拼绝对路径直接写盘，绕过了 `write_file` 在用的 `safePath` 工作区围栏——工作区外任意文件（含记忆本）、别人会话目录都能用 `edit_file` 改，而 `write_file` 会被挡。两条写口子一个有闸一个没有，这是能直接改文件的真洞。

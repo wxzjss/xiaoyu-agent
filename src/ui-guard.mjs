@@ -671,12 +671,20 @@ export function checkGuard({ tool, el, text, cfg = {}, snap }) {
  * 外面（tools.mjs）没有传审批回调 —— 那就当没批准。
  * 绝不允许「问不到主人就自己决定」。
  */
-export async function askApproval({ exec, toolName, reason }) {
+export async function askApproval({ exec, toolName, reason, ruleId, approveScopes }) {
   const ask = exec?.askApproval;
   if (typeof ask !== 'function') return false;
   try {
-    const r = await ask({ toolName, reason });
-    return r === true;
+    const r = await ask({ toolName, reason, ruleId, approveScopes });
+    /* 批准记忆（批C）：前端可能随答复带 scope（本会话记住/永久记住）。
+     * 形状兼容：true = 只批这一次（老调用方）；{ yes:true, scope } = 批准+记住范围；
+     * 其余一律 false（fail-closed 不变）。scope 只认白名单三值，别的按 once。 */
+    if (r === true) return true;
+    if (r && typeof r === 'object' && r.yes === true) {
+      const sc = r.scope === 'session' || r.scope === 'rule' || r.scope === 'forever' ? r.scope : 'once';
+      return { yes: true, scope: sc };
+    }
+    return false;
   } catch {
     return false;
   }

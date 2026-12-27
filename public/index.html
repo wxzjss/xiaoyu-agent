@@ -12355,19 +12355,40 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
               } catch {}
             } catch {}
             let yes = false;
+            let _scope = 'once';
             try {
-              yes = await askConfirm({
+              /* 【2026-12-28·批准记忆勾选框（批C）】服务端传了 approveScopes 才给
+               * 「记住」勾选框：opt 管「本会话同类不再问」，extra 管「永久不再问」。
+               * 两个都不勾 = 只批这一次（老行为）。勾选结果随答复 POST 带 scope 回去，
+               * 服务端白名单过滤后落 approvals.json / 本会话内存表。 */
+              const _scopes = Array.isArray(ev.approveScopes) ? ev.approveScopes : [];
+              const _opt = _scopes.includes('session')
+                ? { label: '本会话同类命令不再问（关掉这个会话就忘）' }
+                : (_scopes.includes('forever') ? { label: '以后同类命令都不再问（永久）' } : null);
+              const _extra = (_scopes.includes('session') && _scopes.includes('forever'))
+                ? { label: '永久不再问（重启也在，删文件在 approvals.json 里）' }
+                : null;
+              const _ans = await askConfirm({
                 title: '她要动：' + _tool,
                 body: '她要【' + _tool + '】来' + _reason + '。允许吗？',
                 ok: '允许',
                 cancel: '不许',
+                opt: _opt,
+                extra: _opt && _extra ? { label: _extra.label } : null,
               });
+              if (_ans === true) { yes = true; _scope = 'once'; }
+              else if (_ans && typeof _ans === 'object' && _ans.ok === true) {
+                yes = true;
+                if (_ans.extra) _scope = 'forever';
+                else if (_ans.opt) _scope = _scopes.includes('session') ? 'session' : 'forever';
+                else _scope = 'once';
+              } else { yes = false; _scope = 'once'; }
             } catch { yes = false; }
             try {
               await fetch('/api/ask-approval', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ requestId: ev.requestId, yes: yes === true }),
+                body: JSON.stringify({ requestId: ev.requestId, yes: yes === true, scope: yes ? _scope : 'once' }),
               });
             } catch { /* 服务端 60 秒超时会自己按「不许」兜底 */ }
           })();

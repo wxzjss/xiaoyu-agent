@@ -3907,21 +3907,28 @@ const PENDING_ASKS = new Map();
  * @param {AbortSignal} signal 这一轮的信号，掐了就算不许
  */
 function makeAskApproval({ send, notifyDesktop, signal }) {
-  return ({ toolName, reason }) => new Promise((resolve) => {
+  return ({ toolName, reason, ruleId, approveScopes }) => new Promise((resolve) => {
     const requestId = 'ask_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     let settled = false;
-    const finish = (yes, why) => {
+    /* 批准记忆（批C）：答复可以带 scope（session/rule/forever）。finish 兼容两种入参：
+     * 老前端只回 boolean；新前端回 { yes, scope }，scope 只认白名单，别的归 once。 */
+    const finish = (ans, why) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       PENDING_ASKS.delete(requestId);
-      try { console.log('[ask] ' + requestId + ' tool=' + toolName + ' -> ' + (yes ? '允许' : '不许') + '（' + why + '）'); } catch {}
-      resolve(yes === true);
+      const yes = ans === true || (ans && typeof ans === 'object' && ans.yes === true);
+      const scopeRaw = ans && typeof ans === 'object' ? String(ans.scope || '') : '';
+      const scope = scopeRaw === 'session' || scopeRaw === 'rule' || scopeRaw === 'forever' ? scopeRaw : 'once';
+      try { console.log('[ask] ' + requestId + ' tool=' + toolName + ' -> ' + (yes ? '允许' : '不许') + '（' + why + (yes && scope !== 'once' ? '，记住：' + scope : '') + '）'); } catch {}
+      resolve(yes ? { yes: true, scope } : false);
     };
     const timer = setTimeout(() => finish(false, '60s 超时'), 60000);
     PENDING_ASKS.set(requestId, finish);
     try { if (signal) signal.addEventListener('abort', () => finish(false, '本轮被掐'), { once: true }); } catch {}
-    try { send({ type: 'ask_approval', toolName: String(toolName || ''), reason: String(reason || ''), requestId }); }
+    /* approveScopes/ruleId 透传给前端：前端据此决定确认框要不要给「记住」勾选框，
+     * 以及勾选后回哪个 scope。没传 approveScopes 时前端不显示勾选框（老行为）。 */
+    try { send({ type: 'ask_approval', toolName: String(toolName || ''), reason: String(reason || ''), requestId, ruleId: String(ruleId || ''), approveScopes: Array.isArray(approveScopes) ? approveScopes : [] }); }
     catch (e) { finish(false, 'send 失败：' + String(e?.message || e)); }
     try { if (notifyDesktop) notifyDesktop('ask-approval', '小鱼在等你确认', '她要动：' + String(toolName || '').slice(0, 40)); } catch {}
   });
@@ -7281,7 +7288,9 @@ const server = createServer(async (req, res) => {
       try { console.log('[ask] 答复落空：' + rid + ' yes=' + String(b && b.yes) + '（挂起表里没有，可能已超时/已答过）现存 ' + PENDING_ASKS.size + ' 条'); } catch {}
       return json(res, 404, { ok: false, error: '没有这个待确认的请求（可能已经超时或答复过了）。按「不许」处理。' });
     }
-    fn((b && b.yes) === true);
+    /* 批准记忆（批C）：答复可带 scope（session/rule/forever），白名单过滤在
+     * makeAskApproval 的 finish 里做，这里只透传原始答复形状。 */
+    fn(((b && b.yes) === true) ? { yes: true, scope: String((b && b.scope) || 'once') } : false);
     return json(res, 200, { ok: true });
   }
 

@@ -46,7 +46,8 @@ import { isToolEnabled, featureOnFor, featureNameOfTool, enabledToolNames } from
 import { snapshotBeforeWrite } from './rewind.mjs';
 import { validateArgs, formatArgError, argValidateEnabled } from './harness/tool-args.mjs';
 import { isMemoryBookPath, commandMentionsMemory } from './harness/memory-paths.mjs';
-import { riskNoteFor, applyRiskNote } from './harness/exec-policy.mjs';
+import { riskNoteFor, applyRiskNote, classifyCommand, describeDecision as describePolicyDecision, loadUserRules, userRulesPath } from './harness/exec-policy.mjs';
+import { approvalFor, rememberApproval } from './harness/approval-memory.mjs';
 import { webSearch, formatResults } from './search.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
 import { imageGenTool } from './tools-image.mjs';
@@ -1614,11 +1615,43 @@ export const tools = [
        */
       {
         const rawForGuard = String(command || '');
+        /* 【2026-12-28·forbidden 前置真拦（批A）】exec-policy 三档分类里 forbidden =
+         * 5 类不可逆（格式化/清盘、删根、注册表根键全删、分区、del 根星）——
+         * 以前只在事后给成功结果贴一句「只提示没有拦你」，等于把「绝不执行」写成了
+         * 「执行了记得提醒」。现在执行前先分类：forbidden 直接拒绝、不弹窗、不执行，
+         * **管理员档也不放行**（与 memoryLocked 的硬规则同级：主人开管理员是授权
+         * 「干活别问」，不是授权「毁机器」，两类授权分开）。ask 档仍走下面 cmd-guard
+         * 那一问（弹窗、管理档免问），行为不变。分类带主人自定义规则表
+         * （<dataDir>/.state/exec-policy.json，loadUserRules 读；读失败按空表降级）。 */
+        {
+          let _policy = null;
+          try { _policy = classifyCommand(rawForGuard, { rules: _execPolicyUserRules() }); } catch { _policy = null; }
+          if (_policy && _policy.decision === 'forbidden') {
+            try { console.warn('[exec-policy] 已拒绝 forbidden 命令（规则 ' + _policy.rule + '）:: ' + rawForGuard.slice(0, 120)); } catch {}
+            return {
+              ok: false,
+              text: '✗ 没动：这条命令命中「不可逆」红线——' + describePolicyDecision(_policy) + '，已被拒绝执行（不开口子，不弹窗问）。\n\n'
+                + '被拦下的命令：' + rawForGuard.slice(0, 300) + '\n\n'
+                + '（主人要是真想执行，请在终端里手动跑；小鱼不会替任何人执行这类命令，管理员档也一样。）',
+            };
+          }
+        }
         const verdict = judgeCommand(rawForGuard);
         if (needAsk(verdict.level)) {
           const _ctx = ctxNow() || CTX;
           const _admin = toolAdminOn();
           if (!_admin) {
+            /* 【2026-12-28·批准记忆回查（批C）】先查三作用域记忆：本会话批过 /
+             * 本规则落盘批过 → 直接放行，不再弹窗（问太勤主人会烦）。只查不写：
+             * 记账发生在主人这次点完「允许」之后（见下面）。回查异常按未批
+             * （fail-closed：文件坏了宁可多问一次，绝不因读不到就放行）。 */
+            let _remembered = null;
+            try {
+              _remembered = approvalFor({ sessionId: _ctx.sessionId, ruleId: verdict.id, dataDir: config.dataDir });
+            } catch { _remembered = null; }
+            if (_remembered && _remembered.approved) {
+              try { console.log('[cmd-guard] 批准记忆命中（' + _remembered.scope + '）：' + verdict.id + '｜' + rawForGuard.slice(0, 120)); } catch {}
+            } else {
             /**
              * 【2026-11-18 加·弹窗里得是给主人看的话，不是给人看工具名】
              *
@@ -1634,11 +1667,20 @@ export const tools = [
              * 真正的命令原文放进 reason 里 —— 这才是主人判断要不要点头的依据。
              */
             const cmdOneLine = rawForGuard.replace(/\s+/g, ' ').trim().slice(0, 200);
-            const yes = await askApproval({
+            /* 批准记忆（批C）：把规则 id 与「记住」选项一起传下去——
+             * 前端确认框多一个勾选框（opt）：勾上「本会话同类不再问」→ scope=session；
+             * 「永久」→ scope=forever（落盘标记）；不勾 → 只批这一次（老行为）。
+             * askApproval 本身不懂这些，只是把载荷原样转交 ctx.askApproval，
+             * 由 server 的 makeAskApproval 发给前端、前端把选择随答复带回来。
+             * scope 缺失/非法一律按 once（只批这一次），绝不因传错就误记永久。 */
+            const _askRes = await askApproval({
               exec: _ctx,
               toolName: '跑一条命令',
               reason: verdict.why + '。命令是：' + cmdOneLine,
+              ruleId: verdict.id,
+              approveScopes: ['session', 'forever'],
             });
+            const yes = _askRes === true || (_askRes && typeof _askRes === 'object' && _askRes.yes === true);
             if (!yes) {
               return {
                 ok: false,
@@ -1649,6 +1691,14 @@ export const tools = [
               };
             }
             try { console.log('[cmd-guard] 主人允许了：' + verdict.id + '｜' + rawForGuard.slice(0, 120)); } catch {}
+            /* 批准了才记账；拒绝上面已经 return，永不进这里（拒绝不缓存的铁律）。 */
+            try {
+              const _scope = _askRes && typeof _askRes === 'object' ? String(_askRes.scope || '') : '';
+              if (_scope === 'session' || _scope === 'forever' || _scope === 'rule') {
+                rememberApproval({ sessionId: _ctx.sessionId, ruleId: verdict.id, scope: _scope, dataDir: config.dataDir });
+              }
+            } catch {}
+            }
           }
         }
       }
@@ -4177,9 +4227,38 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
  * ctxNow() 读到的就是新信号，**不碰全局 CTX**，并发会话也不会串。
  */
 /**
- * 【2026-11-26 加·命令策略分类的消费点】
- * 只给成功的 run_command 追加一句提示（不弹窗、不拦截）。放在出口而不是 run_command 内部：
- * 那个工具有七八个 return 分支，逐个加必漏；出口只有一处，且能同时覆盖字符串/对象两种结果。
+ * 【2026-12-28·主人自定义规则表现读（批B：loadUserRules 死接线激活）】
+ * 每次调用现读 <dataDir>/.state/exec-policy.json（文件小、主人随时可能改），
+ * 读失败/坏 JSON 一律按空表降级（内置表照常生效）——分类层绝不许因为规则文件
+ * 坏了就把整条命令链卡住。路径只在 dataDir 拼得出来时才读，读不到返回空数组。
+ */
+let _execPolicyRulesCache = { at: 0, rules: null };
+function _execPolicyUserRules() {
+  try {
+    const now = Date.now();
+    /* 1 秒内复读同一份是浪费（一次命令链里 classify + 事后提示会调两次），
+     * 超过 1 秒重新读盘——主人改文件后最多等 1 秒。 */
+    if (_execPolicyRulesCache.rules !== null && now - _execPolicyRulesCache.at < 1000) {
+      return _execPolicyRulesCache.rules;
+    }
+    const file = userRulesPath(config.dataDir);
+    if (!file) { _execPolicyRulesCache = { at: now, rules: [] }; return []; }
+    const loaded = loadUserRules(file);
+    const rules = loaded && Array.isArray(loaded.rules) ? loaded.rules : [];
+    if (loaded && loaded.error) {
+      try { console.warn('[exec-policy] 用户规则读取有问题，按空表处理：' + loaded.error); } catch {}
+    }
+    _execPolicyRulesCache = { at: now, rules };
+    return rules;
+  } catch { return []; }
+}
+
+/**
+ * 【2026-11-26 加·命令策略分类的消费点；2026-12-28 改】
+ * 只给成功的 run_command 追加一句提示。forbidden 已在执行前真拦（到不了这里），
+ * 能走到这里的只剩 ask 档——那句「需要留意的类别」提示照常贴。放在出口而不是
+ * run_command 内部：那个工具有七八个 return 分支，逐个加必漏；出口只有一处。
+ * 带主人自定义规则表一起分类（与前置拦同一张表，口径一致）。
  */
 function _noteCommandRisk(name, r, rawArgs) {
   if (name !== 'run_command' || !r || r.ok === false) return r;
@@ -4187,10 +4266,11 @@ function _noteCommandRisk(name, r, rawArgs) {
     const args = typeof rawArgs === 'string' ? (rawArgs.trim() ? JSON.parse(rawArgs) : {}) : (rawArgs || {});
     const cmd = String((args && args.command) || '');
     if (!cmd) return r;
-    const note = riskNoteFor(cmd);
+    const _rules = _execPolicyUserRules();
+    const note = riskNoteFor(cmd, { rules: _rules, enforce: false });
     if (!note) return r;
     try { console.warn('[exec-policy] ' + note + ' :: ' + cmd.slice(0, 120)); } catch { /* 日志失败不影响结果 */ }
-    return applyRiskNote(r, cmd);
+    return applyRiskNote(r, cmd, { rules: _rules, enforce: false });
   } catch (e) {
     console.warn('[exec-policy] 分类失败，按无风险处理：' + String((e && e.message) || e));
     return r;

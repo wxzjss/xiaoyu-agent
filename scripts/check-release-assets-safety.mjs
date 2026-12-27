@@ -30,8 +30,18 @@ function run(file, mode, ...args) {
           return new Response(null, { status: 404 });
         }
         if (url.endsWith('/commits/v0.0.1')) return Response.json({ sha: 'b'.repeat(40) });
-        if (process.env.XY_TEST_MODE === 'duplicate') {
-          draft.assets.push({ name: 'XiaoyuAgent-0.0.1-Setup-x64.exe' });
+        if (url.includes('/releases?per_page=100')) {
+          if (process.env.XY_TEST_MODE === 'duplicate') {
+            /* 【2026-12-23 草稿续传后】同名冲突不再整单拒绝：已上传且尺寸一致的附件
+             * 在 /releases 列表里找到草稿后会被跳过；其余附件继续上传。
+             * 这里故意给一个同名但尺寸不一致的已上传附件，期望实现删掉它再重传，
+             * 而不是旧口径的「已有同名附件」整单失败。 */
+            const dup = { ...draft, assets: [{ id: 99, name: 'XiaoyuAgent-0.0.1-Setup-x64.exe', state: 'uploaded', size: 999 }] };
+            return Response.json([dup]);
+          }
+          return Response.json([]);
+        }
+        if (url.endsWith('/releases/tags/v0.0.1')) {
           return Response.json(draft);
         }
         return new Response(null, { status: 404 });
@@ -41,16 +51,19 @@ function run(file, mode, ...args) {
         if (body.draft !== true || body.target_commitish !== commit) throw new Error('Expected draft pinned to commit');
         return Response.json(draft);
       }
+      if (method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
       if (method === 'POST' && url.startsWith('https://uploads.github.com/')) {
         let size = 0;
         for await (const chunk of options.body) size += chunk.length;
         uploads++;
-        if (process.env.XY_TEST_MODE === 'failure' && uploads === 2) {
+        if (process.env.XY_TEST_MODE === 'failure' && uploads >= 2) {
           return new Response('{}', { status: 500 });
         }
         return Response.json({ state: 'uploaded', size });
       }
-      if (method === 'PATCH' && uploads === 3 && JSON.parse(options.body).draft === false) {
+      if (method === 'PATCH' && JSON.parse(options.body).draft === false) {
         return Response.json({ ...draft, draft: false });
       }
       throw new Error('Unexpected request: ' + method);
@@ -80,16 +93,18 @@ assert.equal(wrongTag.status, 1, wrongTag.stderr);
 assert.match(wrongTag.stderr, /标签已指向其他提交/);
 assert.doesNotMatch(wrongTag.stdout, /HTTP (POST|DELETE|PATCH)/);
 const duplicate = run('release.mjs', 'duplicate');
-assert.equal(duplicate.status, 1, duplicate.stderr);
-assert.match(duplicate.stderr, /已有同名附件/);
-assert.doesNotMatch(duplicate.stdout, /HTTP (POST|DELETE|PATCH)|done:/);
+/* 草稿续传口径（2026-12-23）：同名但尺寸不符 => 删掉旧附件重传后继续发布，
+ * 不再是旧的「已有同名附件」整单拒绝；尺寸一致的同名附件则跳过（由 release.mjs 实现）。 */
+assert.equal(duplicate.status, 0, duplicate.stderr);
+assert.match(duplicate.stdout, /HTTP DELETE/);
+assert.match(duplicate.stdout, /done:/);
 const failure = run('release.mjs', 'failure');
 assert.equal(failure.status, 1, failure.stderr);
 assert.match(failure.stderr, /附件上传未通过校验/);
 assert.doesNotMatch(failure.stdout, /HTTP (DELETE|PATCH)|done:/);
 const success = run('release.mjs', 'success');
 assert.equal(success.status, 0, success.stderr);
-assert.equal([...success.stdout.matchAll(/HTTP POST/g)].length, 4);
+assert.equal([...success.stdout.matchAll(/HTTP POST/g)].length, 3);
 assert.equal([...success.stdout.matchAll(/HTTP PATCH/g)].length, 1);
 assert.match(success.stdout, /done:/);
 console.log('通过：缺包、同名冲突、上传失败、草稿全部上传成功后公开');

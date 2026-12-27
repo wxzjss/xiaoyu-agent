@@ -75,14 +75,9 @@ import {
   createTurnMeter,
   noteCompaction,
   noteRepairSkipped,
-  checkRepeat,
-  noteToolResult,
-  /* 【1.1.33 加·接回空转检测】只定义没调用的判据等于没有（见下方调用点注释）。 */
-  checkFutileResult,
-  /* 【1.1.63·plan 条件豁免】连续空查执行前拦单次（鲸落 19 次 plan view 复发口子）。 */
-  checkPlanEmptyStreak,
-  /* 【1.1.68】同结果反复刷（futile 尾部同指纹）执行前拦单次。 */
-  checkFutileStreak,
+  /* 【1.1.69 全面重做】重复守卫只剩这两个口：执行前判定 + 跑完记账（旧四道判据全删）。 */
+  checkBeforeCall,
+  noteResult,
   noteUserMessage,
   auditPrefix,
   roughSchemaTokens,
@@ -915,17 +910,17 @@ export async function runAgent({
   /** 【2026-11-01 主人：谁排第一谁就是主智能体】这一轮用哪张卡的身份干活。空=小鱼。 */
   agentId = '',
   /**
-   * 【2026-12-27 加·重复计数清零口径】这一轮是不是「主人真发了新话」。
+   * 【2026-12-27 加·重复计数清零口径；1.1.69 全面重做后口径不变】这一轮是不是「主人真发了新话」。
    *
-   * 病灶：以前 `runAgent` 开头**无条件** `noteUserMessage` 清零三道账。自动续轮
+   * 病灶：以前 `runAgent` 开头**无条件** `noteUserMessage` 清零账本。自动续轮
    * （断流重续 / 排队接续 / 重启续答 / peer 叫醒）每起一次就把账清光，跨子轮次
    * 打转永远攒不到阈值（鲸落实测：39 次一字不差叠加，离线重放该响 25 次，运行期一次没响）。
    *
    * 口径：只有主人真发新话这一条路传 true 才清零（server 的 /api/chat 主轮）；
    * 其余自动轮默认 false，不清账 —— 它们接着的是同一件活，不是新任务。
    * 默认 false 是安全的：忘了传的自动轮不会误清，忘了传的主轮顶多多记几轮，
-   * 下一次真发新话立刻清掉。判据/提示文案一字不动（repeat-guard 三道口径不变；
-   * 1.1.57 起精确命中阈值点可拦下单次重复调用，整轮不杀）。
+   * 下一次真发新话立刻清掉。判据只在 repeat-guard 一处（1.1.69 单本账 + 三规则，
+   * 命中只拦单次、整轮不杀，永不自动停轮）。
    */
   freshUserTurn = false,
 } = {}) {
@@ -3014,40 +3009,22 @@ for (let round = 0; round < config.maxRounds; round++) {
     const _blockedCalls = planBlockedCalls(assistantMsg.tool_calls, _truncMarkOf);
 
     /**
-     * 【2026-11-27 恢复·P1-3；2026-12-28 1.1.57 改·拦单次重复调用】
-     * 数一遍本批调用：有没有同一组「工具 + 参数」在反复重来。
-     * 提示照收（批末 _repeatHits 消费不变）；但精确命中阈值点（3/5/8、且非
-     * 豁免工具 plan/watch_worker）时，这一次调用会被拦下——不执行、合成配对
-     * 工具结果明说「已重复 N 次」，整轮不终止。不再是「绝不否决任何调用」：
-     * 鲸落那种一字不差刷 39 次，光提醒改不了循环（1.1.57）。被拦 id 必须在
-     * 并行层划分**之前**算出来，否则会被 executeBatch 内部跑掉，循环里拦不住。
+     * 【1.1.69 全面重做·重复守卫唯一收集口】
+     * 本批每个调用执行前过一遍 checkBeforeCall（单本账 + 三规则，判据全在
+     * harness/repeat-guard.mjs 里）：命中只拦这一次、合成配对 BLOCKED 结果，
+     * 整轮继续。被拦 id 必须在并行层划分**之前**算出来，否则会被
+     * executeBatch 内部跑掉。提示照收进 _repeatHits，批末一次性注入。
      */
     const _repeatHits = [];
-    const _repeatBlocked = new Map(); /* id -> 拒绝理由（只在命中阈值点那一次进） */
+    const _repeatBlocked = new Map(); /* id -> 拒绝理由 */
     for (const _c of assistantMsg.tool_calls) {
-      const _r = checkRepeat(sessionId, _c.function.name, _c.function.arguments);
-      if (_r && _r.hit && _r.message) _repeatHits.push(_r.message);
-      if (_r && _r.blocked) _repeatBlocked.set(String(_c.id), String(_r.blockReason || ''));
-      /* 【1.1.63·plan 条件豁免】plan 精确道豁免不拦，但连续空查（中间不夹别的
-       * 工具、返回没变、只读查看动作）攒满阈值要在执行前拦下这一次 ——
-       * 控制面在 repeat-guard 里，这里只收结论。必须在 parallelLayers 划分前
-       * 算好（同 _repeatBlocked 一样剥掉，防批内跑掉）。 */
       try {
-        const _pb = checkPlanEmptyStreak(sessionId, _c.function.name, _c.function.arguments);
-        if (_pb && _pb.blocked) {
-          if (_pb.message) _repeatHits.push(_pb.message);
-          _repeatBlocked.set(String(_c.id), String(_pb.blockReason || ''));
+        const _r = checkBeforeCall(sessionId, _c.function.name, _c.function.arguments);
+        if (_r && _r.blocked) {
+          if (_r.message) _repeatHits.push(_r.message);
+          _repeatBlocked.set(String(_c.id), String(_r.blockReason || ''));
         }
-      } catch { /* 空查判定自己出问题，绝不能连累干活 */ }
-      /* 【1.1.68 加】同结果反复刷（futile 轨迹尾部同指纹）也执行前拦单次——
-       * 2026-12-28 实测同一批工具每 10 秒重发、futile count=9 ratio=1 仍只提醒不拦。 */
-      try {
-        const _fs = checkFutileStreak(sessionId, _c.function.name);
-        if (_fs && _fs.blocked) {
-          if (_fs.message) _repeatHits.push(_fs.message);
-          _repeatBlocked.set(String(_c.id), String(_fs.blockReason || ''));
-        }
-      } catch { /* 判据出错绝不能连累干活 */ }
+      } catch { /* 守卫自己出问题，绝不能连累干活 */ }
     }
     const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
       .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id)) && !_repeatBlocked.has(String(c.id))))
@@ -3069,17 +3046,16 @@ for (let round = 0; round < config.maxRounds; round++) {
         continue;
       }
       /**
-       * 【2026-12-28 1.1.57·拦单次重复调用】精确重复撞上阈值点（3/5/8）那一次：
-       * 不执行，但必须回一条配对工具结果 —— 悄悄跳过模型只会原样重发。
-       * 与上面截断拦截同一个先例（合成结果 + continue），区别只在理由。
-       * 这一条不算真实工具执行：不计 toolCallCount、不进 _roundToolNames、
-       * 不喂结果指纹（那道账看的是「真跑过拿到了什么」）。整轮继续往下走。
+       * 【1.1.69】重复守卫拦单次：不执行，但必须回一条配对工具结果 ——
+       * 悄悄跳过模型只会原样重发。与上面截断拦截同一先例（合成结果 + continue），
+       * 区别只在理由。被拦那次没真跑过，不记账（账只看真跑完拿到了什么）。
+       * 整轮继续往下走。
        */
       if (_repeatBlocked.has(String(call.id))) {
-        const _why = _repeatBlocked.get(String(call.id)) || '这一次没执行：与前面的调用完全相同，已达提醒阈值。';
+        const _why = _repeatBlocked.get(String(call.id)) || '这一次没执行：与前面的调用重复。';
         const _now = Date.now();
         onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: _now });
-        messages.push({ role: 'tool', tool_call_id: call.id, content: 'BLOCKED: ' + _why });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: 'Tool call blocked by PreToolUse hook: ' + _why });
         onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok: false, output: _why, ts: _now });
         continue;
       }
@@ -3378,24 +3354,9 @@ for (let round = 0; round < config.maxRounds; round++) {
         ...(_durMs ? { _durMs } : {}),
       });
       onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot, ms: _durMs });
-      /* 【2026-11-27 恢复】把这次成败记进重复检测：近似循环的判据是「失败之后改一点点再试」。 */
-      try { noteToolResult(sessionId, call.function.name, Boolean(ok)); } catch { /* 记账失败不影响干活 */ }
-      /**
-       * 【1.1.33 加·把结果指纹空转检测接回主循环】
-       *
-       * checkFutileResult（harness/repeat-guard.mjs）早就写好了：按「会话+工具」记结果指纹，
-       * 窗口内重合 ≥80% 达 4 次就报「你在反复拿同一批东西」。可它**只定义、没调用** ——
-       * 主人报「一直读文件、看文件，不动手」时它一次都没响过。
-       * 现在每跑完一个工具就判一次，命中就并入本批 _repeatHits，跟其他重复提示一起注入
-       * （本道只提醒不拦，形制同 buildMessage：_internal + _dropRetryHint）。
-       * 【1.1.57】拦截面只挂精确命中那一道，这道维持只提醒。
-       * 【1.1.63 例外】plan 连续空查另走执行前判定（checkPlanEmptyStreak，收集段），
-       * 本道对 plan 仍是只提醒（指纹轨迹照常记，是上面那条窄路的数据来源）。
-       */
-      try {
-        const _fut = checkFutileResult(sessionId, call.function.name, toolContent);
-        if (_fut && _fut.message) _repeatHits.push(_fut.message);
-      } catch { /* 空转检测自己出问题，绝不能拖垮干活 */ }
+      /* 【1.1.69 全面重做】唯一的记账口：这笔真跑完的调用记进重复守卫账本
+       * （工具+参数 key、结果指纹、成败、状态水位），执行前判定全靠它。 */
+      try { noteResult(sessionId, call.function.name, call.function.arguments, output, Boolean(ok)); } catch { /* 记账失败不影响干活 */ }
       /**
        * 一个工具跑完就检查一次「是不是被叫停了」。
        *

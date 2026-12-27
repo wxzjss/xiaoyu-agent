@@ -113,9 +113,12 @@ const niceBody = extractFn(uiSrc, 'niceTool');
 const cmdBody = extractFn(uiSrc, 'niceCommand');
 const argsBody = extractFn(uiSrc, 'toolArgsOf');
 const selfNoteSrc = extractFn(uiSrc, 'toolSelfNote');
+/* 【1.1.52 起】niceTool 里调 niceMcpTool（MCP 工具名拆中文）—— 漏拼它 eval
+ * 就 ReferenceError，行为断言全跳过、门禁假绿（本轮抓到）。一并抽进来。 */
+const mcpBody = extractFn(uiSrc, 'niceMcpTool');
 const niceTable = /const TOOL_NICE = \{[\s\S]*?\n\};/.exec(uiSrc);
 const evalSrc = (niceTable ? niceTable[0] : 'const TOOL_NICE = {};') + '\n'
-  + argsBody + '\n' + cmdBody + '\n' + selfNoteSrc + '\n' + niceBody + '\n'
+  + (mcpBody ? mcpBody + '\n' : '') + argsBody + '\n' + cmdBody + '\n' + selfNoteSrc + '\n' + niceBody + '\n'
   + 'return { niceTool, niceCommand, toolArgsOf };';
 let api = null;
 try {

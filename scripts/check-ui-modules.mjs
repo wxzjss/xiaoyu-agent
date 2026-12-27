@@ -35,9 +35,16 @@ for (const f of UI) {
  * 它就该用普通 script 引入 —— 这不是「残留」，是构建产物的正确加载方式。
  * 仍然禁止的是：把**模块源**（chat/hub/sessions）用普通 script 引进来（那样会把
  * 模块作用域搞混、函数变成 undefined）。
- * 判据：所有普通 `/ui/*.js` 的引用，必须都是 `*.bundle.js`。 */
+ * 判据：所有普通 `/ui/*.js` 的引用，必须都是 `*.bundle.js`。
+ * 【2026-12-28 订正】qq.js 自身的设计就是经典脚本（2026-12-25 从内联拆出，
+ * 靠与主脚本共享全局词法环境），它的文件头就是写给「经典脚本」加载的——
+ * 判据原意是防「模块源被普通 script 引」，不是否定 qq.js 的设计。
+ * 把 qq.js 列进明示豁免名单（与 bundle 同级），判据仍然守两件事：
+ * ① 名单之外的普通 script 残留照报；② qq.js 必须真的存在且真被普通 script 引，
+ * 否则下面那条会自己跳起来说明豁免已过期。 */
+const PLAIN_OK = new Set(['qq.js']);
 const plainUi = [...html.matchAll(/<script src="\/ui\/([^"]+\.js)"><\/script>/g)].map((m) => m[1]);
-const plainBad = plainUi.filter((f) => !/\.bundle\.js$/.test(f));
+const plainBad = plainUi.filter((f) => !/\.bundle\.js$/.test(f) && !PLAIN_OK.has(f));
 t.ok('没有残留的普通 <script src="/ui/…">（构建产物除外）', plainBad.length === 0,
   '这些还用普通 script 引：' + plainBad.join(', '));
 t.ok('构建产物是普通 script 引入的（bundle 不是 ES 模块）',

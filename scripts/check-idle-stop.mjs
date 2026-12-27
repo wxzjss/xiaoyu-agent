@@ -7,13 +7,17 @@
  *               检测到提醒写文件自证，提醒满次仍不写才停。
  * 主人判定 v2「还是会误检测」（正常长活里反复读同一文件、状态句重样被误刹）→ 本轮再次整道删除。
  *
- * 本门禁守四件事：
+ * 【1.1.69 全面重做后补守】重复守卫四道叠加判定（精确重复 / 近似循环 / 结果指纹 /
+ * plan 状态冷却）已连坐全删，新机制是单本账 + 三规则 + 统一拦单次
+ * （harness/repeat-guard.mjs 的 checkBeforeCall / noteResult）。
+ *
+ * 本门禁守：
  *   ① harness/idle-stop.mjs 模块文件已删，harness/index.mjs 不再导出它；
  *   ② agent.mjs 不再 import / 不再接线（createIdleGuard / _idleGuard / idleStopped 全无）；
  *   ③ src 与 public 静态代码里不得再出现空转自动停的文案（判空转 / 自动停在这儿了 / 空转刹停等）
  *      —— 注释里「已删除」说明除外（stripped 后的注释不算）；
  *   ④ 时间闸 TURN_WALL_LIMIT_MS 仍在（跑太久由它停，与「空转检测」是两回事）；
- *      repeat-guard 三道「只提醒不否决」仍在（精确重复 / 近似循环 / 结果指纹空转）。
+ *      新重复守卫唯一入口在（checkBeforeCall / noteResult）；旧四道判据不得回潮。
  */
 import './_isolate-env.mjs';
 import fs from 'node:fs';
@@ -58,15 +62,20 @@ t.ok('① harness/idle-stop.mjs 模块文件已不存在', !fs.existsSync(path.j
   }
 }
 
-/* ── ④ 时间闸与三道只提醒检测仍在 ── */
+/* ── ④ 时间闸与新重复守卫仍在；旧四道不得回潮 ── */
 {
   const code = strip(readSafe('src/agent.mjs') || '');
   t.ok('④ 长任务时间闸 TURN_WALL_LIMIT_MS 仍在', /TURN_WALL_LIMIT_MS/.test(code));
-  t.ok('④b 重复检测三道仍在（checkRepeat / checkFutileResult / noteToolResult）',
-    /checkRepeat/.test(code) && /checkFutileResult/.test(code) && /noteToolResult/.test(code));
-  const rg = readSafe('src/harness/repeat-guard.mjs') || '';
-  t.ok('④c repeat-guard 模块仍在（三道检测在；1.1.57 起精确道可拦单次但不杀整轮）',
-    /checkFutileResult/.test(rg) && /checkRepeat/.test(rg));
+  t.ok('④b 新重复守卫唯一入口在（checkBeforeCall / noteResult）',
+    /checkBeforeCall/.test(code) && /noteResult/.test(code));
+  const rgRaw = readSafe('src/harness/repeat-guard.mjs') || '';
+  t.ok('④c repeat-guard 模块仍在且只剩新入口（四道旧判据已删）',
+    /checkBeforeCall/.test(rgRaw) && /noteResult/.test(rgRaw)
+      && !/checkFutileResult|checkPlanEmptyStreak|checkFutileStreak|noteToolResult/.test(strip(rgRaw)));
+  /* 旧四道函数名不得在 agent 静态代码里回潮（checkRepeat 子串会误命中 checkBeforeCall 吗？
+   * checkRepeat 不是 checkBeforeCall 的子串，安全） */
+  t.ok('④d agent 里旧四道判据名全无（checkRepeat 等不得回潮）',
+    !/checkRepeat\b|checkFutileResult|checkPlanEmptyStreak|checkFutileStreak|noteToolResult/.test(code));
 }
 
 t.done();

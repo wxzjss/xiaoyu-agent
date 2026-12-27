@@ -33,6 +33,9 @@ import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
 /* 【2026-12-06 加】删会话要清「压缩史」那本账（按会话 id 一个文件）。
  * 不清就是孤儿，且 id 复用时会串到新会话头上（见 forgetCtxLive 的注释）。 */
 import { forgetCtxLive } from './ctx-live.mjs';
+/* 【2026-12-28 补】删会话要清 repeat-guard 的重复调用账（repeat-ledger.json，按会话为键）。
+ * 不清的话 id 复用时新会话顶着上一个会话的重复计数开口。 */
+import { forgetRepeatSession } from './harness/repeat-guard.mjs';
 /* 【2026-11-19 加】工具「正在跑」的落盘账。历史不是唯一证据 —— 整轮没落盘时
  * 只有这本账知道「她刚才调过什么」。见 src/tool-journal.mjs 顶部注释。 */
 import { liveTools } from './tool-journal.mjs';
@@ -487,6 +490,9 @@ function forgetEverythingAboutSession(id) {
    * 静态哨兵扫 `x[sessionId] =` 扫不到它 —— 是新写的那条门禁当场抓出来的。
    * 不清的后果：id 复用之后新会话一开口，实况块就说「你已经压过 5 次」。 */
   step('ctx-live', () => forgetCtxLive(id));              // 上下文实况 / 压缩史
+  /* 【2026-12-28 补】重复调用账（repeat-ledger.json）：按会话为键的落盘账，
+   * 删会话不清就是永久孤儿，id 复用时新会话顶着旧计数开口。 */
+  step('repeat-ledger', () => forgetRepeatSession(id));   // 重复调用检测账本
   return done;
 }
 

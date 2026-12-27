@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.69
+
+- **改·电脑版防空转全面重做（删四道判据旧机制，改为单本账+三规则统一拦单次）**：按主人指示把旧精确重复/结果指纹/plan冷却/checkFutileStreak与“只提醒不拦”的灰色地带全部删掉，`src/harness/repeat-guard.mjs` 收口为每会话单本轨迹账（最多40笔真实执行调用，落盘`.state/repeat-ledger.json` v2，含seq/stateSeq水位），只保留执行前`checkBeforeCall`与执行后`noteResult`两个入口。规则一同参自状态变更后第3次拦（写类同key全轨迹计数拦同文件同内容重复写）；规则二同工具指纹尾3笔全同且全在状态水位后第4次拦；规则三同工具连续失败近似参数拦。命中均合成配对工具结果并继续整轮，不自动停轮；唯一例外`watch_worker`。`src/agent.mjs`删除四处散布旧判定接线，统一为收集判定、剥层、合成结果、跑完记账。阻断文案对齐Codex口径：`Tool call blocked by PreToolUse hook: ...`，保留配对`tool_call_id`。
+- **补·删会话时同步清重复账**：`src/server.mjs`的统一清理入口新增`forgetRepeatSession(id)`调用，`repeat-guard.mjs`新增`forgetRepeatSession`删内存轨迹并落盘；`src/persist.mjs forgetPersistSession`补`copy`表认账。避免会话删除后状态残留及id复用串账。
+- **修·既有门禁红项**：重生成`persona/FACTORY-PROMPT.md`出厂快照；`check-ai-flavor`的SCHEMA_VERSION断言由钉死6改为≥6（当前7）；`check-tool-self-desc`补抽`niceMcpTool`避免ReferenceError假跳过；`check-ui-modules`明示`qq.js`经典脚本豁免；`check-release-assets-safety`夹具对齐2026-12-23草稿续传口径（同名尺寸不符删掉重传、尺寸一致跳过、失败重试耗尽再报错）。
+- **文档·新增Codex对齐差异表**：`docs/Codex对齐差异表.md`逐项对照系统提示词/消息显示/上下文压缩/主循环续跑/权限/落盘，地基向Codex、小鱼特色（人设、视频背景、Tab灰字、主人原话逐字、folded原文、思考档位探测、防空转单本账）保留在骨架之上；append落盘迁移仍按#488/#499单独立项，未混入本版。
+- **验证**：本版相关门禁全绿：`check-repeat-guard 47/47`、`check-futile-guard`、`check-idle-stop`、`check-flex-adapt`、`check-session-forget 79/79`、`check-ai-flavor 47/47`、`check-factory-prompt 19/19`、`check-tool-self-desc 21/21`、`check-ui-modules 23/23`、`check-release-assets-safety`、`check-autonomy`、`check-path-hint`。全量回归379/398基线中剩余既有红为live/消息顺序/颜色等独立缺陷，本版未顺手扩大改动面，差异表已登记。
+- **手机版** 仅版本号对齐（versionCode 95 / 1.1.69），防空转逻辑未同步（主人明确本轮只处理电脑版）。
+
 ## 1.1.68
 
 - **修·空转复发口子（超阈值放行 + 同结果刷不拦）**：2026-12-27 23:56–23:58【鲸落修复鱼】新会话 `smy60f9fkyw9j` 又空转：每 ~10 秒原样重发同一批调用（`list_dir "."`、`know_search`、`list_workers`、`mcp__blender__get_addon_status`、`run_command` 及换着 limit 重读三个 9–28MB 大文件），拦截留痕 142 条（exact blocked 16、planEmptyStreak blocked 25、futile 提醒 98 条 blocked=0）。根因两条：① 精确道 `threshold = [3,5,8].find(t => t === count)` 只在第 3/5/8 次命中，**第 9 次起找不到阈值直接放行**；② 结果指纹道历来只提醒不拦，提醒还是一次性 `_dropRetryHint` 在长上下文里被冲掉。叠加 `sub.vankit.top` 连报 11 次 HTTP 502、子 worker「素体鱼」因 502 失败。

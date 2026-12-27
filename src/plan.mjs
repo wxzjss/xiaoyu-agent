@@ -1187,7 +1187,7 @@ export function progressBlock(key = 'default') {
      * 一圈再查。规矩补两句：① 状态没变别再 view（这里看得到全量，刚看过
      * 且没变化时再查纯属空转，程序会拦单次）；② 被外部工具卡住先说清
      * 卡点、走替代路径，别靠反复刷新清单等思路自己回来。判据在
-     * repeat-guard 的 checkPlanEmptyStreak（状态无变化冷却），本段只管文案。 */
+     * repeat-guard 的规则二「状态无变化」（同工具指纹尾部全同且状态零变化拦单次），本段只管文案。 */
     + '\n【状态没变就别再查】上面的清单状态已给全；刚看过且没变化时别再 plan view——查了也白查，程序会拦下那一次。'
     + '\n被外部工具卡住（连不上、报错、缺依赖）先说清卡点、走替代路径（改用本机命令/脚本/别的工具），别靠反复刷新清单等思路自己回来。';
   if (body.length + TAIL.length > MAX_PROMPT_CHARS) body = body.slice(0, MAX_PROMPT_CHARS - TAIL.length) + '…';

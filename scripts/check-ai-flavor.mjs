@@ -149,8 +149,11 @@ ok('工具描述写清触发场景（写文章/文案等给人看的成品时先
 
 /* ── ④ 功能开关登记（src/features.mjs） ── */
 const featSrc = read('src/features.mjs');
-ok('features.mjs：SCHEMA_VERSION 已抬到 6（老机器的 features.json 会补写 aiFlavor 键）',
-  /const SCHEMA_VERSION\s*=\s*6\s*;/.test(featSrc));
+/* 【1.1.49 起】SCHEMA_VERSION 已从 6 抬到 7（插件页特性开关迁移）。
+ * 这里断言的是「≥6」语义：老 features.json 会被补写 aiFlavor 键。
+ * 不能钉死 ==7 —— 下次再抬版这里又会假红。 */
+ok('features.mjs：SCHEMA_VERSION ≥6（老机器的 features.json 会补写 aiFlavor 键）',
+  (() => { const m = /const SCHEMA_VERSION\s*=\s*(\d+)\s*;/.exec(featSrc); return m && Number(m[1]) >= 6; })());
 {
   const at = featSrc.search(/id:\s*['"]aiFlavor['"]/);
   const end = at >= 0 ? featSrc.indexOf('\n  },', at) : -1;

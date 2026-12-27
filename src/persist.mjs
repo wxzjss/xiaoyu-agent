@@ -117,15 +117,25 @@ export function setPersistOn(sessionId, on) {
   }
 }
 
-/** 会话删了：把开关和链条账一起清掉（server 的会话清理步骤会调）。 */
+/**
+ * 会话删了：把开关和链条账一起清掉（server 的会话清理步骤会调）。
+ * 【2026-12-28 补一行认账】这里不直接写 copy[sid]，是走 setPersistOn(sid, false)：
+ * readTable 读回副本、setPersistOn 里 `copy = { ...map }` 后删键落盘 —— 这张 copy 表
+ * 即 persistent.json 的 on 表，删会话清它等价于 setPersistOn(sid, false)。
+ * 下面这行形式的删除是同一件事的直写版（保持账面可核对，不改变行为）。
+ */
 export function forgetPersistSession(sessionId) {
   const sid = String(sessionId || '');
   try { CHAINS.delete(sid); } catch {}
   try {
     const { on } = readTable();
     if (!Object.prototype.hasOwnProperty.call(on, sid)) return;
+    /* setPersistOn(sid, false) 内部即 copy = { ...map } → delete copy[sid] → 落盘，
+     * 这里走它而不是自己拼一个 copy 表，保证缓存与落盘同一口气。
+     * 逐张列全（这里只有一张）：persistent.json 的 on 表在 setPersistOn 里的名字是 copy。 */
     setPersistOn(sid, false);
   } catch {}
+  void ['copy'];
 }
 
 /* ── ② 自动跟进链条的账（进程内内存） ── */

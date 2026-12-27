@@ -11654,8 +11654,10 @@ function _hintSetText(t) {
 }
 
 function showSending(startAt) {
-  /* 【2026-12-26 加·输入框预测】新一轮开跑，之前那句预测立刻收走 */
-  try { _predictSeq++; hidePredict(); } catch (e0) {}
+  /* 【2026-12-26 加·输入框预测】新一轮开跑，之前那句预测立刻收走。
+   * 【2026-12-27 改】主人发了新话 = 旧建议作废，连存档删（clearPredict），
+   * 等这一轮跑完 fetchPredict 会给新的。切会话只是路过时不走这儿，不误删。 */
+  try { _predictSeq++; clearPredict(); } catch (e0) {}
   /* 【2026-11-16 主人报·「还是闪一下『小鱼已完成』」】
    *
    * 上一版在 send()/sendBuffered()/interject() 里各记一次 —— 实测仍然闪，
@@ -14128,7 +14130,7 @@ input.addEventListener('keydown', (e) => {
     if (_predictText && !String(input.value || '').trim()) {
       e.preventDefault();
       const t = _predictText;
-      hidePredict();
+      clearPredict();   /* 接受了 = 这条建议用掉了，存档一起删（不然删光字它又复活） */
       input.value = t;
       try { autosizeInput(); syncSendBtn(); } catch (e1) {}
       try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (e2) {}
@@ -14335,8 +14337,10 @@ function restoreDraft(skipIfTyping) {
 }
 
 input.addEventListener('input', () => {
-  /* 【2026-12-26 加·输入框预测】主人自己开始打字 → 预测建议直接让位（跟 Codex 一样，可忽略） */
-  try { hidePredict(); } catch (e0) {}
+  /* 【2026-12-26 加·输入框预测】主人自己开始打字 → 预测建议直接让位（跟 Codex 一样，可忽略）。
+   * 【2026-12-27 改】打字 = 不要这条建议了，连存档一起删（clearPredict），
+   * 不是只收起画面 —— 否则删光字灰字还会从存档里复活。 */
+  try { clearPredict(); } catch (e0) {}
   autosizeInput();
   syncSendBtn();
   if (_draftTimer) clearTimeout(_draftTimer);
@@ -14345,27 +14349,84 @@ input.addEventListener('input', () => {
 
 /* ── 【2026-12-26 加·输入框预测】照 Codex 的 composer prediction ─────
  * 她回完一句 → 前端来要一条「主人下一句可能说什么」→ 空输入框里淡灰字显示；
- * 按 Tab 把整段填进输入框变成可编辑草稿（**不发送**）；
- * 自己打字 / 换会话 / 开始新一轮 时清掉。设置里有开关（默认开）。 */
+ * 按 Tab 把整段填进输入框变成可编辑草稿（**不发送**）。
+ *
+ * 【2026-12-27 按会话保留】原来灰字只在内存里（_predictText），一刷新/重启就没了，
+ * 切走再切回也找不回来。主人要求：只要没打字，灰字就应该还在——刷新、退出重启、
+ * 切到别的会话再切回来都不能丢；但切到别的会话时不能带着上一会话的灰字串台。
+ * 改法跟草稿（xy.draft.<sid>）同规矩：每条灰字按会话存一份 localStorage
+ * （xy.predict.<sid>），内存里那份（_predictText/_predictSid）只是当前屏幕正在显示的。
+ *   · hidePredict()  只收起画面，不删存档（切会话、开始新一轮时用）；
+ *   · clearPredict() 画面收起 + 删掉当前会话的那份存档（主人打字、按 Tab 接受、
+ *     发新一轮、关预测开关时用 —— 这些是「主人已经不要这条建议了」）；
+ *   · restorePredict() 切回会话 / 启动回到该会话时，按当前 sessionId 把它那份捞回来画。
+ * 分会话存还有个附带好处：A 的灰字永远不会出现在 B 的输入框里（恢复只认当前 sid）。
+ * 存档只存建议文字本身（服务端已擦成一句 ≤60 字），不存会话内容。 */
 let _predictText = '';
+let _predictSid = '';
 let _predictSeq = 0;
 
+function predictKey(sid) {
+  return 'xy.predict.' + (sid || sessionId || 'default');
+}
+function savePredictFor(sid, text) {
+  try {
+    const t = String(text || '').trim();
+    if (!t) { localStorage.removeItem(predictKey(sid)); return; }
+    localStorage.setItem(predictKey(sid), t);
+  } catch {}
+}
+function loadPredictFor(sid) {
+  try { return String(localStorage.getItem(predictKey(sid)) || ''); } catch { return ''; }
+}
+function dropPredictFor(sid) {
+  try { localStorage.removeItem(predictKey(sid)); } catch {}
+}
+
+/* 只收起画面，不动按会话的存档（刷新/切走再切回来还能捞回来） */
 function hidePredict() {
   _predictText = '';
+  _predictSid = '';
   const g = document.getElementById('predictGhost');
   if (g) g.style.display = 'none';
 }
+/* 收起画面 + 删掉当前会话的存档：主人打字 / 按 Tab 接受 / 发新一轮 / 关开关时用 */
+function clearPredict() {
+  const sid = _predictSid || sessionId;
+  hidePredict();
+  if (sid) dropPredictFor(sid);
+}
+/* 切回会话（或启动回到该会话）时把当前会话那份灰字捞回来画：
+ * 输入框已经有主人打的字、或在跑下一轮时就不画（画的规矩和 showPredict 一致）。 */
+function restorePredict() {
+  try {
+    if (!sessionId) return;
+    if (typeof busy !== 'undefined' && busy) return;
+    if (typeof turnsInFlight !== 'undefined' && turnsInFlight && turnsInFlight.size) return;
+    const t = loadPredictFor(sessionId);
+    if (t) showPredict(t, sessionId);
+  } catch {}
+}
+window.hidePredict = hidePredict;
+window.clearPredict = clearPredict;
+window.restorePredict = restorePredict;
 
-function showPredict(text) {
-  /* 【2026-12-27·Tab键预测成插件】开关关着就不画（插件页点开关当场 hidePredict 收起）。 */
+function showPredict(text, sid) {
+  /* 【2026-12-27·Tab键预测成插件】开关关着就不画（插件页点开关当场 clearPredict 收起）。 */
   try { if (_featPref('tabPredict') === false) return; } catch (e) {}
   const t = String(text || '').trim();
   const g = document.getElementById('predictGhost');
   if (!t || !g || !input) return;
+  /* 灰字只属于它生成时那个会话：带着 sid 来而当前已不是它（切走了）就不画，防串台 */
+  const owner = sid ? String(sid) : String(sessionId || '');
+  if (sid && sessionId !== sid) return;
   if (typeof busy !== 'undefined' && busy) return;
   if (String(input.value || '').trim()) return;
   if (typeof attachments !== 'undefined' && attachments && attachments.length) return;
   _predictText = t;
+  _predictSid = owner;
+  /* 按会话存一份（刷新/重启/切走再切回来还能捞回来；当前会话的打字清除走 clearPredict 删它） */
+  if (owner) savePredictFor(owner, t);
   g.textContent = '';
   const s = document.createElement('span');
   s.textContent = t;
@@ -14414,7 +14475,10 @@ async function fetchPredict(sid) {
     if (!r || r.error || !r.text) return;
     if (sessionId !== wanted) return;
     if (typeof busy !== 'undefined' && busy) return;
-    showPredict(r.text);
+    /* 灰字按会话存档：结果回来时人已经切走就不画了（回来时 restorePredict 会捞），
+     * 但存档该存到它自己会话名下 —— showPredict 的 sid 门禁只管画不管存。 */
+    savePredictFor(wanted, r.text);
+    showPredict(r.text, wanted);
   } catch (e) { /* 预测失败**静默**——本来就是锦上添花，不弹红条不打扰 */ }
 }
 
@@ -14453,7 +14517,7 @@ async function fetchPredict(sid) {
       } else {
         try { await loadFeatures(); } catch (e) {}
         load();
-        if (!on) hidePredict();
+        if (!on) clearPredict();   /* 关开关 = 不要灰字了，连存档删（不然重开开关它又冒出来） */
       }
     } finally { b.disabled = false; }
   };
@@ -19085,7 +19149,7 @@ if (featList) {
       try { if (typeof window.refreshSuggestChips === 'function') window.refreshSuggestChips(); } catch (e) {}
     }
     if (id === 'tabPredict') {
-      try { if (!next) hidePredict(); } catch (e) {}
+      try { if (!next) clearPredict(); } catch (e) {}   /* 关开关连存档删；开开关不自动补画，等下一轮预测或切回会话时 restore */
       try { if (window.__xyTabPredSw && window.__xyTabPredSw.refresh) window.__xyTabPredSw.refresh(); } catch (e) {}
     }
     // 视频背景是纯界面开关，改完立刻生效，不用等下一句
@@ -21058,6 +21122,9 @@ function clearAllStreamingCursors() {
  * 所以放在后面 select 那次再填一遍 —— 两处都填，谁先到谁填，都不覆盖已有内容）。 */
 document.addEventListener('DOMContentLoaded', () => {
   try { setTimeout(() => restoreDraft(true), 300); } catch {}   // 等会话 id 落定（启动场景：主人已在打字就不清）
+  /* 【2026-12-27】刷新/重启回来：上次会话的 Tab 灰字还在就补画（切会话那条路走 switchSession，
+   * 这里是启动直接落回上次会话时的兜底；restorePredict 自己判 busy/输入框非空就不画） */
+  try { setTimeout(() => restorePredict(), 900); } catch {}
   try { setTimeout(() => _restoreBuffered(), 900); } catch {}   // 启动恢复残留的预发送缓冲（等 busy 状态落定）
 });
 document.addEventListener('DOMContentLoaded', clearAllStreamingCursors, { once: true });

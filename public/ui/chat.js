@@ -487,6 +487,10 @@ export async function switchSession(id, opts) {
   try {
     window.dispatchEvent(new CustomEvent('xy:session-switch'));
   } catch {}
+  /* 【2026-12-27 改·Tab灰字按会话保留】切会话开始先把当前灰字收起（只收起画面，
+   * 存档留在原会话名下不删）；切完在 restoreDraft 后调 restorePredict 把目标会话
+   * 自己那份捞回来。只认当前 sessionId 恢复，别会话的灰字不会串进来。 */
+  try { if (typeof window.hidePredict === 'function') window.hidePredict(); } catch {}
   // 换会话 = 换了一份历史，球的数必须跟着换（先清掉旧数字，别让上一份的残留骗人）
   /**
    * 【2026-10-26 主人报：批量删除开了之后，关掉会话、下次打开还是启用状态】
@@ -622,6 +626,9 @@ export async function switchSession(id, opts) {
   window.sessionTitle = r.session.title;
   localStorage.setItem(window.STORE_KEY, window.sessionId);
   try { if (typeof window.restoreDraft === 'function') window.restoreDraft(); } catch { /* 恢复失败就当空白 */ }
+  /* 【2026-12-27】草稿捞完再捞灰字：草稿非空（该会话还有没发出去的字）时 restorePredict
+   * 自己就不画，不会压在草稿上。busy 中（该会话在跑）也不画，等跑完 fetchPredict 给新的。 */
+  try { if (typeof window.restorePredict === 'function') window.restorePredict(); } catch {}
   window.paintSessNow();
   window.paintMemoryFlag(r.memory); // 换会话，顶栏的记忆小字也要跟着换
   // 小鱼/小鲸在不在场也是按会话的 —— 但 2026-11-02 顶栏那两颗按钮删了之后，

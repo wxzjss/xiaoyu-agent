@@ -162,12 +162,24 @@ try {
     const tabSeg = (html.match(/e\.key === 'Tab' && !e\.shiftKey[\s\S]{0,600}?return;\s*\}/) || [''])[0];
     ok('Tab 接受后只填草稿、不调用 send/interject', tabSeg.length > 0 && !/send\(|interject\(/.test(tabSeg), tabSeg.slice(0, 80));
   }
-  ok('打字即隐藏预测', /input\.addEventListener\('input', \(\) => \{[\s\S]{0,200}hidePredict\(\)/.test(html));
+  ok('打字即隐藏预测', /input\.addEventListener\('input', \(\) => \{[\s\S]{0,260}clearPredict\(\)/.test(html));
   ok('轮末触发了预测请求', /fetchPredict\(_predSid\)/.test(html) && html.includes("fetch('/api/predict'"));
   ok('设置里有预测开关，且与插件页同一颗（走 featSetFeature）', html.includes('id="predSw"') && html.includes("featSetFeature('tabPredict'"));
   ok('预测开关关着就不请求（_featPref 门禁）', /_featPref\('tabPredict'\) === false/.test(html));
   ok('预测失败静默（不弹红条/不 alert）', !/fetchPredict[\s\S]{0,500}alert\(/.test(html));
-  ok('切换会话时清掉旧预测', /__xySetSessionId[\s\S]{0,260}hidePredict\(\)/.test(html));
+  ok('切换会话时只收起画面、不删存档（hidePredict 不碰 localStorage）', /__xySetSessionId[\s\S]{0,260}hidePredict\(\)/.test(html) && !/function hidePredict\(\) \{[\s\S]{0,400}localStorage/.test(html));
+
+  /* 【2026-12-27 按会话保留】主人要求：没打字灰字就一直在（刷新/重启/切回不丢），
+   * 切到别的会话不串台。钉住新口径：按会话存档、切回恢复、启动恢复、打字/接受/关开关删存档。 */
+  console.log('〔五之二、Tab灰字按会话保留（刷新/重启/切回不丢、切走不串）〕');
+  const chatJs = fs.readFileSync(join(ROOT, 'public', 'ui', 'chat.js'), 'utf8');
+  ok('灰字按会话存 localStorage（xy.predict.<sid>）', /'xy\.predict\.'/.test(html) && /localStorage\.setItem\(predictKey\(sid\)/.test(html));
+  ok('showPredict 落档且带会话门禁（sid 对不上当前会话不画、存）', /function showPredict\(text, sid\)/.test(html) && /sessionId !== sid/.test(html) && /savePredictFor\(owner, t\)/.test(html));
+  ok('fetchPredict 结果先按会话落档再画（人切走也存得到、切回捞）', /savePredictFor\(wanted, r\.text\)[\s\S]{0,120}showPredict\(r\.text, wanted\)/.test(html));
+  ok('clearPredict 删存档（打字/Tab接受/发新轮/关开关都走它）', /function clearPredict\(\)[\s\S]{0,300}dropPredictFor\(sid\)/.test(html) && /clearPredict\(\)/.test(html));
+  ok('切会话开头只收起、切完恢复目标会话灰字（chat.js 接线）', /hidePredict/.test(chatJs) && /restorePredict/.test(chatJs) && /restoreDraft[\s\S]{0,400}restorePredict/.test(chatJs));
+  ok('启动恢复上次会话灰字（DOMContentLoaded 兜底）', /restorePredict\(\)/.test(html) && /xy\.predict\./.test(html));
+  ok('关预测开关连存档删（#predSw 与插件页两处都走 clearPredict）', (html.match(/clearPredict\(\)/g) || []).length >= 4);
 
   console.log('〔六、接着可以问 / Tab键预测成插件页开关（2026-12-27 主人要求）〕');
   const featSrc = fs.readFileSync(join(ROOT, 'src', 'features.mjs'), 'utf8');
@@ -185,7 +197,7 @@ try {
   ok('种子逻辑在：只认老 predict.json 里 enabled===false', /legacy\.enabled === false/.test(featSrc));
   ok('前端建议行整行受开关控（refresh 先判 _featPref）', /_featPref\('suggestChips'\) !== true[\s\S]{0,120}wrap\.hidden = true/.test(html));
   ok('前端要建议前先过开关（askTips 不关不发）', /_featPref\('suggestChips'\) !== true\) return/.test(html));
-  ok('插件页点开关当场刷新两颗（不装等下一句）', /featList\.addEventListener[\s\S]{0,3000}id === 'suggestChips'[\s\S]{0,120}refreshSuggestChips/.test(html) && /id === 'tabPredict'[\s\S]{0,200}hidePredict\(\)/.test(html));
+  ok('插件页点开关当场刷新两颗（不装等下一句）', /featList\.addEventListener[\s\S]{0,3000}id === 'suggestChips'[\s\S]{0,120}refreshSuggestChips/.test(html) && /id === 'tabPredict'[\s\S]{0,200}clearPredict\(\)/.test(html));
 
   PASS_ALL = fail === 0;
 } catch (err) {

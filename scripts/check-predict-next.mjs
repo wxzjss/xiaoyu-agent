@@ -5,7 +5,7 @@
  *   · 行为：从会话消息摘上下文（只读、不碰工具消息/程序插入语），
  *           真发一次到本地假网关（全程不联网），回来的建议被擦成一句干净的话；
  *           会话对象一个字都没被改；请求里不带 tools。
- *   · 开关：.state/predict.json 默认开、可关、能存住（隔离在临时目录）。
+ *   · 开关：真相在 features 的 tabPredict（插件页，默认开；.state/predict.json 只作存量种子）。
  *   · 接线：服务端两条接口都在；前端有预测浮层、Tab 填入（不发送）、打字清掉、设置开关、轮末触发。
  *
  * 跑法：node scripts/check-predict-next.mjs
@@ -131,11 +131,20 @@ try {
   ok('请求里带上了会话上下文', Array.isArray(sent.messages) && sent.messages.some((m) => /端口被占了/.test(String(m.content))));
   ok('会话对象一个字节都没被改（不写历史）', JSON.stringify(sess) === before);
 
-  console.log('〔四、开关：默认开、可关、存得住〕');
-  ok('默认开着', mod.getPredictPrefs().enabled === true);
-  ok('关掉能存住', mod.setPredictPrefs({ enabled: false }).enabled === false && mod.getPredictPrefs().enabled === false);
-  ok('不传 enabled 时保持原值', mod.setPredictPrefs({}).enabled === false);
-  ok('再打开', mod.setPredictPrefs({ enabled: true }).enabled === true && mod.getPredictPrefs().enabled === true);
+  console.log('〔四、开关：真相在 features 的 tabPredict（默认开、可关、存得住）〕');
+  const feat = await import(pathToFileURL(join(ROOT, 'src', 'features.mjs')).href);
+  ok('默认开着（features 的 tabPredict）', mod.getPredictPrefs().enabled === true && feat.featureOnFor('', 'tabPredict') === true);
+  feat.setFeature('tabPredict', false);
+  ok('插件页关掉后 getPredictPrefs 跟着关（不再读 .state/predict.json）', mod.getPredictPrefs().enabled === false);
+  feat.setFeature('tabPredict', true);
+  ok('插件页再打开', mod.getPredictPrefs().enabled === true);
+  ok('按会话关：只影响该会话', (() => {
+    feat.setFeatureScoped('tabPredict', false, 'sessA');
+    const a = mod.getPredictPrefs('sessA').enabled === false;
+    const b = mod.getPredictPrefs('sessB').enabled === true;
+    feat.setFeatureScoped('tabPredict', true, 'sessA');
+    return a && b;
+  })());
 
   console.log('〔五、接线：服务端接口 + 前端交互〕');
   const serverSrc = fs.readFileSync(join(ROOT, 'src', 'server.mjs'), 'utf8');
@@ -144,7 +153,8 @@ try {
   ok('服务端有 GET /api/predict/prefs', /req\.method === 'GET' && url\.pathname === '\/api\/predict\/prefs'/.test(serverSrc));
   ok('服务端有 POST /api/predict/prefs', /req\.method === 'POST' && url\.pathname === '\/api\/predict\/prefs'/.test(serverSrc));
   ok('服务端有 POST /api/predict', /req\.method === 'POST' && url\.pathname === '\/api\/predict'/.test(serverSrc));
-  ok('服务端关掉开关时直接回空（不发请求）', /if \(!getPredictPrefs\(\)\.enabled\) return json\(res, 200, \{ ok: true, text: '', disabled: true \}\)/.test(serverSrc));
+  ok('服务端关掉开关时直接回空（不发请求）', /if \(!getPredictPrefs\(sid\)\.enabled\) return json\(res, 200, \{ ok: true, text: '', disabled: true \}\)/.test(serverSrc));
+  ok('老 /api/predict/prefs POST 已转发到 features（两边同一颗开关）', /setFeatureScoped\('tabPredict'/.test(serverSrc));
   ok('预测走非流式 chat，且不传 tools', /chat\(\{\s*messages,\s*sessionId: sid,\s*signal: ctl\.signal,?\s*\}\)/.test(predictSrc) && !/chat\(\{[\s\S]{0,120}tools/.test(predictSrc));
   ok('前端有预测浮层元素', html.includes('id="predictGhost"'));
   ok('前端有 Tab 接受逻辑', /e\.key === 'Tab' && !e\.shiftKey[\s\S]{0,400}input\.value = t;/.test(html));
@@ -154,9 +164,28 @@ try {
   }
   ok('打字即隐藏预测', /input\.addEventListener\('input', \(\) => \{[\s\S]{0,200}hidePredict\(\)/.test(html));
   ok('轮末触发了预测请求', /fetchPredict\(_predSid\)/.test(html) && html.includes("fetch('/api/predict'"));
-  ok('设置里有预测开关', html.includes('id="predSw"') && html.includes("fetch('/api/predict/prefs'"));
+  ok('设置里有预测开关，且与插件页同一颗（走 featSetFeature）', html.includes('id="predSw"') && html.includes("featSetFeature('tabPredict'"));
+  ok('预测开关关着就不请求（_featPref 门禁）', /_featPref\('tabPredict'\) === false/.test(html));
   ok('预测失败静默（不弹红条/不 alert）', !/fetchPredict[\s\S]{0,500}alert\(/.test(html));
   ok('切换会话时清掉旧预测', /__xySetSessionId[\s\S]{0,260}hidePredict\(\)/.test(html));
+
+  console.log('〔六、接着可以问 / Tab键预测成插件页开关（2026-12-27 主人要求）〕');
+  const featSrc = fs.readFileSync(join(ROOT, 'src', 'features.mjs'), 'utf8');
+  ok('FEATURES 登记了 suggestChips（接着可以问，默认关）', /id: 'suggestChips'[\s\S]{0,400}defaultOn: false/.test(featSrc) && featSrc.includes('接着可以问'));
+  ok('FEATURES 登记了 tabPredict（Tab键预测，默认开）', /id: 'tabPredict'[\s\S]{0,400}defaultOn: true/.test(featSrc) && featSrc.includes('Tab键预测'));
+  ok('两条都是纯前端偏好（tools: []，不辖工具）', /id: 'suggestChips'[\s\S]{0,600}tools: \[\]/.test(featSrc) && /id: 'tabPredict'[\s\S]{0,600}tools: \[\]/.test(featSrc));
+  {
+    const list = feat.getFeatures('').features;
+    const sc = list.find((f) => f.id === 'suggestChips');
+    const tp = list.find((f) => f.id === 'tabPredict');
+    ok('插件页清单里能看见两条（没 hidden）', Boolean(sc) && Boolean(tp));
+    ok('出厂默认：接着可以问关、Tab键预测开', sc && sc.defaultOn === false && tp && tp.defaultOn === true);
+  }
+  ok('SCHEMA_VERSION 已升到 7（缺键补写会触发）', /const SCHEMA_VERSION = 7;/.test(featSrc));
+  ok('种子逻辑在：只认老 predict.json 里 enabled===false', /legacy\.enabled === false/.test(featSrc));
+  ok('前端建议行整行受开关控（refresh 先判 _featPref）', /_featPref\('suggestChips'\) !== true[\s\S]{0,120}wrap\.hidden = true/.test(html));
+  ok('前端要建议前先过开关（askTips 不关不发）', /_featPref\('suggestChips'\) !== true\) return/.test(html));
+  ok('插件页点开关当场刷新两颗（不装等下一句）', /featList\.addEventListener[\s\S]{0,3000}id === 'suggestChips'[\s\S]{0,120}refreshSuggestChips/.test(html) && /id === 'tabPredict'[\s\S]{0,200}hidePredict\(\)/.test(html));
 
   PASS_ALL = fail === 0;
 } catch (err) {

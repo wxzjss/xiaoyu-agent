@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.49（2026-12-27·电脑版；手机版仅版本号对齐）
+
+- **改·【接着可以问】与【Tab键预测】做成插件页开关（主人 2026-12-27 要求）**
+  - `src/features.mjs` 新增两条纯前端偏好（`tools: []`，跟「发送缓冲」一个样板），SCHEMA_VERSION 6→7：`suggestChips`（接着可以问）默认关；`tabPredict`（Tab键预测）默认开。均按会话存。
+  - 存量口径：老 `.state/predict.json` 里明确关过预测的（`enabled===false`），升级那一刻由 `getEnabledMap` 种子进 `tabPredict=false` 并写回标记 `migratedToFeatures`，不会被默认开顶回来；没存过/坏文件按默认开（与老口径一致）。
+  - 前端（`public/index.html`）：建议行整行受 `suggestChips` 控（关了静态例子和模型建议都不画、也不再去要建议）；预测浮层与请求受 `tabPredict` 控（关了不请求、不画）。插件页点开关当场生效，不等下一句；都没加载到开关时按默认处理（接着可以问按关、Tab 按开）。
+  - 服务端：`/api/predict` 门禁改读 features 的 `tabPredict`（按会话）；老 `/api/predict/prefs` 入口保留形状兼容并直接转发写 features（不带 sessionId 时落全局表），两边永远是同一颗开关；设置页 `#predSw` 改走 `featSetFeature('tabPredict')`，与插件页那颗双向同步。
+  - 门禁 `check-predict-next` 更新到新口径并新增第〔六〕段（两条登记、默认关/开、纯前端、插件页可见、前端受控、当场刷新）：54/54。相关回归：`check-ui` 过、`check-bom` 10/10、`check-identifiers` 145 文件 0 未定义、`check-features-complete` 3/3、`check-features-portable` 97/97、`check-feature-readpaths` 63/63、`check-cc-read` 29/29、`check-idle-stop` 39/39、`check-repeat-guard` 32/32、`check-gates-isolate` 6/0。存量种子与 import 不成环均实跑验证。
+- **手机版**仅版本号对齐（versionCode 75 / 1.1.49），逻辑无改。
+
 ## 1.1.48（2026-12-27·电脑版；手机版仅版本号对齐）
 
 - **修·【鲸鱼娘建模鱼】空转根因：把行号当字符 offset**

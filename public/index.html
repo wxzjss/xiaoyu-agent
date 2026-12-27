@@ -5579,9 +5579,9 @@
 
         </fieldset>
 
-        <!-- 【2026-12-26 加·照 Codex 的输入框预测】回复完后在空输入框里淡灰字预测我下一句，按 Tab 填入草稿 -->
+        <!-- 【2026-12-26 加·照 Codex 的输入框预测；2026-12-27 与插件页「Tab键预测」同一颗开关】回复完后在空输入框里淡灰字预测我下一句，按 Tab 填入草稿 -->
         <fieldset>
-          <legend>输入框预测</legend>
+          <legend>输入框预测（Tab键）</legend>
           <div class="field ntRow">
             <span class="ntText"><b>她回完一句，预测我下一句（按 Tab 填入）</b></span>
             <button type="button" class="ntSwitch" id="predSw" data-on="1">开</button>
@@ -14317,6 +14317,8 @@ function hidePredict() {
 }
 
 function showPredict(text) {
+  /* 【2026-12-27·Tab键预测成插件】开关关着就不画（插件页点开关当场 hidePredict 收起）。 */
+  try { if (_featPref('tabPredict') === false) return; } catch (e) {}
   const t = String(text || '').trim();
   const g = document.getElementById('predictGhost');
   if (!t || !g || !input) return;
@@ -14359,6 +14361,9 @@ async function fetchPredict(sid) {
   const seq = ++_predictSeq;
   const wanted = String(sid || '');
   if (!wanted) return;
+  /* 【2026-12-27·Tab键预测成插件】开关关着就不请求（省一次真跑那次请求）；
+   * 状态由 _featPref('tabPredict') 给，插件页点开关那一刻就会同步刷新（见 featList 点击处理器）。 */
+  try { if (_featPref('tabPredict') === false) { _predictSeq++; return; } } catch (e) {}
   try {
     const r = await fetch('/api/predict', {
       method: 'POST',
@@ -14373,7 +14378,12 @@ async function fetchPredict(sid) {
   } catch (e) { /* 预测失败**静默**——本来就是锦上添花，不弹红条不打扰 */ }
 }
 
-/* 设置里的预测开关（跟系统通知那两个开关同一手感，点一下当场存盘） */
+/* 设置里的预测开关（跟插件页「Tab键预测」是同一颗，走 features）。
+ * 【2026-12-27】主人要求把 Tab键预测做成插件页开关（默认开）：真相从旧的
+ * /api/predict/prefs（.state/predict.json）搬到 features 的 tabPredict，
+ * 这里的 #predSw 与插件页那颗写同一处（featSetFeature），两边永远对得上。
+ * 状态读 _featPref('tabPredict')（featState 里现成的开关表）；插件页点一下，
+ * 这里也会被 __xyTabPredSw.refresh() 同步刷新，反之亦然。 */
 (function wirePredictSw() {
   const b = document.getElementById('predSw');
   if (!b) return;
@@ -14383,30 +14393,31 @@ async function fetchPredict(sid) {
     b.classList.toggle('on', on);
     b.textContent = on ? '开' : '关';
   };
-  fetch('/api/predict/prefs').then((r) => r.json()).then((d) => {
-    if (d && d.prefs) { on = d.prefs.enabled !== false; paint(); }
-  }).catch(() => {});
+  const load = () => {
+    try {
+      const v = _featPref('tabPredict');
+      if (v !== null && v !== undefined) { on = v !== false; paint(); }
+    } catch (e) {}
+  };
+  load();
   b.onclick = async () => {
     on = !on;
     paint();
     b.disabled = true;
     try {
-      const r = await fetch('/api/predict/prefs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: on }),
-      }).then((x) => x.json()).catch(() => null);
-      if (!r || r.error || !r.prefs) {
+      const r = await featSetFeature('tabPredict', on);
+      if (!r || r.error) {
         on = !on;
         paint();
         try { toast('预测开关没存上：' + (r && r.error ? r.error : '网络没通')); } catch (e) {}
       } else {
-        on = r.prefs.enabled !== false;
-        paint();
+        try { await loadFeatures(); } catch (e) {}
+        load();
         if (!on) hidePredict();
       }
     } finally { b.disabled = false; }
   };
+  window.__xyTabPredSw = { refresh: load };
 })();
 
 /* 【2026-12-26 加·插件页瘦身】设置里的「记忆」开关（关掉 = 只读，不往记忆本里写）。
@@ -17721,6 +17732,21 @@ function featSid() {
   return '';
 }
 
+/**
+ * 【2026-12-27 加·纯前端偏好开关的现成读数】接着可以问 / Tab键预测这种
+ * 「不辖任何工具、只管界面行为」的开关，判定就读 featState（loadFeatures
+ * 拉回来的那份），别再为每个开关单独发一次请求。
+ * 没读到（还没拉过 / 拉失败）返回 null，调用方按「默认开」处理，别把没加载
+ * 当成关 —— 那样预测会时不时无故消失，比多画一会儿难查得多。
+ */
+function _featPref(id) {
+  try {
+    const rows = typeof featRows === 'function' ? featRows() : [];
+    const f = rows.find((x) => x && x.id === id);
+    return f ? f.enabled !== false : null;
+  } catch (e) { return null; }
+}
+
 // 功能按钮上只留「功能」两个字，开关状态看面板或悬停提示。
 
 function paintFeatNow() {
@@ -17773,6 +17799,8 @@ const FEAT_TONE = {
   // 记忆 / 智能体 / 上下文
   memory: 'violet', skills: 'violet', chronicle: 'violet', foldedBox: 'violet',
   plan: 'violet', note: 'violet',
+  // 输入框边上的两颗（2026-12-27 成插件）
+  suggestChips: 'violet', tabPredict: 'violet',
   // 界面外观
   videoBg: 'pink', ttsVoice: 'pink', identity: 'pink',
   // 输出 / 心跳 / 协作
@@ -19010,6 +19038,16 @@ if (featList) {
     }
     featState = r;
     renderFeatList();
+    /* 【2026-12-27·接着可以问 / Tab键预测成插件】这两颗是纯前端偏好：点了当场生效——
+     * 接着可以问关了立刻收起整行、开了立刻画出来；Tab键预测关了立刻收起淡灰字，
+     * 设置页那颗 #predSw 跟着刷新。别等下一句。 */
+    if (id === 'suggestChips') {
+      try { if (typeof window.refreshSuggestChips === 'function') window.refreshSuggestChips(); } catch (e) {}
+    }
+    if (id === 'tabPredict') {
+      try { if (!next) hidePredict(); } catch (e) {}
+      try { if (window.__xyTabPredSw && window.__xyTabPredSw.refresh) window.__xyTabPredSw.refresh(); } catch (e) {}
+    }
     // 视频背景是纯界面开关，改完立刻生效，不用等下一句
     if (id === 'videoBg') {
       if (typeof window.__applySkin === 'function') window.__applySkin();
@@ -25132,6 +25170,10 @@ refreshMusic();
    * @param {boolean} force true = 换一批，绕过服务端缓存重新生成
    */
   async function askTips(force) {
+    /* 【2026-12-27·接着可以问成插件】开关关着就不去要建议（省一次生成）；状态读
+     * _featPref('suggestChips')。没读到时按默认关处理——这条本来就默认关，
+     * 没加载时先别画，等 loadFeatures 拉回来插件页点开关或下一轮 done 再刷新。 */
+    try { if (_featPref('suggestChips') !== true) return; } catch (e) { return; }
     const sid = sessionId;
     if (!sid) return;
     if (typeof busy !== 'undefined' && busy && !force) return;   // 还在答，别插队
@@ -25159,6 +25201,9 @@ refreshMusic();
   };
 
   function refresh() {
+    /* 【2026-12-27·接着可以问成插件】关着整行收起：静态例子和模型建议都不画。
+     * 状态由 _featPref('suggestChips') 给（没读到按默认关）。 */
+    try { if (_featPref('suggestChips') !== true) { wrap.hidden = true; return; } } catch (e) { wrap.hidden = true; return; }
     const hasHistory = Boolean(logEl.querySelector('.msg') || logEl.querySelector('details.toolhub'));
     /* 【1.1.27 改】判据放宽：空会话照旧显示例子；有历史时只有「有可画的建议」才显示，
      * 而且必须是本会话的（tipsSid 对上），否则一整行收起 —— 不再只看「有没有历史」。 */

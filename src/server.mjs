@@ -8754,7 +8754,8 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/predict/prefs') {
     try {
       const { getPredictPrefs } = await import('./predict.mjs');
-      return json(res, 200, { ok: true, prefs: getPredictPrefs() });
+      const sid = String(url.searchParams.get('sessionId') || '');
+      return json(res, 200, { ok: true, prefs: getPredictPrefs(sid) });
     } catch (err) {
       return json(res, 500, { ok: false, error: String(err?.message ?? err) });
     }
@@ -8768,8 +8769,20 @@ const server = createServer(async (req, res) => {
       return json(res, 400, { error: 'invalid JSON body' });
     }
     try {
-      const { setPredictPrefs } = await import('./predict.mjs');
-      return json(res, 200, { ok: true, prefs: setPredictPrefs(payload ?? {}) });
+      /* 【2026-12-27·Tab键预测成插件后】这条老入口只保留形状兼容：开关真相是
+       * features 的 tabPredict（前端已改走 /api/features/set）。老调用来了就
+       * 把同一个值写进 features，保证两边永远是同一颗开关，不会出现「这里关了那边还开着」。 */
+      const { getPredictPrefs } = await import('./predict.mjs');
+      const { setFeatureScoped } = await import('./features.mjs');
+      const sid = String(payload?.sessionId || '').trim();
+      if (payload && payload.enabled !== undefined) {
+        if (sid) setFeatureScoped('tabPredict', Boolean(payload.enabled), sid);
+        else {
+          const { setFeature } = await import('./features.mjs');
+          setFeature('tabPredict', Boolean(payload.enabled));
+        }
+      }
+      return json(res, 200, { ok: true, prefs: getPredictPrefs(sid) });
     } catch (err) {
       return json(res, err?.status || 500, { ok: false, error: String(err?.message ?? err) });
     }
@@ -8786,7 +8799,7 @@ const server = createServer(async (req, res) => {
     if (!sid) return json(res, 400, { error: 'missing sessionId' });
     try {
       const { getPredictPrefs, predictNext } = await import('./predict.mjs');
-      if (!getPredictPrefs().enabled) return json(res, 200, { ok: true, text: '', disabled: true });
+      if (!getPredictPrefs(sid).enabled) return json(res, 200, { ok: true, text: '', disabled: true });
       const sess = sessions.get(sid) || (() => { try { return loadSession(sid); } catch { return null; } })();
       if (!sess) return json(res, 404, { error: 'session not found' });
       const r = await predictNext(sess, { sessionId: sid });

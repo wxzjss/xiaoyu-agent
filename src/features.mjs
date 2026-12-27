@@ -13,7 +13,11 @@ import { config } from './config.mjs';
 const FILE = join(config.dataDir, '.state', 'features.json');
 /** 老文件没有这些键时补写进去，让文件内容和界面显示对得上 */
 /* 【2026-12-26 5→6】新增 aiFlavor（AI味检测）功能键；升版本号才会把缺的键补写回 features.json。 */
-const SCHEMA_VERSION = 6;
+/* 【2026-12-27 6→7】新增 suggestChips（接着可以问）与 tabPredict（Tab键预测）两条纯前端偏好键；
+ * 同一次升级内，getEnabledMap 会把老 .state/predict.json 里明确关过的预测状态种进 tabPredict，
+ * 避免老用户升级后被 defaultOn:true 顶成开。种子标记写回 predict.json 的 migratedToFeatures，
+ * 后面不再重复种。 */
+const SCHEMA_VERSION = 7;
 
 /** 功能清单。数组顺序就是界面上的顺序。 */
 export const FEATURES = [
@@ -178,6 +182,38 @@ export const FEATURES = [
     desc: '发完话先等一拍再让我开口（默认 3 秒）；这一拍里继续打字或再发消息，时间顺延（上限默认 5 秒）。到点我一次性看到你发的所有话，一整轮回答，中间的不算插话。下面可以改等待秒数。',
     defaultOn: false,
     tools: [],   // 纯前端行为偏好，不辖任何工具；rebuildToolIndex 要求字段在
+  },
+  {
+    /**
+     * 【接着可以问】输入框上方那一排建议（空会话是「可以试试」静态例子，
+     * 有对话后是每轮结束要来的 4 条「主人下一句可能说什么」）。
+     *
+     * 主人 2026-12-27 要求：做成插件页开关、默认关。判定在前端
+     * （public/index.html 的 startChips），关了整行不显示、也不再去要建议；
+     * 服务端 /api/suggest 不挡（老入口照常，挡了也只是省一次请求，口径在前端一处）。
+     * 纯前端偏好，tools: []，跟 sendBuffer 一个样板。
+     */
+    id: 'suggestChips',
+    name: '接着可以问',
+    desc: '输入框上方那一排建议：空会话是「可以试试」的例子，有对话后是每轮结束时出现的「接着可以问」。关掉之后整行不显示，也不再去要建议。点一条只填进输入框，不自动发送。',
+    defaultOn: false,
+    tools: [],
+  },
+  {
+    /**
+     * 【Tab键预测】她回完一句，空输入框里淡灰字预测主人下一句，按 Tab 填入草稿（不发送）。
+     *
+     * 主人 2026-12-27 要求：做成插件页开关、默认开。开关真相从此在 features
+     * （前端 predictGhost 显示/取预测、服务端 /api/predict 门禁都读它）；
+     * 以前的 .state/predict.json 只作存量种子（见 SCHEMA_VERSION 7 注释），
+     * 不再当读写入口 —— 免得设置页与插件页两颗各写一个文件互相打架。
+     * 纯前端偏好，tools: []，跟 sendBuffer 一个样板。
+     */
+    id: 'tabPredict',
+    name: 'Tab键预测',
+    desc: '她回完一句，空输入框里以淡灰字预测你下一句可能说什么，按 Tab 填成草稿（不发送），自己打字就忽略。关掉之后不再预测，服务端也不会真去跑那次请求。',
+    defaultOn: true,
+    tools: [],
   },
   {
     /**
@@ -903,6 +939,25 @@ export function getEnabledMap() {
     out[f.id] = raw[f.id] === undefined ? fallback : Boolean(raw[f.id]);
   }
   if (missing.length && raw.schemaVersion !== SCHEMA_VERSION) {
+    /* 【2026-12-27 存量种子·Tab键预测】只在缺键这一次处理：
+     * 老 .state/predict.json 里 enabled===false（主人在设置页关过）的，种进
+     * tabPredict=false；明确 true 或没存过，都按 defaultOn（true），不必种。
+     * 种完在 predict.json 留 migratedToFeatures，后面 getPredictPrefs 还要读这个标记，
+     * 就知道旧文件已退役，别再拿它跟 features 分叉。判据故意只认 ===false：
+     * 坏文件 / 只有 true 的都落回默认开，跟老 getPredictPrefs 的口径一致。 */
+    if (missing.includes('tabPredict') && raw.tabPredict === undefined) {
+      try {
+        const legacyFile = join(config.dataDir, '.state', 'predict.json');
+        const legacy = JSON.parse(readFileSync(legacyFile, 'utf8'));
+        if (legacy && typeof legacy === 'object' && legacy.enabled === false) {
+          out.tabPredict = false;
+        }
+        if (legacy && typeof legacy === 'object' && legacy.migratedToFeatures !== true) {
+          legacy.migratedToFeatures = true;
+          try { writeFileSync(legacyFile, JSON.stringify(legacy, null, 2), 'utf8'); } catch { /* 种不种标记都不影响开关本身 */ }
+        }
+      } catch { /* 没这文件 / 坏了 → 按 defaultOn 的 true 走，跟以前一样 */ }
+    }
     try {
       writeRawFile({ schemaVersion: SCHEMA_VERSION, ...out });
     } catch {

@@ -86,8 +86,10 @@ import {
   roughSchemaTokens,
   classifyToolError,
   connectHintFor,
+  missingPathHint,
   DEADLINES,
 } from './harness/index.mjs';
+import { workspaceFor } from './workspace.mjs';
 import {
   compressHistory, estimateTokens, noteRealTokens,
   compressBreakerOpen, noteCompressFailure, noteCompressSuccess, compressBreakerState,
@@ -3298,6 +3300,24 @@ for (let round = 0; round < config.maxRounds; round++) {
           else if (Array.isArray(toolContent)) toolContent.push({ type: 'text', text: _ch });
         }
       } catch { /* 提示失败不影响工具结果 */ }
+      /**
+       * 【1.1.67 加】路径不存在（ENOENT/目录不存在）类报错：把「本会话工作区在哪、
+       * 该用哪个相对路径」直接贴回报错。现场：她照抄摘要里的旧绝对路径
+       * D:\WhaleMeadow 连撞 ENOENT，真实文件就在工作区相对路径 WhaleMeadow/...
+       * 光说「不存在」她看不出来，贴脸给出相对路径和安装点才治得住。
+       */
+      try {
+        const _errText = typeof toolContent === 'string'
+          ? toolContent
+          : (Array.isArray(toolContent) ? toolContent.map((x) => (x && x.text) || '').join('\n') : '');
+        let _ws = '';
+        try { _ws = workspaceFor(sessionId); } catch { _ws = ''; }
+        const _ph = missingPathHint(_errText, _ws);
+        if (_ph) {
+          if (typeof toolContent === 'string') toolContent += _ph;
+          else if (Array.isArray(toolContent)) toolContent.push({ type: 'text', text: _ph });
+        }
+      } catch { /* 路径提示失败不影响工具结果 */ }
       /**
        * 【2026-11-08 根治·干完活不列清单】
        *

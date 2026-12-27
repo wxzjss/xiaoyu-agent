@@ -2173,7 +2173,9 @@ export function buildRescueNote(messages, { planText = '', segId = '' } = {}) {
   for (const m of textAll.matchAll(/[A-Za-z]:[\\/][^\s"'`，。、；：）)】]{3,110}/g)) pushPath(m[0]);
   for (const m of textAll.matchAll(/(?:^|[\s"'`（(])((?:src|scripts|public|skills|persona|mobile|docs|dist)\/[A-Za-z0-9_.\-\/]{2,100})/g)) pushPath(m[1]);
   if (paths.length) {
-    out.push('## 关键路径（照抄，不许改写）');
+    /* 【1.1.67 改】原来写「照抄，不许改写」—— 摘要里的路径可能是旧工作区的，
+     * 实测她照抄已不存在的 D:\WhaleMeadow 连撞 5 次 ENOENT。改成「线索，用前核实」。 */
+    out.push('## 关键路径（线索：可能已过期，用前先核实是否存在；不在就按工作区相对路径找）');
     for (const p of paths) out.push('- ' + p);
   }
 

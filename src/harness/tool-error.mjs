@@ -35,6 +35,9 @@
  * 工具失败决定的是「模型下一步该怎么改」，决策主体完全不同，塞一起必然串味。
  */
 
+import { existsSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+
 /** 三类码（导出成常量，别在调用方散写字符串） */
 export const TOOL_ERROR = Object.freeze({
   TIMEOUT: 'TOOL_TIMEOUT',
@@ -220,7 +223,69 @@ export function connectHintFor(output) {
     const s = typeof output === 'string' ? output : String(output ?? '');
     if (!s) return '';
     if (!/Could not connect|ECONNREFUSED|connection refused|connect.*timed? ?out|连接超时|连接失败|连不上|无法连接|拒绝连接|MCP server 启动失败|外部工具 server=|不可用（进程没起来/i.test(s)) return '';
-    return '\n\n（排查提示：先查清为什么——进程/服务有没有在跑、端口在不在听、插件/配置在不在、日志怎么说；'
+    let hint = '\n\n（排查提示：先查清为什么——进程/服务有没有在跑、端口在不在听、插件/配置在不在、日志怎么说；'
       + '能自己启动/安装/修好的就修好再重试；修不了再换路或如实说清卡点。别只因「连不上/没装」就回做不到。）';
+    /* 【1.1.67 加·Blender 专用短板】2026-12-27 实测她连调多次 MCP 都只绕路：
+     * 报错里已写「Make sure Blender is open…」，她还是没去开 Blender，也没查进程。
+     * 这里直接把「怎么弄」写死在提示里 —— 开着 GUI 才能起 9876，-b 模式不会起。 */
+    if (/Blender|localhost:9876|9876/i.test(s)) {
+      hint += '\n（Blender 专用：先确认 Blender **图形窗口**真的开着（-b / --factory-startup 后台模式不会起服务，也不算开着），'
+        + '在 3D 视图侧栏 → MCP for Blender → Connect to MCP server 点连接；没有 Blender 进程就先把它启动起来——这些都可以用 run_command 查。'
+        + '连接好后再重试一次。）';
+    }
+    return hint;
+  } catch { return ''; }
+}
+
+/**
+ * 【1.1.67 加·路径不存在时，把「真实工作区在哪、该用哪个相对路径」直接贴回报错】
+ *
+ * 现场（鲸落修复鱼 2026-12-27 23:28–23:31）：她把压缩摘要里「关键路径（照抄，不许改写）」
+ * 的旧绝对路径 `D:\WhaleMeadow` 当真理，连调 list_dir / read_file / find_files 全部
+ * ENOENT / 「目录不存在」，直到最后才跑 Get-Location 看到真实工作区
+ * `D:\小鱼Agent\sandbox\sessions\smy2hl9xqiqak`（相对路径 `WhaleMeadow/...` 一直可用）。
+ * 人一眼能看出来，是因为报错只有「不存在」——没告诉她工作区在哪、更没提示同名目录就在工作区里。
+ * 这里做两件事：① 从报错里抠出不存在的路径；② 在工作区里按路径段找同名项，
+ * 找到就直说「改用相对路径 X」；没找到也告诉她工作区是哪儿、让她 list_dir 看。
+ * 只对 ENOENT/目录不存在/文件不存在 类结果动手；纯函数，绝不抛。
+ *
+ * @param {any} output 工具结果正文
+ * @param {string} workspaceDir 本会话工作区绝对路径（agent.mjs 用 workspaceFor(sessionId) 算）
+ * @returns {string} 命中返回提示（带换行开头），不命中返回空串
+ */
+export function missingPathHint(output, workspaceDir) {
+  try {
+    const s = typeof output === 'string' ? output : String(output ?? '');
+    if (!s) return '';
+    if (!/ENOENT|目录不存在|文件不存在|no such file/i.test(s)) return '';
+    let p = '';
+    const pats = [
+      /ENOENT[^'"]*['"]([^'"]+)['"]/i,
+      /目录不存在[：:]\s*([^\r\n]+)/,
+      /文件不存在[：:]\s*([^\r\n]+)/,
+    ];
+    for (const re of pats) { const m = re.exec(s); if (m && m[1]) { p = String(m[1]).trim().replace(/^['"]|['"]$/g, ''); break; } }
+    if (!p) return '';
+    if (existsSync(p)) return ''; // 路径其实存在：这不是「路径不存在」这条错
+    const ws = String(workspaceDir || '').trim();
+    if (!ws || !existsSync(ws)) return '';
+    const parts = p.split(/[\\/]+/).filter(Boolean);
+    let hitRel = '';
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      if (!seg || /^[A-Za-z]:$/.test(seg) || seg === '.' || seg === '..') continue;
+      try {
+        if (existsSync(join(ws, seg))) { hitRel = parts.slice(i).join('/'); break; }
+      } catch {}
+    }
+    if (hitRel) {
+      return '\n\n（路径提示：' + p + ' 不存在。本会话工作区是 ' + ws + '（相对路径以它为根），下面有同名项——改用相对路径「' + hitRel + '」试试。'
+        + '压缩摘要里的旧路径只是线索，可能已过期；以后别照原文再抄绝对路径。）';
+    }
+    if (isAbsolute(p)) {
+      return '\n\n（路径提示：' + p + ' 不存在。本会话工作区是 ' + ws + '（相对路径都落在这儿）——'
+        + '先用 list_dir "." 或 find_files 在工作区里找找真实位置，别拿旧路径反复重试。）';
+    }
+    return '\n\n（路径提示：工作区 ' + ws + ' 下没找到 ' + p + '——用 list_dir "." 看看它下面有什么，核对下路径写错没有。）';
   } catch { return ''; }
 }

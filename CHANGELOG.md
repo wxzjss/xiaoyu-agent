@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.67
+
+- **修·路径不存在自愈提示（治「照抄旧摘要绝对路径 → 连撞 ENOENT」）**：2026-12-27 23:28–23:31【鲸落修复鱼】照抄压缩摘要「关键路径（照抄，不许改写）」里的旧路径 `D:\WhaleMeadow`，连调 `list_dir`/`read_file`/`find_files` 一路 ENOENT / 目录不存在，撞到重复保护被拦 5 次；真实文件就在本会话工作区相对路径 `WhaleMeadow/...`（她最后 `Get-Location` 才看见）。根因：报错只说「不存在」没给工作区/相对路径；摘要说「照抄」让她把旧路径当真理。
+  - **工具报错贴脸提示**：`harness/tool-error.mjs` 新增 `missingPathHint(output, workspaceDir)`——从 ENOENT /「目录不存在」/「文件不存在」里抠出路径，在本会话工作区里按路径段找同名项，找到直说「改用相对路径 `<rel>` 试试」；找不到也给出工作区路径 + `list_dir "."` 指引；路径其实存在或非 ENOENT 输出不加提示（不制造噪音）。`agent.mjs` 在工具结果回路里接上（`workspaceFor(sessionId)` 算工作区，接在 connectHintFor 后、planEmptyHint 前）。
+  - **Blender 连接错误加具体动作**：`connectHintFor` 命中 Blender/9876 时追加一条专用提示——确认 Blender **图形窗口**真的开着（`-b` / `--factory-startup` 后台模式不会起服务）、在 3D 视图侧栏 → MCP for Blender → Connect to MCP server 点连接、没进程就先用 run_command 启动它。
+  - **摘要措辞**：`compact-core.mjs` 的兜底段小标题由「## 关键路径（照抄，不许改写）」改成「## 关键路径（线索：可能已过期，用前先核实是否存在；不在就按工作区相对路径找）」；`self-compress.mjs` 写压缩记忆的指令同步（路径只是线索、不在了标「待核实」）；`persona.mjs` 的 AUTONOMY_BLOCK 补「报路径不存在时别照旧绝对路径反复撞，先看路径提示或 list_dir 看工作区实际有什么」。出厂快照重生成。
+  - 新门禁 `check-path-hint` 22/22（ENOENT/目录不存在命中并给出相对路径、找不到给工作区指引、路径存在不误伤、Blender 专用提示、agent 接线、摘要措辞）；注入验证三段齐（关 missingPathHint 返回空 → 14/22 变红 → 恢复 22/22 复绿）。邻近门禁：`check-autonomy` 18/18、`check-prompt-facts` 58/58、`check-prompt-sections` 11/11、`check-rescue-note` 20/0、`check-compact-note` 23/0、`check-identifiers` 145 文件 0、`check-tool-error-classify` 31/31。
+- **手机版** 仅版本号对齐（versionCode 93 / 1.1.67），逻辑无改。
+
 ## 1.1.66
 
 - **删·按主人要求从「看手艺」（use_skill）里删掉两个技能**：`coding-discipline`（改代码的规矩）和 `align-before-start`（开工前先对齐）——仓库 `skills/` 与正式数据目录（`data/skills/`、`data/code/skills/`）里的副本一并删掉，出厂的技能索引里不再出现（实读确认只剩：改坏了怎么查、卡住了别硬顶、说"做完了"之前、写周报、找几个脑子一起看）。**备份**留在 `D:\临时\removed-skills-20261227\`（四份拷贝 + 原文），随时可恢复；`docs/归档-改代码的规矩.md` 存了原技能正文。

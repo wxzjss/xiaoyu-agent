@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.68
+
+- **修·空转复发口子（超阈值放行 + 同结果刷不拦）**：2026-12-27 23:56–23:58【鲸落修复鱼】新会话 `smy60f9fkyw9j` 又空转：每 ~10 秒原样重发同一批调用（`list_dir "."`、`know_search`、`list_workers`、`mcp__blender__get_addon_status`、`run_command` 及换着 limit 重读三个 9–28MB 大文件），拦截留痕 142 条（exact blocked 16、planEmptyStreak blocked 25、futile 提醒 98 条 blocked=0）。根因两条：① 精确道 `threshold = [3,5,8].find(t => t === count)` 只在第 3/5/8 次命中，**第 9 次起找不到阈值直接放行**；② 结果指纹道历来只提醒不拦，提醒还是一次性 `_dropRetryHint` 在长上下文里被冲掉。叠加 `sub.vankit.top` 连报 11 次 HTTP 502、子 worker「素体鱼」因 502 失败。
+  - **精确道超阈值持续拦**：`repeat-guard.mjs` 的 `checkRepeat` 在 `count > 最后阈值(8)` 后仍按 8 判定并 `blocked:true`（每多一次同参重发都拦单次，直到 `noteUserMessage` 主人发新话清账）；`blockReason` 明说「已超过最后阈值 8，同参数重发不再放行」。豁免名单（plan / watch_worker）不变。
+  - **同结果反复刷升级为拦单次**：新增 `checkFutileStreak(sessionId, toolName)`（`FUTILE_BLOCK_STREAK=6`，10 分钟窗口内尾部连续同指纹；emit `kind:'futileStreak'` 留痕）——`agent.mjs` 收集段（parallelLayers 划分前）在 `checkPlanEmptyStreak` 之后调用，命中即剥掉该次调用并合成 BLOCKED。豁免 plan/watch_worker（plan 有状态冷却）；「隔一次再拦」：拦后打 `blockedOnce` 标记，下一次同调用放行（被拦不执行不喂指纹，若每次都拦会永久冻结该工具），若仍同结果再拦。
+  - 门禁 `check-repeat-guard` 新增第 12 组（12 第 9 次仍拦、12b 理由点明超阈值、12c 第 10 次同样拦、12d 清账后重新计数、12e 豁免 plan 超阈值不拦）与第 13 组（13b 攒满同指纹拦单次、13c 隔一次放行、13d 放行后同结果再拦、13e plan 不进本道、13f 换指纹不翻旧账、13g agent 接线），73/73；注入验证两段齐（关超阈值续拦 → 69/73 红 → 恢复 73/73；关 checkFutileStreak → 71/73 红 → 恢复 73/73）。邻近 `check-futile-guard` 13/13、`check-flex-adapt` 36/36、`check-idle-stop` 10/10、`check-identifiers` 145 文件 0、`check-autonomy` 18/18、`check-path-hint` 22/22 全绿。
+  - 诚实边界：仍不自动停轮（1.1.52 主人钦定）；如果模型在被连续拦后还一直发同参调用，需要主人手动点停或换上游。
+- **手机版** 仅版本号对齐（versionCode 94 / 1.1.68），逻辑无改。
+
 ## 1.1.67
 
 - **修·路径不存在自愈提示（治「照抄旧摘要绝对路径 → 连撞 ENOENT」）**：2026-12-27 23:28–23:31【鲸落修复鱼】照抄压缩摘要「关键路径（照抄，不许改写）」里的旧路径 `D:\WhaleMeadow`，连调 `list_dir`/`read_file`/`find_files` 一路 ENOENT / 目录不存在，撞到重复保护被拦 5 次；真实文件就在本会话工作区相对路径 `WhaleMeadow/...`（她最后 `Get-Location` 才看见）。根因：报错只说「不存在」没给工作区/相对路径；摘要说「照抄」让她把旧路径当真理。

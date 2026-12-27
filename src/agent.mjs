@@ -81,6 +81,8 @@ import {
   checkFutileResult,
   /* 【1.1.63·plan 条件豁免】连续空查执行前拦单次（鲸落 19 次 plan view 复发口子）。 */
   checkPlanEmptyStreak,
+  /* 【1.1.68】同结果反复刷（futile 尾部同指纹）执行前拦单次。 */
+  checkFutileStreak,
   noteUserMessage,
   auditPrefix,
   roughSchemaTokens,
@@ -3037,6 +3039,15 @@ for (let round = 0; round < config.maxRounds; round++) {
           _repeatBlocked.set(String(_c.id), String(_pb.blockReason || ''));
         }
       } catch { /* 空查判定自己出问题，绝不能连累干活 */ }
+      /* 【1.1.68 加】同结果反复刷（futile 轨迹尾部同指纹）也执行前拦单次——
+       * 2026-12-28 实测同一批工具每 10 秒重发、futile count=9 ratio=1 仍只提醒不拦。 */
+      try {
+        const _fs = checkFutileStreak(sessionId, _c.function.name);
+        if (_fs && _fs.blocked) {
+          if (_fs.message) _repeatHits.push(_fs.message);
+          _repeatBlocked.set(String(_c.id), String(_fs.blockReason || ''));
+        }
+      } catch { /* 判据出错绝不能连累干活 */ }
     }
     const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
       .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id)) && !_repeatBlocked.has(String(c.id))))

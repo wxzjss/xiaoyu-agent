@@ -23,6 +23,7 @@ import {
   checkRepeat, resetRepeat, noteUserMessage, REPEAT_THRESHOLDS, REPEAT_ARG_PREVIEW,
   checkFutileResult, noteToolResult,
   checkPlanEmptyStreak, FUTILE_BLOCK_PLAN_STREAK,
+  checkFutileStreak, FUTILE_BLOCK_STREAK,
   _flushLedgerForTest, _repeatLedgerPaths,
 } from '../src/harness/repeat-guard.mjs';
 
@@ -532,6 +533,69 @@ const ARGS = JSON.stringify({ path: 'a.txt' });
   t.ok('11f. progressBlock 带停则（状态没变别再 view + 卡住先说卡点走替代路径）',
     /状态没变/.test(planSrc) && /别靠反复|先说清/.test(planSrc) && /走替代路径/.test(planSrc),
     '见 plan.mjs progressBlock TAIL');
+}
+
+/* ───────────── 12. 【1.1.68】超过最后阈值（8）后持续拦，不再放行 ─────────────
+ * 现场（2026-12-27 23:56–23:58 新会话 smy60f9fkyw9j）：list_dir "." / know_search /
+ * list_workers / get_addon_status 每轮原样重发，精确道只在 3/5/8 拦过单次，第 9 次起
+ * find 找不到阈值就全放行；futile 道 count=9 ratio=1 只提醒。空转重演。
+ */
+{
+  const S9 = 'test-sid-over8';
+  resetRepeat();
+  for (let i = 1; i <= 8; i++) checkRepeat(S9, 'list_dir', '{"path":"."}');
+  const r9 = checkRepeat(S9, 'list_dir', '{"path":"."}');
+  t.ok('12. 第 9 次仍被拦（超过最后阈值不再放行）',
+    r9.hit === true && r9.blocked === true && r9.count === 9,
+    'r9=' + JSON.stringify({ hit: r9.hit, blocked: r9.blocked, count: r9.count }));
+  t.ok('12b. 拒绝理由点明「已超过最后阈值」',
+    /超过最后阈值/.test(r9.blockReason || ''), r9.blockReason);
+  const r10 = checkRepeat(S9, 'list_dir', '{"path":"."}');
+  t.ok('12c. 第 10 次一样拦（持续，不是只补一次）',
+    r10.hit === true && r10.blocked === true && r10.count === 10,
+    'r10=' + JSON.stringify({ hit: r10.hit, blocked: r10.blocked, count: r10.count }));
+  noteUserMessage(S9);
+  const rAgain = checkRepeat(S9, 'list_dir', '{"path":"."}');
+  t.ok('12d. 主人发新话清账后重新计数（第 1 次不拦）', rAgain.hit === false && rAgain.count === 1,
+    'rAgain=' + JSON.stringify({ hit: rAgain.hit, count: rAgain.count }));
+  resetRepeat();
+  let rp;
+  for (let i = 1; i <= 9; i++) rp = checkRepeat('test-sid-over8-p', 'plan', '{"action":"view"}');
+  t.ok('12e. 豁免工具 plan 精确道超阈值仍不拦（另有状态冷却管）',
+    rp.hit === true && rp.blocked !== true, 'rp=' + JSON.stringify({ hit: rp.hit, blocked: rp.blocked }));
+}
+
+/* ───────────── 13. 【1.1.68】同结果反复刷（futile 尾部同指纹）升级为拦单次 ─────────────
+ * 现场：read_file 换着 limit 反复读同一批 9–28MB 大文件，结果指纹一路同款
+ * （futile count=9 ratio=1），但这道历来只提醒不拦。
+ */
+{
+  const S13 = 'test-sid-futilestreak';
+  const same = '同样的输出内容 一模一样 的返回结果 abc def ghi';
+  resetRepeat();
+  for (let i = 0; i < FUTILE_BLOCK_STREAK - 1; i++) checkFutileResult(S13, 'read_file', same);
+  t.ok('13. 同指纹没攒满阈值 → 不拦', checkFutileStreak(S13, 'read_file') === null);
+  checkFutileResult(S13, 'read_file', same);
+  const f1 = checkFutileStreak(S13, 'read_file');
+  t.ok('13b. 攒满同指纹阈值 → 执行前拦单次（blocked + 说明）',
+    !!f1 && f1.blocked === true && /几乎一样的结果/.test(f1.blockReason || ''),
+    'f1=' + JSON.stringify(f1 && { blocked: f1.blocked, count: f1.count }));
+  const f2 = checkFutileStreak(S13, 'read_file');
+  t.ok('13c. 拦一次后隔一次放行（防永久冻结，改完还能再读）', f2 === null, 'f2=' + JSON.stringify(f2));
+  checkFutileResult(S13, 'read_file', same);
+  const f3 = checkFutileStreak(S13, 'read_file');
+  t.ok('13d. 放行后还是同结果 → 再拦（交替减速）', !!f3 && f3.blocked === true, 'f3=' + JSON.stringify(f3 && f3.blocked));
+  resetRepeat();
+  for (let i = 0; i < 8; i++) checkFutileResult(S13, 'plan', same);
+  t.ok('13e. 豁免工具（plan）不进本道（plan 有自己的状态冷却）', checkFutileStreak(S13, 'plan') === null);
+  resetRepeat();
+  for (let i = 0; i < FUTILE_BLOCK_STREAK; i++) checkFutileResult(S13, 'read_file', same);
+  checkFutileResult(S13, 'read_file', '完全不同另一批内容 xyz uvw qrs 新信息');
+  t.ok('13f. 尾部指纹换成新内容 → 不拦（不翻旧账）', checkFutileStreak(S13, 'read_file') === null);
+  const asrc3 = fs.readFileSync(path.join(ROOT, 'src', 'agent.mjs'), 'utf8');
+  t.ok('13g. agent.mjs 收集段接了 checkFutileStreak 并在并行层前',
+    /checkFutileStreak\(sessionId/.test(asrc3)
+      && asrc3.indexOf('checkFutileStreak(sessionId') < asrc3.indexOf('const parallelLayers'));
 }
 
 t.done();

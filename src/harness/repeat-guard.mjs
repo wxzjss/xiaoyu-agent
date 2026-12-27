@@ -751,6 +751,66 @@ const FUTILE_EXEMPT = new Set(['plan', 'watch_worker']);
 const FUTILE_REPEAT_EXEMPT = 6;
 
 /**
+ * 【1.1.68 加·同结果反复刷：升级成拦单次】
+ *
+ * 现场（2026-12-27 23:56–23:58 鲸落修复鱼新会话 smy60f9fkyw9j）：同一批工具每 ~10 秒
+ * 重发，list_dir/know_search/list_workers/get_addon_status 同参重复到 9 次（futile
+ * count=9 ratio=1），read_file 换着 limit 反复读同一批 9–28MB 大文件——精确道到 8 次
+ * 就放行（本批一并修），futile 道历来只提醒不拦，于是照样转。
+ *
+ * 这里补第二道执行前拦截：结果指纹轨迹尾部连续 FUTILE_BLOCK_STREAK 笔完全同指纹
+ * （且都在 FUTILE_BLOCK_WINDOW_MS 以内，避免把几小时前偶发同结果当循环）→ 拦下单次。
+ * 豁免 plan/watch_worker（plan 有自己的状态冷却；watch_worker 反复问是本职）。
+ * 「隔一次再拦」：拦完那一次打 blockedOnce 标记，下一次同调用放行（被拦不执行、
+ * 不喂指纹，若每次都拦会永久冻结这个工具，连改完再读都做不到）；下次执行若还是
+ * 同结果就再拦——交替减速，防死锁。
+ */
+export const FUTILE_BLOCK_STREAK = 6;
+const FUTILE_BLOCK_WINDOW_MS = 10 * 60 * 1000;
+
+export function checkFutileStreak(sessionId, toolName) {
+  try {
+    const sid = String(sessionId || 'default');
+    const name = String(toolName || '');
+    if (!name || FUTILE_EXEMPT.has(name)) return null;
+    const traj = (_futile.get(sid + '\u0000' + name) || []).filter((e) => e && e.fp);
+    if (traj.length < FUTILE_BLOCK_STREAK) return null;
+    const last = traj[traj.length - 1];
+    const t0 = Number(last.at || 0);
+    let streak = 0;
+    for (let i = traj.length - 1; i >= 0; i--) {
+      const e = traj[i];
+      if (!e || e.fp !== last.fp) break;
+      if (t0 && e.at && (t0 - Number(e.at)) > FUTILE_BLOCK_WINDOW_MS) break;
+      streak++;
+    }
+    if (streak < FUTILE_BLOCK_STREAK) return null;
+    if (last.blockedOnce === true) { last.blockedOnce = false; return null; }
+    last.blockedOnce = true;
+    noteRepeatHit({ sessionId: sid, tool: name, kind: 'futileStreak', count: streak + 1, threshold: FUTILE_BLOCK_STREAK, blocked: true });
+    return {
+      hit: true,
+      blocked: true,
+      count: streak + 1,
+      blockReason: '这一次没执行：你连着 ' + streak + ' 次用「' + name + '」拿到了几乎一样的结果（重合度很高）——'
+        + '再换着读一遍还是同样的东西，空转解决不了问题。换工具、换参数、换角度，或者先去做别的一步。',
+      message: buildFutileStreakMessage(name, streak),
+    };
+  } catch { return null; }
+}
+
+function buildFutileStreakMessage(toolName, streak) {
+  return {
+    role: 'user',
+    content: '（程序提示：你连着 ' + streak + ' 次从「' + String(toolName || '') + '」拿到了几乎一样的结果，刚才那次已经拦下没执行。'
+      + '别换着参数再读同一批东西了——换工具/换角度，或者先去做别的一步。）',
+    _internal: true,
+    _dropRetryHint: true,
+    context: true,
+  };
+}
+
+/**
  * 【1.1.63·plan 条件豁免的执行前判定；1.1.64 改「状态无变化冷却」】执行前看：
  * 这一次 plan 只读查看，在计划**状态没变**的前提下是不是第 N 次重复。
  *
@@ -937,7 +997,19 @@ export function checkRepeat(sessionId, toolName, args) {
   const near = nearStreak(sid, toolName, normalizeArgs(args));
   pushRecent(sid, toolName, normalizeArgs(args));
 
-  const threshold = REPEAT_THRESHOLDS.find((t) => t === count);
+  let threshold = REPEAT_THRESHOLDS.find((t) => t === count);
+  /**
+   * 【1.1.68 修·超过最后阈值后持续拦】
+   *
+   * 2026-12-28 00:00 鲸落修复鱼新会话（smy60f9fkyw9j）实测：同一批调用
+   * （list_dir "." / know_search / list_workers / get_addon_status）每一轮原样重发，
+   * 精确道只在 3/5/8 三个点拦过单次，第 9 次起 `find(t => t === count)` 找不到
+   * 阈值就 `hit:false` 全放行 —— 留痕里 futile 计数到 9、ratio=1 还在刷。
+   * 阈值点是「第一次提醒」的节奏，不是「第 9 次之后就合法」；过了最后阈值
+   * 仍按最后一个阈值（8）持续判、持续拦单次，直到主人发新话清账为止。
+   */
+  const _lastT = REPEAT_THRESHOLDS[REPEAT_THRESHOLDS.length - 1];
+  if (!threshold && count > _lastT) threshold = _lastT;
   if (!threshold) {
     /* 【2026-11-25 修·近似别抢精确的活】
      * 完全相同已经数到 NEAR_THRESHOLD 次以上时，精确那条账本本来就在管
@@ -962,7 +1034,9 @@ export function checkRepeat(sessionId, toolName, args) {
   if (_blocked) {
     _out.blocked = true;
     _out.blockReason = '这一次没执行：你已经用完全相同的参数调「' + String(toolName || '') + '」'
-      + '第 ' + count + ' 次了（前面第 ' + threshold + ' 次提醒点就已经说过「别再重读同一东西了」）。'
+      + '第 ' + count + ' 次了（' + (count > threshold
+        ? '已超过最后阈值 ' + threshold + '，同参数重发不再放行'
+        : '前面第 ' + threshold + ' 次提醒点就已经说过「别再重读同一东西了」') + '）。'
       + '手上那几份结果够用就往下做事；不够用就换个角度/换个参数/换个工具，别再原样重发。';
   }
   return _out;

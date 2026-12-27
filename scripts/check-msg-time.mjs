@@ -71,20 +71,22 @@ console.log('一、界面：显示年月日 + 具体时间');
     ok(/attachTime/.test(src), f + ' 挂了时间');
   }
 
-  /* 【2026-12-27 按主人新口径】正文下面不再常驻完整时间：平时短格式淡字，
-   * 鼠标悬浮到该消息显示那一行才切换成完整清晰格式（title 原生提示照留）。 */
+  /* 【2026-12-27 回滚原口径再改】一开始：消息下面常驻完整时间小字，鼠标停在那行小字上
+   * 过一会弹出原生 title 的中文长格式。按主人新口径：删掉常驻小字，把同一条 title 提示
+   * 改挂整条消息上 —— 鼠标放到消息上面停一会就弹出时间。 */
   {
     const am = html.match(/function attachTime\(wrap, ts\) \{[\s\S]*?\n\}/);
     ok(!!am, '能抠出 attachTime');
     if (am) {
       const body = am[0];
-      ok(/el\.textContent = short/.test(body), 'attachTime 默认显示短格式（月-日 时:分）');
-      ok(/dataset\.short/.test(body) && /dataset\.full/.test(body), '短/全格式都存进 dataset（悬停切换用）');
-      ok(/mouseenter/.test(body) && /mouseleave/.test(body), '悬停在整条消息上切换格式');
-      ok(/星期/.test(body) && /el\.title/.test(body), 'title 仍是带星期的中文长格式（原生悬停提示）');
+      ok(/wrap\.title\s*=\s*clear/.test(body), '时间提示挂在整条消息上（wrap.title，鼠标放消息上就弹）');
+      ok(/星期/.test(body), '提示仍是带星期的中文长格式（和原版悬停弹的一字不差）');
+      ok(!/createElement\('span'\)/.test(body) && !/appendChild/.test(body), 'attachTime 不再往消息下面 append 任何常驻小字元素');
+      ok(!/mouseenter|mouseleave/.test(body), '不再靠 JS 悬停切换文字（原生 tooltip 延迟弹出）');
     }
-    ok(/\.msg:hover \.msgTime\s*\{[^}]*opacity:\s*1/.test(html), '悬停整条消息时时间变亮（.msg:hover .msgTime）');
-    ok(/\.msgTime\s*\{[^}]*opacity:\s*\.45/.test(html), '平时时间是淡字（opacity .45，不再常驻显眼）');
+    ok(!/\.msgTime\s*\{/.test(html) && !/\.msg:hover \.msgTime/.test(html),
+      '消息下面的常驻时间行样式已整段删除（.msgTime 不存在）');
+    ok(!/className\s*=\s*'msgTime'/.test(html), '前端不再创建 msgTime 小字元素');
   }
 }
 

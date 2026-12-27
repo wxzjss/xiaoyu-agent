@@ -4507,20 +4507,13 @@
 }
 .foldToggle:hover { border-color: var(--accent); color: var(--accent); }
 
-/* 【2026-11-05 加】每条消息的小时间，挂在署名旁边，不抢眼
- * 【2026-12-27 按主人新口径】正文下面不再常驻挂一行完整时间（旧口径是每条常驻
- * 「年-月-日 时:分:秒」）；平时只露「月-日 时:分」的淡字，鼠标悬浮到该消息
- * 显示的那一行上才切换成完整清晰格式「2026年12月27日 星期六 17:01:03」。
- * 切换靠 JS 在 hover 时换 textContent（见 attachTime），title 原生悬停提示照留。 */
-.msgTime {
-  margin-left: 8px; font-size: 11px; font-weight: 400;
-  color: var(--dim, #98a2b3); opacity: .45; user-select: none;
-  /* 【2026-11-18】完整时间比原来的「时:分」长一截：一行放不下时宁可整块换到
-   * 下一行，也不要中间被折断成两截。 */
-  white-space: nowrap;
-  transition: opacity .15s ease;
-}
-.msg:hover .msgTime { opacity: 1; }
+/* 【2026-12-27 回滚一开始的时间显示并按主人新口径改】
+ * 一开始（1.1.51 及以前）：消息下面常驻一行完整时间「2026-11-18 16:16:05」，
+ * 鼠标停在那行小字上过一会，浏览器弹出原生 title 提示
+ * 「2026年11月18日 星期X 16:16:05」。
+ * 现在：删掉消息下面那行常驻时间小字（.msgTime 元素与样式整段删除，界面上
+ * 不再常驻任何时间文字）；把同一个 title 提示改挂到整条消息（wrap）上 ——
+ * 鼠标放到消息上面停一会就弹出那条时间提示（见 attachTime）。 */
 
 /* ─────────────────────────────────────────────────────────────
    【2026-11-05 加】窄屏适配
@@ -9544,7 +9537,13 @@ function attachDelBtn(wrap, at, msgAt) {
  * 带星期的中文长格式。
  *
  * 为什么保留秒：主人原话「要有年月日以及具体时间」——「具体」就具体到底。
- * 11px 灰字，一行放得下；窄屏用 nowrap + 允许换行兜住（见 .msgTime 样式）。
+ *
+ * 【2026-12-27 回滚一开始的时间显示，再按主人新口径改】
+ * 一开始的口径：消息下面常驻一行完整时间（`fmtMsgTime` 这个格式就是那时定的），
+ * 鼠标停在那行小字上过一会，弹出原生 title 的中文长格式提示（带星期、年月日、时分秒）。
+ * 现在：删掉常驻时间小字本身，把弹出的那条提示原样改挂到整条消息（wrap.title）上 ——
+ * 鼠标放到消息上面停一会就弹出「2026年12月27日 星期六 17:01:03」。
+ * fmtMsgTime 本身不变（还是「年-月-日 时:分:秒」），只是不再画出来常驻显示。
  */
 function fmtMsgTime(ts) {
   try {
@@ -9559,34 +9558,25 @@ function fmtMsgTime(ts) {
 function attachTime(wrap, ts) {
   if (!wrap || !ts) return;
   try {
+    /* 已经挂过就不重复挂（三种气泡的 useEffect 都先判没有 .msgTime 才调；
+     * .msgTime 小字已删，改用 dataset 标记防重，偏移量跟着 ts 走、同条不覆盖） */
+    if (wrap.dataset && wrap.dataset.xyTime) return;
     const d = new Date(Number(ts));
     if (!Number.isFinite(d.getTime()) || d.getTime() <= 0) return;
     const full = fmtMsgTime(ts);
     if (!full) return;
-    /* 平时只露「月-日 时:分」淡字；鼠标悬浮到该消息显示那行时切换成完整清晰格式 */
-    const short = full.slice(5, 10) + ' ' + full.slice(11, 16);
-    const el = document.createElement('span');
-    el.className = 'msgTime';
-    el.textContent = short;
-    el.dataset.full = full;
-    el.dataset.short = short;
-    /* 悬停给一份中文长格式（带星期），排查「这条到底哪天的」时不用换算 */
+    /* 【2026-12-27 回滚原口径再改】一开始：消息下面常驻完整时间小字，鼠标停在那行
+     * 小字上过一会弹出原生 title 的中文长格式（带星期）提示。现在删掉常驻小字，
+     * 把同一条 title 提示改挂整条消息（wrap）：鼠标放到消息上面停一会就弹出时间。
+     * 浏览器原生 tooltip 的延迟不在我们手里，和以前停在小字上弹是同一个节奏。 */
     let clear = full;
     try {
       const wd = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
       clear = d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 星期' + wd
         + ' ' + full.slice(11);
-      el.title = clear;
-    } catch { el.title = full; }
-    /* 【2026-12-27 按主人新口径】悬浮到该消息显示那行 → 时间切换成完整清晰格式，
-     * 离开切回短格式淡字。绑在整条消息（wrap）上而非时间小字本身，鼠标停在正文上也算。 */
-    try {
-      const on = function() { el.textContent = clear; };
-      const off = function() { el.textContent = el.dataset.short || short; };
-      wrap.addEventListener('mouseenter', on);
-      wrap.addEventListener('mouseleave', off);
-    } catch {}
-    wrap.appendChild(el);
+    } catch { clear = full; }
+    try { wrap.title = clear; } catch {}
+    try { if (wrap.dataset) wrap.dataset.xyTime = full; } catch {}
   } catch {}
 }
 

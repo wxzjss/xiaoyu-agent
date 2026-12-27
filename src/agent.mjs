@@ -74,6 +74,7 @@ import {
   executeBatch,
   createTurnMeter,
   noteCompaction,
+  noteRepairSkipped,
   checkRepeat,
   noteToolResult,
   /* 【1.1.33 加·接回空转检测】只定义没调用的判据等于没有（见下方调用点注释）。 */
@@ -160,6 +161,26 @@ const TOOL_MAX_MS = DEADLINES.toolMaxMs;
  * 那句报平安（见下面 withTimeout 那段注释）。常量留着是因为 deadline.mjs 还导出它，
  * 检查脚本也在断言它的存在；哪天真要用（比如改成只写进日志）直接接上就行。 */
 const TOOL_NOTICE_MS = DEADLINES.toolNoticeMs;
+
+/**
+ * 【显式恢复表 · 关口组①】这张表只是**声明**，不接管任何判断：
+ * 八路续跑（截断/静默超时/断流/坏形状/429/插话/来信/敷衍）的计数键与上限
+ * 仍在各自原处逐字判断（trunc 读表、其余注释互指），以后改上限改表一处、
+ * 再同步对应判断行。各路逻辑一个字不动。
+ * drop 项：本批不接 recovery 总预算（createRecoveryPolicy 尚未接线，见
+ * harness/recovery.mjs 头注订正），仅声明现状——无计数硬上限，靠退避封顶 8s
+ * 与 config.maxRounds 收口。
+ */
+export const RECOVERY_TABLE = Object.freeze({
+  trunc: Object.freeze({ key: 'trunc', limit: 8, onExhaust: 'stop-continuation' }),
+  timeout: Object.freeze({ key: 'timeout', limit: 1, onExhaust: 'throw' }),
+  drop: Object.freeze({ key: 'drop', limit: null, onExhaust: 'retry-forever-capped-8s' }),
+  badshape: Object.freeze({ key: 'badshape', limit: 1, onExhaust: 'throw' }),
+  ratelimit429: Object.freeze({ key: '', limit: 3, onExhaust: 'handoff' }),
+  steer: Object.freeze({ key: 'steer', limit: null, onExhaust: 'continue-no-count' }),
+  mail: Object.freeze({ key: 'mail', limit: null, onExhaust: 'continue-no-count' }),
+  filler: Object.freeze({ key: 'filler', limit: 1, onExhaust: 'give-up' }),
+});
 
 /**
  * Some OpenAI-compatible gateways drop `system` messages entirely (verified against the
@@ -2125,6 +2146,7 @@ for (let round = 0; round < config.maxRounds; round++) {
     resetStreak(sessionId + ':drop');
 
     for (let attempt = 0; ; attempt++) {
+      assertTopology(messages, 'attempt-top', sessionId);
       try {
         /**
          * 回合内瘦身：把「更早那几圈的工具结果」压成摘要形态再发出去。
@@ -2271,8 +2293,8 @@ for (let round = 0; round < config.maxRounds; round++) {
          * 上限 8 次 —— 真有那种「每次都顶满上限」的超长输出，8 段拼起来也够长了；
          * 再多就该是模型抽风，硬续只会白烧钱。 */
         if (_truncated && String(text).trim() && !(toolCalls && toolCalls.length)) {
-          const _tn = bumpStreak(sessionId + ':trunc');
-          if (_tn > 8) {
+          const _tn = bumpStreak(sessionId + ':' + RECOVERY_TABLE.trunc.key);
+          if (_tn > RECOVERY_TABLE.trunc.limit) {
             onEvent({ type: 'notice', text: '\n\n（连续 8 次都说到一半被掐断，先停在这儿。已经说出来的都留着。）\n\n' });
           } else {
             messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId) });
@@ -2402,7 +2424,7 @@ for (let round = 0; round < config.maxRounds; round++) {
            * 主人实测那家网关（丸子）一轮能断十几次，30 次很快就撞上 ——
            * 撞上就是「她说着说着没了」，之前跑的全白费。
            *
-           * 现在改成：**不设硬上限**。
+           * 现在改成：**不设硬上限**（现状见 RECOVERY_TABLE 的 drop 项：limit=null，本批不接 recovery 总预算、仅声明现状）。
            *   · 断得多就退避久一点（封顶 8 秒，别把网关打爆）；
            *   · 但永远不停 —— 除非主人自己点停止（signal.aborted 在更上面就返回了）。
            * 代价是可能长时间耗在一次请求上，收益是「断了必续、绝不失忆」，
@@ -2676,6 +2698,7 @@ for (let round = 0; round < config.maxRounds; round++) {
             messages.splice(insertAt, 0, { role: 'assistant', content: _narratorize(scrubNarration(text), sessionId) });
           }
           try { onEvent({ type: 'steer', count }); } catch { /* 同上 */ }
+          assertTopology(messages, 'steer', sessionId);
           continue;
         }
       }
@@ -2705,6 +2728,7 @@ for (let round = 0; round < config.maxRounds; round++) {
           // 【2026-11-15】takeMail 不再删信箱文件了（只标记占用）。这里只是把信拼进本轮历史，
           // 历史还没落盘，所以还不算签收 —— 真签收在 server 那侧 saveSession 之后。
           // 这一轮要是被掐断，信箱里的原文还在，下一轮会重投。
+          assertTopology(messages, 'mail', sessionId);
           onEvent({
             type: 'peer_mail',
             count: mails.length,
@@ -2744,6 +2768,7 @@ for (let round = 0; round < config.maxRounds; round++) {
               + '现在正面接这句话：问什么答什么，要干活就去干。'
               + '不许再用「我在」「你继续说」这类占位话。）',
           });
+          assertTopology(messages, 'filler', sessionId);
           continue;
         }
       }
@@ -3674,6 +3699,29 @@ export function repairHistory(messages, out) {
     }
     // 到这里尾部是正常的 user / 干净的 assistant，没什么要修的
     return messages;
+  }
+  return messages;
+}
+
+/**
+ * 【拓扑关口 · 关口组②】每次发请求前先把历史洗一遍，保住 tool 配对拓扑。
+ *
+ * 为什么不把 dropped 明细接进续跑提示：关口只保拓扑，明细仍归 server 那条
+ * out={dropped:[]} 链（server.mjs 续跑提示不动）；这里只用本地计数拿总数
+ * 喂 noteRepairSkipped（关口组③）。repairHistory 本身不返回 duplicated/
+ * orphaned 分项计数（只回洗好的数组），所以只记 dropped 总数，不硬造拆分。
+ * 抛错直接穿透到 runAgent 外层既有兜底，不吞。
+ *
+ * 接入点：① attempt 顶部一处收口（覆盖断流/坏形状/429 回 attempt 的所有路径，
+ * 防新增续跑路漏关口，故不逐个 continue 挂）；② round 级 steer/mail/filler
+ * 三路 continue 前。repairHistory 幂等清洗，正常历史零改动。
+ */
+function assertTopology(messages, where, sessionId) {
+  const _out = { dropped: [] };
+  try { repairHistory(messages, _out); } catch (e) { throw e; }
+  const dropped = _out.dropped.length;
+  if (dropped > 0) {
+    noteRepairSkipped({ sessionId: sessionId || undefined, where, dropped });
   }
   return messages;
 }

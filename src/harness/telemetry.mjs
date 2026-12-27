@@ -89,6 +89,32 @@ export function appendMetrics(record) {
  * rec: { sessionId, reason, before, after, kept, trimmed, trimmedCount, hasSummary, failed }
  * 开关：XIAOYU_COMPACT_METRICS=0 关闭（函数内现读）。
  */
+/**
+ * 【拓扑关口丢弃观测 · 关口组③】
+ *
+ * agent.mjs 的 assertTopology 在每次请求前清洗历史（repairHistory），
+ * 被丢掉的坏工具调用只数个数记一笔，不拼续跑提示、不弹界面——
+ * 静默排障用：主人只看到「她好像漏了一步」，这里能查到关口到底丢了几颗。
+ *
+ * rec: { sessionId, where, dropped }（dropped=本次被丢弃总数）。
+ * repairHistory 本身没有 duplicated/orphaned 分项计数返回值（只回洗好的数组），
+ * 所以这里只记总数，不硬造拆分。
+ * 开关：XIAOYU_REPAIR_METRICS=0/false/off/no 关闭（函数内现读，门禁改 env 才有效）。
+ */
+export function noteRepairSkipped(rec) {
+  try {
+    const v = String(process.env.XIAOYU_REPAIR_METRICS ?? '').trim().toLowerCase();
+    if (v === '0' || v === 'false' || v === 'off' || v === 'no') return;
+    const r = rec && typeof rec === 'object' ? rec : {};
+    const row = { t: 'repair-skipped', at: Date.now() };
+    for (const k of ['sessionId', 'where', 'dropped']) {
+      if (r[k] !== undefined && r[k] !== null) row[k] = r[k];
+    }
+    appendMetrics(row);
+  } catch (e) {
+    try { console.warn('[telemetry] repair 丢弃指标没记上：' + String((e && e.message) || e)); } catch (e2) {}
+  }
+}
 export function noteCompaction(rec) {
   try {
     const v = String(process.env.XIAOYU_COMPACT_METRICS ?? '').trim().toLowerCase();

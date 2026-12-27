@@ -3,13 +3,19 @@
  *
  * 重做前，同一类故障在不同层有不同预算：
  *   llm.mjs:483-542      网关 2 次 / 上下文溢出压一次 / 思考字段降档
- *   agent.mjs:1205-1395  断流 30 次 / 429 退避到 handoff
+ *   agent.mjs 断流续跑   无计数硬上限（退避封顶 8s，见 agent.mjs RECOVERY_TABLE 的 drop 项）/ 429 退避到 handoff
  *   agent.mjs:1639-1659  每工具独立 AbortController
  *   deadline.mjs:77-92   LLM 10 分钟 / 工具 30 分钟 / 提醒 10 分钟
  *   subagent.mjs:995     只重试 1 次、且 abort 不向下传
  *
  * 这里不推翻现有续传行为（那条主人验过「断流能接上」），只把**分类与预算**
- * 收成一张表，供各层共用；后续要统一时改这一处即可。
+ * 收成一张表。
+ *
+ * 【订正·尚未接线】createRecoveryPolicy 目前在 src 内零调用（只有
+ * scripts/check-harness-recovery.mjs 在测它），agent.mjs 的续跑判断
+ * 仍以 RECOVERY_TABLE（src/agent.mjs 顶部常量区）为准——本文件不是
+ * 「各层共用」的现行预算，只是尚未接线的备用分类/退避工具。以后真接线
+ * 时再收口，改上限先改 RECOVERY_TABLE 那一处。
  */
 
 import { LLM_IDLE_MS, TOOL_MAX_MS, TOOL_NOTICE_MS, TURN_IDLE_MAX_MS } from '../deadline.mjs';
@@ -54,6 +60,10 @@ export function classify(err) {
    * 「卡住」延长成「卡更久」。主人要的是尽快知道「上游挂了」，不是十分钟后才知道。
    * 实测：检查鱼续跑 → 等 120 秒超时 → 归类成「可重试」→ 又等 120 秒 …
    * 界面上的表现就是「一直挂着不动」，跟他报的现象一模一样。 */
+  /* 【订正注·与现行行为不咬合，仅注释】e.isTimeout 在这里归 FATAL（不重试），
+   * 但 agent.mjs 的静默超时路是 timeoutRetries<1 时再要一次（见 RECOVERY_TABLE
+   * 的 timeout 项）。两者口径不一致是已知现状，本批只订正注释、不改代码；
+   * 真要统一时以 agent.mjs 现行为准先议，再同步改这里。 */
   if (e.isTimeout) return FAILURE_KIND.FATAL;
   if (e.noBytes) return FAILURE_KIND.FATAL;
   if (e.streamDropped || /terminated|ECONNRESET|UND_ERR_SOCKET|fetch failed|timed? ?out|stall|静了太久/i.test(msg)

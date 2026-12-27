@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.61（2026-12-28·电脑版；手机版仅版本号对齐）
+
+- **改·验证位与关口合并项①关口组（审计处置⑤前半，合并正文 M6/claude C-M1/C-M2）**：续跑机制本身覆盖面不输（截断/超时/断流/坏形状/429/插话/来信/敷衍八路都有计数与上限），问题在收口——没有统一恢复表、continue 前不修拓扑、丢弃计数没有去处。本批只做收口，不改任何一路的判断语义：
+  - **显式恢复表**：`agent.mjs` 顶部常量区新增冻结表 `RECOVERY_TABLE`（八项：计数键/上限/耗尽行为），口径与取证逐字一致（截断 8 次、静默超时 1 次、断流无计数硬上限、坏形状 1 次、429 三次 handoff、插话/来信无计数、敷衍布尔一次）。表只是声明——trunc 一路改读表，其余七路判断体逐字未动、注释互指表项，以后改上限以表为准同步判断行。断流上限不变：`createRecoveryPolicy`（30 次/180 分钟）仍零接线、不硬塞进断流路（主人验过的「断流必续」不可动），只把 `recovery.mjs` 头注的「断流 30 次」「供各层共用」误导表述订正为现状，并注明 classify 超时归 FATAL 与 agent 重试一次的已知口径矛盾（仅注释、代码不动）。
+  - **repairHistory 拓扑关口**：新增 `assertTopology`（`agent.mjs`）——每次发请求前在 attempt 循环顶部统一清洗一遍历史（覆盖断流/坏形状/429 回跳的全部路径，一处收口防新增续跑路漏挂），steer/mail/filler 三路 round 级 continue 前各补一次；不传 `out`（关口只保拓扑，丢弃明细仍归 server 续跑入口的账本链），抛错穿透到 `runAgent` 外层既有兜底、绝不吞。`repairHistory` 函数体与 server 边界十三处调用一字未动；正常历史幂等清洗、零改动。修的是关口缺位时历史上咬过人的「断流重复落库」「悬空认错人」两次事故的同类风险。
+  - **skipped 计数落 telemetry**：`telemetry.mjs` 新增 `noteRepairSkipped`（照 `noteCompaction` 白名单模式：会话/来源/丢弃总数，字段缺失省略、开关 `XIAOYU_REPAIR_METRICS` 现读、全程吞错），关口只在真有丢弃（>0）时记一条，落 `.state/harness-metrics.jsonl`。`repairHistory` 本身没有 duplicated/orphaned 分项返回值，只记总数不硬造拆分。原来丢弃只在续跑入口拼提示 + 一行 diagLog，现在关口侧也有结构化计数可查。
+  - 门禁：新增 `check-recovery-table` 23/23（八项齐、计数键防漂移、关口位置断言）、`check-repair-skipped` 5/5（开关与不刷屏断言）；邻近 `check-resume-tool-journal` 14/14、`check-stream-break` 7/7、`check-stream-silent` 15/15、`check-truncated-toolcall` 17/17、`check-harness-recovery` 22/22、`check-journal-turn-end` 15/15、`check-dup-tool-call-id` 21/21、`check-continue-dup` 8/8、`check-identifiers` 145 文件 0；注入验证两处三段齐（关口注释→变红→cp 恢复→复绿；计数条件恒真→变红→恢复→复绿）。
+- **手机版** 仅版本号对齐（versionCode 87 / 1.1.61），逻辑无改。
+
 ## 1.1.60（2026-12-28·电脑版；手机版仅版本号对齐）
 
 - **改·压缩/落盘/记忆一组收口（审计处置④，前三项硬地基→权限→压缩记忆之后的一批）**：本批四路并行取证后定口径，取证推翻了几条旧印象——压缩本就在每轮调模型前查、L3 本就只认模型自写或机械摘录（不调模型）、每轮机械摘要本就已存在并四路接齐（`noteTurnDigest`），「缺位」主要在步级检查、时间判老、逐条 id 与 journal 事件接线几处真缺口上。

@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.1.50（2026-12-27·电脑版；手机版仅版本号对齐）
+
+- **加·模型页预设【Niko中转】（`https://us-1.nikoapi.xyz/v1`，主人 2026-12-27 要求）**
+  - `public/index.html` 的 PROVIDERS 预设表在「丸子中转」后新增一条：`key:'niko'`、`name:'Niko中转'`、`base:'https://us-1.nikoapi.xyz/v1'`、`match:/nikoapi/i`、`models:['muse-ember-1.1']`，提示写明地址带 /v1、关思考别选。
+  - 新门禁 `scripts/check-model-providers.mjs`（10/10，stash 对照 5 挂确认红）：Niko 条目在场、名字/地址/模型对得上、key/base 不重复、丸子未被误伤。相关回归：`check-ui` 过、`check-bom` 10/10、`check-identifiers` 145 文件 0 未定义。
+- **答·muse-ember-1.1 开最高为何没思考链（实测，非代码改动）**：这条模型（`mmy5ik6c3hut7`，`us-1.nikoapi.xyz/v1`，无单独思考方言、走 openai 通道）发 `reasoning_effort: max` 上游认（HTTP 200，`reasoning_tokens` 高达 672），但**明文思考链时有时无**：同一种写法连测多遍，有时回 `reasoning_content` 明文、有时只回加密的 `reasoning.encrypted` 块（界面无法显示）。另：这家「关思考」写法（`thinking:disabled` / `reasoning_effort:none`）一律 400，选「关」在这家用不了。
+- **手机版**仅版本号对齐（versionCode 76 / 1.1.50），逻辑无改。
+
 ## 1.1.49（2026-12-27·电脑版；手机版仅版本号对齐）
 
 - **改·【接着可以问】与【Tab键预测】做成插件页开关（主人 2026-12-27 要求）**

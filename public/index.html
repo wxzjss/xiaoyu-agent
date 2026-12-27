@@ -22787,6 +22787,15 @@ const PROVIDERS = [
     hint: '整合站，一个 key 走很多家。',
   },
   {
+    /* 【2026-12-27 主人指定】Niko 中转：muse-ember-1.1 在这家。
+     * 实测（2026-12-27）：支持 reasoning_effort 与 thinking:enabled；
+     * 但明文思考链时有时无（上游随机只回加密块）、关思考写法一律 400。 */
+    key: 'niko', name: 'Niko中转', base: 'https://us-1.nikoapi.xyz/v1',
+    match: /nikoapi/i,
+    models: ['muse-ember-1.1'],
+    hint: '地址带 /v1。支持开思考（reasoning_effort），但明文思考链时有时无；关思考写法会被拒，别选「关」。',
+  },
+  {
     /* 【2026-12-25 晚·主人指定】A6 换新地址 https://api-a6api.asia/v1（旧 a6api666.top 继续能认，
        但不作为预设地址；之前误删成两条重复的，这次只留一条）。 */
     key: 'a6api', name: 'A6聚合', base: 'https://api-a6api.asia/v1',

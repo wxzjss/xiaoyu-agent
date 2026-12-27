@@ -1,5 +1,12 @@
 # 变更记录
 
+## 1.1.44（2026-12-27·电脑版）
+
+- **显示修正：四个工具卡补中文名（check-tool-naming 一直红的最后一条转绿）**
+  - `TOOL_NICE` 补上：`check_ai_flavor` →「查AI味」、`get_time` →「看时间」、`get_weather` →「看天气」、`get_location` →「看在哪儿」。之前这四个在工具卡上露英文原名。
+  - 前端 React 层通过 `bridge.js` 的 `niceTool` 复用 `index.html` 的这张表，改一处两端生效。
+  - 回归：`check-tool-naming` 36/36（原 35/36）、`check-tool-registry` 8/8。
+
 ## 1.1.43（2026-12-27·电脑版）
 
 - **记忆对标 Claude Code：补上用户级记忆 `~/.claude/CLAUDE.md`**

@@ -172,7 +172,7 @@ export function restoreHint(sessionId) {
   if (!lines.length) return '';
 
   return [
-    '压缩前后文件提示（原文都没给你，要看就重读）：',
+    '压缩前后文件提示（原文已折进摘要；只补缺的那段，别整份重读）：',
     ...lines,
   ].join('\n');
 }

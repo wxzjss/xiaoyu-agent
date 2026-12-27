@@ -14,6 +14,10 @@
   - ⑤ 停止落盘补洞：`stopTurn` 只要有思考/工具/正文任一段痕迹就落盘（不再因为正文为空整轮丢掉）。
 - **电脑版上一轮全量门禁修复并入**
   - `check-cc-image.mjs` 补 `_isolate-env.mjs`、`check-gates-isolate.mjs` 认 `_isolate-env.mjs` 为隔离（6/0）；`check-ctx-live.mjs` 正则兼容 `_persist`；`persona/xiaoyu.md` 补回【同族】小鲸句（`check-release-agents` 22/22）；`check-no-plain-white.mjs` 白名单登记 `.mdmodal-body iframe`（8/0）；`public/index.html` 顶栏紧凑媒体查询 900→940 并补 721~760 收口（390px 浮层项仍红）。
+- **补·拔掉压缩提示里的「要看就重读」引信（1.1.47 后现场热修，未升版）**
+  - `src/read-track.mjs:175` 总标题由「压缩前后文件提示（原文都没给你，要看就重读）：」改为「压缩前后文件提示（原文已折进摘要；只补缺的那段，别整份重读）：」，与段尾「只取缺的那段」对齐；自动停闸未恢复，反向门禁照旧守住。
+  - 生效同步：`scripts/sync-live.mjs` 写入 17 个文件，`--check` 207 个一致 / 0 差异；重启安装版后 `/api/health` 返回 `ok:true`、1.1.47、`versionSource=code`，`boot-resume-skip:none all=0`。
+  - 回归：空转相关 14/14、文案与同步 11/11。
 
 ## 1.1.46（2026-12-27·电脑版）
 

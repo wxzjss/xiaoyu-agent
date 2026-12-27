@@ -519,8 +519,18 @@ public class LocalChatActivity extends Activity {
         }
     }
 
+    /**
+     * 【1.1.51 改·主人要求「切换模型时自动测支持档位」】支持表不再写死在枚举里：
+     * `thinkingSupportFor()` 先看本地判据（官方 deepseek-flash 只有 OFF），没有
+     * 官方约束时再看上游 `GET /models` 报没报 `supported_reasoning_efforts`——
+     * 报了就只列它报的，没报就给全档保底。枚举只留 NONE（生图会话的占位，
+     * `updateHeader` 靠它判断藏不藏按钮）和 DEEPSEEK（官方 deepseek-flash 的
+     * 本地特例，上游没报档位时也按这张表走）。GENERIC 保留给 check_ui112 的
+     * D1/D3/D4 哨兵字符串钉子，并且 `thinkingSupport()` 老入口还返回 it——
+     * 实际 UI/发请求一律走 `thinkingSupportFor()` 的动态表。
+     */
     private enum ThinkingSupport {
-        /** 一颗按钮都不显示（目前没有端点会走到这里，留着给以后「明确不支持」的情况） */
+        /** 一颗按钮都不显示（生图会话占位，`updateHeader` 靠它判断藏不藏按钮） */
         NONE,
         /** 官方 deepseek-flash：实测只区分开/关 */
         DEEPSEEK(ThinkingLevel.OFF),
@@ -541,6 +551,45 @@ public class LocalChatActivity extends Activity {
             return ThinkingLevel.DEFAULT;
         }
     }
+
+    /**
+     * 【1.1.51 加·主人要求「切换模型时自动测支持档位」】一次探测的结果：
+     * options 是这家（地址+模型名+密钥三元组）支持的档位（不含 DEFAULT；
+     * DEFAULT 是本地策略永远可选）。fresh 是这趟结果是不是「切模型」那一刻
+     * 强制重问的——切会话时旧结果还在前台（正在探的那趟不重复打），切模型
+     * 那一刻才付一次重问的价。done=true 表示已经探完（哪怕上游没报档位，
+     * 那也算探完——保底全档，10 分钟内别再问）；done=false 表示还在飞，
+     * `thinkingLevelsFor()` 这时只给本地保底表，不许为它等。
+     */
+    private static final class ThinkingProbe {
+        final String key;
+        final ThinkingLevel[] options;
+        final boolean done;
+        final boolean fresh;
+        final long untilMs;
+
+        ThinkingProbe(String key, ThinkingLevel[] options, boolean done, boolean fresh, long untilMs) {
+            this.key = key;
+            this.options = options;
+            this.done = done;
+            this.fresh = fresh;
+            this.untilMs = untilMs;
+        }
+    }
+
+    /** 探测缓存：键 = baseURL + "\n" + model + "\n" + apiKey 的 SHA-256（跟桌面端 thinking.mjs 同口径，不落盘——key 不写盘）。只活在内存里，App 重启就重探一次。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, ThinkingProbe> THINKING_PROBES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 正在飞的那趟探测（防同一家被并行打两次）：键同上，值是后台线程自己。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Thread> THINKING_PROBING =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final long THINKING_PROBE_FLYING_MS = 60_000L;
+    private static final long THINKING_PROBE_DONE_MS = 600_000L;
+
+    /** 探测那一趟 `/models` 请求的超时（跟桌面端 1500ms 对齐，别让它拖住点发送）。 */
+    private static final int THINKING_PROBE_TIMEOUT_MS = 1500;
 
     private final List<Session> sessions = new ArrayList<>();
     private Session activeSession;
@@ -1711,8 +1760,13 @@ public class LocalChatActivity extends Activity {
         drawerBtn.setContentDescription("打开会话侧边栏，当前：" + label);
         String model = modelFor(activeSession);
         String base = baseFor(activeSession);
-        ThinkingSupport support = thinkingSupport(base, model);
-        ThinkingLevel thinking = support.validate(thinkingFor(activeSession));
+        /* 【1.1.51 改·切换模型时自动测】先拿「现在就该列的档位表」（已探到就用
+         * 探到的、没探到先给保底全档并起后台探），存的档位不在表里就落回默认——
+         * 不支持的档位不显示、也不发。按钮藏不藏只看是不是生图会话（NONE 占位已退役，
+         * 动态表永远非空）。 */
+        ThinkingLevel[] opts = thinkingLevelsFor(base, model, keyFor(activeSession));
+        ThinkingLevel thinking = validateThinking(base, model, keyFor(activeSession), thinkingFor(activeSession));
+        ThinkingSupport support = opts.length == 0 ? ThinkingSupport.NONE : ThinkingSupport.GENERIC;
         subtitle.setText(storeReadOnly ? "存档只读" : "本机独立聊天");
         subtitle.setContentDescription(storeReadOnly ? "旧存档无法读取，本次聊天不会覆盖它"
                 : "本机独立聊天，模型接口 " + hostOf(base));
@@ -1722,8 +1776,8 @@ public class LocalChatActivity extends Activity {
         modelBtn.setContentDescription(isImageSession(activeSession)
                 ? "切换当前会话生图，当前：" + clip(displayModelFor(activeSession), 24)
                 : "切换当前会话模型，当前：" + clip(modelFor(activeSession), 24));
-        thinkingBtn.setVisibility(support == ThinkingSupport.NONE || isImageSession(activeSession)
-                ? View.GONE : View.VISIBLE);
+        /* 生图会话藏按钮；聊天会话按钮永远在（动态表不会为空，没探到时是保底全档） */
+        thinkingBtn.setVisibility(isImageSession(activeSession) ? View.GONE : View.VISIBLE);
         /* 【2026-11-23 改】主人要的文案是「当前思考强度：默认」。
          * 手机上这颗胶囊在右侧、空间有限，用「思考强度 · 默认 ▾」——
          * 语义一样、少两个字，390dp 下不会把模型胶囊挤掉。 */
@@ -4704,6 +4758,12 @@ public class LocalChatActivity extends Activity {
         target.thinking = ThinkingLevel.DEFAULT;
         save();
         updateHeader();
+        /* 【1.1.51 加·切换模型时自动测】切到哪家就把哪家当场测出来（fresh：
+         * 已经探完的旧结果作废重问，正在飞的那趟复用同一趟请求）。不阻塞
+         * 本次切换：先按保底/旧结果画，探完回主线程刷顶栏和开着的面板。 */
+        if (!"image".equals(newKind)) {
+            refreshThinkingProbe(baseFor(target), modelFor(target), keyFor(target));
+        }
         /* 会话从「生图」切回「聊天」时，副标题/空状态等也顺手刷新一下 */
         if (target.messages.length() == 0) render();
     }
@@ -4714,18 +4774,23 @@ public class LocalChatActivity extends Activity {
             return;
         }
         Session target = activeSession;
+        if (target == null || isImageSession(target)) return;
         String base = baseFor(target);
         String model = modelFor(target);
-        ThinkingSupport support = thinkingSupport(base, model);
-        if (support == ThinkingSupport.NONE) return;
-        ThinkingLevel current = support.validate(target.thinking);
-        ThinkingLevel globalNow = support.validate(defaultThinking());
-        String[] labels = new String[support.options.length + 1];
+        String apiKey = keyFor(target);
+        /* 【1.1.51 改·切换模型时自动测】只列现在这家支持的档位（已探到就用
+         * 探到的，没探到先按保底全档占位并起后台探，探完会回来重画这张面板）。
+         * 存的档位要是被藏了（切了个不支持它的模型），面板上就明说一声。 */
+        ThinkingLevel[] opts = thinkingLevelsFor(base, model, apiKey);
+        ThinkingLevel current = validateThinking(base, model, apiKey, target.thinking);
+        ThinkingLevel globalNow = validateThinking(base, model, apiKey, defaultThinking());
+        boolean storedHidden = target.thinking != ThinkingLevel.DEFAULT && current == ThinkingLevel.DEFAULT;
+        String[] labels = new String[opts.length + 1];
         /* 【1.1.12 改】第 0 项 = 跟随设置页的全局默认思考强度；其余是会话自己覆盖 */
         labels[0] = ThinkingLevel.DEFAULT.label + "（跟随全局：" + globalNow.label + "）";
         int selected = 0;
-        for (int i = 0; i < support.options.length; i++) {
-            ThinkingLevel option = support.options[i];
+        for (int i = 0; i < opts.length; i++) {
+            ThinkingLevel option = opts[i];
             labels[i + 1] = option.label;
             if (option == current) selected = i + 1;
         }
@@ -4745,7 +4810,13 @@ public class LocalChatActivity extends Activity {
         head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 6));
         card.addView(head);
 
-        final ThinkingSupport sup = support;
+        if (storedHidden) {
+            TextView hiddenNote = Ui.text(this, "当前存的档位这个模型不支持（已隐藏），选下面一个支持的",
+                    12.5f, Ui.DIM, false);
+            hiddenNote.setPadding(Ui.dp(this, 22), Ui.dp(this, 2), Ui.dp(this, 22), Ui.dp(this, 2));
+            card.addView(hiddenNote);
+        }
+        final ThinkingLevel[] optsNow = opts;
         final Session sess = target;
         for (int i = 0; i < labels.length; i++) {
             final int index = i;
@@ -4755,8 +4826,9 @@ public class LocalChatActivity extends Activity {
             row.setPadding(Ui.dp(this, 22), Ui.dp(this, 15), Ui.dp(this, 22), Ui.dp(this, 15));
             row.setOnClickListener(v -> {
                 closeSheet();
+                thinkingSheetRepaint = null;
                 if (activeTurn != null || activeSession != sess) return;
-                sess.thinking = index == 0 ? ThinkingLevel.DEFAULT : sup.options[index - 1];
+                sess.thinking = index == 0 ? ThinkingLevel.DEFAULT : optsNow[index - 1];
                 save();
                 updateHeader();
             });
@@ -4766,10 +4838,21 @@ public class LocalChatActivity extends Activity {
         TextView cancel = Ui.text(this, "取消", 15, Ui.DIM, false);
         cancel.setGravity(Gravity.CENTER);
         cancel.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
-        cancel.setOnClickListener(v -> closeSheet());
+        cancel.setOnClickListener(v -> { thinkingSheetRepaint = null; closeSheet(); });
         card.addView(cancel);
 
         showSheetLayer(card, true);
+        /* 【1.1.51 加·探完回来重画】面板开着时后台探完一次就重开一次拿新档位表；
+         * 守卫跟 closeSheet 时清的引用对得上就不再重画（关了就别拿旧面板盖回来）。 */
+        Runnable[] self = new Runnable[1];
+        self[0] = () -> {
+            if (isFinishing() || isDestroyed() || activeTurn != null) return;
+            if (activeSession != sess) return;
+            closeSheet();
+            thinkingSheetRepaint = null;
+            showSessionThinking();
+        };
+        thinkingSheetRepaint = self[0];
     }
 
     /**
@@ -4800,20 +4883,23 @@ public class LocalChatActivity extends Activity {
      *
      * 跟顶栏的「会话思考强度」是一对：这里改的是全局默认，所有没在会话里单独选过的会话都用它；
      * 会话里选了就覆盖它，会话里选「默认（跟随全局）」又回到这里。
-     * 档位来自 thinkingSupport()：官方 deepseek-flash 只有 关；其它兼容端点给 关/低/中/高/超高/极限。
+     * 【1.1.51 改·切换模型时自动测】档位来自 `thinkingLevelsFor(全局三元组)` 的
+     * 动态表：官方 deepseek-flash 只有 关；其它端点先按上游报的列、没报就全档保底。
      */
     private void showDefaultThinkingSheet() {
         if (activeTurn != null) return;
         String base = sp.getString(K_BASE, DEFAULT_BASE);
         String model = defaultModel();
-        ThinkingSupport support = thinkingSupport(base, model);
-        if (support == ThinkingSupport.NONE) return;
-        ThinkingLevel current = support.validate(defaultThinking());
-        String[] labels = new String[support.options.length + 1];
+        String apiKey = sp.getString(K_KEY, "").trim();
+        /* 【1.1.51 改】全局面板也走动态表（跟会话面板同一份口径），没探到时
+         * 先给保底并起后台探，探完回来重画这张面板（见文末重画登记）。 */
+        ThinkingLevel[] opts = thinkingLevelsFor(base, model, apiKey);
+        ThinkingLevel current = validateThinking(base, model, apiKey, defaultThinking());
+        String[] labels = new String[opts.length + 1];
         labels[0] = ThinkingLevel.DEFAULT.label;
         int selected = 0;
-        for (int i = 0; i < support.options.length; i++) {
-            ThinkingLevel option = support.options[i];
+        for (int i = 0; i < opts.length; i++) {
+            ThinkingLevel option = opts[i];
             labels[i + 1] = option.label;
             if (option == current) selected = i + 1;
         }
@@ -4827,7 +4913,7 @@ public class LocalChatActivity extends Activity {
         head.setPadding(Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 22), Ui.dp(this, 6));
         card.addView(head);
 
-        final ThinkingSupport sup = support;
+        final ThinkingLevel[] optsNow = opts;
         for (int i = 0; i < labels.length; i++) {
             final int index = i;
             boolean on = i == selected;
@@ -4836,7 +4922,8 @@ public class LocalChatActivity extends Activity {
             row.setPadding(Ui.dp(this, 22), Ui.dp(this, 15), Ui.dp(this, 22), Ui.dp(this, 15));
             row.setOnClickListener(v -> {
                 closeSheet();
-                ThinkingLevel pick = index == 0 ? ThinkingLevel.DEFAULT : sup.options[index - 1];
+                defaultThinkingRepaint = null;
+                ThinkingLevel pick = index == 0 ? ThinkingLevel.DEFAULT : optsNow[index - 1];
                 if (pick == ThinkingLevel.DEFAULT) sp.edit().remove(K_THINK).apply();
                 else sp.edit().putString(K_THINK, pick.id).apply();
                 updateHeader();
@@ -4848,10 +4935,20 @@ public class LocalChatActivity extends Activity {
         TextView cancel = Ui.text(this, "取消", 15, Ui.DIM, false);
         cancel.setGravity(Gravity.CENTER);
         cancel.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
-        cancel.setOnClickListener(v -> closeSheet());
+        cancel.setOnClickListener(v -> { defaultThinkingRepaint = null; closeSheet(); });
         card.addView(cancel);
 
         showSheetLayer(card, true);
+        /* 【1.1.51 加·探完回来重画】这面板对的是全局三元组；全局三元组探完
+         * 就重开一次拿新档位表（守卫同上：关了就别拿旧面板盖回来）。 */
+        Runnable[] self = new Runnable[1];
+        self[0] = () -> {
+            if (isFinishing() || isDestroyed() || activeTurn != null) return;
+            closeSheet();
+            defaultThinkingRepaint = null;
+            showDefaultThinkingSheet();
+        };
+        defaultThinkingRepaint = self[0];
     }
 
     private void connectDesktop() {
@@ -5953,6 +6050,9 @@ public class LocalChatActivity extends Activity {
             closeSheet();
             if (activeSession.messages.length() == 0) render();
             else updateHeader();
+            /* 【1.1.51 加·切换模型时自动测】全局三元组换了就把新这家当场测出来
+             * （fresh），探完回主线程刷顶栏。不等它：先按保底/旧结果画，结果回来再换。 */
+            refreshThinkingProbe(base, model, eKey.getText().toString().trim());
             Toast.makeText(this, "存好了", Toast.LENGTH_SHORT).show();
         });
         buttons.addView(save);
@@ -8102,6 +8202,15 @@ public class LocalChatActivity extends Activity {
         if (player == null) restartMusic();
         // 视频回来：onPause 时画面被 pause 了，这里得重新铺（Surface 也重建了）
         if (videoMp == null) startVideoBackdrop();
+        /* 【1.1.51 加·界面一露面就探这次会话的模型】冷启动/切回来时顶栏先按
+         * 保底表画，探测在后台自己跑、探完由 onThinkingLevelsProbed 刷回来，
+         * 不阻塞 onResume。已探到的 10 分钟内直接用缓存，不重复打上游。 */
+        try {
+            if (activeSession != null && !isImageSession(activeSession)) {
+                probeThinkingLevels(baseFor(activeSession), modelFor(activeSession),
+                        keyFor(activeSession), false);
+            }
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -8726,7 +8835,8 @@ public class LocalChatActivity extends Activity {
         if (!sys.contains("【干活的速度】")) sys = WORK_PACE_RULE + "\n\n" + sys;
         Session target = activeSession;
         String model = modelFor(target);
-        ThinkingSupport support = thinkingSupport(base, model);
+        /* 【1.1.51 改·切换模型时自动测】发请求也走动态表：@applyThinking(JSONObject, ThinkingLevel[], ThinkingLevel)——存的档位不在现在这家支持的表里就不发（落回默认）。 */
+        ThinkingLevel[] sendOpts = thinkingLevelsFor(base, model, key);
         Turn turn;
         try {
             JSONArray requestMessages = new JSONArray();
@@ -8968,7 +9078,8 @@ public class LocalChatActivity extends Activity {
             JSONObject body = new JSONObject().put("model", model)
                     .put("messages", requestMessages).put("stream", true)
                     .put("stream_options", new JSONObject().put("include_usage", true));
-            applyThinking(body, support, thinkingFor(target));
+            /* 【1.1.51 改】发动态表：存的档位不在现在这家支持的表里就落回默认、不发这个档位 */
+            applyThinking(body, sendOpts, thinkingFor(target));
             /**
              * 【2026-11-23 改·把「额外字段」和「本次要发的 messages」都留在 turn 上】
              *
@@ -8981,7 +9092,7 @@ public class LocalChatActivity extends Activity {
              * 工具循环那边只该补 thinking 这类字段，不该把三个主干字段重复塞一遍。
              */
             JSONObject extra = new JSONObject();
-            applyThinking(extra, support, thinkingFor(target));
+            applyThinking(extra, sendOpts, thinkingFor(target));
             turn = new Turn(target, url, key, body.toString().getBytes(StandardCharsets.UTF_8));
             turn.payloadBody = body;
             turn.lastUser = userText != null ? userText : lastUserPlainText(target);
@@ -11429,6 +11540,277 @@ public class LocalChatActivity extends Activity {
         /* 其它端点：全都给档位。空 base 也算 —— 主人还没配模型时按钮也在，
          * 点开是「模型默认 / 关」，总比按钮凭空消失、让人以为功能没了强。 */
         return ThinkingSupport.GENERIC;
+    }
+
+    // ────────────────────────────── 思考档位探测（1.1.51） ──────────────────────────────
+
+    private static String thinkingProbeKey(String base, String model, String key) {
+        String raw = (base == null ? "" : base.trim()) + "\n"
+                + (model == null ? "" : model.trim()) + "\n"
+                + (key == null ? "" : key);
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(raw.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return raw;
+        }
+    }
+
+    /**
+     * 【1.1.51 加】这家（地址+模型名+密钥）**现在前端应该列哪几档**：
+     *   · 已经探到结果（哪怕上游没报档位、保底全档也算探到）→ 就用那张表；
+     *   · 还在探、或者根本没探过 → 先给本地保底表，**绝不阻塞调用方**：
+     *     调用方是顶栏文案、面板、点发送，哪个都不能因为一次 `/models` 慢请求卡住。
+     * 跟桌面端 `detectSessionLevels(..., {wait:false})` 同一口径。
+     */
+    private ThinkingLevel[] thinkingLevelsFor(String base, String model, String key) {
+        String host = hostOf(base == null ? "" : base).toLowerCase(Locale.ROOT);
+        boolean officialDeepseek = host.endsWith("api.deepseek.com") && "deepseek-flash".equals(model);
+        if (officialDeepseek) return ThinkingSupport.DEEPSEEK.options;
+        String probeKey = thinkingProbeKey(base, model, key);
+        ThinkingProbe probe = THINKING_PROBES.get(probeKey);
+        if (probe != null && probe.done && System.currentTimeMillis() < probe.untilMs) {
+            return probe.options == null || probe.options.length == 0
+                    ? ThinkingSupport.GENERIC.options : probe.options;
+        }
+        /* 还没探到：先起后台探一趟（不阻塞，探完会回来刷顶栏+面板），这里只给保底表 */
+        probeThinkingLevels(base, model, key, false);
+        return ThinkingSupport.GENERIC.options;
+    }
+
+    /**
+     * 【1.1.51 加】这家支持哪些档位（给 UI 面板和发请求用的动态支持表）：
+     * 快路径 {@link #thinkingLevelsFor} 的薄封装——返回的是「现在就该列的表」，
+     * 不等探测落地。面板打开时如果这家还没探到，先给保底表占位，探完由
+     * {@link #onThinkingLevelsProbed} 回主线程重画（顶栏标签 + 已开着的面板）。
+     */
+    private ThinkingLevel[] thinkingOptionsFor(String base, String model, String key) {
+        return thinkingLevelsFor(base, model, key);
+    }
+
+    /** 发请求时用的支持表：跟 {@link #thinkingOptionsFor} 同一份，但走 `validate` 落选回 DEFAULT（不在表里 = 不发这个档位）。 */
+    private ThinkingLevel validateThinking(String base, String model, String key, ThinkingLevel selection) {
+        ThinkingLevel[] options = thinkingLevelsFor(base, model, key);
+        for (ThinkingLevel option : options) {
+            if (option == selection) return selection;
+        }
+        return ThinkingLevel.DEFAULT;
+    }
+
+    /** 探完一趟后回主线程：只刷跟这家三元组对得上的顶栏（对不上 = 已经切走了，旧结果不能盖新模型）。 */
+    private void onThinkingLevelsProbed(String probeKey, ThinkingLevel[] options) {
+        try {
+            if (activeSession == null || isFinishing() || isDestroyed()) return;
+            if (!thinkingProbeKey(baseFor(activeSession), modelFor(activeSession), keyFor(activeSession))
+                    .equals(probeKey)) return;
+            updateHeader();
+            if (thinkingSheetRepaint != null) {
+                Runnable repaint = thinkingSheetRepaint;
+                runOnUiThread(() -> {
+                    if (thinkingSheetRepaint == repaint) repaint.run();
+                });
+            }
+            /* 全局面板开着时也要重画（它对的是全局三元组） */
+            if (defaultThinkingRepaint != null) {
+                Runnable repaint = defaultThinkingRepaint;
+                runOnUiThread(() -> {
+                    if (defaultThinkingRepaint == repaint) repaint.run();
+                });
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** 面板开着时登记的重画回调（关面板就清）。探完一次就重画一次，不清——下一趟 fresh 还得用。 */
+    private Runnable thinkingSheetRepaint;
+    private Runnable defaultThinkingRepaint;
+
+    /**
+     * 【1.1.51 加】起一趟后台探测（问上游 `GET <base>/models[/<model>]` 看
+     * `supported_reasoning_efforts`），跟桌面端 `detectSessionLevels` 同一口径：
+     *   · 主线程永远不等它：`fresh=false` 只在「还没探到/已过期」时起一趟；
+     *   · `fresh=true` 是切模型那一刻：已经探完的旧结果作废重问，**正在飞的
+     *     那趟不重复打**（复用同一趟请求、等它落地）；
+     *   · 一趟里最多问两条路径（`<base>/models`、去尾 `/v1` 的 `/models`），
+     *     每条先问单查再问列表条目（单查条目不带档位就看列表里那一条），
+     *     1.5 秒超时，`none` 记成 `off`；
+     *   · 上游没报档位 = 保底全档（`GENERIC`），10 分钟内不重问；
+     *   · 探完回主线程刷顶栏/面板（见 {@link #onThinkingLevelsProbed}），
+     *     已经切到别的模型了就丢掉，不拿旧结果盖新模型。
+     * 只活在内存里：进程杀了就没了，重启再探一次——不落盘是为了不把 key 写进文件。
+     */
+    private void probeThinkingLevels(final String base, final String model, final String key, final boolean fresh) {
+        if (TextUtils.isEmpty(base) || TextUtils.isEmpty(model)) return;
+        final String probeKey = thinkingProbeKey(base, model, key);
+        ThinkingProbe cur = THINKING_PROBES.get(probeKey);
+        long now = System.currentTimeMillis();
+        if (!fresh && cur != null && cur.done && now < cur.untilMs) return;
+        /* fresh：已经探完的就作废重问；还在飞的那趟下面靠 THINKING_PROBING 去重，不重复打 */
+        if (fresh && cur != null && cur.done) {
+            THINKING_PROBES.remove(probeKey, cur);
+        }
+        Thread flying = THINKING_PROBING.get(probeKey);
+        if (flying != null && flying.isAlive()) return;
+        Thread worker = new Thread(() -> {
+            ThinkingLevel[] found = null;
+            try {
+                found = fetchThinkingLevels(base, model, key);
+            } catch (Throwable ignored) {
+                found = null;
+            }
+            ThinkingLevel[] use = found == null || found.length == 0
+                    ? ThinkingSupport.GENERIC.options : found;
+            long doneAt = System.currentTimeMillis();
+            THINKING_PROBES.put(probeKey, new ThinkingProbe(probeKey, use, true, fresh,
+                    doneAt + THINKING_PROBE_DONE_MS));
+            THINKING_PROBING.remove(probeKey, Thread.currentThread());
+            final ThinkingLevel[] opts = use;
+            runOnUiThread(() -> onThinkingLevelsProbed(probeKey, opts));
+        }, "xiaoyu-think-probe");
+        THINKING_PROBING.put(probeKey, worker);
+        worker.start();
+    }
+
+    /**
+     * 【1.1.51 加】真去问上游的那一趟：`GET <base>/models[/<model>]`（两条
+     * 路径、每条先单查后列表），抠 `supported_reasoning_efforts`（兼容老拼写
+     * `supported_reasoning_effort` 与自配 `thinkingLevels`）。报了就按它列
+     * （`none`→`off`，不在七档里的字面值直接丢掉）；没报返回 null，
+     * 调用方按保底全档处理。**只在后台线程调**，主线程永远不等它。
+     * 跟桌面端 `thinking.mjs` 的 `/models` 探测同一口径（Niko 那家列表里
+     * 根本不报这个字段，探完就是保底全档——不是 bug，是这家没长这个字段）。
+     */
+    private static ThinkingLevel[] fetchThinkingLevels(String base, String model, String key) {
+        if (TextUtils.isEmpty(base) || TextUtils.isEmpty(model)) return null;
+        String root = base.trim();
+        while (root.endsWith("/")) root = root.substring(0, root.length() - 1);
+        if (root.isEmpty()) return null;
+        java.util.LinkedHashSet<String> paths = new java.util.LinkedHashSet<>();
+        paths.add(root + "/models");
+        if (!root.endsWith("/v1")) {
+            int slash = root.lastIndexOf('/');
+            if (slash > 0) paths.add(root.substring(0, slash) + "/v1/models");
+        }
+        for (String listUrl : paths) {
+            String[] tries = new String[]{listUrl + "/" + UriEncode(model), listUrl};
+            for (String url : tries) {
+                ThinkingLevel[] got = fetchThinkingLevelsFromUrl(url, model, key);
+                if (got != null && got.length > 0) return got;
+            }
+        }
+        return null;
+    }
+
+    /** 单条 URL 抠档位：单查条目本身就是模型对象、列表就找 id 对得上的那条；抠不到返回 null。跟桌面端同一口径。 */
+    private static ThinkingLevel[] fetchThinkingLevelsFromUrl(String url, String model, String key) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setRequestMethod("GET");
+            c.setConnectTimeout(THINKING_PROBE_TIMEOUT_MS);
+            c.setReadTimeout(THINKING_PROBE_TIMEOUT_MS);
+            c.setInstanceFollowRedirects(false);
+            if (!TextUtils.isEmpty(key)) c.setRequestProperty("Authorization", "Bearer " + key.trim());
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            InputStream in = c.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+                total += n;
+                if (total > 512 * 1024) break;
+            }
+            JSONObject data = new JSONObject(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+            JSONObject hit = null;
+            JSONArray arr = data.optJSONArray("data");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item != null && model.equals(item.optString("id"))) { hit = item; break; }
+                }
+            } else if (model.equals(data.optString("id"))) {
+                hit = data;
+            }
+            if (hit == null) return null;
+            Object levelsObj = hit.has("supported_reasoning_efforts")
+                    ? hit.opt("supported_reasoning_efforts")
+                    : hit.has("supported_reasoning_effort")
+                    ? hit.opt("supported_reasoning_effort")
+                    : hit.opt("thinkingLevels");
+            if (!(levelsObj instanceof JSONArray)) return null;
+            JSONArray levels = (JSONArray) levelsObj;
+            java.util.LinkedHashSet<ThinkingLevel> out = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < levels.length(); i++) {
+                String id = levels.optString(i, "").trim().toLowerCase(Locale.ROOT);
+                if ("none".equals(id)) id = "off";
+                if (id.isEmpty()) continue;
+                ThinkingLevel lv = ThinkingLevel.fromId(id);
+                if (lv != ThinkingLevel.DEFAULT) out.add(lv);
+            }
+            if (out.isEmpty()) return null;
+            ThinkingLevel[] result = new ThinkingLevel[out.size()];
+            int i = 0;
+            for (ThinkingLevel lv : out) result[i++] = lv;
+            return result;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            try { if (c != null) c.disconnect(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** `Uri.encode` 的等价物（模型名里有 `/`/`:` 时别拼错路径）。 */
+    private static String UriEncode(String s) {
+        if (s == null) return "";
+        try {
+            return java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20");
+        } catch (Exception e) {
+            return s;
+        }
+    }
+
+    /**
+     * 【1.1.51 加】切模型那一刻喊一刀 `fresh` 探测（已经探完也强制重问一次，
+     * 不已经在飞的那趟就复用同一趟请求）。只在用户明确切模型时付这一次价，
+     * 不影响日常切会话。**不阻塞调用方**：切模型那一下先按保底/旧结果画，
+     * 探完由 `onThinkingLevelsProbed` 回主线程换上真档位重画。
+     */
+    private void refreshThinkingProbe(String base, String model, String key) {
+        try { probeThinkingLevels(base, model, key, true); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * 【1.1.51 加】动态表版（发请求/顶栏/面板实际走这条）：`opts` 是现在这家
+     * 支持的档位表（不含 DEFAULT）。`selection` 不在表里就落回 DEFAULT
+     * （一个思考字段都不发）——跟老 `ThinkingSupport.validate` 同一口径，
+     * 只是把静态表换成了「切模型时探到的表」。
+     */
+    private static void applyThinking(JSONObject body, ThinkingLevel[] opts, ThinkingLevel selection)
+            throws JSONException {
+        ThinkingLevel level = ThinkingLevel.DEFAULT;
+        if (opts != null) {
+            for (ThinkingLevel option : opts) {
+                if (option == selection) { level = selection; break; }
+            }
+        }
+        if (level == ThinkingLevel.OFF) {
+            body.put("thinking", new JSONObject().put("type", "disabled"));
+            return;
+        }
+        /* 【2026-11-23 加】低/中/高发给 OpenAI 兼容端点用 reasoning_effort。
+         * 认这一项的网关（o 系列、部分中转）会照办；不认的会 400，
+         * 主人自己切回「默认」就好 —— 这跟桌面端「真不认的档位网关会报错」是同一条策略。
+         * 官方 deepseek 走不到这里（它的 options 只有 OFF）。 */
+        if (level == ThinkingLevel.LOW) body.put("reasoning_effort", "low");
+        else if (level == ThinkingLevel.MEDIUM) body.put("reasoning_effort", "medium");
+        else if (level == ThinkingLevel.HIGH) body.put("reasoning_effort", "high");
+        else if (level == ThinkingLevel.ULTRA) body.put("reasoning_effort", "xhigh");
+        else if (level == ThinkingLevel.MAX) body.put("reasoning_effort", "max");
     }
 
     private static void applyThinking(JSONObject body, ThinkingSupport support, ThinkingLevel selection)

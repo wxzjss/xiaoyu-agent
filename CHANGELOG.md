@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.51（2026-12-27·电脑版 + 手机版）
+
+- **加·切换模型时自动探测支持的思考档位并隐藏不支持的（主人 2026-12-27 要求，电脑+手机两端）**
+  - 电脑版后端（`src/thinking.mjs`）：`detectSessionLevels` 新增 `opts.fresh`（作废已完成的缓存、强制重问上游 `GET <base>/models[/<model>]` 的 `supported_reasoning_efforts`，正在飞的那趟复用同一请求、不并行多打）；非 probe 时仍是 `wait:false` 快路径（本地保底立刻回、后台探测），切会话不许等上游的规矩不变。
+  - 电脑版服务端（`src/server.mjs`）：`sessionConfigView` 新增 `probe` 分支——`GET /api/session-config?probe=1` 或「切模型那一刻」（`set` 带 `modelId`）时等探测真结果再回包；`GET /api/thinking` 新增 `activeLevels`，`POST /api/thinking/set` 回包也带上（保存档位不冲掉已探到的支持表）。
+  - 电脑版前端（`public/index.html`）：顶栏 `loadTopCfg` 先按快路径画（保底全档），再后台补一刀 `probe=1` 拿真结果换上并重画顶栏标签 + 已开着的思考菜单（补探**不 await** loadTopCfg 本身，不拖慢切会话）；模型面板「当前思考强度」下拉只画 `activeLevels` 里的档位（没有就回落全量兜底），点行切模型后后台拉 `/api/thinking?probe=1` 换档位并重画（切走再回来旧结果丢掉）；思考菜单里当前存的档位要是被藏了就明说「当前存的档位这个模型不支持（已隐藏）」。
+  - 手机版（`LocalChatActivity.java`）：新增内存探测缓存（键 = 地址+模型名+密钥三元组的 SHA-256，不落盘——key 不写盘；结果 10 分钟、进行中 60 秒）和后台线程（`xiaoyu-think-probe`，1.5 秒超时、问两条路径 `/models`、去尾 `/v1`，单查优先、列表条目兜底，`none`→`off`）；`thinkingLevelsFor()` 是桌面端 `wait:false` 的手机版：已探到就用那张表、没探到立刻给保底全档并起后台探、永远不等主线程。冷启动（`onResume`）、切会话模型（`setSessionModel`）、全局模型设置保存后（`showSettings` 保存）三处触发：切模型那一下用 `fresh`（已探完也强制重问，正在飞的那趟复用），探完回主线程刷顶栏 + 已开着的会话/全局思考面板（对不上三元组 = 已切走，旧结果丢掉，不拿旧结果盖新模型）。顶栏文案、会话思考面板、设置页全局面板、发请求（`sendOpts`）四处全改动态表：存的档位不在表里就落回「默认」（不发这个档位）；面板里被藏的档位明说一声。老的静态 `thinkingSupport` 保留给官方 deepseek-flash 本地特例与哨兵字符串，其余调用点已迁走。
+  - 口径跟桌面端对齐：上游报了支持档位就只列它报的，没报就给全档保底（不臆测，比如 Niko 那家 `/models` 根本不报这个字段，探完就是保底全档）。探测只在切模型那一刻付一次价（最坏两条路径 ×1.5 秒，只在用户明确切模型时），日常切会话走快路径。
+  - 门禁：`check-topcfg-fast` 更新接线断言放行 probe 三元并新增「四之二 fresh 行为」段（19/19，含在飞复用只打一次上游）；`check-thinking-levels` 新增第〔十二〕段接线断言（79/79）；手机哨兵 `check_ui112` 新增 F1~F7 并更新 D4 到动态表口径（31/0）、`check_ui117` 7/0、`check_ui127` 21/0。相关回归 `check-ui` 过、`check-bom` 10/10、`check-identifiers` 145 文件 0 未定义。
+
 ## 1.1.50（2026-12-27·电脑版；手机版仅版本号对齐）
 
 - **加·模型页预设【Niko中转】（`https://us-1.nikoapi.xyz/v1`，主人 2026-12-27 要求）**

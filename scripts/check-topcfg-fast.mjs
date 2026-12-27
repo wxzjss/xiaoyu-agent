@@ -107,12 +107,69 @@ console.log('\n四、接线：/api/session-config 那条必须用 wait:false');
   if (from > 0) {
     const nextFn = srv.indexOf('\n  if (req.method === ', from);
     const seg = nextFn > from ? srv.slice(from, nextFn) : srv.slice(from, from + 4000);
-    ok(/detectSessionLevels\(ep,\s*fetch,\s*\{\s*wait:\s*false\s*\}\)/.test(seg),
-      'sessionConfigView 里调用 detectSessionLevels 时带了 { wait: false }',
-      '没找到 { wait: false } —— 切会话又会去等上游了');
+    /* 【2026-12-27 放宽·切换模型时自动测】调用写成三元后，纯字面 { wait:false }
+     * 已经不在这句里了（`(opts.probe)?{fresh:true}:{wait:false}`），但语义没变：
+     * 切会话（非 probe）仍走快路径、切模型那一刻才等 fresh。两条都要认到，
+     * 缺一条都判挂——只有 {fresh:true} 说明把切会话也拖去等上游了；
+     * 只有字面 {wait:false} 说明切模型探测那条线被拆了。 */
+    ok(/opts\.probe\)\s*\?\s*\{\s*fresh:\s*true\s*\}\s*:\s*\{\s*wait:\s*false\s*\}/.test(seg),
+      'sessionConfigView 里带 probe 三元：非 probe 走 { wait: false }、切模型那一刻走 { fresh: true }',
+      '没找到 (opts.probe)?{fresh:true}:{wait:false} —— 切会话会等上游，或切模型不再等探测');
     ok(!/await detectSessionLevels\(ep\)\s*[,\n]/.test(seg),
       '没有留下「无参数版」的 await detectSessionLevels(ep)（那就是老的慢路径）');
   }
+}
+
+console.log('\n四之二、行为：fresh 强刷（切模型那一刻）—— 在飞复用、探完作废重问');
+{
+  const ep = { baseURL: 'https://fresh.example/v1', model: 'm-fresh', apiKey: 'k' };
+  let calls = 0;
+  let answer = ['high'];
+  const fetchNow = () => {
+    calls++;
+    const snap = answer;
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({ data: [{ id: 'm-fresh', supported_reasoning_efforts: snap }] }),
+      body: { cancel() {} },
+    });
+  };
+  /* 第 1 趟：wait:false 先给保底并在后台探（answer=['high']） */
+  await detectSessionLevels(ep, fetchNow, { wait: false });
+  await new Promise((r) => setTimeout(r, 80)); // 等后台落地进缓存
+  const cached = (await detectSessionLevels(ep, fetchNow, { wait: false })).map((l) => l.id).join(',');
+  ok(cached === 'auto,high', '普通路径吃到了后台已探的结果（' + cached + '）', '拿到 ' + cached);
+  const callsAfterCache = calls;
+  /* 第 2 趟：fresh —— 上游现在改口答 ['low']，必须重问一次、不能吃缓存 */
+  answer = ['low'];
+  const freshLevels = (await detectSessionLevels(ep, fetchNow, { fresh: true })).map((l) => l.id).join(',');
+  ok(freshLevels === 'auto,low', 'fresh 作废旧缓存、重问上游（' + freshLevels + '）', '拿到 ' + freshLevels + ' —— fresh 没生效');
+  ok(calls > callsAfterCache, 'fresh 确实多打了一趟上游（调用 ' + callsAfterCache + ' → ' + calls + ' 次）');
+  /* 第 3 趟：fresh 在飞时再来一次 fresh——必须复用同一趟请求、不能并行多打上游 */
+  const ep2 = { baseURL: 'https://fresh2.example/v1', model: 'm-fresh2', apiKey: 'k' };
+  let calls2 = 0;
+  let release = null;
+  const slowFetch = () => {
+    calls2++;
+    return new Promise((res) => {
+      release = () => res({
+        ok: true,
+        json: async () => ({ data: [{ id: 'm-fresh2', supported_reasoning_efforts: ['medium'] }] }),
+        body: { cancel() {} },
+      });
+    });
+  };
+  const p1 = detectSessionLevels(ep2, slowFetch, { fresh: true });
+  await new Promise((r) => setTimeout(r, 20)); // 让第一趟先进去等
+  const p2 = detectSessionLevels(ep2, slowFetch, { fresh: true });
+  release();
+  const [f1, f2] = await Promise.all([p1, p2]);
+  const ids1 = f1.map((l) => l.id).join(',');
+  const ids2 = f2.map((l) => l.id).join(',');
+  ok(ids1 === 'auto,medium' && ids2 === 'auto,medium',
+    '并发两次 fresh 都拿到同一趟的结果（' + ids1 + ' / ' + ids2 + '）',
+    '两次结果分别是 ' + ids1 + ' / ' + ids2);
+  ok(calls2 === 1, '在飞的那趟被复用，没有并行多打上游（fetch 共 ' + calls2 + ' 次）');
 }
 
 console.log('\n五、语义：档位表来自本地、不靠网络也能算出来');

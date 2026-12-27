@@ -153,6 +153,33 @@ t.ok('llm.mjs 主路径会降一档', /isEffortValueRejected\(r\.status, lastTex
 t.ok('thinking.mjs 里没有 minimal/on 的档位定义',
   !/id:\s*'(minimal|on)'/.test(src));
 
+/* 【2026-12-27 主人要求「切换模型时自动测、隐藏不支持的」】
+ * 三处接线都要在：服务端两条接口带 activeLevels、前端顶栏补探和模型面板
+ * 切模型探测、模型面板下拉只画 activeLevels。少一条，界面就会在切模型
+ * 那一刻露回不支持的档位，或者保存一次档位就把已探到的档位冲掉。 */
+{
+  const srvSeg = srv;
+  const thinkGet = srvSeg.indexOf("url.pathname === '/api/thinking'");
+  t.ok('GET /api/thinking 带 activeLevels', thinkGet > 0
+    && /activeLevels/.test(srvSeg.slice(thinkGet, thinkGet + 1200)));
+  t.ok('GET /api/thinking 的 probe 分支在（切模型那一刻等真结果）',
+    /probe \? \{ fresh: true \} : \{ wait: false \}/.test(srvSeg));
+  const thinkSet = srvSeg.indexOf("url.pathname === '/api/thinking/set'");
+  t.ok('POST /api/thinking/set 回包也带 activeLevels（不冲掉已探到的档位）',
+    thinkSet > 0 && /activeLevels/.test(srvSeg.slice(thinkSet, thinkSet + 1600)));
+  t.ok('POST /api/session-config/set 切模型时带 probe',
+    /switchingModel/.test(srvSeg) && /probe: switchingModel/.test(srvSeg));
+  t.ok('前端顶栏 loadTopCfg 后台补探 probe=1（且不 await 它）',
+    /session-config\?sessionId=.*&probe=1/.test(html)
+    && /fetch\(`\/api\/session-config\?sessionId=\$\{encodeURIComponent\(selectedId\)\}&probe=1`\)\s*\n\s*\.then/.test(html));
+  t.ok('前端模型面板切模型后喊 probeActiveThinking，那刀拉 /api/thinking?probe=1',
+    /probeActiveThinking\(\)/.test(html) && html.includes("fetch('/api/thinking?probe=1')"));
+  t.ok('前端 paintThink 只画 activeLevels 里的档位（没有就回落全量兜底）',
+    /for \(const lv of \(activeLevels \|\| thinkState\.levels\)\)/.test(html));
+  t.ok('前端 paintThink 先认 thinkState.activeLevels 再回落',
+    /Array\.isArray\(thinkState\.activeLevels\)/.test(html));
+}
+
 // ── ⑪ 描述不许太长（长了会把档位名挤成竖排，2026-11-17 主人报过） ──────
 {
   const longest = mod.LEVELS.reduce((a, l) => (String(l.desc || "").length > String(a.desc || "").length ? l : a), { desc: "" });

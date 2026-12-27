@@ -176,7 +176,7 @@ check("C7", "final EditText baseField" in sm and "final EditText keyField" in sm
       "加号模型设置加了接口地址/密钥输入框（留空跟随设置页），并按会话持久化生效",
       "按会话接口地址/密钥没做或没接进请求")
 
-# ── D 思考强度 ──
+# ── D 思考强度（1.1.51 加 F 段：切换模型时自动探测支持档位）──
 check("D1", 'ULTRA("xhigh", "超高")' in raw and 'MAX("max", "极限")' in raw
       and "ThinkingLevel.ULTRA, ThinkingLevel.MAX" in raw,
       "思考强度补齐超高(xhigh)与极限(max)两档",
@@ -198,8 +198,8 @@ check("D3", 'K_THINK = "thinkingDefault"' in raw
 dt = body_of("private void showDefaultThinkingSheet()")
 check("D4", "defaultThinking()" in dt and "全局默认思考强度" in dt
       and "showSheetLayer(card, true)" in dt
-      and "support.validate(thinkingFor(activeSession))" in raw,
-      "设置页有全局思考强度面板，顶栏按会话覆盖+全局默认显示",
+      and "validateThinking(base, model, keyFor(activeSession), thinkingFor(activeSession))" in raw,
+      "设置页有全局思考强度面板，顶栏按会话覆盖+全局默认显示（1.1.51 改走动态表）",
       "全局思考强度面板缺失")
 
 check("D5", 'thinkingBtn.setText("思考强度 · " + thinking.label + " ▾")' in raw
@@ -207,6 +207,45 @@ check("D5", 'thinkingBtn.setText("思考强度 · " + thinking.label + " ▾")' 
       and '"（跟随全局：" + globalNow.label + "）"' in raw,
       "顶栏思考强度按钮去掉（全局）字样，面板里保留跟随全局说明",
       "顶栏还带着（全局）或面板少了跟随全局")
+
+# ── F 1.1.51 切换模型自动探测支持思考档位 ──
+probe = body_of("private void probeThinkingLevels(final String base, final String model, final String key, final boolean fresh)")
+check("F1", "supported_reasoning_efforts" in raw
+      and "fetchThinkingLevels(final String base, final String model, final String key)" in raw
+      or "fetchThinkingLevels(String base, String model, String key)" in raw,
+      "探测问上游 /models 的 supported_reasoning_efforts（跟桌面端同口径）",
+      "手机版没有问上游支持档位的代码")
+
+check("F2", "ThinkingLevel[] thinkingLevelsFor(String base, String model, String key)" in raw
+      and "thinkingOptionsFor(" in raw
+      and "validateThinking(" in raw,
+      "UI 走 thinkingLevelsFor/thinkingOptionsFor/validateThinking 动态表",
+      "UI 没接动态档位表")
+
+check("F3", "refreshThinkingProbe(baseFor(target), modelFor(target), keyFor(target))" in body_of("private void setSessionModel("),
+      "切会话模型后自动触发 fresh 探测",
+      "切会话模型没触发探测")
+
+check("F4", "refreshThinkingProbe(base, model, eKey.getText().toString().trim())" in body_of("private void showSettings()"),
+      "全局模型设置保存后自动触发 fresh 探测",
+      "全局保存没触发探测")
+
+check("F5", "onThinkingLevelsProbed" in raw
+      and "thinkingSheetRepaint" in raw and "defaultThinkingRepaint" in raw,
+      "探测回主线程刷顶栏并重画开着的思考面板（对不上三元组就丢）",
+      "探完没有回刷顶栏/面板")
+
+send = body_of("private void startTurn(String userText, List<String> images)")
+check("F6", "ThinkingLevel[] sendOpts = thinkingLevelsFor(base, model, key);" in send
+      and send.count("applyThinking(body, sendOpts, thinkingFor(target))") == 1
+      and send.count("applyThinking(extra, sendOpts, thinkingFor(target))") == 1,
+      "发请求走动态表 sendOpts，存的档位不在表里就落回默认",
+      "发请求还在走静态支持表")
+
+check("F7", 'validateThinking(base, model, keyFor(activeSession), thinkingFor(activeSession))' in body_of("private void updateHeader(")
+      and "thinkingBtn.setText(\"思考强度 · \" + thinking.label + \" ▾\")" in raw,
+      "顶栏文案按动态表 validate（不支持的存档落回默认、不显示错档）",
+      "顶栏文案没走动态表")
 
 # ── E 空会话自动清理 ──
 blank = body_of("private static boolean isBlankDraft(Session s)")

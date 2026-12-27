@@ -310,11 +310,27 @@ const modelCapabilityCache = new Map();
  * 约定：`opts.wait === false` = 调用方**不许等上游**：
  *   · 立刻返回本地能算出来的档位（已配置的 / 默认的）；
  *   · 探测照旧在后台跑（同一个 cache entry），跑完下次调用就能用上 —— 不能白探。
+ *
+ * 【2026-12-27 加·`opts.fresh === true`（主人要求「切换模型时自动测」）】
+ *   · 切模型那一刻不吃新鲜度缓存：不管这家几分钟前探过什么，都重新问一遍上游，
+ *     再把这一刻真正支持的档位给出去，让界面立刻藏掉不支持的；
+ *   · 只在「切模型」这一个用户动作里用（前端调 /api/session-config?probe=1 ，
+ *     还有模型面板的 /api/thinking?probe=1）——切会话还是走 wait:false 快路径，
+ *     不许因为这个把顶栏又拖慢（check-topcfg-fast 钉着）；
+ *   · 代价上限仍是探测本身那一次 /models 请求（1.5 秒超时、两条路径），
+ *     只在用户明确切模型时付一次，不影响日常切会话。
  */
 export async function detectSessionLevels(ep, fetchModel = fetch, opts = {}) {
   if (Array.isArray(ep?.thinkingLevels) || !ep?.model || !ep?.baseURL) return sessionLevelsFor(ep);
   const key = createHash('sha256').update(JSON.stringify([ep.baseURL, ep.model, ep.apiKey])).digest('hex');
   let entry = modelCapabilityCache.get(key);
+  /* fresh：切模型那一刻强制重探——旧 entry 还在跑也等它的结果（同一趟请求），
+   * 已经探完的就作废重问；作废只动这一家的条目，不影响别的模型。 */
+  const fresh = Boolean(opts && opts.fresh);
+  if (entry && fresh && entry.done) {
+    modelCapabilityCache.delete(key);
+    entry = null;
+  }
   if (!entry || entry.until <= Date.now()) {
     entry = { until: Date.now() + 60_000, done: false, value: undefined };
     entry.result = (async () => {
@@ -359,6 +375,8 @@ export async function detectSessionLevels(ep, fetchModel = fetch, opts = {}) {
   if (opts && opts.wait === false) {
     return sessionLevelsFor(entry.done ? { ...ep, thinkingLevels: entry.value } : ep);
   }
+  /* fresh 不等同于 wait:true 的老口径：上面已经把已完成的旧结果作废重问了，
+   * 这里等的是**新一趟**探测的结果（正在跑的那趟复用同一 entry.result，不重复打上游）。 */
   return sessionLevelsFor({ ...ep, thinkingLevels: await entry.result });
 }
 

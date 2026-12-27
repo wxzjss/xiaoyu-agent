@@ -7498,8 +7498,22 @@ const server = createServer(async (req, res) => {
   }
 
   // ---- 思考档位：读 / 改 ----
+  /* 【2026-12-27 主人要求「切换模型时自动测支持档位」】带 activeLevels：
+   *   · 这是当前生效模型探测到的（或本地保底的）支持档位，给模型面板那个下拉
+   *     【当前思考强度】用——它以前永远是全量 LEVELS，切了模型也不变；
+   *   · ?probe=1 是前端在「切模型」那一刻发的：这一次 await 探测的真结果回来
+   *     再答（fresh 强制重问上游）；不带 probe 的调用（开面板、保存档位回包）
+   *     仍走 wait:false 快路径，不许把面板打开拖慢。
+   *   · activeEndpoint() 本来就只返回能说话的聊天模型（`models.mjs:232` 已按
+   *     normKind 过滤掉生图/生视频，对象上也没有 kind 字段），这里读 ep.kind
+   *     只是各自兜底：读不到就是 chat，绝不会把生图端点拿去问思考档位。 */
   if (req.method === 'GET' && url.pathname === '/api/thinking') {
-    return json(res, 200, { ...getThinking(), levels: LEVELS });
+    const probe = url.searchParams.get('probe') === '1';
+    const ep = activeEndpoint();
+    const activeLevels = (ep && String(ep.kind || 'chat') !== 'image' && String(ep.kind || 'chat') !== 'video')
+      ? await detectSessionLevels(ep, fetch, probe ? { fresh: true } : { wait: false })
+      : [];
+    return json(res, 200, { ...getThinking(), levels: LEVELS, activeLevels });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/thinking/set') {
@@ -7510,7 +7524,15 @@ const server = createServer(async (req, res) => {
       return json(res, 400, { error: 'invalid JSON body' });
     }
     try {
-      return json(res, 200, { ...setThinking(payload ?? {}), levels: LEVELS });
+      /* 回包也带上 activeLevels：不带的话前端 `thinkState = r` 会把刚探到的
+       * 支持档位冲掉、又露回全量。保存档位本身走快路径（不重新探），已经探过
+       * 的结果就用探到的、没探过才给本地保底——不许因为存个档位就去等上游。 */
+      const saved = setThinking(payload ?? {});
+      const ep = activeEndpoint();
+      const activeLevels = (ep && String(ep.kind || 'chat') !== 'image' && String(ep.kind || 'chat') !== 'video')
+        ? await detectSessionLevels(ep, fetch, { wait: false })
+        : [];
+      return json(res, 200, { ...saved, levels: LEVELS, activeLevels });
     } catch (err) {
       return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
     }
@@ -10252,7 +10274,7 @@ const server = createServer(async (req, res) => {
   // ---------------- 会话级：这个会话用哪个模型 / 哪个思考强度 ----------------
   // 左上角那两个框改的就是这里。只影响当前会话，不碰右上角面板的设置。
 
-  async function sessionConfigView(sid, ov) {
+  async function sessionConfigView(sid, ov, opts = {}) {
     const picked = ov.modelId ? endpointFor(ov.modelId) : null;
     const ep = picked ?? activeEndpoint();
     const _epKind = String(ep.kind || 'chat');
@@ -10273,14 +10295,19 @@ const server = createServer(async (req, res) => {
       models: listModels().models.map((m) => ({ id: m.id, name: m.name || m.model, kind: m.kind || 'chat', active: m.id === ep.id })),
       /* 【2026-11-27 恢复·切会话不许等上游】wait:false：立刻给本地档位，探测在后台跑，下次就有准信。 */
       /* 【2026-12-22】生图/生视频模型不做思考档位探测：它们没有聊天端点，问了也白问 */
-      levels: (_epKind === 'image' || _epKind === 'video') ? [] : await detectSessionLevels(ep, fetch, { wait: false }),
+      /* 【2026-12-27 主人要求「切换模型时自动测」】opts.probe 只在切模型那一刻由前端
+       * 带 ?probe=1：这一次等探测真结果（fresh 重问上游），回来再给界面按支持档位收菜单。
+       * 其它调用（切会话、开关那次回包）一律还是 wait:false 快路径——不许把切会话拖慢，
+       * check-topcfg-fast 钉着这条，改这句调用形状前先读它。 */
+      levels: (_epKind === 'image' || _epKind === 'video') ? [] : await detectSessionLevels(ep, fetch, (opts && opts.probe) ? { fresh: true } : { wait: false }),
       defaultLevelName: LEVELS.find((l) => l.id === defaultLevel)?.name || '默认',
     };
   }
 
   if (req.method === 'GET' && url.pathname === '/api/session-config') {
     const sid = url.searchParams.get('sessionId') || '';
-    return json(res, 200, await sessionConfigView(sid, getOverride(sid)));
+    const probe = url.searchParams.get('probe') === '1';
+    return json(res, 200, await sessionConfigView(sid, getOverride(sid), { probe }));
   }
 
   if (req.method === 'POST' && url.pathname === '/api/session-config/set') {
@@ -10305,7 +10332,10 @@ const server = createServer(async (req, res) => {
         }
         patch.level = payload.level;
       }
-      return json(res, 200, await sessionConfigView(sid, setOverride(sid, patch)));
+      /* 切了模型（带 modelId 改动）这一回就等探测真结果：前端要靠 levels 知道
+       * 新模型支持哪几档、立刻把不支持的藏掉；只是改思考档位时不 probe，走快路径。 */
+      const switchingModel = payload.modelId !== undefined;
+      return json(res, 200, await sessionConfigView(sid, setOverride(sid, patch), { probe: switchingModel }));
     } catch (err) {
       return json(res, err?.status ?? 500, { error: String(err?.message ?? err) });
     }

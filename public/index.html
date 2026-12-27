@@ -21166,6 +21166,23 @@ async function loadTopCfg() {
     cfgMenuFor = null;
     openCfgMenu(which);
   }
+  /* 【2026-12-27 主人要求「切换模型时自动测、隐藏不支持的」·补探】
+   * 上面这次走的是 wait:false 快路径（切会话不许等上游），刚切到的模型要是
+   * 还没探过、或者缓存过期，界面这会儿拿到的是本地全档保底 —— 不支持的档位
+   * 还露着。这里补一刀：后台再要一次 probe=1 的真结果（服务端 fresh 重问、
+   * 等探测落地），拿到就换上并重画顶栏标签 + 已经开着的菜单。**这刀不 await**：
+   * loadTopCfg 本身立刻返回，切会话、开菜单、点发送都不等它 —— 真去等的话，
+   * 又把「切会话卡几秒」请回来了。切模型那一刻 setSessionCfg 本身就带 probe，
+   * 不用等这一刀。失败就当没探到，保持全档保底那一份，不闪烁、不报错。 */
+  fetch(`/api/session-config?sessionId=${encodeURIComponent(selectedId)}&probe=1`)
+    .then((x) => x.json()).catch(() => null)
+    .then((pr) => {
+      if (!isCurrent() || !pr || pr.error) return;
+      cfgState = pr;
+      paintTopCfg();
+      if (cfgMenuFor === 'think') { cfgMenuFor = null; openCfgMenu('think'); }
+    })
+    .catch(() => { /* 没补探到就保持保底那份 */ });
 }
 
 // 让「模型」面板那边（paintModels）能喊我们刷新，避免两处列表各走各的
@@ -21219,11 +21236,15 @@ function openCfgMenu(which) {
      * 同名模型已经打了勾，再挂一个「默认」就两个勾并排。点那个模型本身就是回默认。 */
   } else {
     cfgMenuHead.textContent = '换思考强度（只影响这个会话）';
+    /* 【2026-12-27 主人要求·不支持的档位自动隐藏】服务端已经只给这个模型
+     * 支持的档位（切模型那一刻 probe 等真结果、切会话后后台补探），这里照单画
+     * 出来——不对的档位根本不在表里，自然看不见。当前存的档位要是被藏了
+     * （比如切了个不支持它的模型），不在表里就明说一声，不假装它能选。 */
     const levels = cfgState.sessionId === sessionId ? (cfgState.levels || []) : [];
     if (!levels.length) {
       cfgMenuList.innerHTML = '<div class="cfgMenuHead">暂未取得这个模型的思考选项</div>';
     } else if (!levels.some((lv) => lv.id === cfgState.effectiveLevel)) {
-      cfgMenuList.innerHTML = '<div class="cfgMenuHead">已保存的档位不在当前模型的已知选项中</div>';
+      cfgMenuList.innerHTML = '<div class="cfgMenuHead">当前存的档位这个模型不支持（已隐藏），选下面一个支持的</div>';
     }
     for (const lv of levels) {
       const isPicked = lv.id === cfgState.effectiveLevel;
@@ -23773,6 +23794,10 @@ function paintModels() {
       mdlState = r;
       paintModels();
       syncHealth();
+      /* 【2026-12-27 主人要求·切换模型时自动测】切到哪家就测哪家支持的
+       * 思考档位，测回来就把【当前思考强度】里不支持的藏掉。不 await：
+       * 上面那次切模型已经在等连通探测了，这一刀在后台自己跑。 */
+      try { probeActiveThinking(); } catch { /* 没补探到就保持原样 */ }
     };
 
     mdlList.appendChild(row);
@@ -23845,13 +23870,20 @@ function paintThink() {
   if (!Array.isArray(thinkState.levels) || !thinkState.levels.length) {
     thinkState.levels = FALLBACK_LEVELS;
   }
+  /* 【2026-12-27 主人要求·不支持的档位自动隐藏（模型面板这边）】服务端在
+   * /api/thinking 里带了这个生效模型的 activeLevels（没报支持档位的模型是
+   * 本地全档保底）。有就只画它列的；没有就照全量 LEVELS 画（老后端兜底）。
+   * 当前存的那个要是被藏了，eff 落选时下拉会停在第一项（默认），thinkNow
+   * 那句也会照实显示存的值——等下次保存就落到支持的档位上来了。 */
+  const activeLevels = Array.isArray(thinkState.activeLevels) && thinkState.activeLevels.length
+    ? thinkState.activeLevels : null;
   // 当前选中的模型优先显示它自己的档位，没设过就显示全局
   const curModel = mdlState.activeId;
   const own = curModel ? thinkState.perModel[curModel] : undefined;
   const eff = own ?? thinkState.level;
 
   thinkSel.innerHTML = '';
-  for (const lv of thinkState.levels) {
+  for (const lv of (activeLevels || thinkState.levels)) {
     const o = document.createElement('option');
     o.value = lv.id;
     o.textContent = lv.name + (lv.id === 'low' ? '（推荐）' : '');
@@ -23878,10 +23910,29 @@ async function loadOptions() {
     fetch('/api/retry429').then((x) => x.json()).catch(() => null),
   ]);
   if (t) thinkState = t;
-  if (r) r429State = r;
-  paintThink();
-  paintR429();
-}
+    if (r) r429State = r;
+    paintThink();
+    paintR429();
+  }
+
+  /* 【2026-12-27 主人要求「切换模型时自动测、隐藏不支持的」·模型面板切模型探测】
+   * loadOptions 上面那次走快路径：新模型的档位可能还没探过，下拉里露着
+   * 不支持的档位。切到哪家就把哪家当场测出来（probe=1：服务端 fresh 重问、
+   * 等真结果）。不 await 它、也不阻塞 paintModels：测回来只换 thinkState
+   * 里的 activeLevels 并重画下拉；切走之后再测回来就丢掉（mdlState.activeId 对不上）。
+   * 失败就留着快路径那一份全档保底，不闪烁、不报错。真正的切模型动作在下面
+   * /api/models/select 的 onclick 里：切完先画模型列表（已在等连通探测），立刻再喊这刀。 */
+  function probeActiveThinking() {
+    const wantActive = mdlState.activeId;
+    fetch('/api/thinking?probe=1').then((x) => x.json()).catch(() => null).then((t) => {
+      if (!t || t.error || !Array.isArray(t.activeLevels) || !t.activeLevels.length) return;
+      /* 已经切到别的模型了就别拿旧结果盖新模型——上一把已经不认了 */
+      if (mdlState.activeId !== wantActive) return;
+      /* 合并不覆盖：只换档位表，level/perModel 还是刚才 loadOptions 拉到的那份（更晚） */
+      thinkState = { ...thinkState, activeLevels: t.activeLevels };
+      paintThink();
+    }).catch(() => { /* 没补探到就保持快路径那份 */ });
+  }
 
 if (thinkSel) {
   thinkSel.onchange = async () => {

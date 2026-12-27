@@ -8,7 +8,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
-import { ctxNow } from './tools.mjs';
+import { ctxNow, safePath } from './tools.mjs';
 import { termStart, termSend, termRead, termClose, listTerminals, findFiles, readImage, shrinkImageForContext, goalSet, describeForSend } from './borrowed-tools.mjs';
 import { editFile, batchFileList, ralphPlan, traceTurns } from './borrowed-tools2.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
@@ -28,7 +28,9 @@ export const borrowedToolDefs = [
       required: ['path', 'old_str', 'new_str'],
     },
     run: async (args) => {
-      const r = editFile(args.path, args.old_str, args.new_str, { allowMultiple: !!args.allow_multiple });
+      /* 【2026-12-28】接 safePath 工作区围栏（与 write_file 同口径，tools.mjs:1136）：
+       * 工作区外/别人会话目录/记忆本锁定一律拒；本会话记忆本走 isOwnSessionMemory 放行。 */
+      const r = editFile(args.path, args.old_str, args.new_str, { allowMultiple: !!args.allow_multiple, resolvePath: safePath });
       const d = r.delta >= 0 ? '+' + r.delta : String(r.delta);
       return '改好了：' + r.path + '\n改了 ' + r.changes + ' 处，' + r.before + ' 字 → ' + r.after + ' 字（' + d + '）';
     },

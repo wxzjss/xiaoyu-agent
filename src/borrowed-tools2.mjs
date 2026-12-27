@@ -16,8 +16,30 @@ function absPath(p) {
 
 /* ---------------- 精准改文件（对应 dsh 的 str_replace_editor） ---------------- */
 
+/**
+ * 【2026-12-28·接工作区围栏】audit H4：本文件原先自己拼 absPath 直接写盘，
+ * 绕过了 tools.mjs 的 safePath —— edit_file 能改工作区外任意文件（含记忆本），
+ * 而 write_file 走 safePath（tools.mjs:1136）。两条写口子一个有闸一个没有，
+ * 这就是审计说的「绕过工作区围栏」。
+ *
+ * 不直接 import tools.mjs：tools.mjs 会 import 本文件（borrowed-tools-defs →
+ * borrowed-tools2），直接互引会成循环。改成依赖注入——调用方把 safePath
+ * 传进来（opts.resolvePath）；没传就退回本地 absPath 并在改前自查：
+ * 路径带 `..` 的相对路径一律拒（本地兜底挡不住绝对路径越界，生产路径必须传闸）。
+ */
 function editFile(filePath, oldStr, newStr, opts = {}) {
-  const p = absPath(filePath);
+  let p;
+  if (typeof opts.resolvePath === 'function') {
+    p = opts.resolvePath(String(filePath || ''), { tool: 'edit_file' });
+  } else {
+    /* 本地兜底：相对路径含 .. 直接拒（防 ../ 穿越）；绝对路径不在此处拦，
+     * 生产调用必须传 resolvePath，测试直调时请传。 */
+    if (!filePath || !String(filePath).trim()) throw new Error('路径不能是空的');
+    if (!isAbsolute(filePath) && /(^|[\\/])\.\.([\\/]|$)/.test(String(filePath))) {
+      throw new Error('路径不对：相对路径里不能带 .. —— 请传工作区相对路径或绝对路径：' + filePath);
+    }
+    p = absPath(filePath);
+  }
   if (!existsSync(p)) throw new Error('文件不存在：' + p);
   const st = statSync(p);
   if (st.isDirectory()) throw new Error('这是目录，不是文件：' + p);

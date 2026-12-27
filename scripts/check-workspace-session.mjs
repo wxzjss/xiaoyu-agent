@@ -178,11 +178,41 @@ console.log('\n五、真跑一遍 write_file / read_file（不是看代码，是
   const ra = await runTool('read_file', { path: '_probe.txt' }, 'sess-aaa');
   ok(ra.ok === true && String(ra.output).includes('A 的东西'), 'A 会话相对路径读回来是自己的那份');
 
+  /* 【2026-12-28·分页进度块】read_file 每页尾附「这个文件你已经读过 N%…」进度块
+   * （tools.mjs:1108 起，经 read-track 的 noteReadRange/progressHint）：记账先于算提示，
+   * 所以**第一页**带进度块是真行为（check-read-progress 2-a/b 专门守着），
+   * 块文案按「本次读到的区间」复算（progressHint 纯函数）。下面四条断言按
+   * 「复算出进度块并精确比对」写——块在场是预期内的，缺了或错了才红。
+   * forgetRanges 清账只是防同名文件跨次累积（本门禁里各文件只读一次，清不清结果一样）。 */
+  const { forgetRanges, progressHint } = await import(pathToFileURL(path.join(ROOT, 'src', 'read-track.mjs')).href);
+  const _clearReads = () => { try { forgetRanges('sess-aaa'); } catch {} };
+  /* 进度块复算：刚记的那一页区间 [from,to) + 全文 → 页尾那句。清账后单段。 */
+  const _progFor = (pathArg, from, to, total) => {
+    try {
+      const h = progressHint('sess-aaa', pathArg, total);
+      return h && h.text ? '\n\n' + h.text : '';
+    } catch { return ''; }
+  };
+  _clearReads();
+
+  /* 【2026-12-28·分页口径同步】1.1.41 起 read_file 每页正文带行号（cat -n 风格，
+   * cc-read.mjs formatReadPage），页眉也多了「· 第 X~Y 行」，页脚在 offset 后补了
+   * 「（字符）或 start_line=…」的行号锚点。这四条断言按新口径重写：
+   * 仍以「偏移/全文长度/页脚 offset」为钉子，行号部分比对 formatReadPage 的产物，
+   * 进度块比对 progressHint 的复算产物（两边纯函数同口径，不手写字面量）。
+   * 注：big 文首 65535 个 x 是单行——offset=65536 时该行被 READ_LINE_MAX 截断（见下）。 */
+  const { formatReadPage } = await import(pathToFileURL(path.join(ROOT, 'src', 'cc-read.mjs')).href);
+
   const text = '前😀中\r\n尾';
   fs.writeFileSync(path.join(da, '_unicode.txt'), text, 'utf8');
+  _clearReads();
   const page = await runTool('read_file', { path: '_unicode.txt', offset: 1, limit: 3 }, 'sess-aaa');
-  ok(page.ok && String(page.output).startsWith(`[第 1~4 字 / 全文共 ${text.length} 字]\n😀中`)
-    && String(page.output).includes(`……后面还有 ${text.length - 4} 字，用 offset=4 继续读`),
+  /* 段「😀中」从全文第 0 行的第 1 字起（lineStart=1）、页内自成一行（切点在 \r\n 前） */
+  const pageBody = formatReadPage('😀中', 1).text;
+  ok(page.ok && String(page.output) ===
+    `[第 1~4 字 / 全文共 ${text.length} 字 · 第 1~1 行]\n${pageBody}`
+    + `\n\n……后面还有 ${text.length - 4} 字，用 offset=4（字符）或 start_line=2（从第 2 行起）继续读`
+    + _progFor('_unicode.txt', 1, 4, text.length),
     '分页保留 UTF-16 偏移和全文长度');
   const aborted = await runTool('read_file', { path: '_unicode.txt' }, 'sess-aaa', AbortSignal.abort());
   ok(aborted.ok === false, '已取消的读取不会返回文件内容');
@@ -190,28 +220,47 @@ console.log('\n五、真跑一遍 write_file / read_file（不是看代码，是
   // The first byte of the emoji falls at the end of the default stream chunk.
   const big = 'x'.repeat(65535) + '😀\r\n中文'.repeat(240000) + '结尾';
   fs.writeFileSync(path.join(da, '_big.txt'), big, 'utf8');
+  /* 【2026-12-28】offset=65536 正好落😀的后半代理对（\ude00），seg 以孤低代理开头、
+   * 含一截「\r\n」——页眉行号是第 1~2 行（首行剩半个表情、次行为「中文😀」残段），
+   * 尾随「\r\n」在 formatReadPage 里被 split 去空尾。 _progFor 先记账再算提示
+   * （与 tools.mjs 同序：清账 → runTool 记账 → progressHint 复算）。 */
+  _clearReads();
   const bigPage = await runTool('read_file', { path: '_big.txt', offset: 65536, limit: 9 }, 'sess-aaa');
   /* 【1.1.33 改】没读完时页尾会多一行「……后面还有 N 字，用 offset=end 继续读」（见 tools.mjs READ_PAGE_MAX），
    * 这里改判「页眉+正文一字不差，且页脚 offset 正确」。 */
-  const bigPageWant = `[第 65536~65545 字 / 全文共 ${big.length} 字]\n${big.slice(65536, 65545)}`;
-  ok(bigPage.ok && String(bigPage.output).startsWith(bigPageWant)
-    && String(bigPage.output).includes(`……后面还有 ${big.length - 65545} 字，用 offset=65545 继续读`),
-    '大文件跨 UTF-8 块仍遵守 UTF-16 分页，包括截在代理对中间');
+  const bigSeg = big.slice(65536, 65545);
+  const bigBody = formatReadPage(bigSeg, 1).text;
+  const bigPageWant = `[第 65536~65545 字 / 全文共 ${big.length} 字 · 第 1~2 行]\n${bigBody}`
+    + `\n\n……后面还有 ${big.length - 65545} 字，用 offset=65545（字符）或 start_line=3（从第 3 行起）继续读`
+    + _progFor('_big.txt', 65536, 65545, big.length);
+  ok(bigPage.ok && String(bigPage.output) === bigPageWant,
+    '大文件跨 UTF-8 块仍遵守 UTF-16 分页，包括截在代理对中间', String(bigPage.output).slice(-120));
   const endOffset = big.length - 6;
+  _clearReads();
   const endPage = await runTool('read_file', { path: '_big.txt', offset: endOffset }, 'sess-aaa');
-  ok(endPage.ok && endPage.output === `[第 ${endOffset}~${big.length} 字 / 全文共 ${big.length} 字]\n${big.slice(endOffset)}`,
-    '大文件仅给偏移时仍读到结尾');
+  /* 末尾 6 字落在全文末两行：第 240000~240001 行（seg='\r\n中文结尾'，首行空）；
+   * 页眉即该行号区间，_fmt.endLine=240001。 */
+  const endLineStart = (big.slice(0, endOffset).match(/\r?\n/g) || []).length + 1;
+  const endBodyFmt = formatReadPage(big.slice(endOffset), endLineStart);
+  const endWant = `[第 ${endOffset}~${big.length} 字 / 全文共 ${big.length} 字 · 第 ${endLineStart}~${endBodyFmt.endLine} 行]\n${endBodyFmt.text}`
+    + _progFor('_big.txt', endOffset, big.length, big.length);
+  ok(endPage.ok && endPage.output === endWant, '大文件仅给偏移时仍读到结尾', String(endPage.output).slice(-120));
   const bigAbort = await runTool('read_file', { path: '_big.txt' }, 'sess-aaa', AbortSignal.abort());
   ok(!bigAbort.ok, '大文件读取同样响应取消');
   const readFileTool = tools.find((tool) => tool.name === 'read_file');
   const READ_PAGE_WANT = 16000;
+  _clearReads();
   const clipped = await runWithToolContext({ sessionId: 'sess-aaa' }, () => readFileTool.run({ path: '_big.txt' }));
   /* 【1.1.33 改】默认读取不再「200000 字头尾截断」（那个输出还会被 clipToolResult 再砍成头 1200+尾 900，
    * 再教模型去分段读 dump → 死循环只读不动手，见 tools.mjs READ_PAGE_MAX 注释）；
-   * 现在默认按页返回：页眉 + 16000 字正文 + 页脚写明下一个 offset。 */
-  const expected = `[第 0~${READ_PAGE_WANT} 字 / 全文共 ${big.length} 字]\n${big.slice(0, READ_PAGE_WANT)}`
-    + `\n\n……后面还有 ${big.length - READ_PAGE_WANT} 字，用 offset=${READ_PAGE_WANT} 继续读`;
-  ok(clipped === expected, '大文件默认读取按页返回（不再头尾截断丢中间）');
+   * 现在默认按页返回：页眉 + 16000 字带行号正文 + 页脚（超长单行截到 2000 字留话）+ 进度块。 */
+  const clippedFmt = formatReadPage(big.slice(0, READ_PAGE_WANT), 1);
+  const clippedBody = clippedFmt.text;
+  const _cut = clippedFmt.truncatedLines ? '\n（有 ' + clippedFmt.truncatedLines + ' 行太长，已截到每行前 2000 字）' : '';
+  const expected = `[第 0~${READ_PAGE_WANT} 字 / 全文共 ${big.length} 字 · 第 1~1 行]\n${clippedBody}${_cut}`
+    + `\n\n……后面还有 ${big.length - READ_PAGE_WANT} 字，用 offset=${READ_PAGE_WANT}（字符）或 start_line=2（从第 2 行起）继续读`
+    + _progFor('_big.txt', 0, READ_PAGE_WANT, big.length);
+  ok(clipped === expected, '大文件默认读取按页返回（不再头尾截断丢中间）', String(clipped).slice(-120));
 
   /**
    * 【管理员权限默认是「开」的】—— src/admin-mode.mjs：没显式关过就当开。
@@ -273,6 +322,27 @@ console.log('\n五、真跑一遍 write_file / read_file（不是看代码，是
   const keys = Object.keys(snap);
   ok(keys.length === 1 && keys[0].startsWith('sess:sess-aaa:'), '写相对路径拍到的快照 key 带会话前缀', keys.join(','));
   ok(keys.length === 1 && String(snap[keys[0]]).includes('A 的东西'), '拍到的内容是这个会话目录里那份');
+
+  /**
+   * 【2026-12-28·edit_file 接围栏】审计 H4：edit_file 原先绕过 safePath，
+   * 能改工作区外任意文件（含记忆本）。接闸后：
+   *   ① 改自己工作区内的文件照常过（功能不破）
+   *   ② 改别人会话目录被挡（与 write_file 同口径）
+   *   ③ 改工作区外绝对路径被挡
+   */
+  const mine2 = path.join(ws.workspaceFor('sess-aaa'), '_edit_probe.txt');
+  fs.writeFileSync(mine2, 'hello world\nsecond line\n', 'utf8');
+  const ed1 = await runTool('edit_file', { path: '_edit_probe.txt', old_str: 'world', new_str: 'fish' }, 'sess-aaa');
+  ok(ed1.ok === true && fs.readFileSync(mine2, 'utf8').includes('hello fish'),
+    'edit_file 改自己工作区文件照常过（接围栏不破功能）', String(ed1.output).slice(0, 80));
+  const ed2 = await runTool('edit_file', { path: fb, old_str: 'B 的', new_str: '被改了' }, 'sess-aaa');
+  ok(ed2.ok !== true && fs.readFileSync(fb, 'utf8').includes('B 的东西'),
+    'edit_file 改别人会话目录被挡（与 write_file 同口径）', String(ed2.output).slice(0, 80));
+  const outside = path.join(TMP, 'outside_probe.txt');
+  fs.writeFileSync(outside, 'outside', 'utf8');
+  const ed3 = await runTool('edit_file', { path: outside, old_str: 'outside', new_str: 'pwned' }, 'sess-aaa');
+  ok(ed3.ok !== true && fs.readFileSync(outside, 'utf8') === 'outside',
+    'edit_file 改工作区外绝对路径被挡（审计 H4 本洞已堵）', String(ed3.output).slice(0, 80));
 }
 
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}

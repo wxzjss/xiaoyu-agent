@@ -1,5 +1,16 @@
 # 变更记录
 
+## 1.1.58（2026-12-28·电脑版；手机版仅版本号对齐）
+
+- **修·`edit_file` 接工作区围栏（审计 H4：两条写口子一个有闸一个没有）**：Codex 对照五维审计指出 `edit_file` 的实现（`src/borrowed-tools2.mjs`）自己拼绝对路径直接写盘，绕过了 `write_file` 在用的 `safePath` 工作区围栏——工作区外任意文件（含记忆本）、别人会话目录都能用 `edit_file` 改，而 `write_file` 会被挡。两条写口子一个有闸一个没有，这是能直接改文件的真洞。
+  - 改法（依赖注入，不引循环）：实现层不能直接 import `tools.mjs`（`tools.mjs → borrowed-tools-defs → borrowed-tools2` 是既有依赖链，互引成环），改为调用方把 `safePath` 作为 `opts.resolvePath` 传进来，`edit_file` 写盘前先过闸（与 `write_file` 同口径：锁定的记忆本一律拒、自己会话记忆本走 `isOwnSessionMemory` 放行、别人会话目录挡、工作区外挡）。没传闸时的本地兜底只拒带 `..` 的相对路径（挡不住绝对路径越界，生产路径必须传闸——注释写明了）。
+  - CRLF 兜底（换行试探）、`.bak-edit` 备份、多次命中报错、`allow_multiple` 行为全部不变；唯一调用方 `borrowed-tools-defs.mjs` 已传闸，仓内 grep 确认无漏网调用方。
+  - 门禁：`check-workspace-session` 新增三条围栏断言（改自家文件能过、改别人会话目录被挡、工作区外绝对路径被挡）；`check-tool-deferral` 18/18、`check-identifiers` 145 文件 0 未定义。
+- **修·`check-workspace-session` 四项分页断言的陈旧口径（改前即红，与上条无关，本版一并修好）**：该门禁 4 项失败经 stash 对照确认为改前既有红项（基线 46过/4挂、改后 49过/4挂，挂的同一批）。探针实测真因在断言不在实现：1.1.41 起 `read_file` 每页正文带行号（`cc-read.mjs` 的 `formatReadPage`）、页眉多了「· 第 X~Y 行」、页脚补了「（字符）或 start_line=」锚点，2026-12-27 起每页尾还附「已经读过 N%」进度块（`read-track` 的 `progressHint`，记账先于算提示、第一页也带）——四条断言仍按老纯文本口径 `startsWith`/整串等于比对，必然红。
+  - 改法（门禁侧，不动实现）：四条断言按新口径重写——行号段与进度块用同一组纯函数（`formatReadPage` / `progressHint`）复算后整串比对，钉子仍是偏移/全文长度/页脚 offset（UTF-16 口径、跨 64KB UTF-8 块切在代理对中间、仅给 offset 读到结尾、默认按页 16000 字），只是比对对象换成新输出形制；offset=65536 落在 😀 后半代理对上（孤低代理 `\ude00`）的页眉行号是第 1~2 行、末页是第 240000~240001 行，一并按实测钉准。
+  - 注入验证：把 `tools.mjs` 页脚文案一处改坏（「（字符）」→「（字位）」）复跑，三条分页断言如期变红（末页断言不含该文案、正确保持绿），恢复后 53/53 全绿。`check-cc-read` 29/29、`check-read-progress` 26/26 不受影响（新口径本就是这两份门禁守着的）。
+- **手机版**仅版本号对齐（versionCode 84 / 1.1.58），逻辑无改。
+
 ## 1.1.57（2026-12-28·电脑版；手机版仅版本号对齐）
 
 - **改·重复检测加「拦单次重复调用」干预（借 Claude Code / Codex 的 PreToolUse 钩子范式）**：1.1.54 把鲸落三道全哑根治后（落盘账本 + 清零只认真发新话 + 命中留痕），三道判据已经在跑、留痕一天能记几十上百条，但它们只提醒、工具照常执行——「你让它继续，它还是照样刷」就能解释：单次读第 8 次提醒过后，第 9、10 次照样原样重发。主人随后查了本机 Codex 源码与 Claude Code 二进制：两家官方都没有内置重复指纹检测（Codex 全仓 grep `loop_detect/doom/max_steps` 零命中；Claude 只有可选的 `maxTurns`/预算硬顶），真正能打断循环的出口是工具前的 PreToolUse 钩子——拦下**那一次**调用、合成一条明确拒绝的工具结果喂回模型、整轮继续，社区给 Codex 补的 loop-guard 也是这个路子。

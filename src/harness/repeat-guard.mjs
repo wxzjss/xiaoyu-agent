@@ -15,8 +15,10 @@
  *      现在精确命中时额外返回 `blocked:true + blockReason`，调用方**只拦下这一次**
  *      （不执行、合成对应 tool_call_id 的结果明说已重复 N 次、整轮继续往下走）；
  *      近似这道仍只提醒不拦；结果指纹这道大多只提醒，但 1.1.63 起 plan 有
- *      一条条件豁免窄路（checkPlanEmptyStreak）：连续空查只读计划、中间不夹
- *      别的工具、返回指纹一点没变时，第 4 次执行前拦单次并让她去执行当前步。
+ *      一条条件豁免窄路（checkPlanEmptyStreak）：计划状态没变（轨迹尾部指纹
+ *      全同）还反复只读查看时拦单次并让她去执行当前步。1.1.64 起判据由
+ *      「连查」改「状态无变化冷却」——中间夹别的工具不再断链解冻，只有计划
+ *      状态真变了（或她调了 plan 写动作）才放行再查。
  *      整轮自动停（1.1.47/1.1.52 已删）不许回来。
  *      拦单次的前提是它真的是「一字不差」—— 参数一字不差第 3 次，正常工程里
  *      几乎不存在误伤口子（改文件再读核对是第 2 次，阈值点之后才拦）。
@@ -93,17 +95,20 @@ export const REPEAT_BLOCK_EXEMPT = new Set(['plan', 'watch_worker']);
  * 但「完全豁免」不成立 —— 正常查计划是「查一次、夹着别的工具干活、隔几步再查」，
  * 磨的是「连着查、中间不夹别的、拿到的东西一点没变」。
  *
- * 所以给 plan 单开一条窄路（不走 checkFutileResult 的窗口重合，那道是全局轨迹、
- * 中间夹别的工具也不断链，拿来拦会误伤正常隔步查计划）：
+ * 所以给 plan 单开一条窄路（不走 checkFutileResult 的窗口重合计数，那道是
+ * 只提醒的全局轨迹）：
  *   · 只认 plan 的只读查看动作（action 缺省/view/show/list）—— create/update/add/
  *     clear 是记账动作，天然要连调更新状态，本路不碰；
- *   · 「连续」看**最近执行成功的调用序列**（_recent 窗口）：从尾往前数，
- *     必须全是 plan、且动作仍是只读查看、且每一笔的**结果指纹**都与最近一笔
- *     相同（fp 有值才比，读不回来就没有指纹、宁可漏报不误报）。中间只要
- *     夹了任何别的工具，就从那儿断链 —— 那是有在干活，不拦；
- *   · 已执行满 FUTILE_BLOCK_PLAN_STREAK（3）笔仍在空转时，这一次**不执行**，
- *     合成提示让她去执行当前步。注意这是执行前判定（第 4 次被拦），
- *     checkFutileResult 的第 6 次提醒门槛是执行后判定，两条不冲突。
+ *   · 【1.1.64 改】看「状态」不看「相邻」：plan 结果指纹轨迹尾部连续
+ *     FUTILE_BLOCK_PLAN_STREAK 笔指纹全同 = 状态没变过。中**间夹别的工具
+ *     不再断链**（1.1.63 的连查口径正是栽在这：被拦后插一下 list_dir 就
+ *     解冻，巡查一圈回来状态照样没变再查 3 次）。fp 有值才比，读不回来
+ *     就没有指纹、宁可漏报不误报。plan 写动作的结果指纹天然不同，天然
+ *     断链解冻——「有没有真改状态」由指纹本身回答，不用再猜相邻性；
+ *   · 已执行满 FUTILE_BLOCK_PLAN_STREAK（3）笔同指纹只读查看时，这一次
+ *     **不执行**，合成提示让她去执行当前步（或说清卡点走替代路径）。
+ *     注意这是执行前判定（第 4 次同状态查看被拦），checkFutileResult 的
+ *     第 6 次提醒门槛是执行后判定，两条不冲突。
  *
  * watch_worker 不进这条路：它等的是子工回执、没回执时反复问是它唯一的活，
  * 结果没变恰恰是因为对方没动，拦它等于逼她去干别的正事 —— 不对口。
@@ -112,7 +117,7 @@ export const REPEAT_BLOCK_EXEMPT = new Set(['plan', 'watch_worker']);
 const FUTILE_BLOCK_PLAN = new Set(['plan']);
 /** plan 只读查看动作（缺省 action 时 plan.mjs 自己也当 view，见 plan.mjs: action 默认 'view'） */
 const PLAN_READONLY_ACTIONS = new Set(['view', 'show', 'list']);
-/** 连续空查已执行几笔之后拦下一次：3 = 第 4 次同形只读查看被拦（前 3 次正常跑完）。 */
+/** 状态无变化时已执行几笔只读查看之后拦下一次：3 = 第 4 次同状态查看被拦（前 3 次正常跑完）。 */
 export const FUTILE_BLOCK_PLAN_STREAK = 3;
 
 /** plan 的参数是不是「只读查看」：解析不出 action 就当缺省查看（与 plan.mjs 同口径）。 */
@@ -746,16 +751,20 @@ const FUTILE_EXEMPT = new Set(['plan', 'watch_worker']);
 const FUTILE_REPEAT_EXEMPT = 6;
 
 /**
- * 【1.1.63·plan 条件豁免的执行前判定】执行前看：这一次 plan 只读查看，
- * 在最近调用序列里是不是已经连着空查了。
+ * 【1.1.63·plan 条件豁免的执行前判定；1.1.64 改「状态无变化冷却」】执行前看：
+ * 这一次 plan 只读查看，在计划**状态没变**的前提下是不是第 N 次重复。
  *
- * 判定三条全满足才拦（缺一放行）：
+ * 判定全满足才拦（缺一放行）：
  *   ① 工具是 plan 且参数是只读查看（action 缺省/view/show/list）；
  *      create/update/add/clear 等写动作直接放行 —— 它们是记账，本职就是连调；
- *   ② `_recent` 尾部连续 FUTILE_BLOCK_PLAN_STREAK 笔全是 plan、且每笔参数
- *      都是只读查看，中间不夹任何别的工具（夹别的 = 在干活，断链放行）；
- *   ③ 这几笔的**结果指纹**（_futile 轨迹里记的 fp）全都有值、且彼此相同
- *      （读不回来就没有指纹，宁可漏报不误报，不拿「没记着」当「没变」）。
+ *   ② plan 结果指纹轨迹（_futile 里 plan 那条）**尾部**连续
+ *      FUTILE_BLOCK_PLAN_STREAK 笔指纹全都有值、且彼此相同 —— 即状态一点
+ *      没变的只读查看已攒满一轮。**中间夹别的工具不打断**（1.1.63 的连查
+ *      口径就是断在这里：插一下 list_dir 就解冻，过一会又查 3 次）；
+ *      轨迹按工具分条，别的工具本就进不了这条轨迹。
+ *   ③ 写动作复位保险：最近一笔 plan 调用是写动作（她刚亲手改过状态），
+ *      放行一次再查（写动作结果指纹天然不同时本就断链，这条只兜指纹
+ *      碰巧相同的边角）。
  * 满足 → blocked:true + blockReason（合成配对结果由 agent.mjs 做）；
  * 命中留痕 kind='planEmptyStreak'。
  * 只查状态、不记账（指纹轨迹只在 checkFutileResult 跑完时记，拦下这一次
@@ -767,31 +776,54 @@ export function checkPlanEmptyStreak(sessionId, toolName, args) {
     const name = String(toolName || '');
     if (!FUTILE_BLOCK_PLAN.has(name)) return null;
     if (!isPlanReadonlyView(args)) return null;
-    const recent = _recent.get(sid) || [];
-    if (recent.length < FUTILE_BLOCK_PLAN_STREAK) return null;
+    /* 【1.1.64·状态无变化冷却】从「连查」改「指纹尾判据」。
+     *
+     * 1.1.63 版看 _recent 尾部连查：中间夹一个别的工具就断链解冻。实测
+     * （鲸落修复鱼 22:10–22:12）她被拦一次就插 list_dir/探 MCP，链一断
+     * 再查 3 次又拦——「插一下别的工具」本身也是巡查，不是进展。
+     * 真正的量该按**计划状态**算，不按相邻性算：轨迹（_futile 里 plan
+     * 那条）尾部 FUTILE_BLOCK_PLAN_STREAK 笔指纹全同 = 状态没变过；
+     * 中间夹别的工具不打断（轨迹本来就按工具分条，别的工具进不了这条）。
+     * plan 写动作（create/update/add/clear）跑完后其结果指纹天然不同，
+     * 尾部同指纹链自动断掉 = 解冻；再加显式复位保险：只要 _recent 里
+     * 最近一笔 plan 调用是写动作、且它之后没有新的只读查看，放行。
+     * 误伤面：正常「查计划→干活→再查」每查之间状态必变（干活必然伴随
+     * update 勾步），尾部同指纹攒不满 3 笔；攒满 3 笔同指纹的只读查看，
+     * 语义上就是「对着同一份清单看了三遍、中间状态零变化」。 */
+    const key = sid + '\u0000' + name;
+    const trajFull = _futile.get(key) || [];
+    const traj = trajFull.filter((e) => e && e.fp);
+    if (traj.length < FUTILE_BLOCK_PLAN_STREAK) return null;
+    const lastFp = traj[traj.length - 1].fp;
     let streak = 0;
-    for (let i = recent.length - 1; i >= 0; i--) {
-      const e = recent[i];
-      if (!e || e.tool !== name) break;
-      if (!isPlanReadonlyView(e.args)) break;
+    for (let i = traj.length - 1; i >= 0; i--) {
+      if (traj[i].fp !== lastFp) break;
       streak++;
     }
     if (streak < FUTILE_BLOCK_PLAN_STREAK) return null;
-    /* 结果指纹：轨迹键是「会话\0工具」，最近 streak 笔必须全有 fp 且全相同 */
-    const traj = (_futile.get(sid + '\u0000' + name) || []).filter((e) => e && e.fp);
-    if (traj.length < streak) return null;
-    const lastFp = traj[traj.length - 1].fp;
-    for (let i = traj.length - streak; i < traj.length; i++) {
-      if (traj[i].fp !== lastFp) return null;
+    /* 写动作复位保险：最近一笔 plan 调用若是写动作且其后没有新只读查看，
+     * 说明状态刚刚被她亲手改过（哪怕写动作结果指纹恰好没变）——放行再查一次。 */
+    const recent = _recent.get(sid) || [];
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const e = recent[i];
+      if (!e || e.tool !== name) continue;
+      if (!isPlanReadonlyView(e.args)) {
+        /* 写动作是 plan 的最近一笔调用：她改过状态了，但轨迹尾部仍全同
+         * 只可能是写动作的输出与查看输出碰巧同指纹（或写动作没记进轨迹）。
+         * 这时宁可放行一次再查——下一次查看若仍同指纹，冷却照常生效。 */
+        return null;
+      }
+      break; /* 最近一笔 plan 是只读查看，走正常拦截判定 */
     }
     noteRepeatHit({ sessionId: sid, tool: name, kind: 'planEmptyStreak', count: streak + 1, threshold: FUTILE_BLOCK_PLAN_STREAK + 1, blocked: true });
     return {
       hit: true,
       blocked: true,
       count: streak + 1,
-      blockReason: '这一次没执行：你已经连着 ' + streak + ' 次只读查看计划（「' + name + '」view），'
-        + '中间没夹任何别的工具，返回的东西一点没变 —— 计划状态没变，空查解决不了问题。'
-        + '当前步该干什么就去干当前步：读文件、改文件、跑验证都可以，别再对着清单空转。',
+      blockReason: '这一次没执行：计划状态一点没变（最近 ' + streak + ' 次只读查看「' + name + '」返回完全相同）'
+        + '—— 中间有没有夹别的工具不重要，状态没变，查了也白查，空查解决不了问题。'
+        + '当前步该干什么就去干当前步：读文件、改文件、跑验证、说清卡点走替代路径都可以，别再对着清单空转。'
+        + '（等你用 plan 写动作改了状态——建步/更新/勾步——再查就是新的，放行。）',
       message: buildPlanEmptyMessage(streak + 1),
     };
   } catch { return null; }
@@ -801,8 +833,9 @@ export function checkPlanEmptyStreak(sessionId, toolName, args) {
 function buildPlanEmptyMessage(count) {
   return {
     role: 'user',
-    content: '（程序提示：你已经连着第 ' + count + ' 次只读查看计划了，返回内容一点没变。'
-      + '刚才那一次已经拦下没执行。计划状态没变就别再查了 —— 去执行当前步（读文件、改文件、跑验证），做完一步再查一次。）',
+    content: '（程序提示：计划状态没变，你刚又只读查看了第 ' + count + ' 次，返回内容完全相同。'
+      + '刚才那一次已经拦下没执行。状态没变就别再查清单了 —— 插别的工具巡查一圈也不算进展；'
+      + '直接去执行当前步，或者先说清卡在哪、走替代路径。用 plan 写动作改状态后，随时可以再查。）',
     _internal: true,
     _dropRetryHint: true,
     context: true,

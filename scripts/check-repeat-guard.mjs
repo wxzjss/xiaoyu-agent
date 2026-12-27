@@ -385,10 +385,11 @@ const ARGS = JSON.stringify({ path: 'a.txt' });
  *
  * 现场：鲸落修复鱼 21:47–21:52 同一轮内连调 19 次 `plan{"action":"view"}`，
  * 返回一字不差。精确道豁免 plan、结果指纹道只提醒，于是拦不住。
- * 本段钉窄路判据（checkPlanEmptyStreak，执行前判定）：
- *   ① 连着 FUTILE_BLOCK_PLAN_STREAK 笔 plan 只读查看、中间不夹别的工具、
- *      结果指纹全同 → 第 (N+1) 次被拦（blocked:true + blockReason 点名步数）；
- *   ② 中间夹了别的工具（在干活）→ 断链放行；
+ * 本段钉窄路判据（checkPlanEmptyStreak，执行前判定；1.1.64 起为「状态无变化冷却」）：
+ *   ① plan 指纹轨迹尾部 FUTILE_BLOCK_PLAN_STREAK 笔同指纹 → 第 (N+1) 次被拦
+ *      （blocked:true + blockReason 点名步数）；
+ *   ② 中间夹了别的工具 → 仍拦（1.1.64 改口径：状态没变，夹别的工具只是
+ *      巡查，不算进展；夹了 plan 写动作改变状态才解冻，见 11 组）；
  *   ③ plan 写动作（update 等）不进本路（记账本职就是连调），放行；
  *   ④ 结果指纹不同（真拿到了新状态）→ 放行；
  *   ⑤ 次数没攒够（只查过一两次）→ 放行，正常隔步查计划不受影响；
@@ -414,14 +415,18 @@ const ARGS = JSON.stringify({ path: 'a.txt' });
     'pb=' + JSON.stringify(pb && { blocked: pb.blocked, count: pb.count }));
   t.ok('10b. 拦截理由指向去执行当前步（不是让她换工具瞎忙）',
     !!pb && /当前步/.test(pb.blockReason), pb && pb.blockReason);
-  /* 中间夹别的工具 → 断链放行（正常「查—干活—查」不受影响） */
+  /* 中间夹别的工具 → 仍拦（1.1.64 改口径）
+   * 现场（鲸落 22:11–22:12）：被拦后她插 list_dir/探 MCP 巡查一圈，
+   * 1.1.63「连查断链」就解冻，状态没变再查 3 次又拦。轨迹按工具分条，
+   * read_file 进不了 plan 轨迹，尾部同指纹照样攒满 → 拦。解冻信号是
+   * 「状态变了」（plan 写动作的指纹不同），不是「夹了别的工具」。 */
   resetRepeat();
   drive(PSID, 'plan', viewArgs, planOut);
   drive(PSID, 'plan', viewArgs, planOut);
   drive(PSID, 'plan', viewArgs, planOut);
   drive(PSID, 'read_file', JSON.stringify({ path: 'x.txt' }), '文件内容某某干活中');
   const pb2 = checkPlanEmptyStreak(PSID, 'plan', viewArgs);
-  t.ok('10c. 中间夹了别的工具就断链放行（在干活，不拦）', pb2 === null, 'pb2=' + JSON.stringify(pb2));
+  t.ok('10c. 中间夹别的工具仍被冷却拦（状态没变，夹工具只是巡查）', !!pb2 && pb2.blocked === true, 'pb2=' + JSON.stringify(pb2 && { blocked: pb2.blocked, count: pb2.count }));
   /* 写动作（update）不进本路 —— 本职连调记账 */
   resetRepeat();
   const upd = JSON.stringify({ action: 'update', stepId: 520, status: 'doing' });
@@ -466,6 +471,67 @@ const ARGS = JSON.stringify({ path: 'a.txt' });
     /checkPlanEmptyStreak\(sessionId/.test(asrc2)
       && asrc2.indexOf('checkPlanEmptyStreak(sessionId') < asrc2.indexOf('const parallelLayers'),
     '见 agent.mjs 收集段');
+}
+
+/**
+ * 【1.1.64·状态无变化冷却·第 11 组】判据从「连查」换成「plan 指纹轨迹尾部」：
+ *   ① 夹别的工具（read_file/list_dir）不解冻：巡查一圈回来状态没变，仍拦（续 10c）；
+ *   ② plan 写动作跑完（结果指纹天然不同）→ 链自动断、解冻放行再查一次；
+ *   ③ 解冻后她又连查 3 次同状态 → 重新冷却（冷却不是一次性）；
+ *   ④ 间隔很久的旧同指纹记录（隔了一大段无关轨迹之后）尾部被新指纹顶掉 → 不误拦；
+ *   ⑤ noteUserMessage（主人真发新话）清账后冷却清空；
+ *   ⑥ progressBlock 带「状态没变别再 view」停则（文案面，与判据面互补）。
+ * 喂数仍走真入口序列（checkRepeat + checkFutileResult）。
+ */
+{
+  const P2 = 'test-sid-plancool';
+  const drive3 = (sid, tool, args, out) => {
+    checkRepeat(sid, tool, args);
+    checkFutileResult(sid, tool, out);
+  };
+  const viewArgs = JSON.stringify({ action: 'view' });
+  const updArgs = JSON.stringify({ action: 'update', stepId: 521, status: 'doing' });
+  const outA = '目标：精修鲸落花原 进度：10/21 521 调整步态发裙随动';
+  const outB = '目标：精修鲸落花原 进度：11/21 521 已勾完，522 开始处理衣物接缝';
+  resetRepeat();
+  drive3(P2, 'plan', viewArgs, outA);
+  drive3(P2, 'plan', viewArgs, outA);
+  drive3(P2, 'plan', viewArgs, outA);
+  /* ① 夹两个无关工具再查 → 仍拦 */
+  drive3(P2, 'list_dir', JSON.stringify({ path: 'WhaleMeadow' }), '目录列表什么什么');
+  drive3(P2, 'read_file', JSON.stringify({ path: 'x.txt' }), '随便读一段无关内容');
+  const c1 = checkPlanEmptyStreak(P2, 'plan', viewArgs);
+  t.ok('11a. 夹别的工具巡查一圈回来仍拦（状态没变，不解冻）',
+    !!c1 && c1.blocked === true && c1.count === FUTILE_BLOCK_PLAN_STREAK + 1,
+    'c1=' + JSON.stringify(c1 && { blocked: c1.blocked, count: c1.count }));
+  /* ② plan 写动作跑完 → 指纹不同断链，解冻 */
+  drive3(P2, 'plan', updArgs, outB);
+  const c2 = checkPlanEmptyStreak(P2, 'plan', viewArgs);
+  t.ok('11b. plan 写动作改了状态后解冻放行（checkPlanEmptyStreak=null）', c2 === null, 'c2=' + JSON.stringify(c2));
+  /* ③ 解冻后连查 3 次新状态 → 重新冷却 */
+  drive3(P2, 'plan', viewArgs, outB);
+  drive3(P2, 'plan', viewArgs, outB);
+  drive3(P2, 'plan', viewArgs, outB);
+  const c3 = checkPlanEmptyStreak(P2, 'plan', viewArgs);
+  t.ok('11c. 解冻后同状态再攒满 3 笔 → 重新冷却拦截（冷却可重复触发）',
+    !!c3 && c3.blocked === true, 'c3=' + JSON.stringify(c3 && { blocked: c3.blocked, count: c3.count }));
+  /* ④ 轨迹尾部被新指纹顶掉 → 不误拦（旧同指纹记录不再算尾部连续） */
+  drive3(P2, 'plan', updArgs, outA + ' 又变了一次新状态');
+  const c4 = checkPlanEmptyStreak(P2, 'plan', viewArgs);
+  t.ok('11d. 轨迹尾部换了新指纹 → 不拦（旧记录被顶掉，不翻旧账）', c4 === null, 'c4=' + JSON.stringify(c4));
+  /* ⑤ 主人真发新话清账 → 冷却清空 */
+  resetRepeat();
+  drive3(P2, 'plan', viewArgs, outA);
+  drive3(P2, 'plan', viewArgs, outA);
+  drive3(P2, 'plan', viewArgs, outA);
+  noteUserMessage(P2);
+  const c5 = checkPlanEmptyStreak(P2, 'plan', viewArgs);
+  t.ok('11e. noteUserMessage 清账后冷却清空（新任务从零数）', c5 === null, 'c5=' + JSON.stringify(c5));
+  /* ⑥ progressBlock 停则在岗（与拦截判据同一版口径，文案面互补） */
+  const planSrc = fs.readFileSync(path.join(ROOT, 'src', 'plan.mjs'), 'utf8');
+  t.ok('11f. progressBlock 带停则（状态没变别再 view + 卡住先说卡点走替代路径）',
+    /状态没变/.test(planSrc) && /别靠反复|先说清/.test(planSrc) && /走替代路径/.test(planSrc),
+    '见 plan.mjs progressBlock TAIL');
 }
 
 t.done();

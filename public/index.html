@@ -4507,14 +4507,20 @@
 }
 .foldToggle:hover { border-color: var(--accent); color: var(--accent); }
 
-/* 【2026-11-05 加】每条消息的小时间，挂在署名旁边，不抢眼 */
+/* 【2026-11-05 加】每条消息的小时间，挂在署名旁边，不抢眼
+ * 【2026-12-27 按主人新口径】正文下面不再常驻挂一行完整时间（旧口径是每条常驻
+ * 「年-月-日 时:分:秒」）；平时只露「月-日 时:分」的淡字，鼠标悬浮到该消息
+ * 显示的那一行上才切换成完整清晰格式「2026年12月27日 星期六 17:01:03」。
+ * 切换靠 JS 在 hover 时换 textContent（见 attachTime），title 原生悬停提示照留。 */
 .msgTime {
   margin-left: 8px; font-size: 11px; font-weight: 400;
-  color: var(--dim, #98a2b3); opacity: .65; user-select: none;
-  /* 【2026-11-18】显示改成完整的「年-月-日 时:分:秒」，比原来的「时:分」长一截：
-   * 一行放不下时宁可整块换到下一行，也不要中间被折断成两截。 */
+  color: var(--dim, #98a2b3); opacity: .45; user-select: none;
+  /* 【2026-11-18】完整时间比原来的「时:分」长一截：一行放不下时宁可整块换到
+   * 下一行，也不要中间被折断成两截。 */
   white-space: nowrap;
+  transition: opacity .15s ease;
 }
+.msg:hover .msgTime { opacity: 1; }
 
 /* ─────────────────────────────────────────────────────────────
    【2026-11-05 加】窄屏适配
@@ -9557,15 +9563,29 @@ function attachTime(wrap, ts) {
     if (!Number.isFinite(d.getTime()) || d.getTime() <= 0) return;
     const full = fmtMsgTime(ts);
     if (!full) return;
+    /* 平时只露「月-日 时:分」淡字；鼠标悬浮到该消息显示那行时切换成完整清晰格式 */
+    const short = full.slice(5, 10) + ' ' + full.slice(11, 16);
     const el = document.createElement('span');
     el.className = 'msgTime';
-    el.textContent = full;
+    el.textContent = short;
+    el.dataset.full = full;
+    el.dataset.short = short;
     /* 悬停给一份中文长格式（带星期），排查「这条到底哪天的」时不用换算 */
+    let clear = full;
     try {
       const wd = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
-      el.title = d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 星期' + wd
+      clear = d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 星期' + wd
         + ' ' + full.slice(11);
+      el.title = clear;
     } catch { el.title = full; }
+    /* 【2026-12-27 按主人新口径】悬浮到该消息显示那行 → 时间切换成完整清晰格式，
+     * 离开切回短格式淡字。绑在整条消息（wrap）上而非时间小字本身，鼠标停在正文上也算。 */
+    try {
+      const on = function() { el.textContent = clear; };
+      const off = function() { el.textContent = el.dataset.short || short; };
+      wrap.addEventListener('mouseenter', on);
+      wrap.addEventListener('mouseleave', off);
+    } catch {}
     wrap.appendChild(el);
   } catch {}
 }
@@ -11085,6 +11105,32 @@ function toolSelfNote(a) {
   return '';
 }
 
+/**
+ * 【2026-12-27 按主人要求：MCP 等运行时工具名显示成中文框架】
+ *
+ * MCP 工具是运行时才按 mcp__<serverId>__<toolName> 拼出来登记的（见 src/mcp.mjs
+ * toToolDefinition），这类名字永远不会出现在上面 TOOL_NICE 静态表里。以前兜底只是
+ * 「把下划线换空格」，界面上就露出一串 mcp__blender__create cube 这种英文。
+ * 现在统一拆成「用外部工具 · <服务名> · <功能名>」：服务名原样当专有名词保留
+ * （如 blender，改中文反而认不出是哪家），功能名是下划线/驼峰英文的话摊开念、
+ * 并在末尾加「（外部）」标明来源；功能名本身已经是中文/好读形状就直接用。
+ * 认的是命名形状不是具体服务名，以后接什么 MCP server 都自动生效。
+ */
+function niceMcpTool(n) {
+  const m = /^mcp__([^_][^_]*)__(.+)$/i.exec(n);
+  if (!m) return '';
+  const srv = m[1].replace(/_/g, ' ').trim();
+  let fn = String(m[2] || '').replace(/_/g, ' ')
+    /* 驼峰拆词：getUserInfo → get User Info */
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/\s+/g, ' ').trim().toLowerCase();
+  /* 功能名若已经是中文或基本好读（无英文单词连写），直接用；否则末尾标注「（外部）」 */
+  const needTag = /[a-z]/.test(fn) && fn.split(' ').some(function(w){ return /^[a-z]{3,}$/.test(w); });
+  if (needTag) fn += '（外部）';
+  return '用外部工具 · ' + (srv || '外部服务') + ' · ' + (fn || '工具');
+}
+
 function niceTool(name, args) {
   const n = String(name || '').trim();
   if (!n) return '工具';
@@ -11097,7 +11143,11 @@ function niceTool(name, args) {
     if (cmd) return niceCommand(cmd);
   }
   if (TOOL_NICE[n]) return TOOL_NICE[n];
-  // 表里没有的，绝不把英文原名甩到界面上
+  /* 【2026-12-27】MCP 运行时工具：静态表里永远查不到，按命名形状拆成中文框架（见 niceMcpTool）。 */
+  const _mcp = niceMcpTool(n);
+  if (_mcp) return _mcp;
+  /* 表里没有的普通工具：下划线换空格是最后一道兜底 —— 好歹把名字读顺、别带下划线；
+   * 真要杜绝新工具露英文靠的是下面 check-tool-naming 门禁扫注册表（缺名当场红）。 */
   return n.replace(/_/g, ' ');
 }
 

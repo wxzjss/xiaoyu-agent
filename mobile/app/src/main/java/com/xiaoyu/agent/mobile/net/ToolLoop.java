@@ -620,6 +620,49 @@ public final class ToolLoop {
         return result;
     }
 
+    /**
+     * 【2026-12-27 按主人要求：工具调用显示名全中文化】
+     *
+     * 兜底显示名：以前 summarize 表外直接 return name，界面露英文原名
+     * （run_command / devkit_build_apk 等一批）。现在表外也翻：
+     *   · mcp__<server>__<tool> 形状 → 「用外部工具 · 服务 · 功能（外部）」中文框架
+     *     （服务名当专有名词保留，如 blender）；
+     *   · 其它未知工具 → 下划线/驼峰摊开念（make_pdf → make pdf），
+     *     好歹不带下划线；真要杜绝露英文靠注册时补 summarize 分支 + 离线哨兵守着。
+     * LocalChatActivity 的工具行标题走这里出来的 summary，历史回放同样过这里。
+     */
+    public static String toolCnName(String name) {
+        String n = name == null ? "" : name.trim();
+        if (n.isEmpty()) return "工具";
+        if (n.regionMatches(true, 0, "mcp__", 0, 5)) {
+            String rest = n.substring(5);
+            int cut = rest.indexOf("__");
+            if (cut > 0) {
+                String srv = rest.substring(0, cut).replace('_', ' ').trim();
+                String fn = prettifyToolWord(rest.substring(cut + 2));
+                boolean needTag = false;
+                for (String w : fn.split(" ")) {
+                    boolean ascii = true;
+                    for (int i = 0; i < w.length(); i++) {
+                        char c = w.charAt(i);
+                        if (c < 'a' || c > 'z') { ascii = false; break; }
+                    }
+                    if (ascii && w.length() >= 3) { needTag = true; break; }
+                }
+                if (needTag) fn += "（外部）";
+                return "用外部工具 · " + (srv.isEmpty() ? "外部服务" : srv) + " · " + (fn.isEmpty() ? "工具" : fn);
+            }
+        }
+        return prettifyToolWord(n);
+    }
+
+    /** 下划线换空格 + 驼峰拆词，全小写摊开念：create_cube → create cube，getUserInfo → get user info。 */
+    private static String prettifyToolWord(String s) {
+        String t = s == null ? "" : s.replace('_', ' ');
+        t = t.replaceAll("([a-z0-9])([A-Z])", "$1 $2").replaceAll("([A-Z]+)([A-Z][a-z])", "$1 $2");
+        return t.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
     /** 界面上那行「正在用…」，用人话描述比直接把 JSON 丢出去好读。 */
     private static String summarize(String name, String rawArgs) {
         try {
@@ -634,6 +677,15 @@ public final class ToolLoop {
             if ("browser_videos".equals(name)) return "找页面上的视频";
             if ("browser_screenshot".equals(name)) return "看一眼页面";
             if ("browser_download".equals(name)) return "下载：" + args.optString("url", "");
+            if ("browser_frames".equals(name)) return "看网页框架";
+            if ("browser_read".equals(name)) return "读网页文字";
+            if ("browser_state".equals(name)) return "看浏览器状态";
+            if ("browser_wait".equals(name)) return "等网页就绪";
+            if ("run_command".equals(name)) {
+                String cmd = args.optString("command", args.optString("cmd", "")).trim();
+                if (cmd.length() > 20) cmd = cmd.substring(0, 20) + "…";
+                return cmd.isEmpty() ? "跑命令" : "跑命令：" + cmd;
+            }
             if ("list_files".equals(name)) return "看文件：" + args.optString("path", "我的文件区");
             if ("search_files".equals(name)) return "找文件：" + args.optString("query", "");
             if ("read_file".equals(name)) return "读：" + args.optString("path", "");
@@ -659,6 +711,15 @@ public final class ToolLoop {
                 if (p.length() > 20) p = p.substring(0, 20) + "…";
                 return "画图：" + p;
             }
+            if ("devkit_status".equals(name)) return "看造包工具状态";
+            if ("devkit_new_project".equals(name)) return "新建工程：" + args.optString("name", args.optString("project", ""));
+            if ("devkit_build_apk".equals(name)) return "打 APK：" + args.optString("project", "");
+            if ("devkit_install_apk".equals(name)) return "装 APK：" + args.optString("project", "");
+            if ("devkit_export_project".equals(name)) return "导出工程：" + args.optString("project", "");
+            if ("make_docx".equals(name)) return "做 Word 文档";
+            if ("make_pdf".equals(name)) return "做 PDF";
+            if ("make_pptx".equals(name)) return "做幻灯片";
+            if ("make_xlsx".equals(name)) return "做表格";
             if ("use_skill".equals(name)) return "翻自己的本事：" + args.optString("name", "");
             if ("save_skill".equals(name)) {
                 String nm = args.optString("name", "").trim();
@@ -685,7 +746,8 @@ public final class ToolLoop {
             }
         } catch (Exception ignored) {
         }
-        return name;
+        /* 【2026-12-27】表外兜底绝不再把英文原名甩到界面上（见 toolCnName）。 */
+        return toolCnName(name);
     }
 
     private static String preview(String result) {

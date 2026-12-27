@@ -1,5 +1,20 @@
 # 变更记录
 
+## 1.1.52（2026-12-27·电脑版 + 手机版）
+
+- **删·空转检测与停止整道撤销（主人判定「还是会误检测」）**
+  - 删 `src/harness/idle-stop.mjs` 模块、删 `harness/index.mjs` 导出、拆 `src/agent.mjs` 全部接线（import / `_idleGuard` 创建 / 轮首 warn·stop 判停块 / 正文 `noteText`×2 / 工具 `noteTool`）。只剩 repeat-guard 三道「只提醒不否决」（精确重复 / 近似循环 / 结果指纹空转，永不杀轮）和长任务时间闸 `TURN_WALL_LIMIT_MS`（15 分钟级，与空转检测是两回事）。`read_file` 按行读（1.1.48 的 `start_line/line_limit` 根治）原样保留。
+  - 门禁 `check-idle-stop` 改回反向守：模块已删、不再导出/接线、src/public 静态代码不再出现空转自动停文案、时间闸与三道只提醒仍在（10/10）。回归 `check-repeat-guard` 32/32、`check-futile-guard` 13/13、`check-identifiers` 145 文件 0 未定义。
+- **改·工具调用显示名全中文化（MCP 工具名不再露英文）**
+  - 病根：MCP 工具名是运行时按 `mcp__<server>__<tool>` 拼的（`src/mcp.mjs`），永远进不了前端静态 `TOOL_NICE` 表，只能走「下划线换空格」的兜底，界面露一串英文。
+  - 电脑版前端（`public/index.html`）：新增 `niceMcpTool` 按命名形状拆成中文框架「用外部工具 · <服务名> · <功能名>」——服务名当专有名词保留（如 blender），功能名摊开成小写英文词并在末尾加「（外部）」标明来源（`mcp__blender__create_cube` → 「用外部工具 · blender · create cube（外部）」）；`niceTool` 在查表未命中时先走它。认形状不认具体服务，以后接任何 MCP 都自动生效。历史记录重放同样过 `niceTool`，老记录一并变中文框架。
+  - 手机版（`ToolLoop.java` / `LocalChatActivity.java`）：`summarize` 兜底 `return name` 改为 `toolCnName(name)`（同款 MCP 中文框架 + 下划线/驼峰摊开）；补齐 14 个表外工具的中文摘要（`run_command`、`devkit_*` 五个、`make_docx/pdf/pptx/xlsx` 四个、`browser_frames/read/state/wait` 四个——以前全露英文原名）；工具行标题（summary 为空的老记录）和展开详情首行也接 `toolCnName`（详情保留括号里的机器名供排查）。
+  - 门禁：`check-tool-naming` 新增 MCP 形状段（42/42，含真跑 `niceMcpTool` 四形状 + 接线断言）；手机新哨兵 `check_ui136.py`（14/0：注册名单×摘要覆盖审计 + `toolCnName` 真编译真跑用例）。既有审计不变：静态注册工具查 `TOOL_NICE` 缺名仍当场红（本轮漏 0）。
+- **改·消息时间显示改「悬浮才清晰」（主人 2026-12-27 要求）**
+  - 旧口径（2026-11-18）是每条消息常驻挂完整时间「年-月-日 时:分:秒」；新口径：正文下方不再常驻完整时间，平时只露「月-日 时:分」淡字（opacity .45），鼠标悬浮到该消息显示的那一行上时切换成完整清晰格式「2026年12月27日 星期六 17:01:03」并变亮（opacity 1），原生 `title` 悬停提示照留。
+  - 实现（`public/index.html`）：`.msgTime` 样式改淡字 + `.msg:hover .msgTime` 变亮；`attachTime` 默认写短格式，短/全格式存 `dataset`，在整条消息（wrap）上绑 `mouseenter/mouseleave` 切换文本——鼠标停在正文上也算悬停到那一行。三个气泡组件接口不变（仍调 `window.attachTime(w, ts)`）。
+  - 门禁 `check-msg-time` 新增新口径段（默认短格式、dataset 存双格式、悬停切换、`.msg:hover` 变亮、title 带星期），全套 42/42。发给模型的 `[时间]` 前缀、【现在】块、电量口径全不变。
+
 ## 1.1.51（2026-12-27·电脑版 + 手机版）
 
 - **加·切换模型时自动探测支持的思考档位并隐藏不支持的（主人 2026-12-27 要求，电脑+手机两端）**

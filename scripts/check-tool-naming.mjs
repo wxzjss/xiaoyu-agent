@@ -141,6 +141,53 @@ if (TOOL_NICE) {
   t.ok('注册的工具都有中文名（不许露英文）', missing.length === 0, '漏: ' + JSON.stringify(missing));
 }
 
+/* ── MCP 运行时工具名：静态表永远查不到，按命名形状必须拆成中文框架 ──────
+ * 【2026-12-27 按主人要求】MCP 工具名是运行时拼的 mcp__<server>__<tool>（src/mcp.mjs），
+ * 进不了上面的静态注册表审计 —— 以前兜底只是把下划线换空格，界面露一串英文。
+ * 现在 niceTool 里有 niceMcpTool 按形状拆成「用外部工具 · 服务 · 功能」中文框架。
+ * 把 niceTool / niceMcpTool 一起抠出来真跑，钉住形状：以后谁把这段拆了就红。
+ */
+{
+  const grabFn = (fname) => {
+    const i = ui.indexOf('function ' + fname + '(');
+    if (i < 0) return null;
+    const open = ui.indexOf('{', i);
+    if (open < 0) return null;
+    let depth = 0;
+    for (let k = open; k < ui.length; k++) {
+      if (ui[k] === '{') depth += 1;
+      else if (ui[k] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          try { return new Function(ui.slice(i, k + 1) + '; return ' + fname + ';')(); }
+          catch { return null; }
+        }
+      }
+    }
+    return null;
+  };
+  const niceMcpTool = grabFn('niceMcpTool');
+  t.ok('niceMcpTool 能抠出来（MCP 命名形状拆解的前提）', typeof niceMcpTool === 'function');
+  if (typeof niceMcpTool === 'function') {
+    const m1 = niceMcpTool('mcp__blender__create_cube');
+    t.ok('形状① mcp__blender__create_cube → 中文框架「用外部工具 · blender · create cube（外部）」',
+      m1 === '用外部工具 · blender · create cube（外部）', '实际=' + m1);
+    const m2 = niceMcpTool('mcp__obsidian__get_note');
+    t.ok('形状② mcp__obsidian__get_note → 「用外部工具 · obsidian · get note（外部）」',
+      m2 === '用外部工具 · obsidian · get note（外部）', '实际=' + m2);
+    const m3 = niceMcpTool('run_command');
+    t.ok('形状③ 不是 mcp__ 前缀的名字 → 返回空（niceMcpTool 不抢普通工具）', m3 === '', '实际=' + m3);
+    const m4 = niceMcpTool('mcp__filesystem__read.txt');
+    t.ok('形状④ 带点号的工具名不崩、仍给出中文框架', /^用外部工具 · filesystem · /.test(m4), '实际=' + m4);
+    /* 接线：niceTool 真的调了 niceMcpTool（只定义不调用 = 没有） */
+    const niceToolSrc = (() => {
+      const i = ui.indexOf('function niceTool(');
+      return i >= 0 ? ui.slice(i, i + 2500) : '';
+    })();
+    t.ok('接线：niceTool 里真的调了 niceMcpTool', /niceMcpTool\(/.test(niceToolSrc));
+  }
+}
+
 /* ── 真机：喂数据 → 看屏幕上的字 ─────────────────────────────── */
 let cdp = null;
 if (!process.env.XY_CDP_PORT) {

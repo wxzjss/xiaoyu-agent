@@ -10639,7 +10639,9 @@ public class LocalChatActivity extends Activity {
         wrap.setOrientation(LinearLayout.VERTICAL);
         String name = rec.optString("name", "");
         String summary = rec.optString("summary", "");
-        final String headText = (history ? "🔧 " : "") + (summary.isEmpty() ? name : summary);
+        /* 【2026-12-27】summary 为空的老记录（或异常路径）别露英文原名，走 ToolLoop.toolCnName 翻成中文框架 */
+        if (summary.isEmpty()) summary = ToolLoop.toolCnName(name);
+        final String headText = (history ? "🔧 " : "") + summary;
         final TextView head = Ui.text(this, headText + " ▸", 12.5f, Ui.DIM, false);
         head.setClickable(true);
         head.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
@@ -10709,7 +10711,10 @@ public class LocalChatActivity extends Activity {
 
     /** 工具记录整理成能读的详情：工具名、参数（尽量缩进）、结果全文。 */
     private static String toolDetailText(JSONObject rec) {
+        /* 【2026-12-27】详情首行同样先给中文框架，英文原名只作为括号里的机器名留给排查 */
         String name = rec.optString("name", "");
+        String cnName = ToolLoop.toolCnName(name);
+        if (!cnName.equals(name)) name = cnName + "（" + name + "）";
         String args = prettyJson(rec.optString("args", ""));
         String result = rec.optString("result", "");
         StringBuilder sb = new StringBuilder();

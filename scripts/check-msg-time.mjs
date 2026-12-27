@@ -70,6 +70,22 @@ console.log('一、界面：显示年月日 + 具体时间');
     const src = fs.readFileSync(path.join(ROOT, 'src-ui', f), 'utf8');
     ok(/attachTime/.test(src), f + ' 挂了时间');
   }
+
+  /* 【2026-12-27 按主人新口径】正文下面不再常驻完整时间：平时短格式淡字，
+   * 鼠标悬浮到该消息显示那一行才切换成完整清晰格式（title 原生提示照留）。 */
+  {
+    const am = html.match(/function attachTime\(wrap, ts\) \{[\s\S]*?\n\}/);
+    ok(!!am, '能抠出 attachTime');
+    if (am) {
+      const body = am[0];
+      ok(/el\.textContent = short/.test(body), 'attachTime 默认显示短格式（月-日 时:分）');
+      ok(/dataset\.short/.test(body) && /dataset\.full/.test(body), '短/全格式都存进 dataset（悬停切换用）');
+      ok(/mouseenter/.test(body) && /mouseleave/.test(body), '悬停在整条消息上切换格式');
+      ok(/星期/.test(body) && /el\.title/.test(body), 'title 仍是带星期的中文长格式（原生悬停提示）');
+    }
+    ok(/\.msg:hover \.msgTime\s*\{[^}]*opacity:\s*1/.test(html), '悬停整条消息时时间变亮（.msg:hover .msgTime）');
+    ok(/\.msgTime\s*\{[^}]*opacity:\s*\.45/.test(html), '平时时间是淡字（opacity .45，不再常驻显眼）');
+  }
 }
 
 console.log('\n二、她看到的每条消息都带时间');

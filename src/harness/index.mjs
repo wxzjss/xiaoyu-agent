@@ -25,5 +25,5 @@ export * from './repeat-guard.mjs';
 export * from './prefix-audit.mjs';
 /* 【2026-11-27 恢复】工具失败三类码（TIMEOUT/ABORTED/FAILED）—— agent 超时分支要用。 */
 export * from './tool-error.mjs';
-/* 【2026-12-27 按主人新口径加回·空转自动停v2】长时间多次读同一文件、或连续多次说一样的话 → 先提醒写文件自证，多次提醒无果自动停（判据见文件头；旧版「25圈/10分钟无进展」那套不恢复）。 */
-export * from './idle-stop.mjs';
+/* 【2026-12-27 删·空转自动停（第三次）】按主人判定「还是会误检测」整道撤掉：模块文件与这行导出已删。
+ * 只留 repeat-guard 三道「只提醒不否决」（精确重复 / 近似循环 / 结果指纹空转），永不自动停轮。 */

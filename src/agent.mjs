@@ -55,6 +55,8 @@ import { adminPromptBlock } from './admin-mode.mjs';
 import { taskOn, KEEP_TOOLS as TASK_KEEP_TOOLS } from './task-mode.mjs';
 /* 【2026-12-28 加·持续模式（从 Codex persistent mode 移植）】按会话开关，开着才拼规矩块。 */
 import { persistBlock } from './persist.mjs';
+/* 【2026-12-27 加·Claude Code 用户级记忆】~/.claude/CLAUDE.md（没有文件时是空串，零影响） */
+import { claudeMemoryBlock } from './claude-memory.mjs';
 import { plan as planToolLayers } from './harness/scheduler.mjs';
 /* 【2026-11-27 修·identifiers 抓到的真 bug】appendJournal 用了却没导入 —— 截断记账那条路会 ReferenceError。 */
 import { appendJournal } from './harness/journal.mjs';
@@ -697,7 +699,11 @@ export function contextMessage(sessionId = 'default', opts = {}) {
    * 开了才拼，放在【现在】之前（【现在】必须是最后一块，门禁 check-context-cache 守着）。 */
   let _persist = '';
   try { _persist = persistBlock(sessionId); } catch { _persist = ''; }
-  return [_head, _tail, _silent, _docs, _memT, _plan, _persist, _now, _ctxLive].filter(Boolean).join('\n\n');
+  /* 【1.1.43 加·Claude Code 用户级记忆】~/.claude/CLAUDE.md：放在项目说明之后、记忆本之前。
+   * 没有文件时是空串（filter 滤掉），不影响既有上下文与缓存断言。 */
+  let _umem = '';
+  try { _umem = claudeMemoryBlock(); } catch { _umem = ''; }
+  return [_head, _tail, _silent, _docs, _umem, _memT, _plan, _persist, _now, _ctxLive].filter(Boolean).join('\n\n');
 }
 
 /**

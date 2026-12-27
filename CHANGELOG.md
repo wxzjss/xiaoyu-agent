@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.43（2026-12-27·电脑版）
+
+- **记忆对标 Claude Code：补上用户级记忆 `~/.claude/CLAUDE.md`**
+  - Claude Code 记忆两层：用户级 `~/.claude/CLAUDE.md`（全局偏好）+ 项目级 `CLAUDE.md`（工作区，已由 project-docs 负责）。新增 `src/claude-memory.mjs` 补上用户级那层：只在文件存在且非空时注入，标题 `【我的全局约定（~/.claude/CLAUDE.md · Claude Code 用户级记忆）】`，上限 8000 字（超了截断留话），CRLF 归一、剥 BOM。
+  - 没文件/空文件 → 空串，上下文前缀零变化（不影响缓存与既有门禁）；`CLAUDE_USER_MEMORY=0` 可整体关；`CLAUDE_USER_MEMORY_PATH` 可指定别的路径（门禁用）。
+  - `agent.mjs` 的 `contextMessage` 把这块排在【项目说明】之后、【会话记忆本】与【现在】之前（恒定块在前、易变块在后）。
+  - 新门禁 `scripts/check-claude-memory.mjs`（14/14，跳过 1）：缺失/空/空白空串、标题与内容、CRLF/BOM、超长截断、开关、contextMessage 位置、源码层。
+  - 回归：`check-context-cache` 18/18、`check-project-docs` 33/33、`check-identifiers` 144 文件 0 未定义、`check-bom` PASS。
+
 ## 1.1.42（2026-12-27·电脑版）
 
 - **看图工具 `read_image` 对标 Claude Code 口径**

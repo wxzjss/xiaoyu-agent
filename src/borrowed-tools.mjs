@@ -12,6 +12,9 @@ import { existsSync, readFileSync, writeFileSync, statSync, mkdirSync, readdirSy
 import { resolve, isAbsolute, join, basename, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { config } from './config.mjs';
+/* 【1.1.42 加·看图路径对齐 read_file】read_image 的相对路径原来按 process.cwd() 解析，
+ * 跟 read_file 的「按会话工作区」不一致 —— 工作区里的图相对路径直接找不到。 */
+import { workspaceFor, currentSessionId, sharedWorkspace } from './workspace.mjs';
 
 const clip = (s, n = 30000) => {
   const t = String(s ?? '');
@@ -146,11 +149,29 @@ function findFiles({ dir, pattern, ignore, maxResults, maxDepth, withContent }) 
 const IMG_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 function readImage(path) {
-  const p = isAbsolute(path) ? path : resolve(process.cwd(), path);
-  if (!existsSync(p)) throw new Error('文件不存在：' + p);
-  if (!IMG_EXT.test(p)) throw new Error('这不是图片：' + p + '（认得的：png/jpg/jpeg/gif/webp/bmp）');
-  const st = statSync(p);
-  if (st.size > 12 * 1024 * 1024) throw new Error('图太大了（' + (st.size / 1048576).toFixed(1) + 'MB），先压一下');
+  const raw = String(path == null ? '' : path).trim();
+  if (!raw) throw new Error('没给图片路径（path 必填）');
+  /* 【1.1.42】相对路径先按会话工作区解析（同 read_file），再退回共享区 / cwd。 */
+  let p;
+  if (isAbsolute(raw)) p = raw;
+  else {
+    let base = '';
+    try { base = workspaceFor(currentSessionId()); } catch { base = ''; }
+    p = resolve(base || process.cwd(), raw);
+    try {
+      if (!existsSync(p) && existsSync(resolve(sharedWorkspace(), raw))) p = resolve(sharedWorkspace(), raw);
+    } catch { /* 共享区不可用就不回退 */ }
+  }
+  if (!existsSync(p)) throw new Error('图不存在：' + p + '（相对路径按这个会话的工作区找；找不到就写绝对路径）');
+  let st;
+  try { st = statSync(p); } catch (e) { throw new Error('这个路径读不了：' + p + '（' + String((e && e.message) || e) + '）'); }
+  if (st.isDirectory()) throw new Error('这是目录，不是图片：' + p + '（用 list_dir 看里面有哪些文件）');
+  if (!IMG_EXT.test(p)) {
+    const ext = (p.match(/\.[^.\\/]+$/) || ['(无拓展名)'])[0];
+    throw new Error('这不是图片：' + p + '（扩展名 ' + ext + '；read_image 只认 png/jpg/jpeg/gif/webp/bmp。别的文件用 read_file）');
+  }
+  if (st.size === 0) throw new Error('这张图是 0 字节的空文件：' + p);
+  if (st.size > 12 * 1024 * 1024) throw new Error('图太大了（' + (st.size / 1048576).toFixed(1) + 'MB），超过 12MB 上限，先压一下再看');
   const ext = (p.match(IMG_EXT) || [])[1].toLowerCase();
   const mime = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
   // 不在这儿算 base64 —— tools.mjs 里 read_file 是走 images:[绝对路径] 这条通道直接把图递进去的，

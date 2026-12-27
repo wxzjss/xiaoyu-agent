@@ -124,7 +124,7 @@ export const borrowedToolDefs = [
   },
   {
     name: 'read_image',
-    description: '直接看一张图（png/jpg/jpeg/gif/webp/bmp）：图会直接递到眼前，不用自己解码 base64。',
+    description: '直接看一张图（png/jpg/jpeg/gif/webp/bmp）：图会直接递到眼前，不用自己解码 base64。相对路径按这个会话的工作区找（同 read_file）；大图会自动缩一版再给；超过 12MB 的图先压一下再看。',
     parameters: {
       type: 'object',
       properties: { path: { type: 'string', description: '图片路径' } },

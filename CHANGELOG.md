@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.42（2026-12-27·电脑版）
+
+- **看图工具 `read_image` 对标 Claude Code 口径**
+  - 相对路径改按「这个会话的工作区」解析（之前用 `process.cwd()`，跟 `read_file` 不一致，工作区里的相对路径图直接找不到）；找不到时回退共享区。
+  - 报错全改人话：没给路径 / 图不存在 / 这是目录（提示 `list_dir`）/ 不是图片（标出扩展名并提示用 `read_file`）/ 0 字节空图 / 超过 12MB 上限先压。
+  - 工具说明同步写清：相对路径按工作区、大图自动缩一版、12MB 上限。
+  - 新门禁 `scripts/check-cc-image.mjs`（11/11）：工作区相对路径能读、返回路径指向工作区、非图片/目录/空图/超大/空路径五条报错、说明与源码层（用了 `workspaceFor`）。
+  - 回归：`check-turn-image-budget` 6/6、`check-image-maxchars` 6/6、`check-image-protect-window` 6/6、`check-tool-registry` 8/8、`check-identifiers` 144 文件 0 未定义、`check-bom` PASS。
+
 ## 1.1.41（2026-12-27·电脑版）
 
 - **文件读取工具对标 Claude Code（Read 风格）**

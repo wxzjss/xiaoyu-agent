@@ -77,7 +77,7 @@ if (String(process.env.ELECTRON_RUN_AS_NODE || '').trim() && !process.env[SELF_R
   process.exit(0);
 }
 
-const { app, BrowserWindow, shell, ipcMain, dialog, Tray, Menu, nativeImage, Notification } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, dialog, Tray, Menu, nativeImage, Notification, clipboard } = require('electron');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { readFileSync, writeFileSync, existsSync: fsExists } = require('node:fs');
@@ -1734,6 +1734,48 @@ ipcMain.handle('app:info', () => ({
   url: serverInfo && serverInfo.url,
   platform: process.platform,
 }));
+
+/**
+ * 【2026-12-28 加·复制消息带附件写剪贴板】
+ *
+ * 主人实测 bug：聊天页复制一条带图片/文件的消息，再粘到输入框，只出来文本。
+ * 根因在复制侧——老的 attachCopyBtn 只写纯文本；网页标准 ClipboardItem 只能写
+ * 内存 Blob，写不出「资源管理器那种文件引用」，粘回来在自家 paste 里也只剩
+ * 图片一条路。Electron 的 clipboard.write({files}) 才是真文件引用格式，
+ * 粘贴侧 intakeDropped 能拿到真实路径直接变附件。
+ *
+ * 安全面:只接受**已存在于磁盘的绝对路径**,逐个 existsSync 校验;坏路径剔除、
+ * 全坏就只写文本。渲染进程拿不到别的写剪贴板能力,不开后门。image 走
+ * nativeImage.createFromPath(同样只认存在的路径),失败不硬凑。
+ */
+ipcMain.handle('app:clipboardWriteFiles', (_e, payload = {}) => {
+  try {
+    const text = String(payload && payload.text || '');
+    const want = Array.isArray(payload && payload.paths) ? payload.paths : [];
+    const files = [];
+    let imagePath = '';
+    for (const raw of want) {
+      const p = String(raw || '').trim();
+      if (!p || !fsExists(p)) continue;
+      files.push(p);
+      if (!imagePath && /\.(png|jpe?g|gif|bmp|webp|ico)$/i.test(p)) imagePath = p;
+    }
+    const writeObj = {};
+    if (text) writeObj.text = text;
+    if (files.length) writeObj.files = files;
+    if (imagePath) {
+      try {
+        const img = nativeImage.createFromPath(imagePath);
+        if (img && !img.isEmpty()) writeObj.image = img;
+      } catch { /* 图塞不进就跳过:files 引用还在,粘贴侧照样拿路径 */ }
+    }
+    if (!Object.keys(writeObj).length) return { ok: false, reason: 'empty' };
+    clipboard.write(writeObj);
+    return { ok: true, files: files.length, hasImage: Boolean(writeObj.image), hasText: Boolean(text) };
+  } catch (err) {
+    return { ok: false, reason: String(err && err.message ? err.message : err) };
+  }
+});
 
 /**
  * 【2026-11-13 合并·mac 侧】系统通知。

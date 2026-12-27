@@ -28,7 +28,11 @@ export default function MateBubble({ it, ask }) {
     try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
     try { window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []); } catch (e) {}
     try { window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts); } catch (e) {}
-    try { window.attachCopyBtn && window.attachCopyBtn(w); } catch (e) {}
+    /* 【2026-12-28 加·复制带附件】与 UserBubble 同口径：把本条 it.atts 递给复制按钮。 */
+    try {
+      const _ma = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
+      window.attachCopyBtn && window.attachCopyBtn(w, undefined, _ma.length ? () => _ma : undefined);
+    } catch (e) {}
   }, [it.rewindId, it.ts, it.key, ask && ask.at, ask && ask.text]);
 
   /* 她发的文件（A2 收编）：由 items.js 直出成独立条目，不再往气泡上挂。 */

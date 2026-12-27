@@ -1257,6 +1257,10 @@
 
     /* 消息里带的附件 */
     .msgAttach { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+    /* 【2026-12-28】拖选复制要能框住附件：纸片/文件卡显式可选中（否则它们继承
+     * 上层 none 时鼠标框不住，Ctrl+C 永远带不上图片/文件）。 */
+    .msgAttach, .msgAttach .attachChip, .msgAttach .fileRow,
+    #log > .fileCard, #log > .fileRow { user-select: text; -webkit-user-select: text; }
     /* 消息里带的视频 / 音频：要能直接播，不能缩成纸片图标 */
     .msgAttach .attachMedia {
       display: flex; flex-direction: column; gap: 6px; max-width: 420px;
@@ -10276,13 +10280,68 @@ function renderDiffView(body, files) {
  * 正文汇总到链尾的 copyBubbles 上），没传就仍然走下面这套 DOM 兜底
  * —— MateBubble 那边没传，行为一个字不变。
  */
-function attachCopyBtn(wrap, getText) {
+/**
+ * 【2026-12-28 改·复制带附件（按钮路 + 拖选路共用）】
+ *
+ * 主人实测 bug：复制一条带图片/文件的消息再粘到输入框，只出来文本。
+ * 认准两条复制路，一条都不能漏：
+ *   ① 复制按钮（attachCopyBtn，getAtts 递本条附件）；
+ *   ② 鼠标拖选后 Ctrl+C —— 全页以前没有 copy 事件接管，纯浏览器原生复制，
+ *      选区里的附件节点没有路径标记，所以图/文件永远带不走（这条就是主人刚纠正的）。
+ * 两条路最后都汇到唯一动作 writeCopyWithFiles(text, atts)，
+ * 不许各写各的（写两套迟早一条漏）。
+ *
+ * 写剪贴板的口径（按顺序试，成了就停）：
+ *   · 桌面端（有 window.desktop.clipboardWriteFiles）→ 主进程把真文件写进剪贴板
+ *     （files 引用格式），粘回来走粘贴分支①拿路径直接变附件；
+ *   · 网页版 → ClipboardItem 只能写内存 Blob：单图走 Blob（粘贴侧②上传落盘），
+ *     非图片/多附件塞不进完整文件，一律不伪造；
+ *   · 实在不行返回 false，调用方退纯文本并如实说清（按钮改文案/选区弹提示条），
+ *     不许再无声地只给文字（这正是这条 bug 的原形）。
+ * 回 { ok, mode }；mode ∈ 'files' | 'blob' | 'none'。
+ */
+async function writeCopyWithFiles(t, atts) {
+  const list = (Array.isArray(atts) ? atts : []).filter((a) => a && a.path);
+  if (!list.length) return { ok: false, mode: 'none' };
+  const text = String(t || '');
+  try {
+    if (window.desktop && typeof window.desktop.clipboardWriteFiles === 'function') {
+      const r = await window.desktop.clipboardWriteFiles({
+        text, paths: list.map((a) => String(a.path)),
+      });
+      if (r && r.ok) return { ok: true, mode: 'files' };
+    }
+  } catch (e) { /* 掉到 Blob 那条 */ }
+  try {
+    if (list.length === 1 && typeof ClipboardItem !== 'undefined'
+        && navigator.clipboard && typeof navigator.clipboard.write === 'function') {
+      const a = list[0];
+      const isImg = a.kind === 'image' || /\.(png|jpe?g|gif|bmp|webp)$/i.test(String(a.path || ''));
+      if (isImg) {
+        const resp = await fetch('/api/attach/raw?path=' + encodeURIComponent(String(a.path)));
+        if (!resp.ok) throw new Error('取图失败 ' + resp.status);
+        const blob = await resp.blob();
+        const item = { 'text/plain': new Blob([text], { type: 'text/plain' }) };
+        item[blob.type || 'image/png'] = blob;
+        await navigator.clipboard.write([new ClipboardItem(item)]);
+        return { ok: true, mode: 'blob' };
+      }
+    }
+  } catch (e) { /* 落到 none，调用方如实退纯文本 */ }
+  return { ok: false, mode: 'none' };
+}
+function attachCopyBtn(wrap, getText, getAtts) {
   if (!wrap || wrap.querySelector('.copyBtn')) return;
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'copyBtn';
   btn.textContent = '⧉ 复制';
-  btn.title = '复制这条消息的正文';
+  let _hasAtts = false;
+  try {
+    const _peek = (typeof getAtts === 'function') ? getAtts() : null;
+    _hasAtts = Array.isArray(_peek) && _peek.some((a) => a && a.path);
+  } catch (e) { _hasAtts = false; }
+  btn.title = _hasAtts ? '复制这条消息的正文和附件（粘回输入框会变成附件；桌面版最稳）' : '复制这条消息的正文';
   btn.onclick = async () => {
     let t = '';
     try {
@@ -10298,6 +10357,27 @@ function attachCopyBtn(wrap, getText) {
       } catch {}
     }
     t = String(t || '').trim();
+    /* 【附件路】有附件时先试真文件剪贴板；成了就不退那条「只给文本」的老路。 */
+    let _atts = [];
+    try {
+      const _a = (typeof getAtts === 'function') ? getAtts() : null;
+      _atts = (Array.isArray(_a) ? _a : []).filter((a) => a && a.path);
+    } catch (e) { _atts = []; }
+    if (_atts.length) {
+      /* 唯一动作在 writeCopyWithFiles（拖选路也走它）——这里只决定成/败文案，不许再抄一份 */
+      let _res = { ok: false, mode: 'none' };
+      try { _res = await writeCopyWithFiles(t, _atts); } catch (e) { _res = { ok: false, mode: 'none' }; }
+      if (_res.ok) {
+        btn.textContent = '已复制（含附件）';
+        setTimeout(() => { btn.textContent = '⧉ 复制'; }, 1500);
+        return;
+      }
+      /* ③ 兜底：附件没进剪贴板就退纯文本，但必须明说，不许无声降级 */
+      try { await navigator.clipboard.writeText(t); } catch (e) {}
+      btn.textContent = '已复制（只有文字）';
+      setTimeout(() => { btn.textContent = '⧉ 复制'; }, 1500);
+      return;
+    }
     if (!t) {
       btn.textContent = '没文字';
       setTimeout(() => { btn.textContent = '⧉ 复制'; }, 1200);
@@ -10326,6 +10406,102 @@ function attachCopyBtn(wrap, getText) {
   };
   actionsOf(wrap).appendChild(btn);
 }
+
+/**
+ * 【2026-12-28 加·拖选复制带附件（Ctrl+C 路）】
+ *
+ * 主人纠正：她平时是按住鼠标拖选消息、Ctrl+C、再到输入框 Ctrl+V——不是点按钮。
+ * 以前全页没有 copy 接管，走浏览器原生复制：选区里的图片/文件节点身上没有路径
+ * 标记（刚给 AttachChip/MediaRow/FileCard 补上 data-xy-path 等），原生复制只带正文，
+ * 所以粘回输入框只剩文字——这正是 bug 的原形。
+ *
+ * 接管口径（只拦「选区里真有附件节点」的那一下，别的一律放行）：
+ *   · 目标不在输入框/编辑区（ae 是 input/textarea/contentEditable 就放行给原生，
+ *     那是打字复制）；
+ *   · 选区里没有 [data-xy-path]/[data-xy-key] 节点 → 放行原生复制（纯文字选区）；
+ *   · 有附件节点 → preventDefault，文本取选区原生字符串、附件取节点上的真路径，
+ *     一起交给 writeCopyWithFiles（桌面写真文件 / 网页单图 Blob）；
+ *   · 附件写不进剪贴板（纯文件无路径、网页非桌面）→ 退回「只给文字」，
+ *     但弹一条 sysNote 明说，不许无声降级（降级无声就是这条 bug 的原形）。
+ * 选区命中判据用 range.intersectsNode 再验一遍：节点被选区完全包住或相交才算带上
+ * （拖选半截图片边缘也算选中；用户 CSS 选区误圈到节点的那种边缘情况，接受）。
+ */
+function _selAttachments() {
+  const out = [];
+  try {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return out;
+    const range = sel.getRangeAt(0);
+    const seen = new Set();
+    const nodes = document.querySelectorAll('[data-xy-path], [data-xy-key]');
+    for (const el of nodes) {
+      let inside = false;
+      try { inside = range.intersectsNode(el); } catch (e) { inside = false; }
+      if (!inside) continue;
+      const p = String(el.getAttribute('data-xy-path') || '');
+      const k = String(el.getAttribute('data-xy-key') || '');
+      if (!p && !k) continue;
+      const name = String(el.getAttribute('data-xy-name') || '');
+      const kind = String(el.getAttribute('data-xy-kind') || '');
+      const id = p || ('key:' + k);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({ path: p, name, kind, key: k });
+    }
+  } catch (e) { return out; }
+  return out;
+}
+
+document.addEventListener('copy', (e) => {
+  try {
+    const ae = document.activeElement;
+    const tag = String((ae && ae.tagName) || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (ae && ae.isContentEditable) return;
+  } catch (e2) { /* 焦点查不到就往下走选区判据 */ }
+  let atts = [];
+  try { atts = _selAttachments(); } catch (e) { atts = []; }
+  if (!atts.length) return;   // 纯文字选区 → 原生复制，一字不拦
+  e.preventDefault();
+  let text = '';
+  try { text = String(window.getSelection() || ''); } catch (e) { text = ''; }
+  const withPath = atts.filter((a) => a.path);
+  const keyOnly = atts.filter((a) => !a.path && a.key);
+  (async () => {
+    let done = false;
+    if (withPath.length) {
+      const r = await writeCopyWithFiles(text, withPath);
+      done = Boolean(r && r.ok);
+    }
+    /* 纯 outbox key（无磁盘路径的旧文件）：网页单图取图兜底；取不到就只剩文字 */
+    if (!done && keyOnly.length === 1 && typeof ClipboardItem !== 'undefined'
+        && navigator.clipboard && typeof navigator.clipboard.write === 'function') {
+      try {
+        const a = keyOnly[0];
+        const resp = await fetch('/api/attach/outbox-out?key=' + encodeURIComponent(a.key));
+        if (resp.ok) {
+          const blob = await resp.blob();
+          if (String(blob.type || '').startsWith('image/')) {
+            const item = { 'text/plain': new Blob([text], { type: 'text/plain' }) };
+            item[blob.type] = blob;
+            await navigator.clipboard.write([new ClipboardItem(item)]);
+            done = true;
+          }
+        }
+      } catch (err) { done = false; }
+    }
+    if (!done) {
+      try { if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text); } catch (e) {}
+      try { addSysNote('⚠ 这次只复制到了文字：选区里的附件没能写进剪贴板（桌面版打开应用复制，或用消息上的复制按钮试试）。'); } catch (e) {}
+    }
+  })();
+});
+
+/* 拖选 CSS：附件纸片/文件卡默认继承全局 none 选不中——显式放开，确保鼠标能框住它们。
+ * （.bubble 本身未设 user-select:none，继承 body 默认可选中；附件节点在气泡外
+ *  是兄弟节点，故单独放开 .msgAttach 与 .fileCard / .fileRow。）
+ * 注：.attachChip .thumb 是 <img>，图片本就可以被拖选圈住，放开没副作用。 */
+/* （样式见下方 <style> 内的 .msgAttach, .fileCard, .fileRow.vidBox, .fileRow） */
 
 function attachRetry(wrap, askQueue) {
   if (!wrap || wrap.querySelector(".retryBtn")) return;

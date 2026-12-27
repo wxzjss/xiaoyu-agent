@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.70
+
+- **修·复制消息带附件，粘回输入框变附件（按钮路 + 鼠标拖选路双修）**：主人实测——在聊天页复制一条带图片/文件的消息，再到输入框粘贴，只出来文本。取证根因两条：① 全页以前没有 copy 事件接管，拖选 Ctrl+C 走浏览器原生复制，而选区里的附件节点上没有任何路径标记，所以图/文件永远带不走；② 复制按钮只写纯文本，附件从不进剪贴板。粘贴侧本来没坏：本机文件路径能直接变附件，内存图能上传落盘——坏在复制侧整条路都没把附件送进剪贴板。
+  - **唯一动作**：`public/index.html` 新增 `writeCopyWithFiles(text, atts)`，按钮路与拖选路共用，不许各写一份。桌面端优先走新桥 `desktop.clipboardWriteFiles`——主进程 `app:clipboardWriteFiles` 用 Electron `clipboard.write({image, files, text})` 写真文件引用格式（粘贴回来 `pathForFile` 拿真实路径，图片/普通文件都行）；网页版退 `ClipboardItem` 写内存 Blob（只对单图如实走，粘贴侧上传落盘），非图片/多附件绝不伪造；再不行返回失败，调用方如实退纯文本（按钮文案改「已复制（只有文字）」/拖选路弹 sysNote「这次只复制到了文字」），不许再无声降级。
+  - **按钮路**：`attachCopyBtn` 增第三参数 `getAtts`；三处组件递本条附件——`UserBubble` / `MateBubble` 传本条 `it.atts`，`AssistantBubble` 传气泡上挂的 `it.atts`（她 `send_file` 发出的独立文件卡不在气泡上，不进这条按钮路；要拷它走拖选路）。UserBubble 以前根本没挂复制按钮，这次一并补上（它已有编辑/分支/删除，独缺复制）。
+  - **拖选路**：全页新增 `copy` 监听 + `_selAttachments()` 选区扫描。`AttachChip` / `MediaRow` / `FileCard`（图片/视频/普通文件卡）节点补 `data-xy-path` / `data-xy-name` / `data-xy-kind` / `data-xy-key` 标记；选区命中附件节点且焦点不在输入框时接管原生复制，把选区正文+真文件一起写进剪贴板；纯文字选区、输入框内复制一律放行原生，一字不改。CSS 给附件区显式放开 `user-select: text`，确保鼠标框得住附件节点。纯 outbox key（无磁盘路径的旧文件）网页端单图取图兜底，取不到如实只给文字。
+  - **桌面桥三环**：`electron/preload.cjs` 暴露 `clipboardWriteFiles`；`electron/main.cjs` 新增 `app:clipboardWriteFiles`，逐个 `existsSync` 校验路径、全坏只写文本，图走 `nativeImage.createFromPath`，失败返回 `{ok:false}` 不硬凑。
+  - 门禁 `check-copy-attach` 20/20（唯一动作/三环桥/copy 监听/选区扫描/纯文字放行/输入框不接管/三处气泡递 atts/节点标记/CSS）；注入验证：关 copy 监听 → 19/20 变红 → cp 恢复 → 20/20 复绿。诚实边界：剪贴板真写要桌面端装 1.1.70 后人工点一遍两条路确认，门禁只守源码结构。
+- **手机版** 仅版本号对齐（versionCode 96 / 1.1.70），复制逻辑无改（手机消息操作菜单另案，本版不动）。
+
 ## 1.1.69
 
 - **改·电脑版防空转全面重做（删四道判据旧机制，改为单本账+三规则统一拦单次）**：按主人指示把旧精确重复/结果指纹/plan冷却/checkFutileStreak与“只提醒不拦”的灰色地带全部删掉，`src/harness/repeat-guard.mjs` 收口为每会话单本轨迹账（最多40笔真实执行调用，落盘`.state/repeat-ledger.json` v2，含seq/stateSeq水位），只保留执行前`checkBeforeCall`与执行后`noteResult`两个入口。规则一同参自状态变更后第3次拦（写类同key全轨迹计数拦同文件同内容重复写）；规则二同工具指纹尾3笔全同且全在状态水位后第4次拦；规则三同工具连续失败近似参数拦。命中均合成配对工具结果并继续整轮，不自动停轮；唯一例外`watch_worker`。`src/agent.mjs`删除四处散布旧判定接线，统一为收集判定、剥层、合成结果、跑完记账。阻断文案对齐Codex口径：`Tool call blocked by PreToolUse hook: ...`，保留配对`tool_call_id`。

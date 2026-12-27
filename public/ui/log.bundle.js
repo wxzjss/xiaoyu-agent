@@ -8937,7 +8937,11 @@
   }
 
   // src-ui/UserBubble.jsx
-  var import_jsx_runtime2 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime2 = (
+    /* data-xy-path：拖选 Ctrl+C 时 index.html 靠它认出「选区里带附件」并把真文件写进剪贴板
+     * （2026-12-28 修：以前节点上没有任何路径标记，选区复制永远只带走文字）。 */
+    __toESM(require_jsx_runtime())
+  );
   function mediaKindOf(a) {
     const ext = String(a && a.path || "").split(".").pop().toLowerCase();
     if (a && a.kind === "video") return "video";
@@ -8953,7 +8957,7 @@
     const src = a.dataUrl || rawUrl(a.path, false);
     const [failedSrc, setFailedSrc] = (0, import_react2.useState)(null);
     const isImage = a.kind === "image";
-    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "attachChip", title: a.path || "", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "attachChip", title: a.path || "", "data-xy-path": a.path || "", "data-xy-name": a.name || "", "data-xy-kind": a.kind || "", children: [
       isImage && failedSrc !== src ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
         "img",
         {
@@ -8976,14 +8980,17 @@
   function MediaRow({ a }) {
     const kind = mediaKindOf(a);
     const src = rawUrl(a.path, false);
-    return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fileRow", children: [
-      kind === "video" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("video", { controls: true, preload: "metadata", src }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("audio", { controls: true, preload: "metadata", src }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "finfo", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fname", children: (kind === "video" ? "\u{1F3AC} " : "\u{1F3B5} ") + String(a.name || "") }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fsize", children: a.size ? fmtSize(a.size) : "" }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("a", { className: "fdl", href: rawUrl(a.path, true), download: a.name || "", children: "\u4E0B\u8F7D" })
+    return (
+      /* data-xy-*：同 AttachChip——拖选复制要认出选区里带附件（2026-12-28）。 */
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "fileRow", "data-xy-path": a.path || "", "data-xy-name": a.name || "", "data-xy-kind": a.kind || "", children: [
+        kind === "video" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("video", { controls: true, preload: "metadata", src }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("audio", { controls: true, preload: "metadata", src }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "finfo", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fname", children: (kind === "video" ? "\u{1F3AC} " : "\u{1F3B5} ") + String(a.name || "") }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "fsize", children: a.size ? fmtSize(a.size) : "" }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("a", { className: "fdl", href: rawUrl(a.path, true), download: a.name || "", children: "\u4E0B\u8F7D" })
+        ] })
       ] })
-    ] });
+    );
   }
   function MessageAttachments({ attachments }) {
     const list = Array.isArray(attachments) ? attachments.filter((a) => a && a.path) : [];
@@ -9013,6 +9020,15 @@
       }
       try {
         window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts);
+      } catch (e) {
+      }
+      try {
+        const _ua = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
+        window.attachCopyBtn && window.attachCopyBtn(
+          w,
+          void 0,
+          _ua.length ? () => _ua : void 0
+        );
       } catch (e) {
       }
     }, [it.rewindId, it.ts, it.key]);
@@ -9183,9 +9199,11 @@
       }
       try {
         const _cb = it.copyBubbles;
+        const _aa = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
         window.attachCopyBtn && window.attachCopyBtn(
           w,
-          Array.isArray(_cb) && _cb.length ? () => _cb.join("\n\n") : void 0
+          Array.isArray(_cb) && _cb.length ? () => _cb.join("\n\n") : void 0,
+          _aa.length ? () => _aa : void 0
         );
       } catch (e) {
       }
@@ -9326,7 +9344,8 @@
       } catch (e) {
       }
       try {
-        window.attachCopyBtn && window.attachCopyBtn(w);
+        const _ma = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
+        window.attachCopyBtn && window.attachCopyBtn(w, void 0, _ma.length ? () => _ma : void 0);
       } catch (e) {
       }
     }, [it.rewindId, it.ts, it.key, ask && ask.at, ask && ask.text]);
@@ -9966,53 +9985,62 @@
   function ImageCard({ f }) {
     const url = fileUrl(f, false);
     const size = fmtSize(f.size);
-    return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
-      "div",
-      {
-        className: "fileCard",
-        style: { cursor: "zoom-in" },
-        title: String(f.name || "") + " \xB7 " + size + "\uFF08\u70B9\u5F00\u770B\u5927\u56FE\uFF09",
-        onClick: () => {
-          try {
-            window.openImgView && window.openImgView(url);
-          } catch (e) {
-          }
-        },
-        children: /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
-          "img",
-          {
-            className: "fthumb",
-            alt: String(f.name || ""),
-            src: url,
-            onError: (e) => {
-              const im = e.currentTarget;
-              const card = im.parentNode;
-              if (!card) return;
-              try {
-                im.remove();
-                const meta = document.createElement("div");
-                meta.className = "fmeta";
-                const nm = document.createElement("div");
-                nm.className = "fname";
-                nm.textContent = String(f.name || "");
-                const sz = document.createElement("div");
-                sz.className = "fsize";
-                sz.textContent = size + " \xB7 \u6253\u4E0D\u5F00\u4E86";
-                meta.append(nm, sz);
-                const ic = document.createElement("div");
-                ic.className = "fk";
-                ic.textContent = "\u{1F5BC}";
-                card.append(ic, meta);
-              } catch (e2) {
+    return (
+      /* data-xy-*：她单独发出的文件卡也算「消息里的附件」——拖选 Ctrl+C 时 index.html
+       * 靠它认出选区并把真文件写进剪贴板（2026-12-28）。f.path 空、只有 outbox key 的
+       * 由 index.html 那边按 raw 地址取图兜底（纯文件无路径则如实只给文字）。 */
+      /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+        "div",
+        {
+          className: "fileCard",
+          "data-xy-path": String(f.path || ""),
+          "data-xy-name": String(f.name || ""),
+          "data-xy-kind": String(f.fkind || ""),
+          "data-xy-key": String(f.fkey || ""),
+          style: { cursor: "zoom-in" },
+          title: String(f.name || "") + " \xB7 " + size + "\uFF08\u70B9\u5F00\u770B\u5927\u56FE\uFF09",
+          onClick: () => {
+            try {
+              window.openImgView && window.openImgView(url);
+            } catch (e) {
+            }
+          },
+          children: /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+            "img",
+            {
+              className: "fthumb",
+              alt: String(f.name || ""),
+              src: url,
+              onError: (e) => {
+                const im = e.currentTarget;
+                const card = im.parentNode;
+                if (!card) return;
                 try {
-                  im.style.display = "none";
-                } catch (e3) {
+                  im.remove();
+                  const meta = document.createElement("div");
+                  meta.className = "fmeta";
+                  const nm = document.createElement("div");
+                  nm.className = "fname";
+                  nm.textContent = String(f.name || "");
+                  const sz = document.createElement("div");
+                  sz.className = "fsize";
+                  sz.textContent = size + " \xB7 \u6253\u4E0D\u5F00\u4E86";
+                  meta.append(nm, sz);
+                  const ic = document.createElement("div");
+                  ic.className = "fk";
+                  ic.textContent = "\u{1F5BC}";
+                  card.append(ic, meta);
+                } catch (e2) {
+                  try {
+                    im.style.display = "none";
+                  } catch (e3) {
+                  }
                 }
               }
             }
-          }
-        )
-      }
+          )
+        }
+      )
     );
   }
   function VideoRow({ f }) {
@@ -10020,26 +10048,29 @@
     const dl = fileUrl(f, true);
     const size = fmtSize(f.size);
     const name = String(f.name || "\u89C6\u9891");
-    return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "fileRow vidBox", title: name + " \xB7 " + size, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
-        "video",
-        {
-          controls: true,
-          preload: "metadata",
-          src: url,
-          playsInline: true,
-          onDoubleClick: (e) => {
-            const v = e.currentTarget;
-            try {
-              if (v.requestFullscreen) v.requestFullscreen();
-              else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
-            } catch (err) {
+    return (
+      /* data-xy-*：见 ImageCard（2026-12-28 拖选复制要认出选区里的附件）。 */
+      /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "fileRow vidBox", title: name + " \xB7 " + size, "data-xy-path": String(f.path || ""), "data-xy-name": String(f.name || ""), "data-xy-kind": String(f.fkind || ""), "data-xy-key": String(f.fkey || ""), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+          "video",
+          {
+            controls: true,
+            preload: "metadata",
+            src: url,
+            playsInline: true,
+            onDoubleClick: (e) => {
+              const v = e.currentTarget;
+              try {
+                if (v.requestFullscreen) v.requestFullscreen();
+                else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
+              } catch (err) {
+              }
             }
           }
-        }
-      ),
-      /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("a", { className: "vidSave", href: dl, download: name, title: "\u5B58\u4E0B\u6765\uFF1A" + name, children: "\u2193" })
-    ] });
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("a", { className: "vidSave", href: dl, download: name, title: "\u5B58\u4E0B\u6765\uFF1A" + name, children: "\u2193" })
+      ] })
+    );
   }
   function DownCard({ f }) {
     const url = fileUrl(f, false);
@@ -10050,39 +10081,46 @@
       if (typeof window.openFilePreview === "function") window.openFilePreview(url, name);
       else window.open(dl, "_blank");
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
-      "div",
-      {
-        className: "fileCard",
-        role: "button",
-        tabIndex: 0,
-        onClick: openPreview,
-        onKeyDown: (e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            openPreview();
-          }
-        },
-        title: name + " \xB7 " + size + "\uFF08\u70B9\u4E00\u4E0B\u770B\u5185\u5BB9\uFF09",
-        children: [
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fk", children: iconOf(f.fkind, name) }),
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "fmeta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fname", children: name }),
-            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fsize", children: size + " \xB7 \u70B9\u4E00\u4E0B\u770B\u5185\u5BB9" })
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
-            "a",
-            {
-              className: "fdl",
-              href: dl,
-              download: name,
-              title: "\u4E0B\u8F7D\uFF1A" + name,
-              onClick: (e) => e.stopPropagation(),
-              children: "\u2B07"
+    return (
+      /* data-xy-*：见 ImageCard（2026-12-28 拖选复制要认出选区里的附件）。 */
+      /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
+        "div",
+        {
+          className: "fileCard",
+          role: "button",
+          tabIndex: 0,
+          onClick: openPreview,
+          "data-xy-path": String(f.path || ""),
+          "data-xy-name": String(f.name || ""),
+          "data-xy-kind": String(f.fkind || ""),
+          "data-xy-key": String(f.fkey || ""),
+          onKeyDown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openPreview();
             }
-          )
-        ]
-      }
+          },
+          title: name + " \xB7 " + size + "\uFF08\u70B9\u4E00\u4E0B\u770B\u5185\u5BB9\uFF09",
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fk", children: iconOf(f.fkind, name) }),
+            /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "fmeta", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fname", children: name }),
+              /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fsize", children: size + " \xB7 \u70B9\u4E00\u4E0B\u770B\u5185\u5BB9" })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+              "a",
+              {
+                className: "fdl",
+                href: dl,
+                download: name,
+                title: "\u4E0B\u8F7D\uFF1A" + name,
+                onClick: (e) => e.stopPropagation(),
+                children: "\u2B07"
+              }
+            )
+          ]
+        }
+      )
     );
   }
   function FileCardInner({ it }) {

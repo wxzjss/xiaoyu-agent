@@ -165,8 +165,13 @@ export default function AssistantBubble({ it, ask, streaming, modelBadge }) {
      * 走老路。 */
     try {
       const _cb = it.copyBubbles;
+      /* 【2026-12-28 加·复制带附件】她在消息里直接挂的附件在 it.atts（普通气泡路径，
+       * items.js 已带出）；send_file 发出的在独立 file 条目上，那些条目不是本气泡、
+       * 复制键按「这条消息」口径不越界去拷——要发文件请复制文件卡本身（同走附件路）。 */
+      const _aa = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
       window.attachCopyBtn && window.attachCopyBtn(w,
-        Array.isArray(_cb) && _cb.length ? () => _cb.join('\n\n') : undefined);
+        Array.isArray(_cb) && _cb.length ? () => _cb.join('\n\n') : undefined,
+        _aa.length ? () => _aa : undefined);
     } catch (e) {}
   }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text]);
 

@@ -36,6 +36,14 @@ contextBridge.exposeInMainWorld('desktop', {
   },
 
   /**
+   * 【2026-12-28 加·复制消息带附件】
+   * 把本机真文件路径写进系统剪贴板(files 引用格式),粘贴回来 pathForFile 拿得到路径。
+   * payload:{ text?, paths:[绝对路径] }(主进程逐个校验存在性)。回 { ok, files, hasImage, hasText }。
+   * 网页版没有 window.desktop,调用方自己退回 ClipboardItem/纯文本。
+   */
+  clipboardWriteFiles: (payload) => ipcRenderer.invoke('app:clipboardWriteFiles', payload || {}),
+
+  /**
    * 内置浏览器。
    *
    * 网页跑在【另一个窗口】里，不塞进主界面 —— 主窗口是 sandbox 的，

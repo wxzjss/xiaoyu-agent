@@ -125,8 +125,15 @@ function ImageCard({ f }) {
   const url = fileUrl(f, false);
   const size = fmtSize(f.size);
   return (
+    /* data-xy-*：她单独发出的文件卡也算「消息里的附件」——拖选 Ctrl+C 时 index.html
+     * 靠它认出选区并把真文件写进剪贴板（2026-12-28）。f.path 空、只有 outbox key 的
+     * 由 index.html 那边按 raw 地址取图兜底（纯文件无路径则如实只给文字）。 */
     <div
       className="fileCard"
+      data-xy-path={String(f.path || '')}
+      data-xy-name={String(f.name || '')}
+      data-xy-kind={String(f.fkind || '')}
+      data-xy-key={String(f.fkey || '')}
       style={{ cursor: 'zoom-in' }}
       title={String(f.name || '') + ' · ' + size + '（点开看大图）'}
       onClick={() => { try { window.openImgView && window.openImgView(url); } catch (e) {} }}
@@ -169,7 +176,8 @@ function VideoRow({ f }) {
   const size = fmtSize(f.size);
   const name = String(f.name || '视频');
   return (
-    <div className="fileRow vidBox" title={name + ' · ' + size}>
+    /* data-xy-*：见 ImageCard（2026-12-28 拖选复制要认出选区里的附件）。 */
+    <div className="fileRow vidBox" title={name + ' · ' + size} data-xy-path={String(f.path || '')} data-xy-name={String(f.name || '')} data-xy-kind={String(f.fkind || '')} data-xy-key={String(f.fkey || '')}>
       <video
         controls
         preload="metadata"
@@ -199,7 +207,8 @@ function DownCard({ f }) {
     else window.open(dl, '_blank');
   };
   return (
-    <div className="fileCard" role="button" tabIndex={0} onClick={openPreview}
+    /* data-xy-*：见 ImageCard（2026-12-28 拖选复制要认出选区里的附件）。 */
+    <div className="fileCard" role="button" tabIndex={0} onClick={openPreview} data-xy-path={String(f.path || '')} data-xy-name={String(f.name || '')} data-xy-kind={String(f.fkind || '')} data-xy-key={String(f.fkey || '')}
       onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPreview(); } }}
       title={name + ' · ' + size + '（点一下看内容）'}>
       <div className="fk">{iconOf(f.fkind, name)}</div>

@@ -23,7 +23,9 @@ function AttachChip({ a }) {
   const [failedSrc, setFailedSrc] = useState(null);
   const isImage = a.kind === 'image';
   return (
-    <div className="attachChip" title={a.path || ''}>
+    /* data-xy-path：拖选 Ctrl+C 时 index.html 靠它认出「选区里带附件」并把真文件写进剪贴板
+     * （2026-12-28 修：以前节点上没有任何路径标记，选区复制永远只带走文字）。 */
+    <div className="attachChip" title={a.path || ''} data-xy-path={a.path || ''} data-xy-name={a.name || ''} data-xy-kind={a.kind || ''}>
       {isImage && failedSrc !== src ? (
         <img
           className="thumb"
@@ -48,7 +50,8 @@ function MediaRow({ a }) {
   const kind = mediaKindOf(a);
   const src = rawUrl(a.path, false);
   return (
-    <div className="fileRow">
+    /* data-xy-*：同 AttachChip——拖选复制要认出选区里带附件（2026-12-28）。 */
+    <div className="fileRow" data-xy-path={a.path || ''} data-xy-name={a.name || ''} data-xy-kind={a.kind || ''}>
       {kind === 'video' ? (
         <video controls preload="metadata" src={src} />
       ) : (
@@ -98,6 +101,13 @@ export default function UserBubble({ it }) {
     try { window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId)); } catch (e) {}
     try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
     try { window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts); } catch (e) {}
+    /* 【2026-12-28 加·复制带附件】主人复制自己发的带图消息再粘回输入框只出文本。
+     * 第三个参数把本条附件（items.js 的 it.atts）递给复制按钮，桌面端写真文件进剪贴板。 */
+    try {
+      const _ua = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
+      window.attachCopyBtn && window.attachCopyBtn(w, undefined,
+        _ua.length ? () => _ua : undefined);
+    } catch (e) {}
   }, [it.rewindId, it.ts, it.key]);
 
   const editing = (() => { try { const e = getEdit(); return !!e && e.key === it.key; } catch (e) { return false; } })();

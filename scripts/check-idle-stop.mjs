@@ -65,7 +65,7 @@ t.ok('① harness/idle-stop.mjs 模块文件已不存在', !fs.existsSync(path.j
   t.ok('④b 重复检测三道仍在（checkRepeat / checkFutileResult / noteToolResult）',
     /checkRepeat/.test(code) && /checkFutileResult/.test(code) && /noteToolResult/.test(code));
   const rg = readSafe('src/harness/repeat-guard.mjs') || '';
-  t.ok('④c repeat-guard 模块仍在且仍是「只提醒不否决」',
+  t.ok('④c repeat-guard 模块仍在（三道检测在；1.1.57 起精确道可拦单次但不杀整轮）',
     /checkFutileResult/.test(rg) && /checkRepeat/.test(rg));
 }
 

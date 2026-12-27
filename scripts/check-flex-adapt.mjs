@@ -106,9 +106,10 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
     /REPEAT_THRESHOLDS\s*=\s*\[3,\s*5,\s*8\]/.test(src),
     '被改成 ' + (src.match(/REPEAT_THRESHOLDS\s*=\s*\[[^\]]*\]/) || ['?'])[0]);
 
-  /* 4c. 底线不许破：仍然只提醒不否决 */
-  t.ok('4c. 仍然「只提醒不否决」（不返回 block/deny/veto）',
-    !/block\s*:\s*true|deny\s*:\s*true|veto\s*:\s*true/.test(src));
+  /* 4c. 【1.1.57 起】精确道可拦单次重复调用，但近似/结果指纹两道仍只提醒；
+   *     拦截只挂精确命中且豁免 plan/watch_worker —— 守住「不杀整轮、不无声跳过」。 */
+  t.ok('4c. 拦截只挂精确道且带豁免名单（plan/watch_worker 不拦）',
+    /REPEAT_BLOCK_EXEMPT/.test(src) && /blocked/.test(src));
 }
 
 /* ═══════════════ 4d. 近似检测动态实跑（真调，验「改一点点再试」抓得住） ═══════════════ */

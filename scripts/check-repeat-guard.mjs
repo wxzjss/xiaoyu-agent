@@ -9,7 +9,8 @@
  *   4   参数差一个字 → 不算重复
  *   5   用户发新话后计数重置
  *   6   提示是 _internal 且 _dropRetryHint 为 true（不沉淀进历史）
- *   7   工具照常执行绝不否决（返回里没有任何 block/deny/veto 字段）
+ *   7   【1.1.57 起】精确命中阈值点拦单次调用（blocked:true + 配对结果合成），
+ *       整轮不终止、近似/结果指纹仍只提醒、plan/watch_worker 豁免不拦
  *   8   不同 sessionId 互不干扰
  *
  * 不起主程序、不联网、不碰 public/src-ui。
@@ -195,39 +196,91 @@ const ARGS = JSON.stringify({ path: 'a.txt' });
   }
 }
 
-/* ───────────────── 7. 工具照常执行绝不否决 ───────────────── */
+/* ───────────── 7. 【1.1.57】精确命中阈值点拦单次调用，整轮不终止 ─────────────
+ *
+ * 旧口径（1.1.56 及以前）是「绝不否决」：命中只提醒、工具照常跑。鲸落实测
+ * 证明纯提醒改不了循环（同一调用一字不差刷 39 次，提醒满次停轮又已被主人
+ * 两度否掉）。新口径借 Codex/Claude 的 PreToolUse 范式：只在精确命中阈值点
+ * 拦下单次调用、合成配对工具结果，整轮继续；近似/结果指纹两道仍只提醒。
+ */
 {
   resetRepeat();
   let hitRes = null;
   for (let i = 0; i < 3; i++) { const r = checkRepeat(SID, TOOL, ARGS); if (r.hit) hitRes = r; }
-  const keys = Object.keys(hitRes || {}).map((k) => k.toLowerCase());
-  const bad = keys.filter((k) => /block|deny|denied|veto|skip|abort|cancel|prevent|stop/.test(k));
-  t.ok('7. 返回里没有任何 block/deny/veto/skip/abort 之类的字段', bad.length === 0,
+  t.ok('7. 精确命中阈值点带 blocked:true + blockReason（只拦这一次）',
+    !!hitRes && hitRes.hit === true && hitRes.blocked === true
+      && typeof hitRes.blockReason === 'string' && hitRes.blockReason.length > 0,
     '字段=' + JSON.stringify(Object.keys(hitRes || {})));
-  /* 契约再钉一遍：命中也只是给了 message，没有「该不该执行」的判定位 */
-  t.ok('7b. 命中结果里不包含 shouldRun / allow / proceed 之外的否决语义',
-    !!hitRes && hitRes.hit === true && !('execute' in hitRes) && !('run' in hitRes));
-  /* 源码级：agent.mjs 已接入，检查「收集 → 消费」整条链真的通，且不否决执行 */
+  t.ok('7b. 拒绝理由明说「没执行」且点名次数（模型能看懂为什么被拦）',
+    !!hitRes && /没执行/.test(hitRes.blockReason) && /第\s*3\s*次/.test(hitRes.blockReason),
+    hitRes && hitRes.blockReason);
+  /* 非命中口不带 blocked（第 1/2 次照常执行，正常重试不误伤） */
+  resetRepeat();
+  const e1 = checkRepeat(SID, TOOL, ARGS);
+  const e2 = checkRepeat(SID, TOOL, ARGS);
+  t.ok('7b2. 阈值没到不带 blocked（第 1、2 次照常跑，不误伤正常重试）',
+    e1.blocked !== true && e2.blocked !== true, 'e2=' + JSON.stringify({ count: e2.count, blocked: e2.blocked }));
+
+  /* 豁免工具 plan / watch_worker：命中照样只提醒不拦（它们天然反复调同参数） */
+  const EX = async () => {
+    resetRepeat();
+    let planRes = null;
+    for (let i = 0; i < 3; i++) { const r = checkRepeat(SID, 'plan', ARGS); if (r.hit) planRes = r; }
+    t.ok('7c. 豁免工具 plan 精确命中只提醒不拦', !!planRes && planRes.hit === true && planRes.blocked !== true,
+      'planRes=' + JSON.stringify(planRes && { hit: planRes.hit, blocked: planRes.blocked }));
+    resetRepeat();
+    let watchRes = null;
+    for (let i = 0; i < 3; i++) { const r = checkRepeat(SID, 'watch_worker', ARGS); if (r.hit) watchRes = r; }
+    t.ok('7c2. 豁免工具 watch_worker 精确命中只提醒不拦', !!watchRes && watchRes.hit === true && watchRes.blocked !== true,
+      'watchRes=' + JSON.stringify(watchRes && { hit: watchRes.hit, blocked: watchRes.blocked }));
+  };
+  await EX();
+
+  /* 源码级：agent.mjs 已接入，检查「收集 → 拦截 → 消费」整条链真的通 */
   const asrc = fs.readFileSync(path.join(ROOT, 'src', 'agent.mjs'), 'utf8');
   const occurrences = asrc.split('_repeatHits').length - 1;
-  t.ok('7c. agent.mjs 里 _repeatHits 至少出现 3 处（定义 + push + 消费）',
+  t.ok('7d. agent.mjs 里 _repeatHits 至少出现 3 处（定义 + push + 消费）',
     occurrences >= 3, '出现 ' + occurrences + ' 处');
   /* 消费必须真的 push 进 messages，不是只收集不用 */
-  t.ok('7d. 命中提示真的被 push 进 messages（不是只收集不用）',
+  t.ok('7e. 命中提示真的被 push 进 messages（不是只收集不用）',
     /for\s*\(const _m of _repeatHits\)[\s\S]{0,120}messages\.push\(/.test(asrc));
   /* 一次性形制：push 前先摘上一批的 _dropRetryHint（同 :2050 口径），
    * 且提示本身在 repeat-guard.mjs 里就带 _dropRetryHint:true —— 不攒历史。 */
   const rgSrc = fs.readFileSync(path.join(ROOT, 'src', 'harness', 'repeat-guard.mjs'), 'utf8');
-  t.ok('7e. push 前摘旧 _dropRetryHint，且提示自带 _dropRetryHint（一次性，不攒历史）',
+  t.ok('7f. push 前摘旧 _dropRetryHint，且提示自带 _dropRetryHint（一次性，不攒历史）',
     /_dropRetryHint\)\s*messages\.splice/.test(asrc) && /_dropRetryHint:\s*true/.test(rgSrc));
-  /* 收集处绝不 return / continue 提前退出 —— 工具照跑 */
-  const collectSeg = (() => {
-    const i = asrc.indexOf('const _repeatHits');
-    return i < 0 ? '' : asrc.slice(i, i + 500);
-  })();
-  t.ok('7f. 收集循环里没有 return/continue 把工具掐掉（工具照常执行）',
-    collectSeg.length > 0 && !/\breturn\b|\bcontinue\b/.test(collectSeg.split('for (const call')[0]),
-    '见 agent.mjs 收集段');
+  /* 拦截红线：合成配对工具结果（tool_call_id 对得上）+ 剥并行层 + 整轮不终止。
+   * 被拦必须有配对结果，否则工具协议断裂、模型只会原样重发。 */
+  t.ok('7g. 被拦调用合成配对 tool 结果（BLOCKED: 开头、tool_call_id 对得上）',
+    /messages\.push\(\{\s*role:\s*'tool',\s*tool_call_id:\s*call\.id,\s*content:\s*'BLOCKED: '/.test(asrc));
+  t.ok('7h. 并行层划分前就把 _repeatBlocked 剥掉（不在 executeBatch 里跑掉）',
+    /_repeatBlocked\)/.test(asrc.split('const parallelLayers')[1]?.split('\n')[0] + asrc.split('const parallelLayers')[0].slice(-200)) || /!_repeatBlocked\.has/.test(asrc),
+    '见 agent.mjs 并行层过滤');
+  t.ok('7i. 拦截分支只 continue 跳过单次、不 return 杀整轮（整轮不终止）',
+    (() => {
+      const i = asrc.indexOf("_repeatBlocked.has(String(call.id))");
+      if (i < 0) return false;
+      const seg = asrc.slice(i, i + 900);
+      return /continue;/.test(seg) && !/\breturn\b/.test(seg.split('}')[0] + seg);
+    })(),
+    '见 agent.mjs 拦截分支');
+  /* 收集段顺序：_repeatHits 收集在 parallelLayers 之前（拦截要在分层前算出）
+   * 旧的 7f 守「有 return/continue 把工具掐掉」已随新契约作废——拦截本来就会
+   * continue，但只跳单次、不杀整轮，由 7i 守。 */
+  t.ok('7j. 收集段先于并行层划分（拦截信息能在分层前剥掉）',
+    asrc.indexOf('const _repeatHits') < asrc.indexOf('const parallelLayers'),
+    '见 agent.mjs 收集段/并行层顺序');
+
+  /* 留痕：被拦那行 exact 记录带 blocked:true（以后查「为什么这轮没跑」有据可对） */
+  const hp = _repeatLedgerPaths().hits;
+  let hitLines = [];
+  try {
+    hitLines = fs.readFileSync(hp, 'utf8').split(/\r?\n/).filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  } catch {}
+  const blockedHit = hitLines.find((r) => r.sessionId === SID && r.kind === 'exact' && r.blocked === true);
+  t.ok('7k. 被拦已落痕 repeat-hits.jsonl（blocked:true 可对账）', !!blockedHit,
+    '找到=' + JSON.stringify(blockedHit || null));
 }
 
 /* ───────────────── 8. 不同 sessionId 互不干扰 ───────────────── */

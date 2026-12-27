@@ -896,7 +896,8 @@ export async function runAgent({
    * 口径：只有主人真发新话这一条路传 true 才清零（server 的 /api/chat 主轮）；
    * 其余自动轮默认 false，不清账 —— 它们接着的是同一件活，不是新任务。
    * 默认 false 是安全的：忘了传的自动轮不会误清，忘了传的主轮顶多多记几轮，
-   * 下一次真发新话立刻清掉。判据/提示文案一字不动（repeat-guard 三道照旧只提醒不否决）。
+   * 下一次真发新话立刻清掉。判据/提示文案一字不动（repeat-guard 三道口径不变；
+   * 1.1.57 起精确命中阈值点可拦下单次重复调用，整轮不杀）。
    */
   freshUserTurn = false,
 } = {}) {
@@ -1494,7 +1495,8 @@ for (let round = 0; round < config.maxRounds; round++) {
     }
     /* 【2026-12-27 删·空转自动停（第三次）】主人判定 v2 仍会误检测（正常长活里反复读同一文件
      * 或状态句重样被误刹），故按主人原话整道删掉：模块、导出、接线全拆，不自动停、不提醒催写文件。
-     * 剩下的只有 repeat-guard 三道「只提醒不否决」（精确重复 / 近似循环 / 结果指纹空转），永不杀轮。 */
+     * 剩下的只有 repeat-guard 三道（精确重复 / 近似循环 / 结果指纹空转；1.1.57 起
+     * 精确命中阈值点只拦单次调用、合成配对结果，整轮不杀），永不自动停轮。 */
     // 时间闸：这一轮跑太久就别再转了（见上面 TURN_WALL_LIMIT_MS 的说明）
     if (Date.now() - turnStartedAt > TURN_WALL_LIMIT_MS) {
       const mins = Math.round((Date.now() - turnStartedAt) / 60000);
@@ -2974,21 +2976,27 @@ for (let round = 0; round < config.maxRounds; round++) {
      * （否则批里那几条在 executeBatch 内部就跑掉了，循环里拦不住）。 */
     const _truncMarkOf = (call, i) => _truncIds.get(String(call && call.id)) ?? _truncIds.get('#i' + i) ?? '';
     const _blockedCalls = planBlockedCalls(assistantMsg.tool_calls, _truncMarkOf);
-    const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
-      .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id))))
-      .filter((layer) => layer.length > 1)
-      .map((layer) => [layer[0], layer]));
 
     /**
-     * 【2026-11-27 恢复·P1-3】数一遍本批调用：有没有同一组「工具 + 参数」在反复重来。
-     * 只收集提示，**绝不否决**任何调用 —— 下面工具一个都不少跑（本模块硬契约）。
-     * 提示不在这里 push：等这批跑完、下一轮请求之前再塞。
+     * 【2026-11-27 恢复·P1-3；2026-12-28 1.1.57 改·拦单次重复调用】
+     * 数一遍本批调用：有没有同一组「工具 + 参数」在反复重来。
+     * 提示照收（批末 _repeatHits 消费不变）；但精确命中阈值点（3/5/8、且非
+     * 豁免工具 plan/watch_worker）时，这一次调用会被拦下——不执行、合成配对
+     * 工具结果明说「已重复 N 次」，整轮不终止。不再是「绝不否决任何调用」：
+     * 鲸落那种一字不差刷 39 次，光提醒改不了循环（1.1.57）。被拦 id 必须在
+     * 并行层划分**之前**算出来，否则会被 executeBatch 内部跑掉，循环里拦不住。
      */
     const _repeatHits = [];
+    const _repeatBlocked = new Map(); /* id -> 拒绝理由（只在命中阈值点那一次进） */
     for (const _c of assistantMsg.tool_calls) {
       const _r = checkRepeat(sessionId, _c.function.name, _c.function.arguments);
       if (_r && _r.hit && _r.message) _repeatHits.push(_r.message);
+      if (_r && _r.blocked) _repeatBlocked.set(String(_c.id), String(_r.blockReason || ''));
     }
+    const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
+      .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id)) && !_repeatBlocked.has(String(c.id))))
+      .filter((layer) => layer.length > 1)
+      .map((layer) => [layer[0], layer]));
 
     for (const call of assistantMsg.tool_calls) {
       const layer = parallelLayers.get(call);
@@ -3001,6 +3009,21 @@ for (let round = 0; round < config.maxRounds; round++) {
         const _now = Date.now();
         onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: _now });
         messages.push({ role: 'tool', tool_call_id: call.id, content: 'ERROR: ' + _why });
+        onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok: false, output: _why, ts: _now });
+        continue;
+      }
+      /**
+       * 【2026-12-28 1.1.57·拦单次重复调用】精确重复撞上阈值点（3/5/8）那一次：
+       * 不执行，但必须回一条配对工具结果 —— 悄悄跳过模型只会原样重发。
+       * 与上面截断拦截同一个先例（合成结果 + continue），区别只在理由。
+       * 这一条不算真实工具执行：不计 toolCallCount、不进 _roundToolNames、
+       * 不喂结果指纹（那道账看的是「真跑过拿到了什么」）。整轮继续往下走。
+       */
+      if (_repeatBlocked.has(String(call.id))) {
+        const _why = _repeatBlocked.get(String(call.id)) || '这一次没执行：与前面的调用完全相同，已达提醒阈值。';
+        const _now = Date.now();
+        onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: _now });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: 'BLOCKED: ' + _why });
         onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok: false, output: _why, ts: _now });
         continue;
       }
@@ -3262,7 +3285,8 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 窗口内重合 ≥80% 达 4 次就报「你在反复拿同一批东西」。可它**只定义、没调用** ——
        * 主人报「一直读文件、看文件，不动手」时它一次都没响过。
        * 现在每跑完一个工具就判一次，命中就并入本批 _repeatHits，跟其他重复提示一起注入
-       * （只提醒不否决，形制同 buildMessage：_internal + _dropRetryHint）。
+       * （本道只提醒不拦，形制同 buildMessage：_internal + _dropRetryHint）。
+       * 【1.1.57】拦截面只挂精确命中那一道，这道维持只提醒。
        */
       try {
         const _fut = checkFutileResult(sessionId, call.function.name, toolContent);

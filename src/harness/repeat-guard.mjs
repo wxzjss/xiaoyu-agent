@@ -9,9 +9,14 @@
  * 「你已经在反复读同一个东西了」。
  *
  * 三条底线，任何改动都不许破：
- *   1. **工具照常执行，绝不否决** —— 本模块只返回提示，不返回任何拦截指令，
- *      调用方拿到 hit 也必须继续跑工具。缺了这条，它就从「提醒」变成了「闸」，
- *      而卡住的时候最怕的就是把工具闸掉（她连试都试不了了）。
+ *   1. **只在阈值点拦下单次重复调用，绝不终止整轮** —— 1.1.57 之前是纯提醒：
+ *      精确重复命中 3/5/8 只产出提示，调用照常执行。可鲸落那种一字不差刷
+ *      39 次的局面里，提醒（还有每次被合成结果冲动留痕的本批）根本改不了循环。
+ *      现在精确命中时额外返回 `blocked:true + blockReason`，调用方**只拦下这一次**
+ *      （不执行、合成对应 tool_call_id 的结果明说已重复 N 次、整轮继续往下走）；
+ *      近似与结果指纹两道仍只提醒不拦；整轮自动停（1.1.47/1.1.52 已删）不许回来。
+ *      拦单次的前提是它真的是「一字不差」—— 参数一字不差第 3 次，正常工程里
+ *      几乎不存在误伤口子（改文件再读核对是第 2 次，阈值点之后才拦）。
  *   2. 提示的形制复用现有的「接着往下写」那条：
  *      `{ role:'user', content, _internal:true, _dropRetryHint:true, context:true }`
  *      —— `_internal` 不进历史，`_dropRetryHint` 是一次性的，下一轮重试前会被摘掉，
@@ -63,6 +68,18 @@ export const NEAR_RATIO = 0.86;
 
 /** 提示文案里参数摘要的最大字数 —— 够看出「是同一个东西」，又不至于把提示撑爆。 */
 export const REPEAT_ARG_PREVIEW = 500;
+
+/**
+ * 【2026-12-28 加·1.1.57·拦单次重复调用的豁免名单】
+ *
+ * 精确重复命中阈值点时拦，不拦截也得记账。豁免工具（与结果指纹 `FUTILE_EXEMPT`
+ * 同口径）只提醒不拦，因为它们天然就是「反复调同一组参数」的工作方式：
+ *   · plan：同一计划项反复记账/更新状态，一字不差重复出现是她在推进里顺手
+ *     补记，不是在磨；
+ *   · watch_worker：盯着同一个子工在等结果回执，反复问进度是它唯一的活。
+ * 这两个工具就算真打转，也靠结果指纹那道（只提醒）去兜，不在这里拦。
+ */
+export const REPEAT_BLOCK_EXEMPT = new Set(['plan', 'watch_worker']);
 
 /**
  * 【2026-12-27 加·落盘账本与命中留痕】
@@ -566,7 +583,7 @@ function overlapRatio(prev, cur) {
  * 记结果指纹 + 判「连续空转」。
  *
  * 每次工具跑完调一次。返回命中信息（够门槛才返回），否则 null。
- * 只提醒、不否决 —— 跟本模块其他判据一个契约。
+ * 本道只提醒不拦（【1.1.57】拦截面只挂精确命中那一道，豁免 plan/watch_worker）。
  *
  * ══════════════════════════════════════════════════════════════════════
  * 【2026-11-26 修·「一直读文件却什么都不响」的第二个真因：按全局连续数，一夹就断】
@@ -758,9 +775,12 @@ function buildNearMessage(toolName, args, near) {
  * @param {string} sessionId 会话键（空则退化为 'default'，各会话仍分开）
  * @param {string} toolName  工具名
  * @param {string|object} args 参数（原始 JSON 字符串或对象都行）
- * @returns {{hit:false,count:number}|{hit:true,count:number,threshold:number,message:object}}
+ * @returns {{hit:false,count:number}|{hit:true,count:number,threshold:number,message:object,blocked?:true,blockReason?:string}}
  *
- * **返回里没有、也永远不会有** block / deny / veto 之类的字段 —— 这是「只提醒不否决」的契约。
+ * 【1.1.57 起】精确命中（阈值 3/5/8）且工具不在豁免名单（plan/watch_worker）里时，
+ * 返回多带 `blocked:true + blockReason`——调用方据此**只拦下这一次调用**、合成配对
+ * 工具结果说明已重复 N 次，整轮不终止、不无声跳过。近似与结果指纹两道不带 blocked，
+ * 仍只是提醒。被拦下那一次照样计数留痕，正是因为它会再撞上阈值点才需要拦截。
  */
 export function checkRepeat(sessionId, toolName, args) {
   const sid = String(sessionId || 'default');
@@ -791,9 +811,20 @@ export function checkRepeat(sessionId, toolName, args) {
     }
     return { hit: false, count };
   }
-  noteRepeatHit({ sessionId: sid, tool: String(toolName || ''), kind: 'exact', count, threshold });
+  const _blocked = !REPEAT_BLOCK_EXEMPT.has(String(toolName || ''));
+  noteRepeatHit({
+    sessionId: sid, tool: String(toolName || ''), kind: 'exact', count, threshold,
+    ...( _blocked ? { blocked: true } : {}),
+  });
   flushLedger(true);
-  return { hit: true, count, threshold, message: buildMessage(toolName, args, count, threshold) };
+  const _out = { hit: true, count, threshold, message: buildMessage(toolName, args, count, threshold) };
+  if (_blocked) {
+    _out.blocked = true;
+    _out.blockReason = '这一次没执行：你已经用完全相同的参数调「' + String(toolName || '') + '」'
+      + '第 ' + count + ' 次了（前面第 ' + threshold + ' 次提醒点就已经说过「别再重读同一东西了」）。'
+      + '手上那几份结果够用就往下做事；不够用就换个角度/换个参数/换个工具，别再原样重发。';
+  }
+  return _out;
 }
 
 /**

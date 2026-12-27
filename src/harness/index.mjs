@@ -19,11 +19,12 @@ export * from './context-budget.mjs';
 export * from './telemetry.mjs';
 export * from './exec-shell.mjs';
 export * from './turn-watchdog.mjs';
-/* 【2026-11-27 恢复】重复调用检测（只建议不否决）—— agent 主循环要调它。 */
+/* 【2026-11-27 恢复；1.1.57 改】重复调用检测 —— agent 主循环要调它。
+ * 1.1.57 起精确命中阈值点可拦单次重复调用（REPEAT_BLOCK_EXEMPT 豁免），整轮不终止。 */
 export * from './repeat-guard.mjs';
 /* 【2026-11-27 恢复】前缀稳定性审计 + schema 开销粗估（P2-1/P2-2）。 */
 export * from './prefix-audit.mjs';
 /* 【2026-11-27 恢复】工具失败三类码（TIMEOUT/ABORTED/FAILED）—— agent 超时分支要用。 */
 export * from './tool-error.mjs';
 /* 【2026-12-27 删·空转自动停（第三次）】按主人判定「还是会误检测」整道撤掉：模块文件与这行导出已删。
- * 只留 repeat-guard 三道「只提醒不否决」（精确重复 / 近似循环 / 结果指纹空转），永不自动停轮。 */
+ * 只留 repeat-guard 三道（精确重复 / 近似循环 / 结果指纹空转），永不自动停轮。 */

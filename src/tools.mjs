@@ -922,13 +922,13 @@ export const tools = [
   {
     name: 'read_file',
     description:
-      '读一个文件。文本文件给内容；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。小文件（不超过 ' + READ_PAGE_MAX + ' 字）直接给全文；大文件会自动按页分块派 1~N 个子 Agent 分头读完、各自总结汇报，你拿到的是摘要（省上下文），不是原文。要看原文的某一段，带上 offset（从第几个字符开始）和/或 limit 就直接给你原文那一段；没读完时末尾会写明「……后面还有 N 字，用 offset=N 继续读」。别为了看全反复读。',
+      '读一个文件。文本文件给内容；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。单次最多返回 ' + READ_PAGE_MAX + ' 字；没读完时返回末尾会写明「……后面还有 N 字，用 offset=N 继续读」（offset 是字符位置，不是行号）。只有真需要后面那段时才带 offset 接着读，别为了看全反复读。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: '工作区里的相对路径' },
-        offset: { type: 'number', description: '从第几个字符开始读（0 开始），默认 0。带上它就是要原文这一段（不走子Agent摘要）' },
-        limit: { type: 'number', description: '这次读多少个字符，默认读到尾，最多 200000。带上它也是要原文这一段（不走子Agent摘要）' },
+        offset: { type: 'number', description: '从第几个字符开始读（0 开始），默认 0' },
+        limit: { type: 'number', description: '这次读多少个字符，默认读到尾，最多 200000' },
       },
       required: ['path'],
     },
@@ -965,27 +965,6 @@ export const tools = [
       const page = await readTextPage(abs, off, lim, ctxNow().signal || undefined);
       if (off > 0 && off >= page.total) {
         return `[第 ${off} 字 / 全文共 ${page.total} 字] 已经超过末尾了（不用再往后读了）。`;
-      }
-      /* 【1.1.38 新·读文件分流】小文件（一页装得下）直接给原文；
-       * 大文件不把原文一页页倒进主上下文，而是按页切块、派 1~N 个子 Agent
-       * 各自读完再总结汇报，主智能体拿到的只有摘要（见 read-split.mjs）。
-       * 条件：默认调用（没传 offset/limit —— 传了就是「我要原文这一段」，照旧直读）
-       *      + 全文超过一页 + 不在子 Agent 里（防套娃）+ 没被 READ_SPLIT=0 关掉。 */
-      if (off === 0 && limRaw === 0 && page.total > READ_PAGE_MAX && subagentDepth() === 0
-        && String(process.env.READ_SPLIT || '') !== '0') {
-        try {
-          const { splitReadWithSubagents } = await import('./read-split.mjs');
-          const ctx = ctxNow();
-          const r = await splitReadWithSubagents({
-            abs,
-            path,
-            total: page.total,
-            sid: ctx?.sessionId || '',
-            signal: ctx?.signal || undefined,
-            push: typeof ctx?.pushEvent === 'function' ? ctx.pushEvent : null,
-          });
-          if (r && r.ok && r.text) return r.text;
-        } catch { /* 分流失败 → 退回下面的正常分页，不影响可用性 */ }
       }
       const end = off + page.length;
       const head = `[第 ${off}~${end} 字 / 全文共 ${page.total} 字]\n`;

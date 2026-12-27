@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.40（2026-12-27·电脑版）
+
+- **回滚 1.1.38 的「读文件自动派子 Agent」：改回由模型自己决定要不要派（主人要求）**
+  - 去掉 `read_file` 里的自动分流（默认调用大文件不再偷偷拆页派 1~6 个子 Agent 读+摘要），恢复为原样：单次最多返回 16000 字，末尾写明「后面还有 N 字，用 offset=N 继续读」；带 `offset`/`limit` 照旧直接给原文那一段。
+  - 工具说明、`offset`/`limit` 参数说明恢复原措辞。
+  - 删除 `src/read-split.mjs` 与 `scripts/check-read-split.mjs`（不再有自动分流这条路径）。
+  - 子 Agent 工具本身（`ask_subagent` / 子 Agent 派活）原样保留：要不要分块派、派几个，由模型自己判断、自己调。
+  - 回归：`check-read-progress` 26/26、`check-tool-out-budget` 30/30、`check-identifiers` 143 文件 0 未定义。
+
 ## 1.1.39（2026-12-28·电脑版）
 
 - **持续模式：从 Codex 的 persistent mode 移植（主人要求）**

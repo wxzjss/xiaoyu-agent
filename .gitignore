@@ -106,3 +106,6 @@ scripts/_diag2.json
 /_patch_*.cjs
 # 门禁隔离引导（必需文件，不是临时探针）：_*.mjs 会忽略它，这里显式放行
 !scripts/_isolate-env.mjs
+
+# 死件隔离区（2026-12-28 清 dist 旧副本与 bak-edit 残件时移入，确认无用后整目录可删；不进仓库）
+/_dead-trash-*/

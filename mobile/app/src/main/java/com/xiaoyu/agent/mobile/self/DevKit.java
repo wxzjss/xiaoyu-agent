@@ -764,6 +764,17 @@ public final class DevKit {
             ApkSigner.signV2(alignedApk, tmpSigned, key, cert, 24);
             copyFile(tmpSigned, finalApk);
 
+            /* 【1.1.73 加·封口自检】成品落盘后再验一遍：ZIP 结构能逐条读完 +
+             * 系统 getPackageArchiveInfo 读得出来（与安装器 (33) 同一条解析路）。
+             * 不过就不报「构建成功」——宁可如实失败，也不交付装不上的包。 */
+            String verifyErr = verifyBuiltApk(c, finalApk);
+            if (verifyErr != null) {
+                return "构建失败（封口自检）：已生成 " + finalApk.getAbsolutePath()
+                        + "，但装包前自检没过，系统安装不了这个包：\n" + verifyErr
+                        + "\n（成品已留在 devkit-out/ 方便排查；修复后重新构建会覆盖。）"
+                        + "\n\n构建日志:\n" + tail(log.toString(), 1200);
+            }
+
             /* 如果要求安装：再往 update 目录放一份（LocalFileProvider 只认 update 目录的 APK） */
             String installNote = "";
             if (install) {
@@ -893,7 +904,7 @@ public final class DevKit {
 
         /* 零无用权限：白名单外一律硬报错 */
         java.util.regex.Matcher pm = java.util.regex.Pattern
-                .compile("uses-permission[^>]*android:name=\"([^\"+)\"")
+                .compile("uses-permission[^>]*android:name=\"([^\"]+)\"")
                 .matcher(xml);
         while (pm.find()) {
             String perm = pm.group(1).trim();
@@ -1012,6 +1023,13 @@ public final class DevKit {
             apk = new File(pathArg);
         }
         if (apk == null || !apk.isFile()) return "失败：找不到 APK " + pathArg;
+        /* 【1.1.73 加】装之前先自检：读不通就在这里说清是哪个包坏了，
+         * 不把「解析软件包时出现问题 (33)」这种天书丢给主人。 */
+        String verifyErr = verifyBuiltApk(c, apk);
+        if (verifyErr != null) {
+            return "失败：" + verifyErr + "\n这个包装不上，先重新构建一次；"
+                    + "如果重建还过不了自检，把这句话原样转告主人（构建侧已经在验了）。";
+        }
         File upd = LocalFileProvider.updateDir(c);
         File dst = new File(upd, "devkit-" + apk.getName());
         try {
@@ -1042,6 +1060,77 @@ public final class DevKit {
             return "已拉起系统安装界面：" + apk.getName() + "（在手机上点「安装」确认即可）。";
         } catch (Throwable e) {
             return "失败：拉不起安装界面（" + e + "）。";
+        }
+    }
+
+    /* ─────────────────────── 1.1.73·装包前自检 ─────────────────────── */
+
+    /**
+     * 【1.1.73 加·封口自检】构建成功不等于能装。系统安装器只有一句「解析软件包时
+     * 出现问题 (33)」+ packageInfo is null，原因是包的 ZIP 结构或二进制清单坏在
+     * 系统能读到的层面（条目截断、resources.arsc 被压缩、manifest 链坏），桌面那套
+     * 工具链复刻不出来（手机端用的是随包带的 arm64 aapt2/zipalign，桌面没有）。
+     * 故成品落盘后、报「构建成功」之前，先在本机过两关：
+     *   ① ZIP 结构：java.util.zip 逐条目打开能读完、resources.arsc 是 STORED 不压缩、含 AndroidManifest.xml 与 classes.dex；
+     *   ② 系统解析：PackageManager.getPackageArchiveInfo(MATCH_ALL) 必须非空且包名/版本号/签名都读得出来（与安装器同一条解析路）。
+     * 任一关不过返回明确原因（绝不拿一个装不上的包冒充成功）；都过返回 null。
+     */
+    private static String verifyBuiltApk(Context c, File apk) {
+        if (apk == null || !apk.isFile() || apk.length() == 0) {
+            return "成品 APK 不存在或为空：" + (apk == null ? "null" : apk.getAbsolutePath());
+        }
+        boolean hasManifest = false, hasDex = false, hasArsc = false;
+        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(apk)) {
+            java.util.Enumeration<? extends ZipEntry> en = zf.entries();
+            byte[] buf = new byte[65536];
+            int count = 0;
+            while (en.hasMoreElements()) {
+                ZipEntry e = en.nextElement();
+                count++;
+                if ("AndroidManifest.xml".equals(e.getName())) hasManifest = true;
+                if ("classes.dex".equals(e.getName())) hasDex = true;
+                if ("resources.arsc".equals(e.getName())) {
+                    hasArsc = true;
+                    if (e.getMethod() != ZipEntry.STORED) {
+                        return "自检不过：resources.arsc 被压缩了（method=" + e.getMethod()
+                                + "）——targetSdk 30+ 要求它不压缩、不然系统安装器直接报「解析软件包时出现问题」。";
+                    }
+                }
+                /* 逐条目读完：截断/CRC 坏在这里就会抛 */
+                try (InputStream in = zf.getInputStream(e)) {
+                    while (in.read(buf) > 0) { /* drain */ }
+                }
+            }
+            if (count == 0) return "自检不过：APK 里没有任何条目（成品是个空壳）。";
+        } catch (Exception e) {
+            return "自检不过：成品 APK 的 ZIP 结构读不通（" + e.getClass().getSimpleName() + "："
+                    + e.getMessage() + "）——这就是系统安装器报「解析软件包时出现问题 (33)」的形状。";
+        }
+        if (!hasManifest) return "自检不过：成品里缺 AndroidManifest.xml（aapt2 link 的产物丢了）。";
+        if (!hasDex) return "自检不过：成品里缺 classes.dex（d8 的产物没拼进去）。";
+        if (!hasArsc) return "自检不过：成品里缺 resources.arsc（资源链断了）。";
+        /* ② 系统解析关：与安装器同一条 getPackageArchiveInfo 路 */
+        try {
+            android.content.pm.PackageInfo pi = c.getPackageManager().getPackageArchiveInfo(
+                    apk.getAbsolutePath(),
+                    android.content.pm.PackageManager.GET_ACTIVITIES
+                            | android.content.pm.PackageManager.GET_SIGNATURES
+                            | android.content.pm.PackageManager.MATCH_ALL);
+            if (pi == null) {
+                return "自检不过：系统解析读不出这个包（packageInfo is null，与安装器的 (33) 同一结论）"
+                        + "——ZIP 结构虽能打开，但二进制清单/资源链系统认不下。";
+            }
+            if (TextUtils.isEmpty(pi.packageName)) {
+                return "自检不过：系统读出了包，但包名为空（清单链坏）。";
+            }
+            if (pi.signatures == null || pi.signatures.length == 0) {
+                return "自检不过：系统读出了包，但签名读不出来（v2 签名块坏）——"
+                        + "「解析软件包时出现问题 (33)」之外，这通常还会报签名无效。";
+            }
+            return null;
+        } catch (Throwable t) {
+            return "自检不过：系统解析这个包时抛异常（" + t.getClass().getSimpleName() + "："
+                    + t.getMessage() + "）——与安装器 (33) 同类。";
         }
     }
 
@@ -1134,12 +1223,41 @@ public final class DevKit {
     }
 
     static void copyFile(File src, File dst) throws IOException {
+        /* 【1.1.73 改·原子写】写一半进程被杀/源文件被清会留下截断的 dst，
+         * 上层还以为拷好了——重组后的 APK/成品 APK 只要是截断的，系统安装器就是
+         * 「解析软件包时出现问题 (33) / packageInfo is null」。故一律先写同目录
+         * 临时文件、fsync、核对字节数，再 rename 落位；任何一步失败都抛错，
+         * 不留半成品冒充成品。 */
         File p = dst.getParentFile();
         if (p != null && !p.exists()) p.mkdirs();
-        try (InputStream in = new FileInputStream(src); OutputStream o = new FileOutputStream(dst)) {
+        File tmp = new File(p == null ? new File(".") : p, dst.getName() + ".tmp-" + System.currentTimeMillis());
+        long expected = src.length();
+        long copied = 0;
+        try (InputStream in = new FileInputStream(src);
+             FileOutputStream o = new FileOutputStream(tmp)) {
             byte[] b = new byte[65536];
             int n;
-            while ((n = in.read(b)) > 0) o.write(b, 0, n);
+            while ((n = in.read(b)) > 0) { o.write(b, 0, n); copied += n; }
+            o.flush();
+            o.getFD().sync();
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw e;
+        }
+        if (copied != expected) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw new IOException("拷贝不完整（" + copied + "/" + expected + " 字节）：" + src.getName() + " → " + dst.getName());
+        }
+        if (!tmp.renameTo(dst)) {
+            /* rename 在同目录一般必成；兜底直拷（失败仍抛错，不静默） */
+            tmp.delete();
+            try (InputStream in = new FileInputStream(src); OutputStream o = new FileOutputStream(dst)) {
+                byte[] b = new byte[65536];
+                int n;
+                while ((n = in.read(b)) > 0) o.write(b, 0, n);
+            }
         }
     }
 

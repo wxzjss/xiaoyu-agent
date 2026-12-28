@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 check_ui139.py — 1.1.84 带图消息三行只显示两行：剥占位后按干净文本重算最小宽
@@ -54,8 +54,8 @@ ok("剥占位 setText 后重算 tuneBubbleMinWidth（顺序对）", i_set >= 0 a
 ok("重算只在非空 else 块内（GONE 分支不重算）", "b.setVisibility(View.GONE);" in ab)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.89", "versionName '1.1.89'" in gradle)
-ok("手机 versionCode 115", "versionCode 115" in gradle)
+ok("手机版本号 1.1.90", "versionName '1.1.90'" in gradle)
+ok("手机 versionCode 116", "versionCode 116" in gradle)
 
 print()
 if fails:

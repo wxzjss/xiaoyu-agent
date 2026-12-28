@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 1.1.28 哨兵（2026-12-25）：「空白气泡」——纯零宽字符（U+200B 等）被当成正文。
 
@@ -192,9 +192,9 @@ else:
         shutil.rmtree(tmp, ignore_errors=True)
 
 print()
-print("== 四、版本号 1.1.89 / versionCode 115 ==")
-ok("versionName 1.1.89 且 versionCode 115",
-   "versionName '1.1.89'" in gradle and "versionCode 115" in gradle, "版本号没升")
+print("== 四、版本号 1.1.90 / versionCode 116 ==")
+ok("versionName 1.1.90 且 versionCode 116",
+   "versionName '1.1.90'" in gradle and "versionCode 116" in gradle, "版本号没升")
 
 print("\n结果：%d 过 / %d 败" % (passed, failed))
 sys.exit(1 if failed else 0)

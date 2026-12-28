@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 check_ui144.py — 1.1.88 手机版生图多图参考对齐电脑版
@@ -96,8 +96,8 @@ ok("runImageTurn 调 editMulti", "ImageGen.editMulti(" in rb and "readAllBytes(r
 ok("Turn.imageRefPath 是 List", "List<String> imageRefPath = new ArrayList<>();" in act)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.89", "versionName '1.1.89'" in gradle)
-ok("手机 versionCode 115", "versionCode 115" in gradle)
+ok("手机版本号 1.1.90", "versionName '1.1.90'" in gradle)
+ok("手机 versionCode 116", "versionCode 116" in gradle)
 
 print()
 if fails:

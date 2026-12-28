@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 check_ui140.py — 1.1.85 带图三行只显示两行（真根：图异步解码落位，预留高度未到）
@@ -81,8 +81,8 @@ i_tune = ab.find("tuneBubbleMinWidth(b, bubbleMax);", i_set)
 ok("剥占位 setText 后仍重算 tuneBubbleMinWidth（1.1.84 双保险保留）", i_set >= 0 and i_tune > i_set)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.89", "versionName '1.1.89'" in gradle)
-ok("手机 versionCode 115", "versionCode 115" in gradle)
+ok("手机版本号 1.1.90", "versionName '1.1.90'" in gradle)
+ok("手机 versionCode 116", "versionCode 116" in gradle)
 
 print()
 if fails:

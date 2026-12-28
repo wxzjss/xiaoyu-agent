@@ -357,6 +357,31 @@ public final class ToolLoop {
         boolean cancelled();
     }
 
+    /**
+     * 【1.1.90 加·插话信箱口（对齐电脑版 drainSteps）】
+     *
+     * 主人在一轮还没跑完时又发了一句话，这句话先躺在界面层的信箱里；
+     * run() 每圈请求模型**之前**调 drainSteer() 把信箱取空，逐条 appendInbox 进
+     * messages（role=user，带 _steer:true 与 _atChars），模型下一步就看得到——
+     * 不 abort 当前轮、不打断正在跑的工具，跟电脑版 agent.mjs:2271 同一口径。
+     * 返回 null / 空列表 = 这圈没有插话（老调用方不用接，随便传 null）。
+     */
+    public interface SteerProvider {
+        java.util.List<SteerItem> drainSteer();
+    }
+
+    /** 一条插话：正文 + 入队时刻 + 入队那一刻她当前段已吐字数（界面劈段/排序用）。 */
+    public static final class SteerItem {
+        public final String text;
+        public final long at;
+        public final int atChars;
+        public SteerItem(String text, long at, int atChars) {
+            this.text = text == null ? "" : text;
+            this.at = at;
+            this.atChars = atChars;
+        }
+    }
+
     private final String url;
     private final String key;
     private final JSONArray messages;
@@ -384,6 +409,14 @@ public final class ToolLoop {
     }
     /** 所有可用工具。为 null 就只给联网那两件（老行为）。 */
     private final ToolRegistry registry;
+    /** 【1.1.90】插话信箱口（可为 null = 不接插话，老调用方不变；构造后经 steer() 挂） */
+    private SteerProvider steerProvider;
+
+    /** 【1.1.90】给主对话那条 ToolLoop 挂插话信箱（子 Agent 不挂，步数短、插话只对主人轮生效）。 */
+    public ToolLoop steer(SteerProvider provider) {
+        this.steerProvider = provider;
+        return this;
+    }
 
     /**
      * 【2026-11-23 改造】原来的 FileExecutor 接口已经由 {@link ToolRegistry} 取代。
@@ -451,6 +484,13 @@ public final class ToolLoop {
             this.round = round;
             if (listener != null) listener.onRoundStart(round);
 
+            /* 【1.1.90 加·插话在步骤边界入对话（对齐电脑版 agent.mjs:2271）】
+             * 一轮还没跑完、主人又发来一句话：那句话必须在**请求模型之前**接进
+             * messages，模型这一圈就看得到，且不 abort、不打断正在跑的工具。
+             * 取早了要多等一圈，取晚了永远晚一步 —— 位置钉死在 askOnce 之前。
+             * 字段口径同桌面 appendInboxMessage：role=user + _steer:true + _atChars + at。 */
+            drainSteerIntoMessages();
+
             JSONArray toolCalls = new JSONArray();
             StringBuilder thought = new StringBuilder();
             String text = askOnce(round == 0, toolCalls, thought);
@@ -458,6 +498,22 @@ public final class ToolLoop {
             if (toolCalls.length() == 0) {
                 /* 没有工具调用 = 这轮就是结论。 */
                 if (listener != null) listener.onRoundDone(round);
+
+                /* 【1.1.90 加·收尾兜底（对齐电脑版 agent.mjs:2926）】
+                 * 最后一圈流式期间主人插的话又落在信箱里了：run() 里没有下一圈可
+                 * drain。桌面端这时候把当前结论先落进历史、把插话接上、continue 进
+                 * 下一圈让她接着答。手机版同法：先把这段结论记进 messages（只记
+                 * 一份，落盘不在此重复），插话接上后继续循环；只有信箱无话才真收尾。 */
+                java.util.List<SteerItem> late = drainSteerIntoMessages();
+                boolean canContinue = MAX_ROUNDS <= 0 || round + 1 < MAX_ROUNDS;
+                if (late != null && !late.isEmpty() && canContinue && !cancel.cancelled()) {
+                    if (text != null && !text.trim().isEmpty()) {
+                        messages.put(new JSONObject()
+                                .put("role", "assistant")
+                                .put("content", text));
+                    }
+                    continue;
+                }
                 /**
                  * 【1.1.24 修·空回复别把气泡停成空白】
                  * 模型偶尔会只吐思考不吐正文（content 全空）。老代码直接 return ""，
@@ -587,6 +643,57 @@ public final class ToolLoop {
         String capNote = "（这一轮工具调用已经到上限 " + MAX_ROUNDS + " 轮，先停在这里。"
                 + "要我接着做就回一句「继续」。）";
         return lastText.isEmpty() ? capNote : lastText + "\n\n" + capNote;
+    }
+
+    /**
+     * 【1.1.90 加·把信箱取空并逐条推进 messages】
+     *
+     * 返回本次真正推进了的插话条目（调用方判定「已消费」用）；信箱口没挂或
+     * 信箱为空返回空表。条目离开信箱后由界面侧负责落盘（见 appendSteerArchive），
+     * 所以**被调过一次就算它已消费**，万一后面抛错/被停，落盘侧仍会把它写进历史，
+     * 不会下一轮再喂一遍。
+     */
+    private java.util.List<SteerItem> drainSteerIntoMessages() {
+        java.util.List<SteerItem> out = new java.util.ArrayList<>();
+        if (steerProvider == null) return out;
+        java.util.List<SteerItem> taken;
+        try {
+            taken = steerProvider.drainSteer();
+        } catch (Exception ignored) {
+            return out;
+        }
+        if (taken == null) return out;
+        for (SteerItem it : taken) {
+            if (it == null || it.text == null || it.text.trim().isEmpty()) continue;
+            /* 同桌面 appendInboxMessage 的判重：同一条（at+正文）已在本轮 messages
+             * 里，不再推第二份（防界面兜底与信箱双路把同一句喂模型两次）。 */
+            boolean dup = false;
+            for (int i = 0; i < messages.length(); i++) {
+                JSONObject m = messages.optJSONObject(i);
+                if (m == null) continue;
+                if (m.optBoolean("_steer", false)
+                        && m.optLong("at", 0L) == it.at
+                        && it.text.equals(m.optString("content", ""))) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            JSONObject msg;
+            try {
+                msg = new JSONObject()
+                        .put("role", "user")
+                        .put("content", it.text)
+                        .put("_steer", true)
+                        .put("at", it.at);
+                if (it.atChars >= 0) msg.put("_atChars", it.atChars);
+            } catch (org.json.JSONException e) {
+                continue;
+            }
+            messages.put(msg);
+            out.add(it);
+        }
+        return out;
     }
 
     /**

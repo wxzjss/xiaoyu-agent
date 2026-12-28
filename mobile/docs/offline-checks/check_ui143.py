@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 check_ui143.py — 1.1.87 手机版生图重试丢参考图修复
@@ -79,8 +79,8 @@ ok("重试提示词仍取存档纯文字", "prompt = lastUserPlainText(target);"
 ok("正常发送带图分支未动", "!keptNames.isEmpty()" in sb)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号随当前版（1.1.89）", "versionName '1.1.89'" in gradle or "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle)
-ok("手机 versionCode 随当前版", "versionCode 115" in gradle or "versionCode 114" in gradle or "versionCode 113" in gradle)
+ok("手机版本号随当前版（1.1.90）", "versionName '1.1.90'" in gradle or "versionName '1.1.89'" in gradle or "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle)
+ok("手机 versionCode 随当前版", "versionCode 116" in gradle or "versionCode 115" in gradle or "versionCode 114" in gradle or "versionCode 113" in gradle)
 
 print()
 if fails:

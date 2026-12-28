@@ -821,6 +821,21 @@ public class LocalChatActivity extends Activity {
          */
         boolean replyAppended = false;
         /**
+         * 【1.1.90 加·插话信箱（对齐电脑版 inbox）】
+         *
+         * 一轮在跑时主人又在输入框打了话点发送：话先躺这儿，ToolLoop 每圈请求
+         * 模型前 drain 进 messages（不 abort、不打断工具）。atChars 是入队那一刻
+         * 她当前段已吐的字数，存档/重画时按它把插话气泡钉在当时位置。
+         * CopyOnWrite：界面线程入队、网络线程 drain，并发安全。
+         */
+        final java.util.concurrent.CopyOnWriteArrayList<com.xiaoyu.agent.mobile.net.ToolLoop.SteerItem>
+                steerInbox = new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** 【1.1.90】本轮已被 ToolLoop 消费（推进 messages）的插话，收尾落盘时按序补成独立 user 消息 */
+        final java.util.List<com.xiaoyu.agent.mobile.net.ToolLoop.SteerItem> steerConsumed =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** 【1.1.90】插话是否已落盘（幂等：正常收尾/失败/停止三路只写一次，防历史里同一句两份） */
+        boolean steerAppended = false;
+        /**
          * 【1.1.23 加·每个文件独立气泡】本轮 send_file 交给主人的文件（每项 {name, where, size}）。
          * 回复落地时随 assistant 消息存成 files 数组，重开会话也照样画成文件气泡。
          */
@@ -1415,8 +1430,13 @@ public class LocalChatActivity extends Activity {
         plusBtn.addOnLayoutChangeListener(syncInputMargins);
         sendBtn.addOnLayoutChangeListener(syncInputMargins);
         sendBtn.setOnClickListener(v -> {
-            if (activeTurn == null) send();
-            else stopTurn();
+            if (activeTurn == null) {
+                send();
+            } else if (queueSteerIfDraft()) {
+                /* 【1.1.90】她还在跑，但输入框里有草稿 → 当插话塞进信箱，不打断这一轮 */
+            } else {
+                stopTurn();
+            }
         });
         composer.addView(bar2, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
@@ -9036,8 +9056,87 @@ public class LocalChatActivity extends Activity {
                 + "就用一句自然的俏皮话应一下，别假装听懂了内容）", null);
     }
 
+    /**
+     * 【1.1.90 加·忙时点发送 = 插话（对齐电脑版 /api/interject）】
+     *
+     * 她还在跑（activeTurn != null）时，输入框里有草稿就把草稿当插话塞进本轮
+     * 信箱并清空输入框；草稿为空（点错/想停）返回 false，交给调用方走 stopTurn()。
+     * 生图轮没有 ToolLoop 信箱，插话无处可去，仍按原来的停止处理。
+     * 已挂 pendingImages 时这句插话没法带图（信箱只收纯文字），照常入箱纯文字。
+     */
+    private boolean queueSteerIfDraft() {
+        Turn turn = activeTurn;
+        if (turn == null || turn.imageTurn) return false;
+        String text = input.getText().toString().trim();
+        if (text.isEmpty()) return false;
+        int atChars = 0;
+        Seg seg = turn.curSeg();
+        if (seg != null && seg.text != null) atChars = seg.text.length();
+        long at = System.currentTimeMillis();
+        turn.steerInbox.add(new com.xiaoyu.agent.mobile.net.ToolLoop.SteerItem(text, at, atChars));
+        input.setText("");
+        Toast.makeText(this, "已插话，她忙完当前一步就会看到", Toast.LENGTH_SHORT).show();
+        return true;
+    }
+
+    /** 【1.1.90】ToolLoop 的信箱口：把信箱整批取走，并记进本轮已消费清单（落盘用）。 */
+    private java.util.List<com.xiaoyu.agent.mobile.net.ToolLoop.SteerItem> drainSteerInbox(Turn turn) {
+        java.util.List<com.xiaoyu.agent.mobile.net.ToolLoop.SteerItem> taken =
+                new java.util.ArrayList<>(turn.steerInbox);
+        turn.steerInbox.clear();
+        turn.steerConsumed.addAll(taken);
+        return taken;
+    }
+
+    /**
+     * 【1.1.90 加·插话落盘（三路共用，幂等）】
+     *
+     * ToolLoop 只往本轮内存 messages 里推插话，收尾落盘时必须按入队顺序补成
+     * 独立 user 消息（_steer:true，与桌面 appendInboxMessage 同字段口径），否则
+     * 历史里没有主人这句、下一轮模型却「记得」——自相矛盾。
+     * 已消费的每条都落；还没来得及被 drain 的残留条目（最后一圈流式期间入箱、
+     * 或失败/停止时还没等到步骤边界）一并落盘，落了就清信箱，不留到下一轮重喂。
+     * 正常收尾（finishTurn）、失败收尾（finalizeFailedTurn）、停止（stopTurn）
+     * 三路都调这里；steerAppended 只许写一次。
+     */
+    private static void appendSteerArchive(Session session, Turn turn) throws JSONException {
+        if (session == null || turn == null || turn.steerAppended) return;
+        java.util.List<com.xiaoyu.agent.mobile.net.ToolLoop.SteerItem> all =
+                new java.util.ArrayList<>(turn.steerConsumed);
+        all.addAll(turn.steerInbox);
+        turn.steerInbox.clear();
+        for (com.xiaoyu.agent.mobile.net.ToolLoop.SteerItem it : all) {
+            if (it == null || it.text == null || it.text.trim().isEmpty()) continue;
+            /* 与 ToolLoop drain 同判据：同条已在历史里（at+正文）不重复写 */
+            boolean dup = false;
+            for (int i = 0; i < session.messages.length(); i++) {
+                JSONObject m = session.messages.optJSONObject(i);
+                if (m == null || !"user".equals(m.optString("role"))) continue;
+                if (m.optBoolean("_steer", false)
+                        && m.optLong("at", 0L) == it.at
+                        && it.text.equals(flatText(m.opt("content")))) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            JSONObject msg = new JSONObject()
+                    .put("role", "user")
+                    .put("content", it.text)
+                    .put("_steer", true)
+                    .put("at", it.at);
+            if (it.atChars >= 0) msg.put("_atChars", it.atChars);
+            session.messages.put(msg);
+        }
+        turn.steerAppended = true;
+    }
+
     private void send() {
-        if (activeTurn != null) return;
+        if (activeTurn != null) {
+            /* 【1.1.90】send() 的其它入口（键盘发送等）忙时同样分流：有草稿当插话，没草稿直接返回 */
+            queueSteerIfDraft();
+            return;
+        }
         String text = input.getText().toString().trim();
         if (text.isEmpty()) {
             // 【0.9.52】只发图不写字也算一条消息，但得给个占位文字，不然模型不知道要干嘛
@@ -10324,6 +10423,8 @@ public class LocalChatActivity extends Activity {
      *
      * 保持输入框可用是安全的：busy 时发送键已经变成「停止」，
      * send() 和 retryLast() 开头都有 activeTurn 拦截，不会误发第二条。
+     * 【1.1.90 改】busy 时输入框里有草稿点发送不再是「停止」：queueSteerIfDraft()
+     * 把草稿当插话塞进本轮信箱，空草稿才走停止。
      */
     private void setBusy(boolean busy) {
         sendBtn.setText(busy ? "停止" : "发送");
@@ -10380,6 +10481,15 @@ public class LocalChatActivity extends Activity {
                 scrollToBottomNext = true;
                 render();
                 scrollToBottomReliably();
+            } catch (JSONException ignored) {
+            }
+        } else {
+            /* 【1.1.90】停止时还没吐出任何东西 partial 为空、回复不落盘，但本轮
+             * 插过话的要单独补写——appendAssistantReply 的幂等标记会挡住它，
+             * 所以这里直调 appendSteerArchive（它内部自己幂等）。 */
+            try {
+                appendSteerArchive(turn.session, turn);
+                save();
             } catch (JSONException ignored) {
             }
         }
@@ -10946,7 +11056,11 @@ public class LocalChatActivity extends Activity {
                             }, buildRegistry(turn.url, turn.key, modelFor(turn.session), turn.extraBody,
                                     turn.producedImages))
                             .model(modelFor(turn.session))
-                            .extra(turn.extraBody);
+                            .extra(turn.extraBody)
+                            /* 【1.1.90】主对话轮挂插话信箱：她每圈请求模型前先 drain，
+                             * 主人中途插的话下一圈就进对话。不挂的那两条路（子 Agent、
+                             * askModel 纯问答）不受影响——纯问答一轮就一句，没有「中途」。 */
+                            .steer(() -> drainSteerInbox(turn));
                     turn.toolLoop = loop;
                     reply = loop.run();
                     postClearToolLine(turn);
@@ -12175,11 +12289,21 @@ public class LocalChatActivity extends Activity {
         session.messages.put(keep);
         /* 落盘成功标记：三路（finishTurn / attach 补记 / 停止）只许落一次 */
         if (turn != null) turn.replyAppended = true;
+        /* 【1.1.90】本轮插话紧随回复落盘（已消费 + 残留一并写，幂等）；失败时
+         * 回复不会落这里，改由 finalizeFailedTurn 单独补写，不走本路。 */
+        appendSteerArchive(session, turn);
     }
 
     /** 【1.1.13 抽】失败收尾：不进入历史，占位气泡换成错误气泡（没有气泡时直接出错误气泡）。 */
     private void finalizeFailedTurn(Turn turn, String error) {
         turn.finalError = error == null ? "未知错误" : error;
+        /* 【1.1.90】失败轮没有成功落盘路：本轮插话单独补写进历史并保存，
+         * 不然主人插的话模型在请求里见过、历史里却没有，下一轮直接失忆。 */
+        try {
+            appendSteerArchive(turn.session, turn);
+            save();
+        } catch (JSONException ignored) {
+        }
         turn.netDone = true;
         turn.ticking = false;
         endLiveTurn(turn);

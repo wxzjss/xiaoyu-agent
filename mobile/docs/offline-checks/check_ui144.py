@@ -96,8 +96,8 @@ ok("runImageTurn 调 editMulti", "ImageGen.editMulti(" in rb and "readAllBytes(r
 ok("Turn.imageRefPath 是 List", "List<String> imageRefPath = new ArrayList<>();" in act)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.90", "versionName '1.1.90'" in gradle)
-ok("手机 versionCode 116", "versionCode 116" in gradle)
+ok("手机版本号 1.1.91", "versionName '1.1.91'" in gradle)
+ok("手机 versionCode 117", "versionCode 117" in gradle)
 
 print()
 if fails:

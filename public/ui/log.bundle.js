@@ -9470,8 +9470,11 @@
     try {
       const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
       if (sel && !sel.isCollapsed && String(sel.toString() || "").trim()) return;
+      const tgt = e?.target;
+      if (tgt && tgt.closest && tgt.closest("summary")) return;
       const host = e?.currentTarget?.closest?.("details");
       if (!host || !host.open) return;
+      e.stopPropagation?.();
       host.removeAttribute("open");
     } catch (err) {
     }

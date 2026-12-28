@@ -66,10 +66,20 @@ export function useOpen(key, defaultOpen) {
  */
 export function closeSelfOnContentClick(e) {
   try {
+    /* 【2026-12-28 修·柜子连坐】先停冒泡：这个 handler 关的是**自己**这一层，
+     * 事件继续往上冒到柜子 .hubBody 那层还会再关一次柜子（主人实测：展开柜子点
+     * 一下里面的工具，柜子直接没了）。关完这层就站住，不许连坐。
+     * 只在真的关掉一层时停；选文字放行那条不拦（那是复制动作，不该吞）。 */
     const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
     if (sel && !sel.isCollapsed && String(sel.toString() || '').trim()) return;
+    /* 点在 summary（标题行）上不算「点展开后的内容」：标题行的开合由原生
+     * details toggle 管，这层 handler 碰它只会把柜子误关（点卡标题 = 开卡，
+     * 冒泡到 hubBody 这层又把柜子摘掉）。目标在 summary 里就直接放行。 */
+    const tgt = e?.target;
+    if (tgt && tgt.closest && tgt.closest('summary')) return;
     const host = e?.currentTarget?.closest?.('details');
     if (!host || !host.open) return;
+    e.stopPropagation?.();
     host.removeAttribute('open');
   } catch (err) { /* 点不动就让它开着，不影响浏览 */ }
 }

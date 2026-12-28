@@ -5205,7 +5205,45 @@ function restoreDraftHalfTurn(id) {
       }
       body = draftAsMessage({ text: _restText, toolCalls: _restTools }, (n) => featureNameOfTool(n) || n);
     } else {
+      /* 【2026-12-28 主人改·草稿回灌不许与已提交段落重复】
+       *
+       * 场景（2026-12-28 线上实测 smvwf26l5ap3c 第 126 条，2324 字）：她连续说了
+       * 十几句开场白、中间穿插工具调用，每段已逐段 commitWireBack 进历史；
+       * 草稿里还躺着整轮累计的全文。上面的前缀对齐认不出（提交段落与草稿
+       * 累计量之间夹了 interleaving 工具段），于是整条草稿又被补回历史，
+       * 屏幕上就是「重启后密密麻麻重复一遍」。
+       *
+       * 收法：拼出来之后按段落跟已提交的 assistant 正文逐段比对——
+       * 与历史里任一整段（归一化后）完全相同的段丢掉，只留真没提交的尾巴；
+       * 全丢完 → 草稿是残留，删掉不补。工具记录同理：名字已在尾部出现过的
+       * 同名调用不重复补（按工具名粗筛，精确的 arg 比对在 draftAsMessage 里不好
+       * 做，宁可少补一段开场白，也别整轮复读）。 */
       body = draftAsMessage(draft, (n) => featureNameOfTool(n) || n);
+      if (body) {
+        const _histParas = new Set();
+        for (const _hm of session.messages) {
+          if (!_hm || _hm.role !== 'assistant') continue;
+          const _hc = typeof _hm.content === 'string' ? _hm.content : '';
+          for (const _p of _hc.split(/\n{2,}/)) {
+            const _np = _p.replace(/\s+/g, '');
+            if (_np) _histParas.add(_np);
+          }
+          /* 整条也加进去：历史上单条 assistant 就是一整段话时，段落比对口径一致。 */
+          const _nw = _hc.replace(/\s+/g, '');
+          if (_nw) _histParas.add(_nw);
+        }
+        const _keepParas = String(body).split(/\n{2,}/).filter((p) => {
+          const _np = p.replace(/\s+/g, '');
+          return _np && !_histParas.has(_np);
+        });
+        const _newBody = _keepParas.join('\n\n').trim();
+        if (!_newBody) {
+          /* 全段都已提交过：草稿是残留，删掉不补（避免整轮复读）。 */
+          try { dropDraft(id); } catch {}
+          return false;
+        }
+        if (_newBody !== String(body).trim()) body = _newBody;
+      }
     }
     if (body) {
       diagLog('draft-restored', `session=${id} len=${body.length}`);
@@ -5515,87 +5553,46 @@ async function resumeInterruptedTurn(onlySessionId) {
     // 这句是给模型的临时提示，不是主人说的 —— 打 context 标记，
     // 这样它不进 turns、不参与压缩、跑完摘掉。
     const _liveOpen = liveOpenSteps(sessionId, info && info.openSteps);
-    /* 【2026-12-20 修·续跑词把「主人原话」冒充成「我当时正说到」】
+    /* 【2026-12-28 主人改·续跑只叫醒，不复读】
      *
-     * 轮次开局记账点（markInterrupted）以前把 text 记成 lastUserLine —— 那是主人
-     * 那句话。续跑时这里就念成「你当时正说到：<主人原话>」，模型看到的断点信息
-     * 只有主人最初那句 → 沿着它从头再做一遍（主人报的「记忆没跟上，只看得见
-     * 系统提示主人说了什么，然后从头按我一开始发的消息做」）。
+     * 原话：「续跑会把一大段话再发给会话ai吗？会话ai自己不是能看到会话以前的内容吗？
+     * 不应该是重启后仅叫醒就行吗？」
      *
-     * 现在：真正的「我说到哪」优先读草稿（续跑前 restoreDraftHalfTurn 刚回灌过，
-     * 历史末尾的 _recovered 消息就是原话；草稿没内容就取末尾一条 assistant 正文）；
-     * 若 info.text 跟主人原话一模一样（老记账格式），绝不拿来当「你正说到」。
-     * 主人原话单独用 taskLine 标成「主人最后说的是」，只当背景不当进度。 */
-    let _mineAtBreak = '';
-    let _mineFromDraft = false;
-    try {
-      const _d = readDraft(sessionId);
-      _mineAtBreak = String(_d && _d.text || '').trim();
-      if (_mineAtBreak) _mineFromDraft = true;
-    } catch {}
-    if (!_mineAtBreak) {
-      for (let k = session.messages.length - 1; k >= 0; k--) {
-        const m = session.messages[k];
-        if (!m || m.role !== 'assistant' || m.context) continue;
-        const c = typeof m.content === 'string' ? m.content.trim() : '';
-        if (c) { _mineAtBreak = c; break; }
-      }
-    }
-    const _ownerLine = String((info && (info.taskLine || lastUserLine(sessionId))) || '').trim();
-    const _rawBreak = String((info && info.text) || '').trim();
-    const _breakIsOwner = !_rawBreak || _rawBreak === _ownerLine || _rawBreak === String(lastUserLine(sessionId) || '').trim();
-    if (!_mineAtBreak && _rawBreak && !_breakIsOwner) { _mineAtBreak = _rawBreak; _mineFromDraft = true; }
-    const _mineLabel = _mineFromDraft ? '你当时正说到' : '上一段我说到的最后一句';
+     * 复盘（2026-12-28 线上实测）：原来这里拼三段复读 ——「上一段我说到的最后一句」
+     * 截尾 600 字（多步开场白拼成一条时就是十几句连排，密得像满屏字）、「主人最后
+     * 说的是」截 300 字、清单未打勾步骤逐条列，外加上一段思考原文与开口提示。
+     * 可这些内容历史里全都有：会话正文、清单工具结果、_reasoning 都在，模型醒来
+     * 本来就看得见。复读只会白占上下文，还把同一段话塞两遍。
+     *
+     * 所以现在只留**历史里没有的新事实**：
+     *   · 中断那一刻**已经开始跑、结果没回来**的工具（点名+参数）——历史里看不见，
+     *     这是唯一真需要提醒的：可能已生效，别原样再执行一遍（2026-11-19 那条实测
+     *     保留：追加命令被强杀重启后计数从 1 变 2）；
+     *   · 清单未打勾的**步数**（不列正文，步骤模型自己在历史/清单里读得到）；
+     *   · 本轮的开场提示（TURN_MODE_HINT，每轮本来就有，这里不再重复拼）。
+     * 其余（我说过什么、主人说过什么、清单原文、上一段思考）一律不再复读——
+     * 它们都在历史里，模型看得见。
+     * 判据沿用老口径：清单全打勾 → 明说没有剩余步骤（这句是新事实，防回头重做）。
+     */
     const _planProg = planProgressOf(sessionId);
+    /* 悬空工具只点名：名字+参数都保留（参数是确认副作用的依据），但不再整段复述。 */
+    const _pendingLine = (Array.isArray(_pending) && _pending.length)
+      ? '\n⚠ 重启那一刻这几个工具已经开始跑、结果没等到（可能已生效，别原样再执行一遍）：'
+        + _pending.map((d) => `\n  · ${d.name}${d.args ? '（' + d.args + '）' : ''}`).join('')
+        + '\n先确认实际效果，做成了就往下走，确实没做成再补。'
+      : '';
+    const _planLine = (Array.isArray(_liveOpen) && _liveOpen.length)
+      ? ('\n清单还剩 ' + _liveOpen.length + ' 步没打勾，照清单往下做（步骤在历史里，不在此复述）。')
+      : (_planProg.allDone
+          ? '\n清单已全部打勾做完，没有剩余步骤——别回头重做、别重新验证已经成立的事。'
+          : '');
     history.push({
       role: 'user',
       content:
         '（上一轮跑到一半被打断了（程序重启 / 崩溃 / 被关掉都算）。你现在是在**接着**那一轮做，' +
-        '不是重新开始；已经说过的话都记在记录里了，别从头复述。）' +
-        (_mineAtBreak ? `\n${_mineLabel}：「${_mineAtBreak.slice(-600)}」` : '') +
-        (_ownerLine ? `\n主人最后说的是（背景，不是进度）：「${_ownerLine.slice(-300)}」` : '') +
-        /* 【2026-11-19 加·被打断的工具调用必须点名】
-         * 主人在工作途中遇到重启，最危险的不是「话没说完」，而是
-         * 「工具已经做完、结果还没记上，她却以为自己没做」—— 重启后原样再跑一遍。
-         * 实测：一个追加命令的副作用已落地，强杀重启后计数从 1 变 2。
-         *
-         * 这里不替她判断「做没做」（我们确实不知道），只把事实摊开：
-         * 调了什么、参数是什么、结果没回来。让她**先确认**再决定重试。 */
-        (Array.isArray(_pending) && _pending.length
-          ? '\n\n⚠ 重启那一刻，下面这些工具**已经开始跑了，但结果没等到**。'
-            + '它们可能已经生效，也可能没做完 —— 我不确定，别假设没发生：'
-            + _pending.map((d) => `\n  · ${d.name}${d.args ? '（' + d.args + '）' : ''}`).join('')
-            + '\n先确认它们的实际效果（该看文件就看文件、该查状态就查状态），'
-            + '确认已经做成了就直接往下走，**别原样再执行一遍**；'
-            + '确实没做成，再补一次。'
-          : '') +
-        /* 【2026-10-30】清单上没打勾的步骤一并告诉它 —— 否则它只知道「断在半句话」，
-         * 不知道自己还有哪几步没做完，还是得等主人发「继续」。 */
-        (Array.isArray(_liveOpen) && _liveOpen.length
-          ? `\n清单上还没做完的这几步：` + _liveOpen.map((x) => `\n  ${x.n}. ${x.text}`).join('') +
-            `\n就照这个往下做，按顺序来，别跳。`
-          : '') +
-        '\n直接从断的地方往下做，该调工具就调，别问我「要不要继续」。' +
-        '\n' + '如果需要跑回归以及耗时长的工具调用时，请优先让子Agent跑。' + '\n\n【重启续上·第一条】' + '\n' + TURN_MODE_HINT + '\n' +
-        /* 【2026-11-17 主人的判断·保留重启续上的系统提示】
-         *
-         * 主人原话：「如果你能做到断流重续不发系统提示，那么就可以保留重启续上发系统提示」
-         *
-         * 他的推断是对的：真正制造「重复整理清单」的不是重启续上（那个一轮只发一次），
-         * 而是**断流重试**——同一轮里断十几次，每次都补一句「接着往下写」+
-         * 之前那版还会把开场提示重拼一遍，于是清单/计划被反复重申，她就反复去整理。
-         *
-         * 所以这里恢复：重启续上照常带一次开场提示（它确实需要知道自己在接着干什么）。
-         * 真正的收口在 agent.mjs 的断流分支：同一轮内重试不再追加任何系统提示。
-         */
-        /* 【2026-11-16 加】被打断那一轮的思考原文还在历史里（草稿回灌那条路补的），
-         * 这里再带一句上一段的结论 —— 续跑最怕的就是「忘了刚才想清楚到哪一步」。 */
-        ((() => { try { const _t = lastTurnThink(sessionId); return _t ? '\n上一段我想清楚的：' + _t : ''; } catch { return ''; } })()) +
-        (Array.isArray(_liveOpen) && _liveOpen.length
-          ? ('\n清单还剩 ' + _liveOpen.length + ' 步没打勾，照上面那几步往下做。')
-          : (_planProg.allDone
-              ? '\n清单已经全部打勾做完，没有剩余步骤 —— 别回头重做、别重新验证已经成立的事，做完手上这一下就收工。'
-              : '\n没有未打勾的清单步骤（本来就没列清单也算这一种）—— 别据此以为活已干完，按上面断点把这一轮收完；手上这一下做完再停。')),
+        '不是重新开始；已经说过的话都在记录里，从断的地方直接往下做，别从头复述、别问要不要继续。）' +
+        _pendingLine +
+        _planLine,
       context: true,
       /* 【2026-11-19 加·不标这个就白写了】runAgent 进来会重建 system + context，
        * 判据是 `!m.context` —— 这条警告也是 user+context，会被当成「旧副本」踢掉。
@@ -17047,57 +17044,39 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
        *  （_sysNote 照旧），只是我自己读得到。不自动起新一轮、不冒充主人说话，
        *  主人 2026-11-02 定的那两条规矩一条没动，只是让这句话自己把话说完。 */
       let _resumeMsg = '重启了';
-      /* 有没有真断点（要接着干的事）。没有的话，这句话只会换来一句「嗯，我在」。 */
+      /* 有没有真要接着干的事。判据与文案同批收窄——没有真活就不叫醒（见下方 _hasBreakpoint 用法）。
+       * 【2026-12-28 主人改·叫醒语只留新事实】
+       *
+       * 原来这里拼一整段「断点回读」：中断原因、我正说到（截 600 字）、主人原话
+       * （截 300 字）、这段活的目标、已经定过/做完的清单、没打勾的步骤逐条列。
+       * 可这些内容历史里全都有——会话正文、目标、决策、清单都在，模型醒来本来
+       * 就看得见。复读白占上下文，还把同一段话塞两遍（主人 2026-12-28 实测报
+       * 「重启后屏幕上密密麻麻的字」，追到这里：list 那条是把整轮开场白拼成一条
+       * 截尾 600 字，十几句连排）。
+       *
+       * 现在只留**历史里没有的新事实**，其余全部删掉：
+       *   · 中断原因（一句，≤120 字）——程序退出/上游断了这类，历史里没有；
+       *   · 清单未打勾的**步数**（不列正文，步骤在历史/清单里读得到）；
+       *   · 清单全打勾时明说没有剩余步骤（防回头重做，这是新事实）。
+       * 「我正说到 / 主人原话 / 目标 / 决策 / 清单正文 / 上一段思考」一律不再拼——
+       * 它们都在历史里。悬空工具不在这条拼（那是给自动续跑那条路的，两条路
+       * 各管一段：restart_self 主动重启走这里，崩溃/被杀自动续跑走 resumeInterruptedTurn）。 */
       let _hasBreakpoint = false;
       try {
         const _ri = peekInterrupted ? peekInterrupted() : null;
         if (_ri && String(_ri.sessionId || '') === String(_sid || '')) {
           const _open = liveOpenSteps(_ri.sessionId || _sid, _ri.openSteps);
-          const _lines = [];
-          if (_ri.reason) _lines.push('中断原因：' + String(_ri.reason).slice(0, 120));
-          /* 【2026-12-20 修】老记账把主人原话塞在 _ri.text 里，这儿念成「我正说到」会
-           * 让模型只看见主人那句话、按它从头重做。真正的断点原文取草稿 / 末尾 assistant
-           * （restoreDraftHalfTurn 刚回灌过）；主人原话只当背景单独一行。 */
-          let _mine = '';
-          let _mineFromDraft = false;
-          try { const _dd = readDraft(_sid); _mine = String(_dd && _dd.text || '').trim(); if (_mine) _mineFromDraft = true; } catch {}
-          if (!_mine) {
-            try {
-              const _mm = Array.isArray(_s.messages) ? _s.messages : [];
-              for (let k = _mm.length - 1; k >= 0; k--) {
-                const m = _mm[k];
-                if (m && m.role === 'assistant' && !m.context && typeof m.content === 'string' && m.content.trim()) { _mine = m.content.trim(); break; }
-              }
-            } catch {}
-          }
-          const _riOwner = String(_ri.taskLine || lastUserLine(_sid) || '').trim();
-          const _riRaw = String(_ri.text || '').trim();
-          if (!_mine && _riRaw && _riRaw !== _riOwner && _riRaw !== String(lastUserLine(_sid) || '').trim()) { _mine = _riRaw; _mineFromDraft = true; }
-          if (_mine) _lines.push((_mineFromDraft ? '断的那一刻我正说到：' : '上一段我说到的最后一句：') + _mine.slice(-600));
-          if (_riOwner) _lines.push('主人最后说的是（背景，不是进度）：' + _riOwner.slice(-300));
-          if (_ri.goal) _lines.push('这段活的目标：' + String(_ri.goal).slice(0, 200));
-          if (Array.isArray(_ri.decisions) && _ri.decisions.length) {
-            _lines.push('已经定过/做完的（别重做）：\n' + _ri.decisions.slice(-6).map((x) => '  · ' + String(x).slice(0, 160)).join('\n'));
-          }
+          const _facts = [];
+          if (_ri.reason) _facts.push('（中断原因：' + String(_ri.reason).slice(0, 120) + '）');
           if (_open.length) {
-            _lines.push('清单上还没打勾的 ' + _open.length + ' 步（从断点接着干，别从头重来）：');
-            for (const st of _open.slice(0, 12)) {
-              _lines.push('  ' + (st && st.n ? st.n : '?') + '. ' + String((st && st.text) || '').slice(0, 220));
-            }
-          }
-          if (_lines.length) {
-            _hasBreakpoint = true;
-            /* 【2026-11-16 根治·收工时还催「从没打勾那步接着干」】
-             * 清单已经全打勾了，这里原来照样催一句「直接从没打勾那步接着干」，
-             * 我读着就以为自己还有活没干，回头去翻历史查清单。
-             * 现在按实时清单分流：没剩步骤就明说「已经做完了，别翻旧账」。 */
+            _facts.push('清单还剩 ' + _open.length + ' 步没打勾，照清单从断点接着干，别从头重来。');
+          } else {
             const _wp = planProgressOf(_ri.sessionId || _sid);
-            _resumeMsg = '重启了。断点在这儿：\n' + _lines.join('\n') +
-              ((Array.isArray(_open) && _open.length)
-                ? '\n\n（直接从没打勾那步接着干，不用等我再问。别回「我在」这种话。）'
-                : (_wp.allDone
-                    ? '\n\n（清单已经全部打勾做完，没有剩余步骤。别回头重做、别再验证已经成立的事；做完手上这一下就收工。）'
-                    : '\n\n（没有未打勾的清单步骤 —— 这不代表活已经干完；按上面的断点把这一轮做完，别回「我在」这种话。）'));
+            if (_wp.allDone) _facts.push('清单已全部打勾做完，没有剩余步骤——别回头重做、别重新验证已经成立的事，做完手上这一下就收工。');
+          }
+          if (_facts.length) {
+            _hasBreakpoint = true;
+            _resumeMsg = '重启了。' + _facts.join(' ');
           }
           /* 读完就把它销掉：断点已经抄进这条消息里了（会话里存得住），
            * 留着只会让下一次重启又读到同一个旧断点，把老账重念一遍。
@@ -17125,9 +17104,9 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
         try {
           const _open = liveOpenSteps(_sid);
           if (Array.isArray(_open) && _open.length) {
-            _resumeMsg = '重启了。清单还有 ' + _open.length + ' 步没打勾（从断点接着干，别从头重来）：\n'
-              + _open.slice(0, 12).map((st) => '  ' + (st && st.n ? st.n : '?') + '. ' + String((st && st.text) || '').slice(0, 220)).join('\n')
-              + '\n\n（直接从没打勾那步接着干，不用等我再问。别回「我在」这种话。）';
+            /* 【2026-12-28 收窄】只报步数，步骤正文在清单/历史里，不在此逐条复读。 */
+            _resumeMsg = '重启了。清单还剩 ' + _open.length + ' 步没打勾，照清单从断点接着干，别从头重来。';
+            _hasBreakpoint = true;
             try { diagLog('after-restart-plan-pickup', _sid + ' open=' + _open.length); } catch {}
           }
         } catch (e) { /* 读清单失败就维持那句「重启了」，不影响叫醒本身 */ }

@@ -61,6 +61,10 @@ export const LEVELS = [
    */
   { id: 'auto', name: '默认', desc: '按模型上游自带档位' },
   { id: 'off', name: '关', desc: '不思考，最快' },
+  /* 【2026-12-28 加】minimal 一档：Meta Muse 家族与 OpenAI 新一代都把这档当正式档位
+   * （比 low 还轻）。早先 11-09 把它删过——那是当时主流网关不认；现在不认的网关
+   * 会被降档链接住，且它只在「已知模型表」守着支持它的模型时才出现，见 knownModelLevels。 */
+  { id: 'minimal', name: '极简', desc: '最短思考，省钱快' },
   { id: 'low', name: '低', desc: '简单对话，省钱快' },
   { id: 'medium', name: '中', desc: '速度深度折中' },
   { id: 'high', name: '高', desc: '官方默认，稳' },
@@ -82,8 +86,7 @@ export const DEFAULT_LEVEL = 'low';
  */
 export function normalizeLevel(v) {
   const s = String(v ?? '').trim();
-  if (['auto', 'off', 'low', 'medium', 'high', 'xhigh', 'max'].includes(s)) return s;
-  if (s === 'minimal') return 'low';
+  if (['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(s)) return s;
   /* 【2026-12-26 改】老值 'on' 的语义是「开思考、不指定强度」——
    * 正好等于现在的「默认」档（什么都不发，听上游自己的档位），归 'auto'。
    * 空 / 认不出的一律落 DEFAULT_LEVEL（现在 = 低）。 */
@@ -93,8 +96,9 @@ export function normalizeLevel(v) {
 
 const LEVEL_IDS = new Set(LEVELS.map((l) => l.id));
 /** 强度梯度（off / auto 不是强度值，单独处理）
- * 【2026-11-16 扩到五档】low < medium < high < xhigh < max */
-const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+ * 【2026-11-16 扩到五档】low < medium < high < xhigh < max
+ * 【2026-12-28】minimal 正式入梯（比 low 还轻一档），降档链从哪档起步都有它。 */
+const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 /** 同上，导出给 llm.mjs 的「值不被认就降一档」用 */
 export const EFFORT_ORDER_PUBLIC = EFFORT_ORDER;
 
@@ -380,6 +384,69 @@ export async function detectSessionLevels(ep, fetchModel = fetch, opts = {}) {
   return sessionLevelsFor({ ...ep, thinkingLevels: await entry.result });
 }
 
+/**
+ * 【2026-12-28 加·官方已知模型档位表（中转站探测拿不到档位时的兜底）】
+ *
+ * 起因（实测 2026-12-28）：主人那条 muse-ember-1.1 走中转站 us-1.nikoapi.xyz，
+ * 它的 /models 条目只有 id/object/created/owned_by，不报
+ * supported_reasoning_efforts → 探测无果、只能给全档，连上游明文拒绝的「关」
+ * 都留着。这张表收**官方文档查实**的模型档位，命中就按官方来。
+ *
+ * 优先级（sessionLevelsFor 里）：主人自配 thinkingLevels > 上游探测结果 >
+ * 本表 > 方言保底。探测一旦有结果盖过本表，所以本表只在「探测不到」时生效，
+ * 不会拿旧情报压住新事实。
+ *
+ * 表里只收官方一手文档写死的（引用日期 2026-12-28）：
+ *   · Meta Muse 家族（dev.meta.ai/docs/reasoning）：minimal/low/medium/high/
+ *     xhigh/max，none 一律不支持（发了 400）。其中 muse-wonder-1.0、
+ *     muse-spark-1.3、muse-ember-1.0/1.1 支持 max；muse-spark-1.1/1.2 与
+ *     *-contributor 不支持 max（只到 xhigh）。
+ *   · OpenAI（platform.openai.com/docs/guides/reasoning）：gpt-5 家族到
+ *     xhigh（gpt-6.3-astra 的 Responses 还到 max，但 Chat Completions 的 max
+ *     会 400——小鱼走 Chat Completions，故只到 xhigh）；o3/o4-mini 只认
+ *     low/medium/high；o1 系列 low/medium/high；gpt-5.4 双拒 minimal。
+ *     none 是否支持各版本不一（gpt-5.5 的 none 是正式档，gpt-6.1-sol 明文拒），
+ *     保守起见这些家族表里不含 none/off——真支持 none 的用户可自配
+ *     thinkingLevels 补上。
+ * 匹配是**模型名归一后精确/前缀**（去掉 vendor 前缀如 meta/、openai/，
+ * 小写），不是主机匹配：同一模型名走哪家网关都认得；名字对不上就回落老口径。
+ * 官方改档位的话改这一处即可；表只影响界面列哪几档，不拦截发出去的值
+ * （值不被认时降档链照常兜底）。
+ */
+const KNOWN_MODEL_LEVELS = [
+  /* Meta（官方 dev.meta.ai/docs/reasoning，2026-12-28 取证） */
+  { re: /^muse-wonder-1\.0$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  { re: /^muse-spark-1\.3$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  { re: /^muse-spark-(1\.[12]|1\.3-contributor|1\.2-contributor)$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
+  { re: /^muse-ember-1\.[01]$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  /* OpenAI（官方 guides/reasoning，2026-12-28 取证；Chat Completions 口径只到 xhigh） */
+  { re: /^gpt-5\.4(-|$)/, levels: ['low', 'medium', 'high', 'xhigh'] },
+  /* gpt-5 家族：gpt-5 / gpt-5.x / gpt-5-xxx / gpt-5.4-xxx（5.4 已被上一条截住）；
+   * 「gpt-55」之类不存在的命名不靠这张表（前缀 /^gpt-5/ 会误命中，代价只是多列
+   * minimal，到时 400 会走降档链兜底，故认这个宽前缀）。 */
+  { re: /^gpt-5/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
+  /* o 系列：o1 / o1-mini / o3 / o3-mini / o4-mini —— 第 3 位可能是 -（o4-mini）或结尾，
+   * 所以不能只用 /^o[134](-|$)/（那会把 o4-mini 漏掉回落全档）；认 o1/o3/o4 前缀，
+   * o1/o3/o4-mini 这几个号的档位官方就只有 low/medium/high（同上，宽前缀的误伤由降档链兜）。 */
+  { re: /^o[134]/, levels: ['low', 'medium', 'high'] },
+];
+
+/** 模型名归一：小写、去掉 vendor 前缀（meta/xxxx、openai/xxxx），供已知表精确匹配用。 */
+export function normalizedModelId(ep) {
+  const raw = String(ep?.model ?? '').trim().toLowerCase();
+  return raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+}
+
+/** 已知模型表查表：命中返回官方档位数组（内部档位名），没命中返回 null。 */
+export function knownModelLevels(ep) {
+  const id = normalizedModelId(ep);
+  if (!id) return null;
+  for (const row of KNOWN_MODEL_LEVELS) {
+    if (row.re.test(id)) return row.levels.slice();
+  }
+  return null;
+}
+
 export function sessionLevelsFor(ep) {
   const format = thinkingFormatOf(ep);
   const configured = ep?.thinkingLevels;
@@ -400,7 +467,10 @@ export function sessionLevelsFor(ep) {
    * 官方 deepseek 仍按实测只给 off（它真不区分强度，给多了是骗主人）。
    */
   const isOfficialDeepseek = format === 'deepseek' && hostOf(ep?.baseURL) === 'api.deepseek.com';
-  const fallback = isOfficialDeepseek ? ['off'] : null;
+  /* 【2026-12-28】已知模型表垫在探测之后、方言保底之前：configured（自配或探测结果）
+   * 有就用它；没有才查表（官方文档档位）；表里也没有才回到 deepseek 官方特例 /
+   * 方言保底。探测拿到真结果会经 configured 进来盖过本表，不会用旧情报压新事实。 */
+  const fallback = isOfficialDeepseek ? ['off'] : knownModelLevels(ep);
   const supported = Array.isArray(configured) ? configured : fallback;
   if (supported) {
     return LEVELS.filter(({ id }) => id === 'auto' || supported.includes(id));

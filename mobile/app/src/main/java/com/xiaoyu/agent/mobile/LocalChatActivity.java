@@ -519,6 +519,10 @@ public class LocalChatActivity extends Activity {
          * 低/中/高是给非官方端点用的 —— 官方 deepseek 只认 DEFAULT/OFF（见 thinkingSupport）。 */
         DEFAULT("default", "默认"),
         OFF("off", "关"),
+        /* 【1.1.91 加·跟桌面 thinking.mjs 同口径】minimal 一档：Meta Muse 家族与
+         * OpenAI 新一代都把这档当正式档位（比 low 还轻）。它只在已知模型表
+         * 守着支持它的模型时出现（见 knownThinkingLevels），保底全档不含它。 */
+        MINIMAL("minimal", "极简"),
         LOW("low", "低"),
         MEDIUM("medium", "中"),
         HIGH("high", "高"),
@@ -12584,15 +12588,75 @@ public class LocalChatActivity extends Activity {
         String host = hostOf(base == null ? "" : base).toLowerCase(Locale.ROOT);
         boolean officialDeepseek = host.endsWith("api.deepseek.com") && "deepseek-flash".equals(model);
         if (officialDeepseek) return ThinkingSupport.DEEPSEEK.options;
+        /* 【1.1.91 加·已知模型表】上游 /models 不报档位字段时探测无果，保底全档
+         * 会把官方明文拒绝的「关」也列出来。先查 knownThinkingLevels，命中就
+         * 用官方表（探测仍在后台跑，探到真结果后盖过它）；没命中才照老保底。
+         * 优先级跟桌面端 thinking.mjs 一致：自配 > 探测 > 已知表 > 保底。 */
+        ThinkingLevel[] known = knownThinkingLevels(model);
         String probeKey = thinkingProbeKey(base, model, key);
         ThinkingProbe probe = THINKING_PROBES.get(probeKey);
         if (probe != null && probe.done && System.currentTimeMillis() < probe.untilMs) {
             return probe.options == null || probe.options.length == 0
-                    ? ThinkingSupport.GENERIC.options : probe.options;
+                    ? (known != null ? known : ThinkingSupport.GENERIC.options) : probe.options;
         }
-        /* 还没探到：先起后台探一趟（不阻塞，探完会回来刷顶栏+面板），这里只给保底表 */
+        /* 还没探到：先起后台探一趟（不阻塞，探完会回来刷顶栏+面板），这里只给保底表；
+         * 命中已知表就先按官方表画（比如 muse 家族先藏「关」，探完由 onThinkingLevelsProbed 刷回来）。 */
         probeThinkingLevels(base, model, key, false);
-        return ThinkingSupport.GENERIC.options;
+        return known != null ? known : ThinkingSupport.GENERIC.options;
+    }
+
+    /**
+     * 【1.1.91 加·官方已知模型档位表，跟桌面 thinking.mjs 的 KNOWN_MODEL_LEVELS 同一份】。
+     *
+     * 起因（2026-12-28 实测）：主人那条 muse-ember-1.1 走中转站 us-1.nikoapi.xyz，
+     * 它的 /models 条目只有 id/object/created/owned_by，不报
+     * supported_reasoning_efforts → 探测无果、只能给全档，连上游明文拒绝的
+     * 「关」都留着。这张表收官方一手文档写死的档位，命中就按官方来。
+     *
+     * 基准日 2026-12-28：
+     *   · Meta Muse（dev.meta.ai/docs/reasoning）：minimal/low/medium/high/xhigh/max，
+     *     none 一律不支持（发了 400）。其中 muse-wonder-1.0、muse-spark-1.3、
+     *     muse-ember-1.0/1.1 支持 max；muse-spark-1.1/1.2 与 *-contributor 只到 xhigh。
+     *   · OpenAI（guides/reasoning，Chat Completions 口径只到 xhigh）：gpt-5 家族到
+     *     xhigh（gpt-6.3-astra 的 Responses 还到 max，但 Chat Completions 的 max 会 400，
+     *     小鱼走 Chat Completions 故只到 xhigh）；o3/o4-mini 只认 low/medium/high；
+     *     o1 系列 low/medium/high；gpt-5.4 双拒 minimal。none 各版本不一
+     *     （gpt-5.5 有、gpt-6.1-sol 无），保守地不含 none/off。
+     *
+     * 匹配：模型名归一（小写、去掉 vendor 前缀如 meta/、openai/）后精确/前缀匹配，
+     * 不是主机匹配 —— 同一模型名走哪家网关都认得；名字对不上回落老口径。
+     * 这张表只影响界面列哪几档，不拦截发出去的值；探测结果优先级更高，
+     * 探到真档位就盖掉它。
+     */
+    private static ThinkingLevel[] knownThinkingLevels(String model) {
+        String id = model == null ? "" : model.trim().toLowerCase(Locale.ROOT);
+        int slash = id.lastIndexOf('/');
+        if (slash >= 0) id = id.substring(slash + 1);
+        if (id.isEmpty()) return null;
+        /* Meta Muse 家族 */
+        if ("muse-wonder-1.0".equals(id) || "muse-spark-1.3".equals(id)
+                || "muse-ember-1.0".equals(id) || "muse-ember-1.1".equals(id)) {
+            return new ThinkingLevel[]{ThinkingLevel.MINIMAL, ThinkingLevel.LOW,
+                    ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
+        }
+        if ("muse-spark-1.1".equals(id) || "muse-spark-1.2".equals(id)
+                || "muse-spark-1.3-contributor".equals(id) || "muse-spark-1.2-contributor".equals(id)) {
+            return new ThinkingLevel[]{ThinkingLevel.MINIMAL, ThinkingLevel.LOW,
+                    ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        /* OpenAI */
+        if (id.equals("gpt-5.4") || id.startsWith("gpt-5.4-")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
+                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        if (id.startsWith("gpt-5") || id.equals("gpt-5")) {
+            return new ThinkingLevel[]{ThinkingLevel.MINIMAL, ThinkingLevel.LOW,
+                    ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        if (id.startsWith("o1") || id.startsWith("o3") || id.startsWith("o4")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH};
+        }
+        return null;
     }
 
     /**
@@ -12820,7 +12884,8 @@ public class LocalChatActivity extends Activity {
          * 认这一项的网关（o 系列、部分中转）会照办；不认的会 400，
          * 主人自己切回「默认」就好 —— 这跟桌面端「真不认的档位网关会报错」是同一条策略。
          * 官方 deepseek 走不到这里（它的 options 只有 OFF）。 */
-        if (level == ThinkingLevel.LOW) body.put("reasoning_effort", "low");
+        if (level == ThinkingLevel.MINIMAL) body.put("reasoning_effort", "minimal");
+        else if (level == ThinkingLevel.LOW) body.put("reasoning_effort", "low");
         else if (level == ThinkingLevel.MEDIUM) body.put("reasoning_effort", "medium");
         else if (level == ThinkingLevel.HIGH) body.put("reasoning_effort", "high");
         else if (level == ThinkingLevel.ULTRA) body.put("reasoning_effort", "xhigh");
@@ -12838,7 +12903,8 @@ public class LocalChatActivity extends Activity {
          * 认这一项的网关（o 系列、部分中转）会照办；不认的会 400，
          * 主人自己切回「默认」就好 —— 这跟桌面端「真不认的档位网关会报错」是同一条策略。
          * 官方 deepseek 走不到这里（它的 options 只有 OFF）。 */
-        if (level == ThinkingLevel.LOW) body.put("reasoning_effort", "low");
+        if (level == ThinkingLevel.MINIMAL) body.put("reasoning_effort", "minimal");
+        else if (level == ThinkingLevel.LOW) body.put("reasoning_effort", "low");
         else if (level == ThinkingLevel.MEDIUM) body.put("reasoning_effort", "medium");
         else if (level == ThinkingLevel.HIGH) body.put("reasoning_effort", "high");
         else if (level == ThinkingLevel.ULTRA) body.put("reasoning_effort", "xhigh");

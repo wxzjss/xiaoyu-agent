@@ -20,7 +20,7 @@ check_ui147.py — 1.1.93 手机版三修：DevKit ecj 补 rt.jar / 长会话滚
      进程内崩栈存根 crashedProcHint 拼到子进程输出头；fail() 注释纠偏（faile 拼写、
      「不截尾」改准口径）；类头注释来源补 rt.jar。
   ② ScrollMark 改存 gap + renderedStart；rememberScroll() 统一记；
-     finishRender 用离底距离还原；版本哨兵随版（1.1.93 / versionCode 120 时绿）。
+     finishRender 用离底距离还原；版本哨兵随版（1.1.93 / versionCode 121 时绿）。
   ③ renderLiveSeg：纯追加且无代码围栏时走 append（增量尾巴），否则整段 setText；
      占位「思考中…」排除在 append 外；bubbleShown 存原文注释钉死。
 
@@ -134,8 +134,8 @@ ok("renderLiveSeg 非 append 路退回整段 setText", "cur.bubbles.get(i).setTe
 ok("renderLiveSeg bubbleShown 存原文注释钉死", "bubbleShown 存的 _prevShown 是上次的 part 原文" in raw)
 
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.94", "versionName '1.1.94'" in gradle)
-ok("versionCode 120", "versionCode 120" in gradle)
+ok("版本号 1.1.94", "versionName '1.1.95'" in gradle)
+ok("versionCode 121", "versionCode 121" in gradle)
 
 print()
 if fails:

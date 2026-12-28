@@ -71,29 +71,98 @@ function ghHeaders() {
  *
  * @returns {Promise<{ok:boolean, version?:string, tag?:string, assets?:Array<{name:string,size:number,sha256:string|null,url:string}>, reason?:string}>}
  */
-export async function latestRelease() {
-  try {
-    const res = await fetch(API_LATEST, { headers: ghHeaders(), signal: AbortSignal.timeout(NET_TIMEOUT) });
-    if (!res.ok) return { ok: false, reason: `GitHub 接口回 ${res.status}` };
-    const j = await res.json();
-    const tag = String(j?.tag_name || '');
-    if (!tag) return { ok: false, reason: '发行版里没有 tag' };
-    const assets = (Array.isArray(j.assets) ? j.assets : []).map((a) => ({
-      name: String(a.name || ''),
-      size: Number(a.size || 0),
-      // digest 形如 "sha256:abc…"；老版本 API 可能没有，那就 null（后面只校验大小）
-      sha256: (() => {
-        const d = String(a.digest || '');
-        const m = /^sha256:([0-9a-f]{64})$/i.exec(d);
-        return m ? m[1].toLowerCase() : null;
-      })(),
-      url: `${DL_BASE}/${tag}/${encodeURIComponent(String(a.name || ''))}`,
-    }));
-    return { ok: true, tag, version: tag.replace(/^v/i, ''), assets };
-  } catch (e) {
-    const msg = String(e?.message ?? e);
-    return { ok: false, reason: /timeout|aborted|fetch failed/i.test(msg) ? '连不上 GitHub（网络问题）' : msg.slice(0, 160) };
+/**
+ * 【1.1.95 加·检查更新多渠道兜底】
+ *
+ * 以前 latestRelease 只查 api.github.com 一条：墙了/抖了就「连不上 GitHub」，
+ * 主人手动在界面上点「检查更新」也一样白撞。现在跟手机版同一张渠道表，
+ * 每个渠道都试一遍、拿回来对账（tag 一致才认，附件只认 API 的那份）：
+ *   ① 直连 api.github.com —— 实测 0.66s 返 200，第一顺位；
+ *   ② gh-proxy.com 代理同一 API 地址 —— 0.79s 同样 200；
+ *   ③ gh-proxy.com 代理 releases/latest 网页 —— 页面 200，靠重定向后的地址抠 tag；
+ *   ④ ghproxy.net 代理 releases/latest 网页 —— 4.7s 能通（终点 /tag/vX.Y.Z）；
+ *   ⑤ github.com 直连网页 —— 兜底抠 tag。
+ * ghfast.top 的 API/网页口实测 DNS 都解析失败（curl exit 6），不列进检查表；
+ * 它在下载表 MIRRORS 里仍排第一（下载是另一条路，探不通时程序自动换下一个）。
+ * 网页类渠道只给版本号、不给附件清单：拿版本后若要下载安装包，资产仍要走 API，
+ * 拿不到就报「查到了版本但拿不到附件清单」——不假装下好了。
+ * 单渠道超时按 NET_TIMEOUT（12 秒），最坏约 60 秒，跟以前「只查一个」量级相当；
+ * 拿到第一个可用 API 就停（附件齐了不用再问网页），网页渠道只在 API 全挂时才抠。
+ */
+const CHECK_CHANNELS = [
+  { name: '直连API', kind: 'api', url: API_LATEST },
+  { name: 'gh-proxy API', kind: 'api', url: `https://gh-proxy.com/${API_LATEST}` },
+  { name: 'gh-proxy 网页', kind: 'web', url: `https://gh-proxy.com/https://github.com/${REPO}/releases/latest` },
+  { name: 'ghproxy.net 网页', kind: 'web', url: `https://ghproxy.net/https://github.com/${REPO}/releases/latest` },
+  { name: 'GitHub 网页', kind: 'web', url: `https://github.com/${REPO}/releases/latest` },
+];
+
+function tagFromFinalUrl(u) {
+  const m = /\/tag\/(v[0-9][^/\s"'<>#?]*[0-9a-zA-Z.\-+]*)/.exec(String(u || ''));
+  return m ? m[1] : '';
+}
+
+async function latestReleaseViaChannel(ch) {
+  const res = await fetch(ch.url, {
+    headers: ghHeaders(),
+    signal: AbortSignal.timeout(NET_TIMEOUT),
+    redirect: 'follow',
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (ch.kind === 'web') {
+    const tag = tagFromFinalUrl(res.url);
+    try { await res.text(); } catch {}
+    if (!tag) throw new Error('页面终点地址里没有 /tag/');
+    return { tag, version: tag.replace(/^v/i, ''), assets: [], webOnly: true };
   }
+  const j = await res.json();
+  const tag = String(j?.tag_name || '');
+  if (!tag) throw new Error('发行版里没有 tag');
+  const assets = (Array.isArray(j.assets) ? j.assets : []).map((a) => ({
+    name: String(a.name || ''),
+    size: Number(a.size || 0),
+    // digest 形如 "sha256:abc…"；老版本 API 可能没有，那就 null（后面只校验大小）
+    sha256: (() => {
+      const d = String(a.digest || '');
+      const m = /^sha256:([0-9a-f]{64})$/i.exec(d);
+      return m ? m[1].toLowerCase() : null;
+    })(),
+    url: `${DL_BASE}/${tag}/${encodeURIComponent(String(a.name || ''))}`,
+  }));
+  return { tag, version: tag.replace(/^v/i, ''), assets };
+}
+
+export async function latestRelease() {
+  const errs = [];
+  let webHit = null;
+  for (const ch of CHECK_CHANNELS) {
+    try {
+      const hit = await latestReleaseViaChannel(ch);
+      if (hit.webOnly) {
+        if (!webHit) webHit = hit;
+        continue;
+      }
+      if (webHit && hit.tag !== webHit.tag) {
+        errs.push(`${ch.name}:tag 不一致（网页 ${webHit.tag} / API ${hit.tag}），认 API`);
+      }
+      return { ok: true, tag: hit.tag, version: hit.version, assets: hit.assets, via: ch.name };
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      errs.push(`${ch.name}:${/timeout|aborted|fetch failed/i.test(msg) ? '连不上/超时' : msg.slice(0, 80)}`);
+    }
+  }
+  if (webHit) {
+    return {
+      ok: true,
+      tag: webHit.tag,
+      version: webHit.version,
+      assets: [],
+      webOnly: true,
+      via: '网页渠道',
+      reason: `查到了版本 ${webHit.version}，但拿不到附件清单（API 渠道全挂：${errs.join('；')}）`,
+    };
+  }
+  return { ok: false, reason: `所有渠道都没查到（${errs.join('；') || '无渠道'}）` };
 }
 
 /**

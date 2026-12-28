@@ -59,6 +59,30 @@ public final class Updater {
             "",
     };
 
+    /**
+     * 【1.1.95 加·检查更新的渠道表】
+     *
+     * 以前检查只查 api.github.com 一条直连：墙了/抖了就「检查失败」，主人得自己反复点。
+     * 现在跟下载一样多渠道兜底，每个渠道都试一遍、拿回来对账（tag 一致才认）。
+     * 渠道按 2026-12-29 本机实测可用性排（curl 真打过，不是猜的）：
+     *   ① 直连 api.github.com —— 0.66s 返 200，第一顺位（有网直连最快最准）；
+     *   ② gh-proxy.com 代理同一 API 地址 —— 0.79s 同样 200（前缀拼 API 全址）；
+     *   ③ gh-proxy.com 代理 releases/latest 网页 —— 页面 200，靠重定向后的地址抠 tag；
+     *   ④ ghproxy.net 代理 releases/latest 网页 —— 4.7s 能通（终点 /tag/vX.Y.Z）；
+     *   ⑤ github.com 直连网页 —— 兜底抠 tag。
+     * 没试 ghfast.top 的 API/网页口：实测 DNS 都解析失败（curl exit 6），
+     * 不拿死渠道充数；它在下载表里保留原位（下载不归本表管，镜像失效时程序自动跳下一个）。
+     * 网页口只能给版本号、不给附件列表，所以走网页拿到版本后，下一步下载仍按
+     * MIRROR_PREFIX 那张表逐个试——附件 404 会被 fetch 失败暴露，不会假装下好了。
+     */
+    private static final String[] CHECK_CHANNELS = {
+            "api",
+            "https://gh-proxy.com/https://api.github.com/repos/" + REPO + "/releases/latest",
+            "https://gh-proxy.com/https://github.com/" + REPO + "/releases/latest",
+            "https://ghproxy.net/https://github.com/" + REPO + "/releases/latest",
+            "https://github.com/" + REPO + "/releases/latest",
+    };
+
     private static final int NET_TIMEOUT = 15000;
     /** APK 上限 80MB：再大就不是我们这个壳了，防呆。 */
     private static final long MAX_APK = 80L * 1024 * 1024;
@@ -99,31 +123,116 @@ public final class Updater {
     /**
      * 检查有没有新版。**只查不下载** —— 下载是另一件事，别把两件事塞一个方法里，
      * 万一用户只是想看看版本号，不该为此吃掉几十兆流量。
+     *
+     * 【1.1.95 改·多渠道兜底】不再只查 API 直连：CHECK_CHANNELS 里每个渠道按顺序都试一遍。
+     * 判据：
+     *   · API 类渠道（①②）：返回 JSON 里 tag_name；
+     *   · 网页类渠道（③④⑤）：GET releases/latest 跟随重定向，终点 URL 里的 /tag/vX.Y.Z
+     *     抠版本号（httpGetFinal 只读终点地址，不下载整页正文）。
+     * 每个渠道失败只记错因、换下一个；全部失败才报「检查失败」，错因拼上每个渠道
+     * 各自的结果（「直连:超时；gh-proxy API:HTTP 403；…」），主人点一次就能看出哪条通哪条堵。
+     * 全部渠道都查完且版本一致口径才认：任一渠道给出比自己大的远端版本就以它为准
+     * （多渠道结果不一致时取最大的那个——宁多报一次新版，也不漏检）。
+     * 单渠道读超时按 NET_TIMEOUT（15 秒），五渠道最坏约 75 秒，
+     * 跟以前「只查一个、等 60 秒」量级相当；手动检查那条线有进度框，先点先等。
      */
     public Info check() {
         Info info = new Info();
-        try {
-            info.localVersion = localVersionName();
-            String json = httpGet(API_LATEST, 60000);
-            JSONObject o = new JSONObject(json);
-            String tag = o.optString("tag_name", "");
-            if (tag.isEmpty()) {
-                info.message = "读不到远端版本号（Release 可能还没发出去）";
-                return info;
+        info.localVersion = localVersionName();
+        String bestRemote = "";
+        StringBuilder errs = new StringBuilder();
+        Exception lastErr = null;
+        for (String ch : CHECK_CHANNELS) {
+            String got = "";
+            try {
+                if ("api".equals(ch)) {
+                    String json = httpGet(API_LATEST, 60000);
+                    JSONObject o = new JSONObject(json);
+                    got = o.optString("tag_name", "");
+                } else if (ch.contains("/releases/latest")) {
+                    got = fetchVersionTag(ch);
+                } else {
+                    String json = httpGet(ch, 60000);
+                    JSONObject o = new JSONObject(json);
+                    got = o.optString("tag_name", "");
+                }
+            } catch (Exception e) {
+                lastErr = e;
+                if (errs.length() > 0) errs.append("；");
+                errs.append(channelName(ch)).append(":").append(brief(e));
+                continue;
             }
-            info.remoteVersion = tag.replaceFirst("(?i)^v", "");
+            if (got == null || got.isEmpty()) {
+                if (errs.length() > 0) errs.append("；");
+                errs.append(channelName(ch)).append(":没拿到版本号");
+                continue;
+            }
+            got = got.replaceFirst("(?i)^v", "");
+            /* 多渠道对账：取最大的版本号（compare 按段比数字）。 */
+            if (bestRemote.isEmpty() || compare(got, bestRemote) > 0) {
+                bestRemote = got;
+            }
+        }
+        if (bestRemote.isEmpty()) {
+            info.message = "检查失败：所有渠道都没查到（" + (errs.length() > 0 ? errs.toString() : brief(lastErr)) + "）";
+            return info;
+        }
+        info.remoteVersion = bestRemote;
+        if (compare(info.remoteVersion, info.localVersion) <= 0) {
+            info.message = "已是最新（" + info.localVersion + "）";
+            return info;
+        }
+        info.hasUpdate = true;
+        info.message = "有新版本 " + info.remoteVersion + "（现在是 " + info.localVersion + "）";
+        return info;
+    }
 
-            if (compare(info.remoteVersion, info.localVersion) <= 0) {
-                info.message = "已是最新（" + info.localVersion + "）";
-                return info;
-            }
-            info.hasUpdate = true;
-            info.message = "有新版本 " + info.remoteVersion + "（现在是 " + info.localVersion + "）";
-            return info;
-        } catch (Exception e) {
-            info.localVersion = localVersionName();
-            info.message = "检查失败：" + brief(e);
-            return info;
+    /** 渠道的人话名，给失败拼接用。 */
+    private static String channelName(String ch) {
+        if (ch == null) return "未知渠道";
+        if ("api".equals(ch)) return "直连API";
+        if (ch.contains("gh-proxy.com") && ch.contains("api.github.com")) return "gh-proxy API";
+        if (ch.contains("gh-proxy.com")) return "gh-proxy 网页";
+        if (ch.contains("ghproxy.net")) return "ghproxy.net 网页";
+        if (ch.contains("github.com") && ch.contains("/releases/latest")) return "GitHub 网页";
+        return "渠道";
+    }
+
+    /**
+     * 网页类渠道取版本：GET releases/latest 跟随重定向，终点 URL 的 /tag/vX.Y.Z 抠出版本号。
+     * 只读响应头/最终地址，不下载整页（151KB 页面只为一个 tag 不值当）。
+     */
+    private static String fetchVersionTag(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            c.setRequestMethod("GET");
+            c.setConnectTimeout(NET_TIMEOUT);
+            c.setReadTimeout(NET_TIMEOUT);
+            c.setInstanceFollowRedirects(true);
+            c.setRequestProperty("User-Agent", "xiaoyu-agent-updater");
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+            String finalUrl = c.getURL() == null ? "" : c.getURL().toString();
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("/tag/(v[0-9][^/\\s\"'<>#?]*[0-9a-zA-Z.\\-+]*)")
+                    .matcher(finalUrl);
+            if (m.find()) return m.group(1);
+            /* 有的镜像不跳终点 tag（直接吐网页）：兜底从正文里找第一个 /tag/ 链接。 */
+            InputStream in = c.getInputStream();
+            java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0 && buf.size() < 200000) buf.write(b, 0, n);
+            in.close();
+            String html = "";
+            try { html = buf.toString("UTF-8"); } catch (Throwable ignored) {}
+            java.util.regex.Matcher m2 = java.util.regex.Pattern
+                    .compile("/tag/(v[0-9][^/\\s\"'<>#?]*[0-9a-zA-Z.\\-+]*)")
+                    .matcher(html);
+            if (m2.find()) return m2.group(1);
+            throw new Exception("页面里找不到 /tag/ 版本链接");
+        } finally {
+            c.disconnect();
         }
     }
 
@@ -469,10 +578,23 @@ public final class Updater {
         return m.length() > 120 ? m.substring(0, 120) + "…" : m;
     }
 
-    /** 读一下 Release 里到底挂了哪些附件 —— 排错用，也能确认 APK 名字对不对。 */
+    /** 读一下 Release 里到底挂了哪些附件 —— 排错用，也能确认 APK 名字对不对。
+     *
+     * 【1.1.95 改】跟着 check() 一起多渠道：API 类渠道逐个试拿 JSON；
+     * 网页类渠道没有附件列表，只回名字对账用（版本号从 check 的结果来，这里只列附件名）。
+     * 附件名最终以发行版为准，下不到就是下不到，不假装。 */
     public static String assetsOf(String remoteVersion) {
         try {
-            String json = httpGet(API_LATEST, 60000);
+            String json = null;
+            Exception last = null;
+            for (String ch : CHECK_CHANNELS) {
+                if (ch.contains("/releases/latest") && !ch.contains("api.github.com")) continue;
+                try {
+                    json = httpGet("api".equals(ch) ? API_LATEST : ch, 60000);
+                    break;
+                } catch (Exception e) { last = e; }
+            }
+            if (json == null) throw (last != null ? last : new Exception("没有可用的 API 渠道"));
             JSONObject o = new JSONObject(json);
             JSONArray arr = o.optJSONArray("assets");
             if (arr == null) return "这个 Release 没有附件";

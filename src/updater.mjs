@@ -150,7 +150,10 @@ export async function remoteVersion() {
   try {
     const rel = await latestRelease();
     if (rel.ok && rel.version) {
-      return { ok: true, version: rel.version, source: `releases/latest ${rel.tag}` };
+      /* 【1.1.95】latestRelease 已是多渠道（直连API → gh-proxy API → 网页抠tag），
+       * via 记下是哪条中的；webOnly（只有网页渠道通）也算查到版本，下面直接用，
+       * 只是下载安装包那步还会再要附件清单，拿不到就如实报，不假装。 */
+      return { ok: true, version: rel.version, source: `releases/latest ${rel.tag}${rel.via ? '（经 ' + rel.via + '）' : ''}` };
     }
   } catch {}
   const tryUrls = [
@@ -668,6 +671,11 @@ export async function checkForUpdate(opts = {}) {
     if (!opts.targetDir) {
       const rel = await latestRelease();
       if (!rel.ok) throw Object.assign(new Error(rel.reason || '拿不到发行版信息'), { net: true });
+      /* 【1.1.95】网页渠道只查到版本号、没有附件清单时来这里：不假装，从 API 再捞一次清单；
+       * 还拿不到就把「查到了哪个版本、哪几个渠道挂了」说清，不报一个假的「已下好」。 */
+      if (rel.webOnly) {
+        throw Object.assign(new Error(rel.reason || `查到了 ${rel.version}，但拿不到附件清单`), { net: true, foundVersion: rel.version });
+      }
       const asset = pickInstaller(rel.assets);
       /* 【2026-11-12 mac 分支】mac 发行物还没常态上传时，别只说「没有安装包」，
        * 把 releases 地址和人话指引一起给出去（覆盖安装即可，会话和设置都在）。 */

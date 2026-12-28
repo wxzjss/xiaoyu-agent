@@ -273,6 +273,19 @@ public class LocalChatActivity extends Activity {
      */
     private static final String K_DARK = Prefs.K_DARK;
 
+    /**
+     * 【1.1.95 加·静默查更新的节流戳】
+     *
+     * 静默检查从「只在冷启动 onCreate 查一次」改成「每次回前台都查」之后，必须节流：
+     * 没节流的话每次切回来都打一次 GitHub 接口，还每次都可能把同一个「有新版」
+     * 再弹一遍。上次真正查过的时间戳就存这里，满一个小时才再查。
+     * 只节流「查」这一步；查到新版弹了窗、主人点了「等会儿」，下次冷启动直接查一次
+     * （戳在点「等会儿」时被当前逻辑一并刷新，不用特殊处理）。
+     */
+    private static final String K_UPD_CHECKED_AT = "updCheckedAt";
+    /** 静默查更新节流：两小时内不重查。手动检查不受这个约束。 */
+    private static final long UPD_CHECK_GAP_MS = 2L * 3600L * 1000L;
+
     private static final String DEFAULT_BASE = "https://api.deepseek.com/v1";
 
     /**
@@ -1066,32 +1079,57 @@ public class LocalChatActivity extends Activity {
      */
     private void checkUpdateSilently() {
         if (isFinishing() || isDestroyed() || updateBusy) return;
+        /* 【1.1.95 加·节流】每次回前台都进到这里，但两小时内只真查一次。
+         * 以前只有冷启动 onCreate 触发一次，没杀后台直接切回来根本不查 —
+         * 主人报「启动没弹、手动却能检出」就是这么来的（手动走 checkUpdateManually，
+         * 不受这里任何节流影响）。戳在真查之前就打上：查失败下次也不用等冷启动，
+         * 满两小时自然再试；窗口期内的回前台走 onResume 还会再调一次，节流直接放行跳过。 */
+        try {
+            long last = sp == null ? 0L : sp.getLong(K_UPD_CHECKED_AT, 0L);
+            if (last > 0L && System.currentTimeMillis() - last < UPD_CHECK_GAP_MS) return;
+            if (sp != null) sp.edit().putLong(K_UPD_CHECKED_AT, System.currentTimeMillis()).apply();
+        } catch (Throwable ignored) {
+        }
+        /* 【1.1.95 改·占闸 + 查到立刻问】旧静默路有两个毛病：
+         * ① 不设 updateBusy，跟手动检查互抢 — 手动正跑下载时静默检查直接 return，
+         *    或者反过来静默下着一半手动点检查被弹掉，时序一乱谁都弹不出来；
+         * ② 必须先把整包（40MB）下完才弹窗 — 慢、切后台、锁屏、被回收任意一个
+         *    都让弹窗那一刻消失，异常还全被吞，主人只看到「启动没反应」。
+         * 现在跟手动检查同一个闸：check 已占就走开。查到新版直接弹窗问，
+         * 已下好同版的包（existingApk 验过）直接装；没下好就接 checkUpdateManually
+         * 那条带进度的下载流，不在静默路里偷偷下大包。 */
+        updateBusy = true;
         new Thread(() -> {
             try {
                 com.xiaoyu.agent.mobile.net.Updater u =
                         new com.xiaoyu.agent.mobile.net.Updater(this);
                 com.xiaoyu.agent.mobile.net.Updater.Info info = u.check();
-                if (!info.hasUpdate) return;          // 已是最新 / 查不到 —— 都不吵人
-
-                /* 有新版：后台下好。下不动就算了，下次启动再试，
-                 * 绝不因为下不下来就弹框 —— 那等于把网络问题变成骚扰。 */
-                /* 【1.1.11 改】上次已经下好同一版就直接接着问，不再重复下载（重进应用也能续上） */
-                final java.io.File apk = u.existingApk(info.remoteVersion) != null
-                        ? u.existingApk(info.remoteVersion) : u.download(info, null);
+                if (!info.hasUpdate) {                  // 已是最新 / 查不到 —— 都不吵人
+                    ui.post(() -> updateBusy = false);
+                    return;
+                }
+                final java.io.File ready = u.existingApk(info.remoteVersion);
                 ui.post(() -> {
+                    updateBusy = false;
                     if (isFinishing() || isDestroyed()) return;
                     try {
                         new android.app.AlertDialog.Builder(this)
                                 .setTitle("有新版本 " + info.remoteVersion)
-                                .setMessage("安装包已经在后台下好了（现在是 "
-                                        + info.localVersion + "）。\n\n"
-                                        + "装完会重启一次，聊天记录不会丢。现在装吗？")
-                                .setPositiveButton("装一下", (d, w) -> {
-                                    boolean ok = u.install(apk);
-                                    if (!ok) {
-                                        Toast.makeText(LocalChatActivity.this,
-                                                "需要先允许「安装未知应用」，已经帮你跳到设置页",
-                                                Toast.LENGTH_LONG).show();
+                                .setMessage(ready != null
+                                        ? "安装包已经下好了（现在是 " + info.localVersion + "）。\n\n"
+                                                + "装完会重启一次，聊天记录不会丢。现在装吗？"
+                                        : "发现了新版本（现在是 " + info.localVersion + "）。\n\n"
+                                                + "点「现在装」会开始下载（需要流量约 40MB），下完直接问你要不要装。")
+                                .setPositiveButton(ready != null ? "装一下" : "现在装", (d, w) -> {
+                                    if (ready != null) {
+                                        boolean ok = u.install(ready);
+                                        if (!ok) {
+                                            Toast.makeText(LocalChatActivity.this,
+                                                    "需要先允许「安装未知应用」，已经帮你跳到设置页",
+                                                    Toast.LENGTH_LONG).show();
+                                        }
+                                    } else {
+                                        checkUpdateManually();
                                     }
                                 })
                                 .setNegativeButton("等会儿", null)
@@ -1100,6 +1138,7 @@ public class LocalChatActivity extends Activity {
                     }
                 });
             } catch (Throwable ignored) {
+                updateBusy = false;
                 /* 静默路径：一切异常都不上报 —— 它就是"顺手帮你看看" */
             }
         }, "xiaoyu-update-check").start();
@@ -8891,6 +8930,13 @@ public class LocalChatActivity extends Activity {
                 probeThinkingLevels(baseFor(activeSession), modelFor(activeSession),
                         keyFor(activeSession), false);
             }
+        } catch (Throwable ignored) {}
+        /* 【1.1.95 加·回前台也静默查一次更新】以前只有冷启动 onCreate 那一次，
+         * 没杀后台直接切回来永远不查 — 主人报「启动没弹、手动却能检出」就是这条。
+         * 节流戳在 checkUpdateSilently 里管着（K_UPD_CHECKED_AT，两小时）：
+         * 频繁切回来也不会真打接口；窗口期外真查一次，查到立刻弹窗问。 */
+        try {
+            ui.postDelayed(this::checkUpdateSilently, 2500);
         } catch (Throwable ignored) {}
     }
 

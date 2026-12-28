@@ -11,7 +11,10 @@ assert.match(source, /if \(_needFold\) \{\s*try \{\s*_rescueNote = buildRescueNo
 assert.match(source, /if \(_rescueNote && _gate\.ratio >= CRITICAL_RATIO\) \{/, '保留紧急线分支');
 assert.match(source, /const _noteToUse = selfNote \|\| _rescueNote;/, '自写摘要优先，缺少时使用兜底摘要');
 assert.match(source, /if \(_canCompressNow\(\) && _noteToUse && _gate\.shouldFold && !_breakerOpen\) \{\s*try \{\s*compressed = await compressHistory\(\{[\s\S]*?selfNote: _noteToUse \|\| undefined,/, '折叠时必须把摘要传给压缩内核');
-assert.match(source, /if \(compressed\.compressed\) \{\s*compressedThisTurn = true;[\s\S]{0,400}?warnedRec\.tier = 0;/, '压缩成功后复位量线');
+/* 【1.1.77】compressedThisTurn 与 warnedRec.tier 复位之间现在插着「压缩后世界
+ * 状态强制重渲染」块（约 20 行）——窗口放宽到 2000，语义不变：仍守「真压成
+ * 才复位量线、复位紧跟压缩成功标记」。 */
+assert.match(source, /if \(compressed\.compressed\) \{[\s\S]{0,2000}?warnedRec\.tier = 0;/, '压缩成功后复位量线');
 
 const dataDir = mkdtempSync(join(tmpdir(), 'compress-vacuum-'));
 const previousDataDir = process.env.MINI_AGENT_DATA;

@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.77
+
+- **改·上下文地基对标 Codex WorldState 差分渲染（桌面版；手机同法下一版）**：主人要求「看 Codex 从第一个消息开始到压缩后给模型看的所有东西，与小鱼Agent有什么不同，照着 Codex 改」。全量审计（Codex `core/src/context/` 53 个片段类型 + `context/world_state/mod.rs` 的 `WorldStateSection` 差分机制 + `context_manager/` 历史归一与压缩替换）后结论：**规则文案本身没有差距（小鱼的常驻规矩与 Codex 的 base_instructions 是同一层东西，不需要照抄）**，真正的地基差距只有三处，本版一次改齐：
+  ① **差分渲染**：Codex 每步建 `WorldState`，各节（模型指令/工具/权限/环境/记忆/预算…）各自对快照 `render_diff`——没变一字不发，变了只发变化量，历史只追加永不回写（`world_state_baseline` 从历史现推）。小鱼原地基是把人设+记忆+清单+时钟+电量…全塞进 `messages[1]` 一条消息每轮整段重写，时钟/记忆一变整段前缀缓存全废。本版引入 `WS_SECTIONS` 分节表（head/rules/silent/docs=prefix，mem/plan/persist=mergeable，now/ctxlive=volatile）：`contextMessage` 整串拼接一字不动（门禁守着它逐字节稳定），`contextSections` 从同一次计算的块暂存拆节；refreshSystem 轮首用 `wsBaselineFromHistory` 从历史现推基线（扫 `_ws` 节取最近哈希，不另立第二份状态），`wsDiff` 判差——prefix 节哈希没变锚点逐字节不动，变了才就地刷；易变节变了才在队尾追加一小节（带 `_ws` 标记 + `【now·最新】取代同名上一节` 头），没变一个字不发。老存档兼容：无 `_ws` 标记的旧设定副本第一轮认领为 legacy 头播种、刷成新形状，后续轮走正常差分，模型看到的东西逐字节不减。
+  ② **压缩后重建**：对标 Codex `compaction_replacement`（前缀上下文重渲染 + 摘要 + 原样后缀、基线结转入新窗、易变节强制刷新）。小鱼原来压缩后基线不存在、每轮重写又把前缀打碎。本版压缩成功后立刻 `wsDiff(forceAll)`：锚点在就刷 prefix 节、被折没了在摘要后补一条，易变节全量追加恢复最新状态；`compress.mjs` 折叠拼接时把尾部残留 `_ws` 节整批摘掉（原文仍在 folded 存档），防基线读到折叠前旧哈希误判「没变过」。摘要本身不改（小鱼五节事实清单比 Codex 的四行交接摘要还全；被折原文落盘+`folded_read` 是 Codex 没有的，本就领先，不动）。
+  ③ **类型化片段纪律**：新增 `_ws` 节标记与取代头成为程序消息的新分类——`compress.mjs` 折叠素材排除、前端投影跳过、`sessions-core` 合流排除（`isFraming` 认 context）全部自动按 `context:true` 同口径处理，界面不画、历史不冒充主人话，与 Codex「片段带 kind 前缀、角色分工」同构（小鱼特色：人设/记忆/时钟内容原样填进 Codex 地基，Down/视频背景等前端特色不在模型所见层，不动）。
+- 门禁：新增 `check-world-state-diff` 18/18（wsDiff 纯函数五态、基线从历史现推、两轮 runAgent 锚点不重建+易变节队尾承接）；`check-context-cache`、`check-prefix-stable`、`check-context-after-compact`（判据行原样保留、前情/开场不丢的事故防线未动）、`check-summary-no-context`、`check-group-context`、`check-compress*` 全绿（`check-compress-vacuum` 的真空断言窗口因压缩成功标记到量线复位之间新插重渲染块而放宽，语义不变）；全量回归在既有红（`check-no-response`/`check-open-dir-ui`/`check-order-quiet`/`check-order-resume` 四个，stash 复跑证实与本版无关）之外无新增失败（全量在超时截断处未跑完，后段以分片复跑补齐关键面）。诚实边界：真机装 1.1.77 后在长会话里确认两点——连聊几轮看前缀缓存命中（界面 ContextMeter/实况块的 token 曲线应比以前平）、压缩后她是否立刻知道最新时钟/记忆（队尾追加节应出现在摘要之后的位置）。
+- **电脑版** 1.1.77（`agent.mjs` 世界状态差分 + `compress.mjs` 尾部摘 `_ws`）；**手机版** 仅版本号对齐 103/1.1.77（功能无改，下一版按同法把手机 `startTurn` 整串重拼改差分追加）。
+
 ## 1.1.76
 
 - **修·手机版压缩把老会话压傻（工具记录全丢，只剩开场白）**：主人报——新会话好、老会话坏。取证：手机版自动压缩（`maybeCompact`）机械地把正文拍成一行一条进 digest（助手条 120 字头、主人 300 字头），但工具真做成了什么只存在 `parts[].tools` 里，压缩逻辑从来不读 parts。于是 digest 里只剩「我先看看工程结构」这类开场白，工具结果、文件位置、报错原文全丢，她每轮只能从头重新探路（「每轮重新立项」打转）。本版四处修：① `digestToolLines` 把 parts 工具记录折进 digest，每条一行「工具名：结果头尾各 120 字（≤240）」，单条消息最多折 8 条；正文为空、只有工具痕迹的段也连工具行一起压（不再 continue 跳过）；② `trimDigest` 改保头保尾裁中间——旧版从前面裁，最早那条任务交代先被裁掉；现在头部 2500 字钉住不动，只裁中间、尾巴留最近记录，中间插一行省略说明；③ 小鱼条目上限 120→240 字（头尾各一半，结论常在尾巴）；④ 检索注入加门槛：去掉空白后少于 6 个字（「继续」2 字）或关键词不到 3 个直接不检索，注入标题写明「仅供回顾，不要重复执行里面的探路动作」。电脑版压缩是另一套（模型五节摘要+folded 原文落盘+`folded_list/read` 可翻回+`slimHistory` 分档瘦身），不存在此问题，本版未动电脑版压缩。

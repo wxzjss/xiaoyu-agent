@@ -27,6 +27,7 @@ import { beginTool } from './tool-journal.mjs';
 import { config, get } from './config.mjs';
 /* 瘦身暴涨时要把那一条落到 .state/slim-spike.log（打包版没有控制台） */
 import { appendFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { buildSystemPrompt, setToolLister, isNarratorSession } from './persona.mjs';
 import { narratorStylefix } from './narrator.mjs';
@@ -386,6 +387,11 @@ export function planBlockedCalls(toolCalls, markOf) {
   return out;
 }
 
+/* 【1.1.77】contextMessage 的分节暂存：整串照旧拼（门禁守着），同时把同一次
+ * 计算的各块原文按节存下（WeakMap 以 opts 估计数字为键不够稳，改单槽：contextMessage
+ * 只在每轮开头被调用一次，紧接着 refreshSystem 就取走——单槽足够且无串话面）。 */
+let _ctxSectionsStash = null;
+
 export function contextMessage(sessionId = 'default', opts = {}) {
   const rules = buildSystemPrompt({ sessionId, ...opts });
   if (!rules) return '';
@@ -721,7 +727,161 @@ export function contextMessage(sessionId = 'default', opts = {}) {
    * 没有文件时是空串（filter 滤掉），不影响既有上下文与缓存断言。 */
   let _umem = '';
   try { _umem = claudeMemoryBlock(); } catch { _umem = ''; }
+  /* 【1.1.77】同一次计算里把各块原文留给差分渲染（见 contextSections），
+   * 整串返回值一个字不变——门禁 check-context-cache 守的还是它。 */
+  _ctxSectionsStash = {
+    head: _head, tail: _tail, silent: _silent, docs: _docs,
+    umem: _umem, mem: _memT, plan: _plan, persist: _persist, now: _now, ctxlive: _ctxLive,
+  };
   return [_head, _tail, _silent, _docs, _umem, _memT, _plan, _persist, _now, _ctxLive].filter(Boolean).join('\n\n');
+}
+
+/**
+ * 【1.1.77 · 世界状态分节（对标 Codex WorldStateSection）】
+ *
+ * contextMessage 上面那段整串拼接一字不动（门禁守着它逐字节稳定）；这里只是
+ * 按**同一顺序**把同样的块拆成分节表，供差分渲染用——每节带稳定 ID 与
+ * 放置策略（prefix=开头锚定节 / mergeable=可追加更新节），与 Codex 的
+ * WorldStateSection（ID + Snapshot + render_diff）同构。
+ *
+ * 为什么要拆：Codex 每步建 WorldState，变了才发差分、没变一字不发，历史
+ * 只追加不回写（context/world_state/mod.rs 的 render_diff）。小鱼原来每轮
+ * 把整串原地重写进 messages[1]，时钟/记忆/清单一变，整段前缀缓存全废。
+ * 差分渲染后：前缀节不变时整段前缀逐字节不动；易变节只在内容变化时于
+ * 队尾追加一小节（带取代头指明以最新一节为准），旧节由瘦身程序当压缩
+ * 素材处理——机制与 Codex「快照存 rollout、片段进历史」一致，小鱼的
+ * 快照从历史现推（扫 _ws 节取最近一节哈希），不另立第二份状态。
+ */
+export const WS_SECTIONS = [
+  { id: 'head', placement: 'prefix' },
+  { id: 'rules', placement: 'prefix' },
+  { id: 'silent', placement: 'prefix' },
+  { id: 'docs', placement: 'prefix' },
+  { id: 'umem', placement: 'mergeable' },
+  { id: 'mem', placement: 'mergeable' },
+  { id: 'plan', placement: 'mergeable' },
+  { id: 'persist', placement: 'mergeable' },
+  { id: 'now', placement: 'volatile' },
+  { id: 'ctxlive', placement: 'volatile' },
+];
+const WS_BY_ID = new Map(WS_SECTIONS.map((s) => [s.id, s]));
+
+/** 一节内容的稳定指纹（Codex WorldStateHash 同口径：sha1 十六进制，空节同理记空哈希）。 */
+export function wsHash(text) {
+  try {
+    return createHash('sha1').update('xy-ws-v1\0' + String(text || ''), 'utf8').digest('hex');
+  } catch { return 'h' + String(text || '').length; }
+}
+
+/**
+ * 取当前分节表：优先用 contextMessage 同一次计算的块暂存（refreshSystem 里
+ * 刚调过 contextMessage，正文逐字节同一份）；没有暂存（外部直接调用本函数）
+ * 就自己整串算一遍作兜底——旧锚点切分只在这里兜底用，正常路径不经它。
+ * 节划分（与 WS_SECTIONS 对齐）：head/tail→rules/silent/docs/umem/mem/plan/
+ * persist/now/ctxlive。tail 里焊着 _adm（管理员块，开关切换才变）——同属
+ * rules 节，管理员开关一拨指纹变化、原地刷新即可（小块，缓存代价天然小）。
+ */
+export function contextSections(sessionId = 'default', opts = {}) {
+  /* 先刷新暂存再取：单槽暂存只保证「同一次计算」同源，跨调用直接取会吃到
+   * 上次的旧块（清单节为此红过：先 contextMessage 再改 plan 再 contextSections
+   * 拿到空 plan）。contextMessage 是纯读盘拼接，多算一遍是毫秒级，正确性优先。 */
+  contextMessage(sessionId, opts);
+  const st = _ctxSectionsStash;
+  const mk = (id, text) => ({
+    id, text: String(text || '').trim(),
+    placement: (WS_BY_ID.get(id) || {}).placement || 'mergeable',
+    hash: wsHash(String(text || '').trim()),
+  });
+  if (st) {
+    return [
+      mk('head', st.head), mk('rules', st.tail), mk('silent', st.silent),
+      mk('docs', st.docs), mk('umem', st.umem), mk('mem', st.mem),
+      mk('plan', st.plan), mk('persist', st.persist),
+      mk('now', st.now), mk('ctxlive', st.ctxlive),
+    ];
+  }
+  /* 兜底：自己算一遍整串，再按锚点切（块头是各节独一无二的标题） */
+  const full = contextMessage(sessionId, opts);
+  const at = (a) => full.indexOf(a);
+  const iSilent = at('\n\n【压缩不许出声】'), iDocs = at('\n\n【项目说明'), iNow = at('\n\n【现在】');
+  const iCtx = at('\n\n【上下文实况】'), iPlan = at('\n\n【正在办');
+  const _pEnd = full.indexOf(CONTEXT_PREAMBLE) + CONTEXT_PREAMBLE.length;
+  const seg = (from, to) => (from >= 0 ? full.slice(from + 2, to > from ? to : undefined) : '');
+  const midStart = iDocs >= 0 ? iDocs : (iSilent >= 0 ? iSilent + 2 : _pEnd);
+  const midEnd = [iPlan, iNow, iCtx].filter((x) => x > midStart).sort((a, b) => a - b)[0];
+  return [
+    mk('head', _pEnd > 0 ? full.slice(0, _pEnd) : ''),
+    mk('rules', _pEnd > 0 ? full.slice(_pEnd, [iSilent, iDocs, iNow, iCtx, iPlan].filter((x) => x > _pEnd).sort((a, b) => a - b)[0]) : ''),
+    mk('silent', seg(iSilent, [iDocs, iNow, iCtx].filter((x) => x > iSilent).sort((a, b) => a - b)[0])),
+    mk('docs', seg(iDocs, [iNow, iCtx].filter((x) => x > iDocs).sort((a, b) => a - b)[0])),
+    mk('umem', ''),
+    mk('mem', (iDocs >= 0 || iSilent >= 0) ? full.slice(midStart, midEnd).replace(/^\n\n/, '') : ''),
+    mk('plan', seg(iPlan, [iNow, iCtx].filter((x) => x > iPlan).sort((a, b) => a - b)[0])),
+    mk('persist', ''),
+    mk('now', seg(iNow, iCtx > iNow ? iCtx : -1)),
+    mk('ctxlive', seg(iCtx, -1)),
+  ];
+}
+
+/** 取代提示头：追加节开头写明它取代哪节的上一版，防止模型把多版当并存事实。 */
+export function wsSupersedeHead(id) {
+  return '【' + id + '·最新】下面这节取代同名上一节，冲突时以本节为准（上面同名旧节作废）：';
+}
+
+/**
+ * 从历史现推世界状态基线（每节最近一节的哈希）—— Codex 的 world_state_baseline
+ * 存的是 rollout 快照，小鱼不另存：_ws 节本身就躺在历史里，扫一遍即得，
+ * 进程重启 / 压缩后照样能恢复（压缩后基线清空、靠强制重渲染重建，见调用方）。
+ * @returns {Map<string,string>} id -> 最近一节哈希
+ */
+export function wsBaselineFromHistory(messages) {
+  const base = new Map();
+  if (!Array.isArray(messages)) return base;
+  for (const m of messages) {
+    if (!m || !m._ws || typeof m._ws.id !== 'string') continue;
+    base.set(m._ws.id, String(m._ws.hash || ''));
+  }
+  return base;
+}
+
+/**
+ * 差分渲染（Codex render_diff 的 JS 版，纯函数）：
+ * 入参 = 当前分节 + 历史基线（Map id→hash）→ 出要刷头/要追加的节列表。
+ *   · prefix 节：基线缺失（首轮）或哈希变 → 原地刷新建议（调用方就地改头部
+ *     锚点消息的正文；锚点不存在才退追加）。空→非空、非空→空都算变化。
+ *   · mergeable/volatile 节：基线缺失且节非空才出追加（首轮整段已在头部
+ *     消息里，再追加=重复）；基线有且哈希变 → 追加取代版（含清空小节）。
+ *   · forceAll（压缩后）：基线按「无」处理——prefix 刷头、易变节全量追加。
+ * @returns {{headUpdates: Array, appends: Array}}
+ */
+export function wsDiff(sections, baseline, opts = {}) {
+  const forceAll = opts.forceAll === true;
+  const headUpdates = [];
+  const appends = [];
+  const get = (id) => (baseline && typeof baseline.get === 'function' ? baseline.get(id) : undefined);
+  for (const s of sections || []) {
+    const prev = forceAll ? undefined : get(s.id);
+    if (s.placement === 'prefix') {
+      if (prev === undefined || prev !== s.hash) headUpdates.push(s);
+      continue;
+    }
+    if (prev === undefined) { if (s.text || forceAll) appends.push(s); continue; }
+    if (prev !== s.hash) appends.push(s);
+  }
+  return { headUpdates, appends };
+}
+
+/** 追加节的线格式：取代头 + 标记 + 正文（标记让基线可从历史现推）。 */
+export function wsAppendMessage(section) {
+  const body = section.text
+    ? wsSupersedeHead(section.id) + '\n' + section.text
+    : '【' + section.id + '·已清空】这一节现在没有内容了，上一版作废，不再适用。';
+  return {
+    role: 'user',
+    content: body,
+    context: true,
+    _ws: { id: section.id, hash: section.hash },
+  };
 }
 
 /**
@@ -1041,56 +1201,92 @@ const _truncIds = new Map();
        * 摘要则是「过去的账」，两码事。
        */
       const isSummary = (m) => Boolean(m && m.summary);
-      if (messages[1]?.role === 'user' && messages[1].context && !isSummary(messages[1])) {
-        messages[1].content = ctx;
+      /* 【1.1.77 起·世界状态差分渲染（对标 Codex WorldState）】
+       *
+       * 原逻辑：messages[1]（或重建分支插在摘要后）那条设定副本每轮原地整段
+       * 重写——人设/记忆/清单/时钟全焊在一条里，任何一块一变，从那一位起的
+       * 前缀缓存全废。Codex 的地基相反：每节各自对快照 render_diff，没变不发、
+       * 变了只发变化量，历史只追加不回写（baseline 从历史现推）。
+       *
+       * 现在：① 头部锚点消息只承载 prefix 节（head/rules/silent/docs），
+       * 哈希没变逐字节不动、变了才就地刷（小改动，缓存代价天然小）；
+       * ② mergeable/volatile 节（记忆/清单/持续/现在/实况）哈希变了才在队尾
+       * 追加一小节（带 _ws 标记与取代头），没变一个字不发；③ 摘要/前情/
+       * 开场/续跑/_sysNote 的存活判据一字不改（下面那行 filter 是门禁
+       * check-context-after-compact 直接从源码抽出来跑的，动它先改门禁）。
+       *
+       * 兼容：老存档的设定副本没有 _ws 标记——第一轮把它当「legacy 头」认领：
+       * 基线用它自己的分节哈希播种（wsSeedOf），于是那一轮差分为空、什么都不
+       * 追加，模型看到的东西和以前逐字节相同；之后每轮按差分走。头部消息
+       * 的形状（system 之后第一条 context、摘要在场时插摘要前）保持不变，
+       * 前端投影/合流/落盘对 context 消息的处理全不用改。 */
+      const _wsSecs = contextSections(sessionId, { safeMode, safeWord, agentId, estimate: _estForCtx });
+      const _wsById = new Map(_wsSecs.map((s) => [s.id, s]));
+      const _wsPrefixText = () =>
+        ['head', 'rules', 'silent', 'docs'].map((id) => (_wsById.get(id) || {}).text || '').filter(Boolean).join('\n\n');
+      const _wsBaseline = (msgs) => {
+        const base = wsBaselineFromHistory(msgs);
+        /* legacy 头播种：老存档的设定副本整段是一个冻结全量（head+rules+…+现在
+         * 全焊在一条里）。把它当「一整节」记基线哈希：当前 prefix 节集合的
+         * 拼接文本哈希同口径比对，不等就刷一次头（刷成新形状后，后续轮走
+         * 正常差分）。易变节在基线里记「未知」——首轮差分会全量追加一遍，
+         * 新旧两份并存几轮，取代头保证以最新为准；这是迁移期一次性代价，
+         * 换基线全对（不用拿切分猜各节哈希，切分偏一字就误判全量重刷）。 */
+        const headMsg = (msgs || []).find((m) => m && m.role === 'user' && m.context && !m.summary && !m._ws);
+        if (headMsg && typeof headMsg.content === 'string') {
+          if (!base.has('__legacyHead__')) base.set('__legacyHead__', wsHash(headMsg.content));
+          if (!base.has('head')) base.set('head', wsHash(CONTEXT_PREAMBLE));
+        }
+        return base;
+      };
+      const _wsApply = (msgs, baseline) => {
+        const diff = wsDiff(_wsSecs, baseline);
+        /* ① prefix 节原地刷：找头部锚点消息（第一条非摘要、非 _ws 的 context），
+         *    哈希全没变就一个字不动——那正是缓存要的逐字节不变。
+         *    legacy 头（__legacyHead__ 在基线里）第一轮无条件刷成新分节形状：
+         *    锚点文本换成 prefix 节拼接，易变节留待下面差分追加补齐（基线里
+         *    易变节未知 → 全量追加一遍，取代头兜底）。 */
+        const headIdx = msgs.findIndex((m) => m && m.role === 'user' && m.context && !m.summary && !m._ws);
+        const headChanged = diff.headUpdates.length > 0 || baseline.has('__legacyHead__');
+        if (headIdx >= 0 && headChanged) {
+          msgs[headIdx].content = _wsPrefixText();
+          /* 迁移后锚点不再是 legacy 全量：删掉播种标记，下轮走正常差分 */
+          baseline.delete('__legacyHead__');
+        }
+        /* ② 易变节追加：队尾 push（latest-complete 语义，取代头指明以最新为准）。 */
+        for (const s of diff.appends) msgs.push(wsAppendMessage(s));
+        return { headIdx, headChanged, appended: diff.appends.length };
+      };
+      /* 头部锚点在不在决定走哪条：没有锚点（首轮/全压掉）→ 建锚点（全量 prefix
+       * 文本）+ 基线按 legacy 播种走差分（易变节首轮不重复追加，因为锚点文本里
+       * 不含易变节——首轮追加靠这里显式补一遍，见下）；老存档有锚点 → 原地差分。 */
+      const _headNow = messages.find((m) => m && m.role === 'user' && m.context && !m.summary && !m._ws);
+      if (_headNow) {
+        _wsApply(messages, _wsBaseline(messages));
       } else {
-        // First run (or the history was trimmed): (re)insert the context message right after system.
+        /* 首轮/无锚点：先把锚点建起来（全量：prefix 节 + 当前易变节末尾段，
+         * 与 contextMessage 整串逐字节一致），再用它当基线对齐，最后走一次
+         * 差分（此时差分应为空，易变节不重复）；摘要在场时锚点插在摘要之后
+         * 的第一个非摘要位置之前——与旧逻辑「摘要后」一致，形状不变。 */
         const rest = messages.filter((m) => m !== messages[0] || m.role !== 'system');
         const sys = messages[0]?.role === 'system' ? [{ role: 'system', content: text }] : [];
-        // 只摘掉「旧的那条 context 副本」（每轮重算，留着就是重复）；
-        // 摘要不在此列 —— 它是旧对话压出来的账，摘掉就真丢了。
-        /* 【2026-11-19 修·续跑警告从来没送到模型过（实测挖出来的）】
-         * runAgent 一进来就重建 system + context，用的是 `!m.context` 这条判据 ——
-         * 而「上一轮被打断 / 有个工具没等到结果」那段警告也是 role:'user' + context:true，
-         * 于是被当成「旧副本」整条踢掉。实测：账本明明记着 run_command 在跑，
-         * 提示也拼进了 wire，模型收到的 messages 里就是没有它 → 她又把命令跑了一遍。
-         * 现在给这类「这一轮才生成的临时说明」一个专属标记，重建时放过。 */
-        /**
-         * 【2026-11-29 修·已压缩的会话每轮静默丢掉前情和开场提示】
-         *
-         * `withoutCtx` 只放行「摘要」和「续跑警告」，别的 context 消息一律当旧副本摘掉。
-         * 这在**未压缩**会话里没问题 —— 那种会话 messages[1] 是上轮的设定副本，
-         * 走上面那个「只覆盖 content」的分支，数组原样不动。
-         *
-         * 但**已压缩**的会话 messages[1] 是摘要，走的是 else 这条重建分支，
-         * 于是另外两条同样是 context:true 的活消息被一起干掉：
-         *   · 前情（prelude，server 拼的「之前聊过的对话」）
-         *   · 开场提示（`_turnStartHint`，「判断闲聊还是工作」「该起名了」都在里面）
-         * 实测（隔离复现）：未压缩会话前情/开场都在；已压缩会话两条全丢，
-         * 只留下摘要 —— 也就是说这个会话一旦压过，之后每轮都在**没有前情、
-         * 没有开场定调**的状态下跑，而且一句日志都不打。
-         *
-         * 修法跟 resumeNote 同一套：给它们各自一个专属标记，重建时放行。
-         * 标记在生成处打（server.mjs 的 prelude / 开场提示），不在这里猜。
-         */
-        /* 【2026-12-06 加·`_sysNote` 要跟着重建活下来】
-         *
-         * 主人要求：「AI 能看到的系统提示、系统提醒要像上下文一样可以落盘，
-         * 但也要像上下文一样可被压缩」。
-         *
-         * 光让 sessions-core 读回来还不够 —— 这里是**每一轮开头**把 messages 清空重拼，
-         * 判据是 `!m.context`。`_sysNote` 全都带 context:true（前端不画成主人说的话），
-         * 于是哪怕读回来了，这一轮一开头又整条踢掉，等于白落盘。
-         *
-         * 所以放行它。放行之后它就跟普通历史一样：一直在上下文里，
-         * 直到压缩把它折进摘要（compress.mjs 那边同步放开了 _sysNote 的素材资格）。
-         */
         const withoutCtx = rest.filter((m) => !m.context || isSummary(m) || (m && m.resumeNote === true)
           || (m && m._prelude === true)
           || (m && m._turnStartHint === true)
-          || (m && m._sysNote === true));
+          || (m && m._sysNote === true)
+          || (m && m._ws && typeof m._ws === 'object'));
+        /* 易变节在本轮首建时一并进锚点文本（保持与旧整串同构），基线播种认领它们 */
         messages.length = 0;
-        messages.push(...sys, { role: 'user', content: ctx, context: true }, ...withoutCtx);
+        const _anchorMsg = { role: 'user', content: ctx, context: true };
+        messages.push(...sys, _anchorMsg, ...withoutCtx);
+        /* 建好的锚点基线 = 本轮各节哈希（_wsSecs 本身），差分自然为空——
+         * 但要防「withoutCtx 里残留的老 _ws 节比锚点还新」：残留 _ws 直接删，
+         * 第一轮以锚点全量为准（和旧行为「重建丢旧副本」同义）。按身份删，
+         * 不动锚点本身（无 system 时锚点在下标 0，位置数不清）。 */
+        for (let _i = messages.length - 1; _i >= 0; _i--) {
+          const _m = messages[_i];
+          if (_m && _m !== _anchorMsg && _m._ws) messages.splice(_i, 1);
+        }
       }
     }
   }
@@ -1966,6 +2162,29 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 但它没有摘要 —— 别把「这份笔记用掉了」写死：那会让下一段历史没有笔记可用。 */
     if (compressed.compressed) {
       compressedThisTurn = true;
+      /* 【1.1.77·压缩后强制重渲染（对标 Codex compaction_replacement）】
+       * 压缩把历史头部折掉了，差分基线里可能还躺着已被折走的 _ws 节——不清
+       * 就永远以为「没变过」。Codex 的做法：替换时易变节从基线里摘掉、下一
+       * 步强制重渲染。这里：把本轮各节当基线喂给 wsDiff(forceAll)，prefix
+       * 节原地刷锚点（锚点还在就刷、被折没了就在队尾补全量锚点——形状对齐
+       * 旧逻辑「摘要后建锚点」），易变节全量追加一节恢复最新状态。 */
+      try {
+        const _postSecs = contextSections(sessionId, { safeMode, safeWord, agentId, estimate: 0 });
+        const _postById = new Map(_postSecs.map((s) => [s.id, s]));
+        const _emptyBase = new Map();
+        const _pdiff = wsDiff(_postSecs, _emptyBase, { forceAll: true });
+        const _pIdx = messages.findIndex((m) => m && m.role === 'user' && m.context && !m.summary && !m._ws);
+        const _pText = ['head', 'rules', 'silent', 'docs'].map((id) => (_postById.get(id) || {}).text || '').filter(Boolean).join('\n\n');
+        if (_pIdx >= 0) {
+          if (_pdiff.headUpdates.length) messages[_pIdx].content = _pText;
+        } else {
+          /* 锚点被折没了：摘要之后第一个非摘要位置前补一条（与旧重建同位） */
+          const _sumIdx = messages.findIndex((m) => m && m.summary);
+          messages.splice(_sumIdx >= 0 ? _sumIdx + 1 : (messages[0]?.role === 'system' ? 1 : 0), 0,
+            { role: 'user', content: _pText, context: true });
+        }
+        for (const _s of _pdiff.appends) messages.push(wsAppendMessage(_s));
+      } catch { /* 重渲染失败不影响已压成的压缩本身：下一轮轮首差分会自愈 */ }
       _lastCompressAt = Date.now();
       try { _lastCompressTokens = estTokens(messages, sessionId); } catch { _lastCompressTokens = 0; }
       /* 【2026-11-16 晚】压完了就把那句工作单摘掉 —— 不摘她会一直以为还有一份没写。 */

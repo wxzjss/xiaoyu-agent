@@ -1399,7 +1399,12 @@ export async function compressHistory({
   }
 
   const old = messages.slice(start, cut);
-  const tail = messages.slice(cut);
+  /* 【1.1.77·世界状态节不进折叠尾巴】_ws 节是差分追加的易变状态切片
+   *（时钟/记忆/清单最新值）——折叠后 agent.mjs 会用 forceAll 全量重渲染
+   * 一份最新的，这里把尾巴里残留的旧 _ws 节整批摘掉：留着只会让基线从
+   * 历史现推时读到折叠前的旧哈希、误判「没变过」而漏发更新。被折走的
+   * 原文仍在 folded/ 存档里，一字不丢。 */
+  const tail = messages.slice(cut).filter((m) => !(m && m._ws));
 
   /**
    * 【让她自己写摘要 —— 2026-10-30】

@@ -272,10 +272,10 @@ public final class ToolLoop {
                 if (cancel.cancelled()) throw new CancelledException();
                 JSONObject call = toolCalls.optJSONObject(i);
                 if (call == null) continue;
-                String id = call.optString("id", "call_" + i);
+                String id = optStringOr(call, "id", "call_" + i);
                 JSONObject fn = call.optJSONObject("function");
-                String name = fn == null ? "" : fn.optString("name", "");
-                String rawArgs = fn == null ? "{}" : fn.optString("arguments", "{}");
+                String name = fn == null ? "" : optStringOr(fn, "name", "");
+                String rawArgs = fn == null ? "{}" : optStringOr(fn, "arguments", "{}");
 
                 if (executed >= MAX_CALLS) {
                     /* 超额的调用也得各回一条 tool 消息，不然协议上数量对不上 */
@@ -450,7 +450,11 @@ public final class ToolLoop {
                     if (thinking != null) thinking.onThought(thought);
                 }
                 JSONArray tc = msg == null ? null : msg.optJSONArray("tool_calls");
-                if (tc != null) for (int i = 0; i < tc.length(); i++) outCalls.put(tc.optJSONObject(i));
+                if (tc != null) for (int i = 0; i < tc.length(); i++) {
+                    JSONObject c = tc.optJSONObject(i);
+                    /* 非流式整包同样可能带 JSON null 字段——入 outCalls 前归一（1.1.71） */
+                    if (c != null && normalizeCall(c)) outCalls.put(c);
+                }
                 if (!text.isEmpty()) progress.onText(text);
                 return text;
             }
@@ -498,12 +502,10 @@ public final class ToolLoop {
             line = reader.readLine();
         }
 
-        /* 把分片拼回完整的 tool_calls */
+        /* 把分片拼回完整的 tool_calls：出门前统一 normalizeCall 归一
+         * （JSON null / 字面 "null" 污染在这一关清掉，修不好丢弃——1.1.71）。 */
         for (JSONObject call : calls.values()) {
-            if (call.optJSONObject("function") != null
-                    && !call.optJSONObject("function").optString("name").isEmpty()) {
-                outCalls.put(call);
-            }
+            if (normalizeCall(call)) outCalls.put(call);
         }
         return content.toString();
     }
@@ -526,20 +528,21 @@ public final class ToolLoop {
             JSONObject target = acc.get(index);
             if (target == null) {
                 target = new JSONObject().put("index", index)
-                        .put("id", shard.optString("id", "call_" + index))
+                        .put("id", optStringOr(shard, "id", "call_" + index))
                         .put("type", "function")
                         .put("function", new JSONObject().put("name", "").put("arguments", ""));
                 acc.put(index, target);
             }
-            String id = shard.optString("id", "");
+            String id = optStringOr(shard, "id", "");
             if (!id.isEmpty()) target.put("id", id);
             JSONObject fnShard = shard.optJSONObject("function");
             if (fnShard == null) continue;
             JSONObject fn = target.getJSONObject("function");
-            String name = fnShard.optString("name", "");
-            if (!name.isEmpty()) fn.put("name", name);
-            String args = fnShard.optString("arguments", "");
-            if (!args.isEmpty()) fn.put("arguments", fn.optString("arguments", "") + args);
+            String name = optStringOr(fnShard, "name", "");
+            /* 空名和字面 "null" 都不覆盖已有真名（见 optStringOr 注释，1.1.71） */
+            if (!name.isEmpty() && !"null".equals(name)) fn.put("name", name);
+            String args = optStringOr(fnShard, "arguments", "");
+            if (!args.isEmpty()) fn.put("arguments", optStringOr(fn, "arguments", "") + args);
         }
     }
 
@@ -579,6 +582,54 @@ public final class ToolLoop {
         if (o == null) return "";
         Object v = o.opt(field);
         return v instanceof String ? (String) v : "";
+    }
+
+    /**
+     * 【1.1.71 修·JSON null 读成字符串 "null"】
+     * Android JSONObject.optString(key, fallback) 在值是 JSONObject.NULL 时返回
+     * 字面量 "null"（不是 fallback、也不是 Java null）。流式 tool_calls 里后续分片
+     * 常把 name/arguments/id 写成 JSON null，于是真工具名被 "null" 盖掉、参数被
+     * 拼成以 null 开头的坏 JSON，界面显示「工具：null / 没有这个工具(null)」。
+     * 这里统一归一：非 String、JSONObject.NULL、字面 "null" 一律当作没有该字段。
+     */
+    private static String optStringOr(JSONObject o, String field, String fallback) {
+        if (o == null) return fallback == null ? "" : fallback;
+        Object v = o.opt(field);
+        if (!(v instanceof String)) return fallback == null ? "" : fallback;
+        String s = (String) v;
+        if ("null".equals(s)) return fallback == null ? "" : fallback;
+        return s;
+    }
+
+    /** 去掉被 JSON null 分片拼到参数开头的字面 "null" 段（只剥头部，不动参数正文里合法的 null 值）。 */
+    private static String stripNullPrefix(String s) {
+        if (s == null) return "{}";
+        String t = s;
+        while (t.startsWith("null")) t = t.substring(4);
+        String trimmed = t.trim();
+        return trimmed.isEmpty() ? "{}" : t;
+    }
+
+    /**
+     * 【1.1.71】把一条完整 tool_call 归一：id/function.name/function.arguments
+     * 里的 JSON null 与字面 "null" 全部清掉。返回 true 表示这条归一后可用
+     * （function.name 是非空真名）；false 表示丢弃（不许再往执行段/界面送
+     * 「工具：null」）。流式拼分片出门前与非流式整包入 outCalls 前各走一遍。
+     */
+    private static boolean normalizeCall(JSONObject call) {
+        try {
+            JSONObject fn = call.optJSONObject("function");
+            if (fn == null) return false;
+            String name = optStringOr(fn, "name", "");
+            if (name.isEmpty() || "null".equals(name)) return false;
+            fn.put("name", name);
+            fn.put("arguments", stripNullPrefix(optStringOr(fn, "arguments", "{}")));
+            String id = optStringOr(call, "id", "");
+            if (!id.isEmpty()) call.put("id", id);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /* ─────────────── 工具执行 ─────────────── */

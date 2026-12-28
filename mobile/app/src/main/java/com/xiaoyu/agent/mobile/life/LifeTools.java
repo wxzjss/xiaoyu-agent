@@ -59,8 +59,13 @@ public final class LifeTools {
     /**
      * @param askLocation 没位置权限时界面层用来弹窗请主人授权的回调（可为 null）
      */
+    /**
+     * 【1.1.72 改】askLocation 由 Runnable 升为「请求并等结果」：
+     * 没权限时界面层弹窗请主人授权、等主人点完才返回 true/false；
+     * 拿到权限本次就接着定位/查天气，不再让模型等主人点完再重调一次。
+     */
     public static List<com.xiaoyu.agent.mobile.net.ToolRegistry.Tool> tools(
-            final Context ctx, final Runnable askLocation) {
+            final Context ctx, final java.util.function.BooleanSupplier askLocation) {
         List<com.xiaoyu.agent.mobile.net.ToolRegistry.Tool> list = new ArrayList<>();
 
         list.add(new ToolSpec() {
@@ -87,7 +92,7 @@ public final class LifeTools {
             public JSONObject definition() {
                 return com.xiaoyu.agent.mobile.net.ToolRegistry.define("get_weather",
                         "查实时天气（地点、天气状况、气温、体感、湿度、风速，中文）。"
-                                + "city 留空 = 按你现在的位置查：优先用手机定位（GPS/网络，需要位置权限，没给会弹窗请主人授权），"
+                                + "city 留空 = 按你现在的位置查：优先用手机定位（GPS/网络，需要位置权限，没给会代主人弹窗请求并等主人点完），"
                                 + "定不到才退回按公网 IP 估城市（可能偏到别的城市，结果里会写明是估算）；"
                                 + "也可以传城市名（中文或拼音都行，如 上海 / Shanghai）查指定城市。数据来源 wttr.in，需要联网。",
                         com.xiaoyu.agent.mobile.net.ToolRegistry.props(
@@ -107,7 +112,7 @@ public final class LifeTools {
             public JSONObject definition() {
                 return com.xiaoyu.agent.mobile.net.ToolRegistry.define("get_location",
                         "看主人现在在哪：优先用手机 GPS/网络定位拿精确坐标（纬度、经度、精度多少米、反查到的地址）。"
-                                + "没给位置权限时，手机屏幕上会弹出授权提示请主人给；给了之后再调一次就能拿到米级位置。"
+                                + "没给位置权限时，会代主人弹窗请求定位权限并等主人点完；主人给了，本次就直接拿到米级位置。"
                                 + "如果系统定位没开或暂时定不到，会退回按公网 IP 估的城市级位置，并明确标注误差量级。",
                         com.xiaoyu.agent.mobile.net.ToolRegistry.props(),
                         new String[0]);
@@ -163,7 +168,7 @@ public final class LifeTools {
      *   · 定不到（定位开关关/室内没信号）→ 才退回按公网 IP 估，并写明「估算，可能偏」。
      * 传了 city 就照旧按城市名查。
      */
-    private static String weather(Context ctx, String city, Runnable askLocation) {
+    private static String weather(Context ctx, String city, java.util.function.BooleanSupplier askLocation) {
         String c = city == null ? "" : city.trim();
         try {
             if (c.isEmpty()) {
@@ -173,12 +178,23 @@ public final class LifeTools {
                         == PackageManager.PERMISSION_GRANTED;
                 Location fix = deviceFix(ctx);
                 if (fix == null && !fine && !coarse) {
+                    // 【1.1.72 改】代主人请求定位并等结果；给了就当场接着定位查天气
+                    boolean grantedNow = false;
                     if (askLocation != null) {
-                        try { askLocation.run(); } catch (Throwable ignored) {}
+                        try { grantedNow = askLocation.getAsBoolean(); } catch (Throwable ignored) {}
                     }
-                    return "失败：还没拿到位置权限，读不到手机定位，不知道主人现在在哪个城市。"
-                            + "手机屏幕上已经弹出授权提示，主人点「允许」后再调一次 get_weather 就行；"
-                            + "主人要是不想给权限，就把城市名传给 city（如 city=上海）按城市查。";
+                    if (grantedNow) {
+                        fix = deviceFix(ctx);
+                        fine = ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                                == PackageManager.PERMISSION_GRANTED;
+                        coarse = ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                == PackageManager.PERMISSION_GRANTED;
+                    }
+                    if (fix == null && !fine && !coarse) {
+                        return "失败：还没拿到位置权限，读不到手机定位，不知道主人现在在哪个城市。"
+                                + "刚才已经代主人发起了定位授权请求，但主人这次没给（或正在等另一个授权处理完）。"
+                                + "不用反复重调：主人不想给权限，就把城市名传给 city（如 city=上海）按城市查。";
+                    }
                 }
                 if (fix != null) {
                     String place = addressName(ctx, fix.getLatitude(), fix.getLongitude());
@@ -236,18 +252,29 @@ public final class LifeTools {
 
     /* ─────────────────────── get_location ─────────────────────── */
 
-    private static String location(Context ctx, Runnable askLocation) {
+    private static String location(Context ctx, java.util.function.BooleanSupplier askLocation) {
         boolean fine = ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
         boolean coarse = ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
         if (!fine && !coarse) {
+            // 【1.1.72 改】代主人请求定位并等结果；给了就当场接着定位
+            boolean grantedNow = false;
             if (askLocation != null) {
-                try { askLocation.run(); } catch (Throwable ignored) {}
+                try { grantedNow = askLocation.getAsBoolean(); } catch (Throwable ignored) {}
             }
-            return "失败：还没拿到位置权限，读不到手机定位。手机屏幕上已经弹出授权提示，"
-                    + "主人点「去开启」并允许「精确位置」后，再调一次 get_location 就行。\n"
-                    + "（主人要是不想给权限，也可以先用 get_weather 按城市查天气。）";
+            if (grantedNow) {
+                fine = ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+                coarse = ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+            }
+            if (!fine && !coarse) {
+                return "失败：还没拿到位置权限，读不到手机定位。"
+                        + "刚才已经代主人发起了定位授权请求，但主人这次没给（或正在等另一个授权处理完），所以读不到。\n"
+                        + "不用反复重调 get_location：主人随后明确同意给权限后可以再试；"
+                        + "不想给权限的话，也可以先用 get_weather 按城市查天气。";
+            }
         }
 
         Location best = deviceFix(ctx);

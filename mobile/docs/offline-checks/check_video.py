@@ -142,7 +142,7 @@ check("F6", "seq" in ivf and ">>>=" in ivf and "byte[16]" in ivf,
       "序号 IV 按 HLS 规范大端 16 字节", "ivForSeq 不是大端序号")
 
 # G. 接线
-check("G1", "VideoTools.tools(this, this::askAllFilesAccess)" in src,
+check("G1", "VideoTools.tools(this, this::askAllFilesAccessAndWait)" in src,
       "注册表挂了视频工具并传授权回调", "LocalChatActivity 没注册 VideoTools")
 check("G2", "手机看视频能力" in src and "video_sheet" in src and "video_frame" in src,
       "系统提示写明了看视频能力与步骤", "系统提示没写视频能力")
@@ -150,7 +150,7 @@ check("G3", "看视频图版" in loop and "download_hls" in loop,
       "ToolLoop 过程行有视频工具人话摘要", "ToolLoop 摘要缺视频工具")
 check("G4", 'case "ts": return "video/mp2t"' in src,
       ".ts 导出 MIME 为 video/mp2t", "mimeOfName 缺 .ts")
-check("G5", "VideoTools.downloadHls(c, urlStr.trim(), pathArg)" in mf and ".m3u8" in mf,
+check("G5", "VideoTools.downloadHls(c, urlStr.trim(), pathArg, askAccess)" in mf and ".m3u8" in mf,
       "download_file 遇到 .m3u8 自动转 HLS 下载", "MobileFiles.download 没转 m3u8")
 
 # H. 没有为此新增权限

@@ -114,11 +114,14 @@ check("E2", "offset" in rd and "limitChars" in rd and "InputStreamReader" in rd,
       "read_file 按 offset 分块流式读", "read_file 没做分块")
 
 # F. 界面弹窗
-ask = body_of(raw, "askAllFilesAccess")
-check("F1", "ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" in ask
-      and "WRITE_EXTERNAL_STORAGE" in ask and "REQ_STORAGE_PERM" in ask,
-      "弹窗去系统所有文件访问页 + 旧系统运行时权限", "askAllFilesAccess 实现不全")
-check("F2", "MobileFiles.tools(this, this::askAllFilesAccess)" in src,
+# 【1.1.72 改】工具路走等结果版；body_of 截的是 askAllFilesAccessAndWait 本体
+ask = body_of(raw, "askAllFilesAccessAndWait")
+check("F1", "ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" in body_of(raw, "showFilesAccessDialog")
+      and "WRITE_EXTERNAL_STORAGE" in ask and "REQ_STORAGE_PERM" in ask
+      and "releasePendingPerm" in body_of(raw, "showFilesAccessDialog"),
+      "工具路等结果 + 弹窗去系统所有文件访问页 + 旧系统运行时权限",
+      "askAllFilesAccessAndWait/showFilesAccessDialog 实现不全")
+check("F2", "MobileFiles.tools(this, this::askAllFilesAccessAndWait)" in src,
       "注册文件工具时传入了授权弹窗回调", "tools 没传 askAllFilesAccess")
 check("F3", "REQ_STORAGE_PERM" in body_of(raw, "onRequestPermissionsResult"),
       "权限回调接住 REQ_STORAGE_PERM", "onRequestPermissionsResult 没接 REQ_STORAGE_PERM")

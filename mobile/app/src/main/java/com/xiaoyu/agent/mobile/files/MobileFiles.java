@@ -262,8 +262,14 @@ public final class MobileFiles {
     /**
      * @param askAccess 没权限时界面层用来弹窗请主人授权的回调（可为 null）
      */
+    /**
+     * 【1.1.72 改】askAccess 由 Runnable 升为「请求并等结果」：
+     * 没权限时界面层弹窗请主人授权、等主人点完（或 120 秒超时）才返回 true/false；
+     * 拿到权限本次调用当场接着干，不再让模型等主人开完再重调一次。
+     * 返回 false 的分两种：主人明确拒绝/本次不给，或正有另一个权限请求在等（撞车）。
+     */
     public static List<com.xiaoyu.agent.mobile.net.ToolRegistry.Tool> tools(
-            final Context ctx, final Runnable askAccess) {
+            final Context ctx, final java.util.function.BooleanSupplier askAccess) {
         List<com.xiaoyu.agent.mobile.net.ToolRegistry.Tool> list = new ArrayList<>();
 
         list.add(new ToolSpec() {
@@ -284,8 +290,7 @@ public final class MobileFiles {
             public String run(JSONObject args) throws Exception {
                 String path = args.optString("path", "");
                 if (!TextUtil.isEmpty(path) && !hasAllFilesAccess(ctx) && path.trim().startsWith("/")) {
-                    notifyAsk(askAccess);
-                    return noAccessMsg(path);
+                    if (!ensureAccess(askAccess)) return noAccessRefusedMsg(path);
                 }
                 return list(ctx, path);
             }
@@ -309,8 +314,9 @@ public final class MobileFiles {
             public String run(JSONObject args) throws Exception {
                 String base = args.optString("base", "");
                 if (!hasAllFilesAccess(ctx)) {
-                    notifyAsk(askAccess);
-                    return noAccessMsg(TextUtil.isEmpty(base) ? sharedRoot().getAbsolutePath() : base);
+                    if (!ensureAccess(askAccess)) {
+                        return noAccessRefusedMsg(TextUtil.isEmpty(base) ? sharedRoot().getAbsolutePath() : base);
+                    }
                 }
                 return search(ctx, args.optString("query", ""), base);
             }
@@ -337,8 +343,7 @@ public final class MobileFiles {
             public String run(JSONObject args) throws Exception {
                 String path = args.optString("path", "");
                 if (!hasAllFilesAccess(ctx) && path.trim().startsWith("/")) {
-                    notifyAsk(askAccess);
-                    return noAccessMsg(path);
+                    if (!ensureAccess(askAccess)) return noAccessRefusedMsg(path);
                 }
                 long offset = Math.max(0, args.optLong("offset", 0));
                 int limit = (int) Math.max(1, Math.min(READ_CHUNK_CHARS * 2, args.optLong("limit", READ_CHUNK_CHARS)));
@@ -367,8 +372,7 @@ public final class MobileFiles {
             public String run(JSONObject args) throws Exception {
                 String path = args.optString("path", "");
                 if (!hasAllFilesAccess(ctx) && path.trim().startsWith("/")) {
-                    notifyAsk(askAccess);
-                    return noAccessMsg(path);
+                    if (!ensureAccess(askAccess)) return noAccessRefusedMsg(path);
                 }
                 return write(ctx, path, args.optString("content", ""), args.optBoolean("append", false));
             }
@@ -392,8 +396,7 @@ public final class MobileFiles {
             public String run(JSONObject args) throws Exception {
                 String path = args.optString("path", "");
                 if (!hasAllFilesAccess(ctx) && path.trim().startsWith("/")) {
-                    notifyAsk(askAccess);
-                    return noAccessMsg(path);
+                    if (!ensureAccess(askAccess)) return noAccessRefusedMsg(path);
                 }
                 return delete(ctx, path, args.optBoolean("recursive", false));
             }
@@ -416,8 +419,9 @@ public final class MobileFiles {
                 String src = args.optString("src", "");
                 String dst = args.optString("dst", "");
                 if (!hasAllFilesAccess(ctx) && (src.trim().startsWith("/") || dst.trim().startsWith("/"))) {
-                    notifyAsk(askAccess);
-                    return noAccessMsg(src.trim().startsWith("/") ? src : dst);
+                    if (!ensureAccess(askAccess)) {
+                        return noAccessRefusedMsg(src.trim().startsWith("/") ? src : dst);
+                    }
                 }
                 return move(ctx, src, dst);
             }
@@ -437,8 +441,7 @@ public final class MobileFiles {
             public String run(JSONObject args) throws Exception {
                 String path = args.optString("path", "");
                 if (!hasAllFilesAccess(ctx) && path.trim().startsWith("/")) {
-                    notifyAsk(askAccess);
-                    return noAccessMsg(path);
+                    if (!ensureAccess(askAccess)) return noAccessRefusedMsg(path);
                 }
                 return makeDir(ctx, path);
             }
@@ -460,7 +463,7 @@ public final class MobileFiles {
             }
 
             public String run(JSONObject args) throws Exception {
-                return download(ctx, args.optString("url", ""), args.optString("path", ""));
+                return download(ctx, args.optString("url", ""), args.optString("path", ""), askAccess);
             }
         });
 
@@ -487,8 +490,7 @@ public final class MobileFiles {
             public String run(JSONObject args) {
                 String path = args.optString("path", "");
                 if (!hasAllFilesAccess(ctx) && path.trim().startsWith("/")) {
-                    notifyAsk(askAccess);
-                    return noAccessMsg(path) + "（给了权限之后可以再调一次 send_file）";
+                    if (!ensureAccess(askAccess)) return noAccessRefusedMsg(path);
                 }
                 File f = resolve(ctx, path);
                 if (f == null) return "失败：路径不合法（用绝对路径或文件区相对路径）";
@@ -501,18 +503,26 @@ public final class MobileFiles {
         return list;
     }
 
-    private static void notifyAsk(Runnable askAccess) {
-        if (askAccess != null) {
-            try {
-                askAccess.run();
-            } catch (Throwable ignored) {
-            }
+    /**
+     * 【1.1.72 改】请求权限并等结果：回调返回 true = 权限到手，本次调用当场接着干。
+     * 回调为 null（没接界面层）或返回 false（主人拒绝/超时/撞车）都按没拿到处理，
+     * 由调用方用 noAccessRefusedMsg 如实告诉模型，别假装「再调一次就行」。
+     */
+    private static boolean ensureAccess(java.util.function.BooleanSupplier askAccess) {
+        if (askAccess == null) return false;
+        try {
+            return askAccess.getAsBoolean();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
-    private static String noAccessMsg(String path) {
+    private static String noAccessRefusedMsg(String path) {
         return "失败：还没拿到「所有文件访问权限」，看不了 " + path
-                + "。手机屏幕上已经弹出授权提示，主人点「去开启」把开关打开就行；开完再调一次。";
+                + "。刚才已经代主人发起了授权请求（弹窗/系统页），但主人这次没给"
+                + "（或正在等另一个权限请求处理完）。不用反复重调这个工具：等主人"
+                + "明确说给了，或先用文件区相对路径干活；实在需要访问手机存储里的"
+                + "文件，再请主人回复后重试。";
     }
 
     /** 少写点样板：Tool 接口只有三个方法，匿名类继承它就不用每个都 @Override。 */
@@ -824,7 +834,8 @@ public final class MobileFiles {
      * 【1.1.9 加】下载网址文件到手机：流式落盘，不限大小。
      * 默认存到 下载/小鱼Agent/（有全盘权限）或文件区 downloads/。
      */
-    private static String download(Context c, String urlStr, String pathArg) throws Exception {
+    private static String download(Context c, String urlStr, String pathArg,
+            java.util.function.BooleanSupplier askAccess) throws Exception {
         if (TextUtil.isEmpty(urlStr)) return "失败：url 不能为空";
         URL url;
         try {
@@ -837,7 +848,7 @@ public final class MobileFiles {
         // 【1.1.10 加】HLS 清单不是普通文件，交给 VideoTools.downloadHls 去拉分片、解密、拼接
         String probePath = url.getPath() == null ? "" : url.getPath().toLowerCase(Locale.ROOT);
         if (probePath.endsWith(".m3u8") || urlStr.toLowerCase(Locale.ROOT).contains(".m3u8")) {
-            return com.xiaoyu.agent.mobile.video.VideoTools.downloadHls(c, urlStr.trim(), pathArg);
+            return com.xiaoyu.agent.mobile.video.VideoTools.downloadHls(c, urlStr.trim(), pathArg, askAccess);
         }
 
         String fileName = guessFileName(url);
@@ -846,9 +857,12 @@ public final class MobileFiles {
             File p = resolve(c, pathArg);
             if (p == null) {
                 if (!hasAllFilesAccess(c) && pathArg.trim().startsWith("/")) {
-                    return noAccessMsg(pathArg);
+                    if (!ensureAccess(askAccess)) return noAccessRefusedMsg(pathArg);
+                    p = resolve(c, pathArg);
+                    if (p == null) return "失败：保存路径不合法";
+                } else {
+                    return "失败：保存路径不合法";
                 }
-                return "失败：保存路径不合法";
             }
             dest = (p.isDirectory() || pathArg.trim().endsWith("/")) ? new File(p, fileName) : p;
         } else if (hasAllFilesAccess(c)) {

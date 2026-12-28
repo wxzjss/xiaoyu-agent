@@ -111,8 +111,9 @@ check("C2", "deviceFix(ctx)" in we and "addressName(ctx" in we and "wttr.in/\" +
       and "ipCityName()" in we and "公网 IP 估算" in we and "可能偏到别的城市" in we,
       "city 留空 = 先按手机定位（坐标查 wttr + 反查地名），定不到才 IP 估算并标注误差",
       "get_weather 没按手机定位查/没标注 IP 估算")
-check("C3", "askLocation" in we and "再调一次 get_weather" in we,
-      "没位置权限时弹授权并要求授权后再调一次", "get_weather 没权限分支缺弹窗/提示")
+check("C3", "askLocation" in we and "getAsBoolean" in we and "grantedNow" in we
+      and "deviceFix(ctx)" in we and "再调一次 get_weather" not in we,
+      "没位置权限时代主人请求并等结果，给了就当场重新定位续跑", "get_weather 没权限分支缺等结果续跑")
 check("C4", "get_weather" in life and "按手机定位" in life,
       "get_weather 工具描述写明留空=按手机定位", "get_weather 描述没写按定位")
 wua = body_of(life_raw, "httpText")
@@ -127,8 +128,9 @@ check("C6", "ip-api.com" in ipc and "lang=zh-CN" in ipc and "regionName" in ipc 
 loc = body_of(life_raw, "location")
 check("D1", "ACCESS_FINE_LOCATION" in loc and "ACCESS_COARSE_LOCATION" in loc and "askLocation" in loc,
       "get_location 先查精确/粗略位置权限，没权限回调弹窗", "get_location 没做权限检查/回调")
-check("D2", "再调一次 get_location" in loc,
-      "没权限时明确告诉模型「授权后再调一次」", "没权限提示不完整")
+check("D2", "getAsBoolean" in loc and "grantedNow" in loc and "再调一次 get_location" not in loc
+      and "不用反复重调" in loc,
+      "没权限时代主人请求并等结果，不给如实说不用反复重调", "没权限提示不完整")
 df = body_of(life_raw, "deviceFix")
 check("D3", "getLastKnownLocation" in df and "waitForFix" in df and "isProviderEnabled" in df
       and "deviceFix(ctx)" in loc,
@@ -152,13 +154,16 @@ check("E1", 'android.permission.ACCESS_FINE_LOCATION' in manifest
       "清单声明精确+粗略位置权限", "清单缺位置权限")
 
 # F. 弹窗接线
-ask = body_of(src_raw, "askLocationAccess")
+# 【1.1.72 改】弹窗本体在 showLocationDialog；等结果版 askLocationAccessAndWait 负责挂 latch 等
+ask = body_of(src_raw, "showLocationDialog")
+wait = body_of(src_raw, "askLocationAccessAndWait")
 check("F1", "AlertDialog" in ask and "requestPermissions" in ask and "REQ_LOCATION_PERM" in ask
-      and "ACCESS_FINE_LOCATION" in ask,
-      "askLocationAccess：先说明再弹系统授权（FINE+COARSE）", "askLocationAccess 实现不全")
+      and "ACCESS_FINE_LOCATION" in ask and "latch.await" in wait and "releasePendingPerm" in ask,
+      "askLocationAccessAndWait/showLocationDialog：先说明再弹系统授权并等结果（FINE+COARSE）",
+      "askLocationAccessAndWait/showLocationDialog 实现不全")
 check("F2", "REQ_LOCATION_PERM" in body_of(src_raw, "onRequestPermissionsResult"),
       "权限回调接住 REQ_LOCATION_PERM", "权限回调没接 REQ_LOCATION_PERM")
-check("F3", "LifeTools.tools(this, this::askLocationAccess)" in src,
+check("F3", "LifeTools.tools(this, this::askLocationAccessAndWait)" in src,
       "注册生活工具时传入位置授权回调", "注册 LifeTools 没传 askLocationAccess")
 check("F4", "REQ_LOCATION_PERM = 4315" in src,
       "位置权限请求码独立（4315）", "REQ_LOCATION_PERM 没定义或冲突")

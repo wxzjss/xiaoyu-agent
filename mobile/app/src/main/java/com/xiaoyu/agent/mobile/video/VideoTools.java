@@ -80,10 +80,12 @@ public final class VideoTools {
     }
 
     /**
-     * @param askAccess 没拿到「所有文件访问权限」而路径是绝对路径时，界面层弹窗请主人授权
+     * 【1.1.72 改】askAccess 由 Runnable 升为「请求并等结果」：
+     * 绝对路径但没权限时，界面层弹窗请主人授权并等结果；拿到权限本次当场接着干。
+     * @param askAccess 没拿到「所有文件访问权限」而路径是绝对路径时，代主人请求并等授权结果
      */
     public static List<com.xiaoyu.agent.mobile.net.ToolRegistry.Tool> tools(
-            final Context ctx, final Runnable askAccess) {
+            final Context ctx, final java.util.function.BooleanSupplier askAccess) {
         List<com.xiaoyu.agent.mobile.net.ToolRegistry.Tool> list = new ArrayList<>();
 
         list.add(new ToolSpec() {
@@ -219,7 +221,7 @@ public final class VideoTools {
             }
 
             public String run(JSONObject args) throws Exception {
-                return downloadHls(ctx, args.optString("url", ""), args.optString("path", ""));
+                return downloadHls(ctx, args.optString("url", ""), args.optString("path", ""), askAccess);
             }
         });
 
@@ -230,17 +232,25 @@ public final class VideoTools {
             implements com.xiaoyu.agent.mobile.net.ToolRegistry.Tool {
     }
 
-    /** 绝对路径但还没「所有文件访问权限」时，回调界面弹窗并返回给模型的说明；没问题返回 null。 */
-    private static String checkAccess(Context ctx, String path, Runnable askAccess) {
+    /**
+     * 【1.1.72 改】绝对路径但还没「所有文件访问权限」时：回调界面层代主人请求并等授权结果；
+     * 拿到权限返回 null（本次调用接着干），拒绝/超时/撞车才返回失败说明。
+     */
+    private static String checkAccess(Context ctx, String path, java.util.function.BooleanSupplier askAccess) {
         if (path != null && path.trim().startsWith("/") && !MobileFiles.hasAllFilesAccess(ctx)) {
+            boolean granted = false;
             if (askAccess != null) {
                 try {
-                    askAccess.run();
+                    granted = askAccess.getAsBoolean();
                 } catch (Throwable ignored) {
                 }
             }
-            return "失败：还没拿到「所有文件访问权限」，看不了 " + path
-                    + "。手机屏幕上已经弹出授权提示，主人点「去开启」把开关打开就行；开完再调一次。";
+            if (!granted || !MobileFiles.hasAllFilesAccess(ctx)) {
+                return "失败：还没拿到「所有文件访问权限」，看不了 " + path
+                        + "。刚才已经代主人发起了授权请求（弹窗/系统页），但主人这次没给"
+                        + "（或正在等另一个权限请求处理完），所以这次读不了。不用反复重调："
+                        + "等主人明确同意给权限，或改用文件区相对路径。";
+            }
         }
         return null;
     }
@@ -819,7 +829,8 @@ public final class VideoTools {
      * 下载 HLS（.m3u8）到手机：支持 master 选最高码率 / 相对地址 / AES-128 / EXT-X-MAP。
      * 顺序下载所有分片，拼成一个 .ts 文件（MPEG-TS，不转码）。
      */
-    public static String downloadHls(Context ctx, String urlStr, String pathArg) {
+    public static String downloadHls(Context ctx, String urlStr, String pathArg,
+            java.util.function.BooleanSupplier askAccess) {
         if (urlStr == null || urlStr.trim().isEmpty()) return "失败：url 不能为空";
         String base = urlStr.trim();
         String lower = base.toLowerCase(Locale.ROOT);
@@ -921,9 +932,19 @@ public final class VideoTools {
                 File p = MobileFiles.resolve(ctx, pathArg);
                 if (p == null) {
                     if (pathArg.trim().startsWith("/") && !MobileFiles.hasAllFilesAccess(ctx)) {
-                        return "失败：还没拿到「所有文件访问权限」，存不了 " + pathArg + "。请主人弹窗授权后再试。";
+                        boolean granted = false;
+                        if (askAccess != null) {
+                            try { granted = askAccess.getAsBoolean(); } catch (Throwable ignored) {}
+                        }
+                        if (!granted) {
+                            return "失败：还没拿到「所有文件访问权限」，存不了 " + pathArg
+                                    + "。刚才已经代主人发起了授权请求，但主人这次没给（或正在等另一个授权处理完）。";
+                        }
+                        p = MobileFiles.resolve(ctx, pathArg);
+                        if (p == null) return "失败：保存路径不合法";
+                    } else {
+                        return "失败：保存路径不合法";
                     }
-                    return "失败：保存路径不合法";
                 }
                 if (p.isDirectory() || pathArg.trim().endsWith("/")) {
                     dest = new File(p, baseName + ".ts");

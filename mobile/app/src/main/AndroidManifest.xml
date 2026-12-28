@@ -34,6 +34,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!--
+        【1.1.72 加·省电豁免】
+        首次启动 LocalChatActivity 会请求主人把小鱼的电池用量改成「不受限制」
+        （isIgnoringBatteryOptimizations），省得国产 ROM 把长回复/工具链冻结掐断。
+        没有这条声明，ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 拉不起系统页。
+    -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!--
         【2026-11-23 加·发语音】按住说话要录麦克风。
         运行时权限（API 23+），Manifest 里声明是前置条件，没这条连申请都弹不出来。
     -->

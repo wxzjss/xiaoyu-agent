@@ -856,6 +856,8 @@ public class LocalChatActivity extends Activity {
 
         /* 【1.1.19】首次启动把「设备端真编 APK」的配方写进技能本（已有就不动） */
         com.xiaoyu.agent.mobile.self.DevKit.seedRecipe(this);
+        /* 【1.1.72 加】首次启动自动请求把省电策略改为无限制（只弹一次，见 maybeAskBatteryUnrestricted） */
+        maybeAskBatteryUnrestricted();
         /* 【1.1.20】首次启动把「生成 Office 文档」的配方写进技能本 */
         com.xiaoyu.agent.mobile.self.OfficeTools.seedRecipe(this);
         /**
@@ -2209,6 +2211,7 @@ public class LocalChatActivity extends Activity {
                     && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
             Toast.makeText(this, ok ? "好了，小鱼现在能自由看手机里的文件了" : "没给权限，只能看自己的文件区",
                     Toast.LENGTH_LONG).show();
+            releasePendingPerm("files");
             return;
         }
         if (req == REQ_LOCATION_PERM) {
@@ -2221,6 +2224,7 @@ public class LocalChatActivity extends Activity {
             }
             Toast.makeText(this, ok ? "好了，小鱼现在能定位到米级了（可以再让她查一次位置）"
                     : "没给位置权限，只能按网络 IP 估个大概城市", Toast.LENGTH_LONG).show();
+            releasePendingPerm("location");
             return;
         }
         if (req == REQ_GALLERY_PERM) {
@@ -3374,70 +3378,247 @@ public class LocalChatActivity extends Activity {
         hideSoftKeyboardNow();
     }
 
-    /**
-     * 【1.1.9 加·弹窗请主人给「所有文件访问权限」】
+    /* ─────────────────── 【1.1.72 加·AI 请求权限并等结果续跑】 ───────────────────
      *
-     * 小鱼要读/找/整理/清理手机共享存储里的文件时，没权限就调这里：
-     *   · Android 11+：弹窗说明用途 → 点「去开启」跳系统「所有文件访问权限」页面
-     *     （ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION，个别 ROM 不认就退回通用设置页）；
-     *   · Android 10 及以下：直接拉起系统运行时权限弹窗申请 WRITE_EXTERNAL_STORAGE。
-     * 可被工具线程调用，内部统一抛回主线程。
+     * 以前存储/定位授权是「弹个框、工具当场失败，等主人开完权限再调一次工具」。
+     * 主人要求改成：小鱼需要存储/定位/时间所在地时，由她（工具）代主人发起请求，
+     * 工具线程等授权结果回来，主人点完允许就立刻接着干这次调用，不用再重发一遍。
+     *
+     * 形态约束（Android 的硬规矩）：
+     *   · 运行时权限（定位、Android 10 及以下写外存）必须走 requestPermissions，
+     *     结果回来在 onRequestPermissionsResult —— 那里把 pending latch 放开；
+     *   · Android 11+「所有文件访问」没有运行时弹窗，必须跳系统设置页，主人开完
+     *     返回 onResume —— 那里把 pending latch 放开。
+     * 界面层的「去开启」按钮、手点文件区的入口走 fire-and-forget 的老路（askXxxFire），
+     * 不占 pending；工具路走 askXxxAndWait，挂起工具线程等结果（带 120 秒硬超时，
+     * 超时按「主人没同意」如实返回，不让工具线程无限期挂死）。
+     *
+     * 并发：同一时刻只允许一个 pending 权限请求。第二个工具撞上时不另起弹窗，
+     * 直接返回「等当前那次授权结束再调」——避免两个弹窗叠在一起、结果串话。
      */
-    /** 【1.1.10 加】弹窗请主人给位置权限（get_location 没权限时由工具线程回调过来）。 */
-    private void askLocationAccess() {
+    private volatile java.util.concurrent.CountDownLatch pendingPermLatch;
+    private volatile String pendingPermKind;
+
+    /** 老路（界面按钮/手点入口）：只弹窗不等结果。工具路不要用这条。 */
+    private void askAllFilesAccessFire() {
+        ui.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this)) return;
+            showFilesAccessDialog();
+        });
+    }
+
+    private void askLocationAccessFire() {
         ui.post(() -> {
             if (isFinishing() || isDestroyed()) return;
             boolean fine = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
                     == android.content.pm.PackageManager.PERMISSION_GRANTED;
             if (fine) return;
-            new AlertDialog.Builder(this)
-                    .setTitle("让小鱼知道你在哪")
-                    .setMessage("查天气、找附近的东西、算路程时需要位置。允许「精确位置」后小鱼能拿到 GPS 级坐标；"
-                            + "不给我也照样能聊，只是位置只能按网络 IP 估个大概城市。")
-                    .setNegativeButton("先不用", null)
-                    .setPositiveButton("允许", (d, w) -> {
-                        try {
-                            requestPermissions(new String[]{
-                                    android.Manifest.permission.ACCESS_FINE_LOCATION,
-                                    android.Manifest.permission.ACCESS_COARSE_LOCATION
-                            }, REQ_LOCATION_PERM);
-                        } catch (Exception e) {
-                            Toast.makeText(this, "这台手机拉不起位置授权，请到系统设置里给小鱼开位置权限",
-                                    Toast.LENGTH_LONG).show();
-                        }
-                    })
-                    .show();
+            showLocationDialog();
         });
     }
 
-    private void askAllFilesAccess() {
+    /** 工具路：存储授权。工具线程调用，一直等到结果（或 120 秒超时）才返回是否拿到。 */
+    private boolean askAllFilesAccessAndWait() {
+        if (com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this)) return true;
+        java.util.concurrent.CountDownLatch latch;
+        synchronized (this) {
+            if (pendingPermLatch != null && pendingPermLatch.getCount() > 0) return false;
+            latch = new java.util.concurrent.CountDownLatch(1);
+            pendingPermLatch = latch;
+            pendingPermKind = "files";
+        }
         ui.post(() -> {
-            if (isFinishing() || isDestroyed()) return;
-            if (com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this)) return;
+            if (isFinishing() || isDestroyed()) {
+                latch.countDown();
+                return;
+            }
             if (Build.VERSION.SDK_INT >= 30) {
-                new AlertDialog.Builder(this)
-                        .setTitle("让小鱼自由看手机里的文件")
-                        .setMessage("要在手机上找文件、整理或清理文件，需要在系统页面里给小鱼开「允许访问所有文件」。"
-                                + "开完回来就能用了。")
-                        .setNegativeButton("先不用", null)
-                        .setPositiveButton("去开启", (d, w) -> {
-                            try {
-                                Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                        android.net.Uri.parse("package:" + getPackageName()));
-                                startActivity(i);
-                            } catch (Exception e) {
-                                try {
-                                    startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-                                } catch (Exception e2) {
-                                    Toast.makeText(this, "这台手机没有对应的权限页面，请到系统设置里手动开启", Toast.LENGTH_LONG).show();
-                                }
-                            }
-                        })
-                        .show();
+                showFilesAccessDialog();
             } else {
-                requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE_PERM);
+                try {
+                    requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE_PERM);
+                } catch (Exception e) {
+                    latch.countDown();
+                }
             }
         });
+        boolean finished;
+        try {
+            finished = latch.await(120, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (!finished) {
+            synchronized (this) {
+                if (pendingPermLatch == latch) {
+                    pendingPermLatch = null;
+                    pendingPermKind = null;
+                }
+            }
+            return false;
+        }
+        return com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this);
+    }
+
+    /** 工具路：定位授权。工具线程调用，一直等到结果（或 120 秒超时）才返回是否拿到。 */
+    private boolean askLocationAccessAndWait() {
+        boolean fine = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        boolean coarse = checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (fine || coarse) return true;
+        java.util.concurrent.CountDownLatch latch;
+        synchronized (this) {
+            if (pendingPermLatch != null && pendingPermLatch.getCount() > 0) return false;
+            latch = new java.util.concurrent.CountDownLatch(1);
+            pendingPermLatch = latch;
+            pendingPermKind = "location";
+        }
+        ui.post(() -> {
+            if (isFinishing() || isDestroyed()) {
+                latch.countDown();
+                return;
+            }
+            showLocationDialog();
+        });
+        boolean finished;
+        try {
+            finished = latch.await(120, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (!finished) {
+            synchronized (this) {
+                if (pendingPermLatch == latch) {
+                    pendingPermLatch = null;
+                    pendingPermKind = null;
+                }
+            }
+            return false;
+        }
+        boolean f2 = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        boolean c2 = checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        return f2 || c2;
+    }
+
+    /** 工具/结果回路共用：放开当前 pending 权限的 latch。只放对应 kind 的那次。 */
+    private void releasePendingPerm(String kind) {
+        java.util.concurrent.CountDownLatch latch;
+        synchronized (this) {
+            if (pendingPermLatch == null) return;
+            if (kind != null && !kind.equals(pendingPermKind)) return;
+            latch = pendingPermLatch;
+            pendingPermLatch = null;
+            pendingPermKind = null;
+        }
+        latch.countDown();
+    }
+
+    /** 定位说明弹窗（工具路和界面路共用；只负责弹窗与 requestPermissions，结果靠回路放 latch）。 */
+    private void showLocationDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("让小鱼知道你在哪")
+                .setMessage("查天气、找附近的东西、算路程时需要位置。允许「精确位置」后小鱼能拿到 GPS 级坐标；"
+                        + "不给我也照样能聊，只是位置只能按网络 IP 估个大概城市。")
+                .setNegativeButton("先不用", (d, w) -> releasePendingPerm("location"))
+                .setPositiveButton("允许", (d, w) -> {
+                    try {
+                        requestPermissions(new String[]{
+                                android.Manifest.permission.ACCESS_FINE_LOCATION,
+                                android.Manifest.permission.ACCESS_COARSE_LOCATION
+                        }, REQ_LOCATION_PERM);
+                    } catch (Exception e) {
+                        releasePendingPerm("location");
+                    }
+                })
+                .setOnCancelListener(d -> releasePendingPerm("location"))
+                .show();
+    }
+
+    /** 存储（Android 11+）说明弹窗 → 跳系统「所有文件访问」页。结果靠 onResume 放 latch。 */
+    private void showFilesAccessDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("让小鱼自由看手机里的文件")
+                .setMessage("要在手机上找文件、整理或清理文件，需要在系统页面里给小鱼开「允许访问所有文件」。"
+                        + "开完回来就能用了。")
+                .setNegativeButton("先不用", (d, w) -> releasePendingPerm("files"))
+                .setPositiveButton("去开启", (d, w) -> {
+                    try {
+                        Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Exception e) {
+                        try {
+                            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                        } catch (Exception e2) {
+                            releasePendingPerm("files");
+                        }
+                    }
+                })
+                .setOnCancelListener(d -> releasePendingPerm("files"))
+                .show();
+    }
+
+    /**
+     * 【1.1.72 加】首次启动请主人把小鱼的省电策略改成「无限制」。
+     *
+     * 回复期间本 App 靠 TurnService 前台服务 + WakeLock 保活本轮，但国产 ROM 的
+     * 省电策略会冻结后台进程、延迟网络回调，长回复/工具链容易被掐。系统给的
+     * REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 入口只能跳到系统电池优化列表页，
+     * 由主人手动把小鱼改成「不受限制」——代码改不了那个开关，所以这里是
+     * 「自动拉起页面 + 说明」，不是「自动改掉」。
+     * 只在第一次启动时弹一次（sp 记账 batAskDone），且当前确实没被豁免时才弹；
+     * 主人已在系统里改过（isIgnoringBatteryOptimizations=true）就不再烦。
+     */
+    private static final String K_BAT_ASK = "batAskDone";
+
+    private void maybeAskBatteryUnrestricted() {
+        try {
+            if (sp.getBoolean(K_BAT_ASK, false)) return;
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+            if (ignoring) {
+                sp.edit().putBoolean(K_BAT_ASK, true).apply();
+                return;
+            }
+            // 标了记账就不再弹第二次：这一跳哪怕主人没改，也别每次启动都烦他
+            sp.edit().putBoolean(K_BAT_ASK, true).apply();
+            new AlertDialog.Builder(this)
+                    .setTitle("让小鱼别被省电掐断")
+                    .setMessage("小鱼干活（长回复、跑工具、下载）时，手机的省电策略可能把她冻结，任务会被中途掐断。\n\n"
+                            + "请在系统页面里把小鱼的电池用量改成「不受限制」。这只影响小鱼自己，不影响其它应用。\n\n"
+                            + "现在就去设置？")
+                    .setNegativeButton("先不用", null)
+                    .setPositiveButton("去设置", (d, w) -> {
+                        try {
+                            Intent it = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    android.net.Uri.parse("package:" + getPackageName()));
+                            startActivity(it);
+                        } catch (Exception e) {
+                            try {
+                                startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                            } catch (Exception e2) {
+                                Toast.makeText(this, "这台手机没有对应的电池设置页，请到系统设置→电池里手动修改", Toast.LENGTH_LONG).show();
+                            }
+                        }
+                    })
+                    .show();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /* ── 兼容别名：老调用点（界面按钮等）走只弹不等；工具注册改走 AndWait 版 ── */
+    private void askAllFilesAccess() {
+        askAllFilesAccessFire();
+    }
+
+    private void askLocationAccess() {
+        askLocationAccessFire();
     }
 
     /** 收起输入法（不改焦点归属，谁有焦点谁自己留着；清焦点在 onStop 里做）。 */
@@ -8196,6 +8377,8 @@ public class LocalChatActivity extends Activity {
             Toast.makeText(this, "权限到手了，小鱼现在能自由看手机里的文件了", Toast.LENGTH_SHORT).show();
         }
         lastAllFilesAccess = allAccessNow;
+        /* 【1.1.72 加】从系统「所有文件访问」页返回：放开正等着的工具线程，它当场接着干本次调用 */
+        if ("files".equals(pendingPermKind)) releasePendingPerm("files");
         /**
          * 【1.1.11 修·从「允许安装未知应用」设置页回来续上安装】
          * 之前跑去设置页就断了：回来不会接着弹安装；这里发现还等着装，权限给了就直接拉起安装器。
@@ -10297,13 +10480,13 @@ public class LocalChatActivity extends Activity {
         reg.add(com.xiaoyu.agent.mobile.net.NetTools.fetchTool());
         /* 文件区：list / read / write / delete / send */
         for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t
-                : com.xiaoyu.agent.mobile.files.MobileFiles.tools(this, this::askAllFilesAccess)) {
+                : com.xiaoyu.agent.mobile.files.MobileFiles.tools(this, this::askAllFilesAccessAndWait)) {
             reg.add("send_file".equals(t.name()) ? wrapSendFile(t) : t);
         }
         /* 【1.1.10 加】看视频 / HLS 下载：video_info / video_sheet / video_frame / video_probe / download_hls */
-        reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccess));
+        reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccessAndWait));
         /* 【1.1.10 加】时间 / 天气 / 精确位置（get_location 授权走 askLocationAccess 弹窗） */
-        reg.addAll(com.xiaoyu.agent.mobile.life.LifeTools.tools(this, this::askLocationAccess));
+        reg.addAll(com.xiaoyu.agent.mobile.life.LifeTools.tools(this, this::askLocationAccessAndWait));
         /* 内置浏览器：8 个工具，没 attach 成功就不给（给了也会全失败，不如不给） */
         if (browser != null && browser.isReady()) {
             reg.addAll(browser.tools());

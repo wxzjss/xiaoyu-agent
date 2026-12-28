@@ -551,10 +551,15 @@ public final class DevKit {
         srcDir.mkdirs();
         new File(dir, "res/values").mkdirs();
 
-        /* AndroidManifest.xml —— 注意 aapt2 要求 package 属性在 manifest 根上 */
+        /* AndroidManifest.xml —— 【1.1.72 规范】package/versionCode/versionName 在 manifest 根上；
+         * icon/roundIcon 指向真实存在的 res/mipmap-<density>/ic_launcher*.png（骨架没带图标文件时
+         * 清单不写这两个属性，免得引用不存在的资源；放了图标再由校验提醒补上）。
+         * 权限零无用：骨架默认不声明任何 uses-permission，功能用不到的坚决不加。 */
         String manifest = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                 + "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
-                + "    package=\"" + p + "\">\n\n"
+                + "    package=\"" + p + "\"\n"
+                + "    android:versionCode=\"1\"\n"
+                + "    android:versionName=\"1.0\">\n\n"
                 + "    <application\n"
                 + "        android:label=\"@string/app_name\"\n"
                 + "        android:allowBackup=\"true\">\n"
@@ -599,7 +604,10 @@ public final class DevKit {
                 + "- 包名：`" + p + "`\n"
                 + "- 源码根：`src/`（java 文件按包名放子目录，比如 `src/" + p.replace('.', '/') + "/MainActivity.java`）\n"
                 + "- 资源：`res/`（values/strings.xml 等）\n"
-                + "- 清单：`AndroidManifest.xml`\n\n"
+                + "- 清单：`AndroidManifest.xml`\n"
+                + "- 【APK 规范】package、versionCode、versionName 写在 `<manifest>` 根标签上；"
+                + "icon/roundIcon 必须指向 `res/mipmap-<density>/ic_launcher*.png` 等真实存在的图标文件；"
+                + "权限零无用，代码用不到的坚决不声明。【1.1.72】\n\n"
                 + "构建：调用工具 `devkit_build_apk`，参数 `project` = `devkit-projects/" + safe + "`。\n"
                 + "产物在 `devkit-out/" + safe + ".apk`。\n";
         writeText(new File(dir, "README.md"), readme);
@@ -635,6 +643,11 @@ public final class DevKit {
 
         File manifest = new File(proj, "AndroidManifest.xml");
         if (!manifest.isFile()) return "失败：工程里缺 AndroidManifest.xml（" + proj.getAbsolutePath() + "）";
+
+        /* 【1.1.72 加·APK 制作规范回读校验】构建前先回读清单核对，不合规直接报出来停手，
+         * 不让 aapt2 拿着半成品清单硬编（编出来也是装不上/没图标/版本乱的包）。 */
+        String specErr = validateProjectManifest(proj, manifest);
+        if (specErr != null) return specErr;
 
         /* 工具链没解就解（第一次可能要等几秒） */
         ensureToolchain(c);
@@ -786,6 +799,129 @@ public final class DevKit {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /**
+     * 【1.1.72 加·APK 制作规范回读校验】构建前回读 AndroidManifest.xml 与 res/ 图标，
+     * 按「参考图」那套口径逐项核对；全部通过返回 null，有硬伤返回明确的失败话术。
+     *
+     * 硬性项（不合规直接停，不进 aapt2）：
+     *   1. `<manifest>` 根标签必须带 package（aapt2 link 找不到包名直接失败）；
+     *   2. 根标签必须带 android:versionCode 与 android:versionName（缺了版本号的包
+     *      覆盖安装/升级判断全乱，老工程先补上再构建）；
+     *   3. `<application>` 的 android:icon / android:roundIcon 若写了，指向的资源文件
+     *      必须真实存在（@mipmap/ic_launcher → res/mipmap-<density>/ic_launcher.png，
+     *      @drawable/xxx → res/drawable/xxx.(png|xml)），指向不存在的图标 aapt2 会红；
+     *   4. 零无用权限：声明的 uses-permission 只许是内置白名单里的（真功能用到的），
+     *      白名单外的权限一律硬报错——代码用不到的权限坚决不声明。
+     * 提醒项（不挡构建，只在构建成功日志里带一句）：声明了图标却没 roundIcon、老工程
+     * 缺 uses-sdk 等，不拦。
+     */
+    private static final java.util.Set<String> APK_PERM_WHITELIST = new java.util.HashSet<>(Arrays.asList(
+            "android.permission.INTERNET",
+            "android.permission.ACCESS_NETWORK_STATE",
+            "android.permission.ACCESS_WIFI_STATE",
+            "android.permission.ACCESS_FINE_LOCATION",
+            "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.CAMERA",
+            "android.permission.RECORD_AUDIO",
+            "android.permission.WRITE_EXTERNAL_STORAGE",
+            "android.permission.READ_EXTERNAL_STORAGE",
+            "android.permission.MANAGE_EXTERNAL_STORAGE",
+            "android.permission.REQUEST_INSTALL_PACKAGES",
+            "android.permission.FOREGROUND_SERVICE",
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+            "android.permission.WAKE_LOCK",
+            "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+            "android.permission.POST_NOTIFICATIONS",
+            "android.permission.VIBRATE"));
+
+    private static String validateProjectManifest(File proj, File manifest) {
+        String xml;
+        try {
+            xml = readText(manifest);
+        } catch (Exception e) {
+            return "失败：读不出 AndroidManifest.xml：" + e.getMessage();
+        }
+        if (xml == null || xml.trim().isEmpty()) return "失败：AndroidManifest.xml 是空的。";
+
+        /* 只看 <manifest ...> 根标签这一段（截到第一个 <application 或第一个子标签之前） */
+        String rootHead = xml;
+        int appIdx = xml.indexOf("<application");
+        if (appIdx >= 0) rootHead = xml.substring(0, appIdx);
+
+        if (!rootHead.contains("package=")) {
+            return "失败：【APK 规范】`<manifest>` 根标签上缺 package 属性"
+                    + "（aapt2 link 找不到包名会直接失败）。请把 package=\"...\" 写在 <manifest> 根标签上，"
+                    + "不要写在 <application> 上。";
+        }
+        if (!rootHead.contains("android:versionCode=")) {
+            return "失败：【APK 规范】`<manifest>` 根标签上缺 android:versionCode。"
+                    + "版本号要写在根标签上（没有版本号的包覆盖安装/升级判断会乱）。"
+                    + "老工程先在根标签补 android:versionCode=\"1\" android:versionName=\"1.0\" 再构建。";
+        }
+        if (!rootHead.contains("android:versionName=")) {
+            return "失败：【APK 规范】`<manifest>` 根标签上缺 android:versionName。"
+                    + "请在根标签上补 android:versionName=\"1.0\"（与 versionCode 一起写）。";
+        }
+
+        /* icon / roundIcon：写了就必须指向真实存在的资源文件 */
+        String[] iconAttrs = {"android:icon=", "android:roundIcon="};
+        for (String attr : iconAttrs) {
+            int at = xml.indexOf(attr);
+            if (at < 0) continue;
+            int q1 = xml.indexOf('"', at);
+            int q2 = q1 < 0 ? -1 : xml.indexOf('"', q1 + 1);
+            if (q1 < 0 || q2 < 0) continue;
+            String ref = xml.substring(q1 + 1, q2).trim();
+            if (ref.startsWith("@mipmap/")) {
+                String name = ref.substring("@mipmap/".length());
+                if (!resourceExists(proj, "mipmap", name)) {
+                    return "失败：【APK 规范】清单里 " + attr + ref + " 指向的图标不存在——"
+                            + "res/mipmap-<density>/ 下没有 " + name + ".png。请把图标文件放进 res/mipmap-<density>/"
+                            + "（如 res/mipmap-xxhdpi/ic_launcher.png），或删掉没文件的 icon 声明。";
+                }
+            } else if (ref.startsWith("@drawable/")) {
+                String name = ref.substring("@drawable/".length());
+                if (!resourceExists(proj, "drawable", name)) {
+                    return "失败：【APK 规范】清单里 " + attr + ref + " 指向的图标不存在——"
+                            + "res/drawable/ 下没有 " + name + " 的资源文件（png 或 xml）。"
+                            + "请把图标放进 res/drawable/，或删掉没文件的 icon 声明。";
+                }
+            }
+        }
+
+        /* 零无用权限：白名单外一律硬报错 */
+        java.util.regex.Matcher pm = java.util.regex.Pattern
+                .compile("uses-permission[^>]*android:name=\"([^\"+)\"")
+                .matcher(xml);
+        while (pm.find()) {
+            String perm = pm.group(1).trim();
+            if (!APK_PERM_WHITELIST.contains(perm)) {
+                return "失败：【APK 规范·零无用权限】清单里声明了用不到的权限「" + perm
+                        + "」，不在允许清单里。代码/功能用不到的权限坚决不声明（多了会被系统"
+                        + "当可疑、也容易在安装时被拦）。删掉这条 uses-permission；确实需要的新权限"
+                        + "要先确认功能真用得上再加。";
+            }
+        }
+        return null;
+    }
+
+    /** res 下 <kind> 开头的子目录里 <name>.(png|xml) 是否至少有一份真实存在（@mipmap/ic_launcher 这类引用的落盘核对）。 */
+    private static boolean resourceExists(File proj, String kind, String name) {
+        File resDir = new File(proj, "res");
+        File[] subs = resDir.listFiles();
+        if (subs == null) return false;
+        for (File d : subs) {
+            if (!d.isDirectory()) continue;
+            String dn = d.getName();
+            if (!dn.equals(kind) && !dn.startsWith(kind + "-")) continue;
+            if (new File(d, name + ".png").isFile()) return true;
+            if (new File(d, name + ".xml").isFile()) return true;
+            if (new File(d, name + ".webp").isFile()) return true;
+            if (new File(d, name + ".jpg").isFile()) return true;
+        }
+        return false;
     }
 
     /**
@@ -1103,6 +1239,8 @@ public final class DevKit {
                 return ToolRegistry.define("devkit_build_apk",
                         "在手机上真编译并打包签名一个安卓工程：aapt2 compile/link 处理资源和清单 → ecj 编译 Java → d8 转 classes.dex → "
                                 + "zipalign 对齐 → v2 签名，输出到文件区 devkit-out/。工程里必须有 AndroidManifest.xml 和 src/ 下的 .java 源码"
+                                + "；构建前会按 APK 规范回读校验清单（package/versionCode/versionName 在 manifest 根上、"
+                                + "icon 指向的图标文件真实存在、零无用权限），不合规直接停手报原因，不硬编"
                                 + "（可先用 devkit_new_project 建骨架）。按 { \"devkit-projects/<名>\": ... } 的相对路径传 project。",
                         props, "project");
             }
@@ -1256,7 +1394,17 @@ public final class DevKit {
         try {
             File d = new File(SkillBook.dir(c), RECIPE_DIR);
             File f = new File(d, "SKILL.md");
-            if (f.isFile() && f.length() > 100) return;
+            /* 【1.1.72 改】配方版本号守门：老配方（没带 APK 规范段）下次启动覆盖刷新一次，
+             * 新配方写过就不再动（免得每次启动都把主人/她改过的配方冲掉）。
+             * 判据：文件里没有「APK 制作规范」这节标题，就判定为老配方，重新写一遍。 */
+            if (f.isFile() && f.length() > 100) {
+                try {
+                    String prev = readText(f);
+                    if (prev != null && prev.contains("APK 制作规范")) return;
+                } catch (Exception ignored) {
+                    return;
+                }
+            }
             String body = "## 什么时候用\n"
                     + "主人让你在手机上做/改一个安卓 App，或者要一个能安装的 APK 时，用这一套。\n\n"
                     + "## 工具\n"
@@ -1289,6 +1437,21 @@ public final class DevKit {
                     + "  - d8：类里引用了找不到的类型（通常是编译时没带上某个 jar）。\n"
                     + "- 工程没有图标就用系统默认；`android:label=\"@string/app_name\"` 要在 strings.xml 里有。\n"
                     + "- 想编「带图标的 App」可以在 `res/mipmap/` 或 `res/drawable/` 放 png，清单里写 `android:icon=\"@drawable/xxx\"`。\n\n"
+                    + "## APK 制作规范（【1.1.72】硬规矩，构建前回读校验，不合规不硬编）\n"
+                    + "1. **根标签**：`<application>` 不是根；`package`、`android:versionCode`、`android:versionName` 三样必须写在 "
+                    + "`<manifest>` 根标签上（写在 <application> 上 aapt2 找不到包名直接红）。`minSdkVersion` 可用 "
+                    + "`android:minSdkVersion=\"24\"` 写在根上，也可不写——DevKit 的 aapt2 link 本就写死 "
+                    + "`--min-sdk-version 24 --target-sdk-version 34`，以 link 的为准。\n"
+                    + "2. **图标真实存在**：`android:icon`/`android:roundIcon` 必须指向真实存在的资源文件——"
+                    + "`@mipmap/ic_launcher` → `res/mipmap-<density>/ic_launcher.png`（至少一份，多密度更好），"
+                    + "`@drawable/xxx` → `res/drawable/xxx.png`（或 xml）。指向不存在的图标，构建前校验直接停手，"
+                    + "不让 aapt2 拿半成品清单硬编（编出来也是装不上/没图标的包）。骨架工程默认不写 icon，"
+                    + "放了图标文件再往清单里补 android:icon/android:roundIcon 两行。\n"
+                    + "3. **零无用权限**：权限只声明代码/功能真用得到的。删掉用不到的（如没用定位就别声明"
+                    + " ACCESS_FINE_LOCATION、没用相机就别声明 CAMERA）；清单里声明了内置白名单之外的权限，"
+                    + "构建前校验直接停手。运行时权限（定位、相机、麦克风）还要在代码里走系统弹窗请主人授权。\n"
+                    + "4. **构建后回读**：打包完回读一次 AndroidManifest.xml（根标签三件套齐不齐）和 res/mipmap-<density>/ "
+                    + "图标文件在不在，再交付/安装——别拿没回读过的包直接装。\n\n"
                     + "## 例子\n"
                     + "```\n"
                     + "devkit_new_project(name=\"demo\", package=\"com.example.demo\", app_name=\"演示\")\n"

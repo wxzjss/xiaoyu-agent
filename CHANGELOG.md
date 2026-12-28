@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.1.72
+
+- **改·手机版 AI 代主人请求存储/定位权限并等结果续跑**：以前工具没权限时只弹个框、工具当场失败，要等主人开完权限再让模型重调一次工具。现在 `LocalChatActivity` 新增 pending latch（同一时刻只允许一个 pending，带 120 秒硬超时防工具线程挂死）：工具路走 `askAllFilesAccessAndWait` / `askLocationAccessAndWait`，弹窗主人点完（或拒绝/超时）工具线程才返回；拿到权限本次调用当场接着干（`MobileFiles` 九件、`VideoTools`、`LifeTools` 定位/天气全部改成「等到权限就重新往下走」），拒绝/超时/撞车则如实回失败话术，不再假装「开完再调一次就行」。Android 11+「所有文件访问」没有运行时弹窗，改为跳系统设置页、回来在 `onResume` 放 latch；定位与老系统写外存走 `requestPermissions`，结果在 `onRequestPermissionsResult` 放 latch。界面层「去开启」按钮、手点文件区入口走只弹不等的老路（`askAllFilesAccessFire` / `askLocationAccessFire`），兼容别名保留，老调用点零改动。
+- **加·首次启动自动请求把省电策略改为无限制**：`onCreate` 紧挨 DevKit 配方后调用 `maybeAskBatteryUnrestricted()`——只在第一次启动弹一次（sp 记账 `batAskDone`），当前已被 `isIgnoringBatteryOptimizations` 豁免时直接跳过、不重复骚扰；弹窗正按钮跳 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 系统页由主人手动把电池用量改成「不受限制」（系统开关代码改不了，这里是自动拉起+说明）。Manifest 同步声明 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`（没声明拉不起系统页）。诚实边界：省电冻结掐断只缓解不根治，国产 ROM 仍可能在极端后台回收下停任务。
+- **加·APK 制作规范入 DevKit（参考图口径落地）**：`devkit_new_project` 骨架 Manifest 自带根标签 `versionCode`/`versionName`、默认零权限声明；`devkit_build_apk` 开头新增 `validateProjectManifest` 回读校验——硬性四项：① `<manifest>` 根标签必须带 `package`（在 `<application>` 上 aapt2 找不到包名直接失败）；② 根标签必须带 `versionCode` 与 `versionName`（缺版本号的包覆盖安装/升级判断会乱）；③ `icon`/`roundIcon` 写了就必须指向真实存在的 `res/mipmap-*/ic_launcher*.png` 或 `res/drawable/*`（指向不存在的图标硬报错）；④ 零无用权限（内置白名单之外的 `uses-permission` 硬报错，用不到的坚决不声明）。不合规直接停手报原因，不进 aapt2 硬编。DevKit 配方 README 同步新增「APK 制作规范」整节（根标签三件套、图标真实存在、零无用权限、构建后回读清单再交付），老配方没有这节时下次启动自动刷新一次。工具说明同步「构建前回读校验」。
+- 门禁 `check-mobile-perm-ask` 全量守门（等结果两条路、pending 单例+120s 超时、回路放 latch、工具注册全走 AndWait、拿到权限当场续跑、拒绝话术改口、省电首启只弹一次+已豁免跳过、DevKit 四项硬校验）；手机离线检查 `check_fullaccess` 28/28、`check_life` 34/34、`check_video` 27/27 同步新口径全绿。诚实边界：省电/权限真机要装 1.1.72 后实测（首次启动弹窗、让她读一个绝对路径文件/查一次天气，看是否等到同意当场续跑；Android 11+ 存储那条要真人跳系统页开开关回来）。
+- **手机版** versionCode 98 / 1.1.72；**电脑版** 仅版本号对齐，功能无改（桌面包不重打，本包只发手机 APK）。
+
 ## 1.1.71
 
 - **修·手机版工具名被顶成 "null"，所有工具调用报「没有这个工具（null）」**：主人截图实证（模型 `muse-ember-1.1`）：界面三条工具行全是「工具：null」，参数却各不相同（`{}`、`path: devkit-projects/mistforest`、`command: pwd; id; …`），结果全是「失败：没有这个工具（null）」。取证定性：工具注册表和参数都没坏，断点在 `mobile/.../net/ToolLoop.java` 的流式分片拼接——部分中转把后续分片的 `name`/`arguments`/`id` 写成 JSON null，而 Android `JSONObject.optString` 对 `JSONObject.NULL` 返回字面量字符串 `"null"`（不是 fallback）。旧 `collectCalls` 用它读名，后续分片的 `"null"` 把第一片的真工具名盖掉，执行段拿 `"null"` 去注册表里找，自然报「没有这个工具（null）」；参数也被拼成 `null{…}` 头，界面上看着像参数对、名是空的。

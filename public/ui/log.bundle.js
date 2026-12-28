@@ -7285,7 +7285,7 @@
   // src-ui/main.jsx
   var import_react17 = __toESM(require_react());
   var import_client = __toESM(require_client());
-  var import_react_dom = __toESM(require_react_dom());
+  var import_react_dom2 = __toESM(require_react_dom());
 
   // src-ui/LogView.jsx
   var import_react16 = __toESM(require_react());
@@ -9515,6 +9515,7 @@
 
   // src-ui/WorkerCard.jsx
   var import_react10 = __toESM(require_react());
+  var import_react_dom = __toESM(require_react_dom());
 
   // src-ui/sharedTick.js
   var import_react9 = __toESM(require_react());
@@ -9585,6 +9586,27 @@
   }
   function WorkerCard({ it, onStop }) {
     const [open, onToggle] = useOpen(it.key, false);
+    const closeDrawer = () => {
+      try {
+        const host = document.querySelector('details.wcard[data-wid="' + String(it.id || "").replace(/"/g, "") + '"]');
+        if (host && host.open) host.removeAttribute("open");
+        else {
+          try {
+            onToggle({ currentTarget: { open: false } });
+          } catch (e) {
+          }
+        }
+      } catch (e) {
+      }
+    };
+    (0, import_react10.useEffect)(() => {
+      if (!open) return void 0;
+      const onKey = (e) => {
+        if (e.key === "Escape") closeDrawer();
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    }, [open]);
     const running = it.status === "run";
     const sharedBeat = useSharedTick(running && !!it.startedAt);
     const [, tick] = (0, import_react10.useState)(0);
@@ -9667,29 +9689,124 @@
           font-size: 12px; line-height: 1.5; opacity: .78;
           white-space: pre-wrap; overflow-wrap: anywhere;
         }
+        /* \u30101.1.79\u3011\u884C\u5185\u4E0D\u518D\u5C55\u5F00\u8BE6\u60C5\uFF1Adetails \u5F00\u7740\u53EA\u662F\u9009\u4E2D\u4FE1\u53F7\uFF0C\u5185\u5BB9\u533A\u9690\u85CF\uFF08\u771F\u5185\u5BB9\u8D70\u53F3\u4FA7\u62BD\u5C49\uFF09 */
+        details.wcard > .wsteps, details.wcard > pre { display: none; }
+        /* ===== \u53F3\u4FA7\u8FB9\u680F\u62BD\u5C49\uFF08portal \u5230 body\uFF09===== */
+        .wcardDrawerWrap { position: fixed; inset: 0; z-index: 120; }
+        .wcardBackdrop {
+          position: absolute; inset: 0; width: 100%; height: 100%;
+          border: 0; padding: 0; margin: 0; cursor: pointer;
+          background: rgba(0,0,0,.38);
+        }
+        .wcardDrawer {
+          position: absolute; top: 0; right: 0; height: 100%;
+          width: min(460px, 92vw);
+          display: flex; flex-direction: column;
+          background: var(--panel, #171a21);
+          border-left: 1px solid var(--border, #2a2f3a);
+          box-shadow: -12px 0 32px rgba(0,0,0,.35);
+          animation: wcardSlideIn .18s ease-out;
+        }
+        @keyframes wcardSlideIn { from { transform: translateX(24px); opacity: .4; } to { transform: none; opacity: 1; } }
+        .wcardDrawerHead {
+          display: flex; align-items: center; gap: 10px;
+          padding: 12px 14px; border-bottom: 1px solid var(--border, #2a2f3a);
+          flex: none;
+        }
+        .wcardDrawerTitle { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .wcardDrawerHead .status { flex: none; opacity: .85; }
+        .wcardDrawerClose {
+          margin-left: auto; flex: none;
+          border: 1px solid var(--line, #2a2a2a); background: transparent;
+          color: var(--muted, #9a9a9a); border-radius: 6px;
+          font-size: 12px; padding: 2px 9px; cursor: pointer;
+        }
+        .wcardDrawerClose:hover { color: var(--text, #eee); }
+        .wcardDrawer .wsteps { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 16px; }
+        .wcardDrawer .wstep {
+          border-top: 1px solid var(--line, #f0f0f0); padding: 2px 0;
+        }
+        .wcardDrawer .wstep:first-child { border-top: 0; }
+        .wcardDrawer .wstep > summary {
+          display: flex; align-items: baseline; gap: 8px;
+          cursor: pointer; list-style: none; font-size: 12.5px; padding: 3px 2px;
+        }
+        .wcardDrawer .wstep > summary::-webkit-details-marker { display: none; }
+        .wcardDrawer .wstep > summary:hover .wsname { color: var(--accent); }
+        .wcardDrawer .wstep > summary .wsname {
+          font-weight: 600; min-width: 0;
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .wcardDrawer .wstep > summary .wsstat { margin-left: auto; flex: none; opacity: .78; font-size: 11.5px; }
+        .wcardDrawer .wstep > summary .wsstat.ok { color: var(--ok, #55a86a); }
+        .wcardDrawer .wstep > summary .wsstat.err { color: var(--bad, #d0564a); }
+        .wcardDrawer .wstep > pre {
+          margin: 2px 0 6px 0; padding: 6px 8px;
+          max-height: 320px; overflow: auto;
+          font-size: 12px; line-height: 1.45;
+          white-space: pre-wrap; overflow-wrap: anywhere;
+          background: color-mix(in srgb, var(--line, #ddd) 30%, transparent);
+          border-radius: 6px;
+        }
+        .wcardDrawer .wline {
+          margin: 2px 0; padding: 1px 2px;
+          font-size: 12px; line-height: 1.5; opacity: .78;
+          white-space: pre-wrap; overflow-wrap: anywhere;
+        }
+        .wcardDrawer .wplain {
+          flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 12px 14px;
+          font-size: 12.5px; line-height: 1.55;
+          white-space: pre-wrap; overflow-wrap: anywhere;
+        }
       ` }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("summary", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "name", children: name }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: st.cls, children: st.txt + cnt }),
-        running && onStop ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
-          "button",
-          {
-            type: "button",
-            className: "wstop",
-            title: "\u505C\u6389\u8FD9\u4E2A worker\uFF08\u5979\u624B\u4E0A\u7684\u547D\u4EE4\u4F1A\u7ACB\u523B\u65AD\uFF09",
-            onClick: (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onStop(String(it.id));
-            },
-            children: "\u2715 \u505C\u6389"
-          }
-        ) : null
-      ] }),
-      useDrawers ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "wsteps", children: [
-        steps.map((s, i) => isToolStep(s) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(StepCard, { s, idx: i, uid: String(it.key || it.id || "") }, i) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: ((PREFIX[s && s.kind] || "  \xB7 ") + String(s && s.t || "")).trim() }, i)),
-        it.note ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: "  \u21E2 " + String(it.note).replace(/\n/g, " ") }) : null
-      ] }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { children: body || "  \uFF08\u8FD8\u6CA1\u8F93\u51FA\u4EFB\u4F55\u8FDB\u5EA6\uFF1A\u5979\u53EF\u80FD\u521A\u8D77\u8DD1\uFF09" })
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
+        "summary",
+        {
+          title: "\u70B9\u51FB\u5728\u53F3\u4FA7\u6253\u5F00\u5979\u7684\u5DE5\u4F5C\u60C5\u51B5",
+          onClick: (e) => {
+            if (e.currentTarget.closest("details")?.open) return;
+            try {
+              document.querySelectorAll("details.wcard[open]").forEach((d) => d.removeAttribute("open"));
+            } catch (err) {
+            }
+          },
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "name", children: name }),
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: st.cls, children: st.txt + cnt }),
+            running && onStop ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "wstop",
+                title: "\u505C\u6389\u8FD9\u4E2A worker\uFF08\u5979\u624B\u4E0A\u7684\u547D\u4EE4\u4F1A\u7ACB\u523B\u65AD\uFF09",
+                onClick: (e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onStop(String(it.id));
+                },
+                children: "\u2715 \u505C\u6389"
+              }
+            ) : null
+          ]
+        }
+      ),
+      open && (0, import_react_dom.createPortal)(
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "wcardDrawerWrap", role: "dialog", "aria-label": name + " \u7684\u5DE5\u4F5C\u60C5\u51B5", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", className: "wcardBackdrop", "aria-label": "\u5173\u95ED", onClick: closeDrawer }),
+          /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("aside", { className: "wcardDrawer", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "wcardDrawerHead", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "wcardDrawerTitle", children: name }),
+              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: st.cls, children: st.txt + cnt }),
+              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", className: "wcardDrawerClose", onClick: closeDrawer, title: "\u5173\u95ED\uFF08Esc \u4E5F\u884C\uFF09", children: "\u2715" })
+            ] }),
+            useDrawers ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "wsteps", children: [
+              steps.map((s, i) => isToolStep(s) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(StepCard, { s, idx: i, uid: String(it.key || it.id || "") }, i) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: ((PREFIX[s && s.kind] || "  \xB7 ") + String(s && s.t || "")).trim() }, i)),
+              it.note ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: "  \u21E2 " + String(it.note).replace(/\n/g, " ") }) : null
+            ] }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wplain", children: body || "  \uFF08\u8FD8\u6CA1\u8F93\u51FA\u4EFB\u4F55\u8FDB\u5EA6\uFF1A\u5979\u53EF\u80FD\u521A\u8D77\u8DD1\uFF09" })
+          ] })
+        ] }),
+        document.body
+      )
     ] });
   }
 
@@ -9861,24 +9978,9 @@
       return flat.length > 60 ? flat.slice(0, 60) + "\u2026" : flat;
     })();
     const shown = isProcess && !open ? oneLine : fullText;
-    const isFoldNote = /折叠存档/.test(String(it.text || ""));
     return /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "sysnote", children: [
       /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { children: shown }),
       isProcess && fullText.replace(/\s+/g, " ").trim().length > 60 ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("button", { type: "button", className: "sysnoteBtn", onClick: () => setOpen((v) => !v), children: open ? "\u6536\u8D77" : "\u5C55\u5F00" }) : null,
-      isFoldNote ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
-        "button",
-        {
-          type: "button",
-          className: "sysnoteBtn",
-          onClick: () => {
-            try {
-              if (typeof window.openFoldedArchive === "function") window.openFoldedArchive(sid);
-            } catch (e) {
-            }
-          },
-          children: "\u7FFB\u539F\u6587"
-        }
-      ) : null,
       acts.map((a, i) => /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
         "button",
         {
@@ -10809,7 +10911,7 @@
     }
     const root = (0, import_client.createRoot)(el);
     window.__logRoot = root;
-    (0, import_react_dom.flushSync)(() => root.render(/* @__PURE__ */ (0, import_jsx_runtime15.jsx)(LogView, {})));
+    (0, import_react_dom2.flushSync)(() => root.render(/* @__PURE__ */ (0, import_jsx_runtime15.jsx)(LogView, {})));
     try {
       console.info("[log] React \u5DF2\u63A5\u7BA1 #log");
     } catch (e) {

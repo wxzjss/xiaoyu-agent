@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useOpen } from './useOpen.js';
 import { useSharedTick } from './sharedTick.js';
 import { fmtDur } from './bridge.js';
@@ -84,7 +85,26 @@ function StepCard({ s, idx, uid }) {
 
 
 export default function WorkerCard({ it, onStop }) {
+  /* 【1.1.79 改·主人要求】展开形式：行内展开 → 右侧边栏抽屉。
+   * 卡本身只剩一行摘要，点击标题在右侧滑出侧栏看工作情况（步骤抽屉/过程话/停掉全在里面）。
+   * 用 useOpen 同一账本（openMap）记开着哪张卡，整块重挂载不会忘；关闭走摘 open 触发 toggle 同步。
+   * 抽屉用 portal 挂到 body，避免被 #log 的 overflow/transform 裁掉。 */
   const [open, onToggle] = useOpen(it.key, false);
+  const closeDrawer = () => {
+    try {
+      const host = document.querySelector('details.wcard[data-wid="' + String(it.id || '').replace(/"/g, '') + '"]');
+      /* 同一时刻只应开一张（见下方打开逻辑），找不到就直接清账本 */
+      if (host && host.open) host.removeAttribute('open');
+      else { try { onToggle({ currentTarget: { open: false } }); } catch (e) {} }
+    } catch (e) { /* 关不上也不影响浏览 */ }
+  };
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') closeDrawer(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
   /* 跑着的时候每秒跳一次，把「· 2分13秒」喂成活的 */
   /* 【2026-11-24】不再每卡一个 timer —— 改成订阅全页共用节拍（sharedTick.js）。 */
   const running = it.status === 'run';
@@ -183,8 +203,86 @@ export default function WorkerCard({ it, onStop }) {
           font-size: 12px; line-height: 1.5; opacity: .78;
           white-space: pre-wrap; overflow-wrap: anywhere;
         }
+        /* 【1.1.79】行内不再展开详情：details 开着只是选中信号，内容区隐藏（真内容走右侧抽屉） */
+        details.wcard > .wsteps, details.wcard > pre { display: none; }
+        /* ===== 右侧边栏抽屉（portal 到 body）===== */
+        .wcardDrawerWrap { position: fixed; inset: 0; z-index: 120; }
+        .wcardBackdrop {
+          position: absolute; inset: 0; width: 100%; height: 100%;
+          border: 0; padding: 0; margin: 0; cursor: pointer;
+          background: rgba(0,0,0,.38);
+        }
+        .wcardDrawer {
+          position: absolute; top: 0; right: 0; height: 100%;
+          width: min(460px, 92vw);
+          display: flex; flex-direction: column;
+          background: var(--panel, #171a21);
+          border-left: 1px solid var(--border, #2a2f3a);
+          box-shadow: -12px 0 32px rgba(0,0,0,.35);
+          animation: wcardSlideIn .18s ease-out;
+        }
+        @keyframes wcardSlideIn { from { transform: translateX(24px); opacity: .4; } to { transform: none; opacity: 1; } }
+        .wcardDrawerHead {
+          display: flex; align-items: center; gap: 10px;
+          padding: 12px 14px; border-bottom: 1px solid var(--border, #2a2f3a);
+          flex: none;
+        }
+        .wcardDrawerTitle { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .wcardDrawerHead .status { flex: none; opacity: .85; }
+        .wcardDrawerClose {
+          margin-left: auto; flex: none;
+          border: 1px solid var(--line, #2a2a2a); background: transparent;
+          color: var(--muted, #9a9a9a); border-radius: 6px;
+          font-size: 12px; padding: 2px 9px; cursor: pointer;
+        }
+        .wcardDrawerClose:hover { color: var(--text, #eee); }
+        .wcardDrawer .wsteps { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 16px; }
+        .wcardDrawer .wstep {
+          border-top: 1px solid var(--line, #f0f0f0); padding: 2px 0;
+        }
+        .wcardDrawer .wstep:first-child { border-top: 0; }
+        .wcardDrawer .wstep > summary {
+          display: flex; align-items: baseline; gap: 8px;
+          cursor: pointer; list-style: none; font-size: 12.5px; padding: 3px 2px;
+        }
+        .wcardDrawer .wstep > summary::-webkit-details-marker { display: none; }
+        .wcardDrawer .wstep > summary:hover .wsname { color: var(--accent); }
+        .wcardDrawer .wstep > summary .wsname {
+          font-weight: 600; min-width: 0;
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .wcardDrawer .wstep > summary .wsstat { margin-left: auto; flex: none; opacity: .78; font-size: 11.5px; }
+        .wcardDrawer .wstep > summary .wsstat.ok { color: var(--ok, #55a86a); }
+        .wcardDrawer .wstep > summary .wsstat.err { color: var(--bad, #d0564a); }
+        .wcardDrawer .wstep > pre {
+          margin: 2px 0 6px 0; padding: 6px 8px;
+          max-height: 320px; overflow: auto;
+          font-size: 12px; line-height: 1.45;
+          white-space: pre-wrap; overflow-wrap: anywhere;
+          background: color-mix(in srgb, var(--line, #ddd) 30%, transparent);
+          border-radius: 6px;
+        }
+        .wcardDrawer .wline {
+          margin: 2px 0; padding: 1px 2px;
+          font-size: 12px; line-height: 1.5; opacity: .78;
+          white-space: pre-wrap; overflow-wrap: anywhere;
+        }
+        .wcardDrawer .wplain {
+          flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 12px 14px;
+          font-size: 12.5px; line-height: 1.55;
+          white-space: pre-wrap; overflow-wrap: anywhere;
+        }
       `}</style>
-      <summary>
+      <summary
+        title="点击在右侧打开她的工作情况"
+        onClick={(e) => {
+          /* 【1.1.79】点标题开右侧抽屉；同一时刻只开一张（先把别的 worker 卡关掉）。 */
+          if (e.currentTarget.closest('details')?.open) return;
+          try {
+            document.querySelectorAll('details.wcard[open]').forEach((d) => d.removeAttribute('open'));
+          } catch (err) {}
+        }}
+      >
         <span className="name">{name}</span>
         <span className={st.cls}>{st.txt + cnt}</span>
         {running && onStop ? (
@@ -203,17 +301,31 @@ export default function WorkerCard({ it, onStop }) {
           实际她可能刚起跑、或者进度还没落盘。
           【2026-11-26】有结构化步骤时改画抽屉 —— 点一下就能看到它跑了什么、
           输出了什么。没有结构化数据的（老会话）仍走这一段纯文本，一个像素都不变。 */}
-      {useDrawers ? (
-        <div className="wsteps">
-          {steps.map((s, i) => (isToolStep(s)
-            ? <StepCard key={i} s={s} idx={i} uid={String(it.key || it.id || '')} />
-            /* 夹在工具步之间的过程话（催汇报 / 收到补话 / 起跑）照样显示，
-             * 她们是这段活的节奏，丢掉就看不出「中间干等了两分钟」了。 */
-            : <pre key={i} className="wline">{((PREFIX[s && s.kind] || '  · ') + String((s && s.t) || '')).trim()}</pre>))}
-          {it.note ? <pre className="wline">{'  ⇢ ' + String(it.note).replace(/\n/g, ' ')}</pre> : null}
-        </div>
-      ) : (
-        <pre>{body || '  （还没输出任何进度：她可能刚起跑）'}</pre>
+      {/* 【1.1.79】详情不在行内展开了：open 时用 portal 在右侧边栏抽屉里画。
+          行内 <details> 开着只是「这张卡被选中」的信号，内容区不渲染（CSS 隐藏），
+          真内容全在抽屉里——步骤抽屉、过程话、note 一个不少。 */}
+      {open && createPortal(
+        <div className="wcardDrawerWrap" role="dialog" aria-label={name + ' 的工作情况'}>
+          <button type="button" className="wcardBackdrop" aria-label="关闭" onClick={closeDrawer} />
+          <aside className="wcardDrawer">
+            <div className="wcardDrawerHead">
+              <span className="wcardDrawerTitle">{name}</span>
+              <span className={st.cls}>{st.txt + cnt}</span>
+              <button type="button" className="wcardDrawerClose" onClick={closeDrawer} title="关闭（Esc 也行）">✕</button>
+            </div>
+            {useDrawers ? (
+              <div className="wsteps">
+                {steps.map((s, i) => (isToolStep(s)
+                  ? <StepCard key={i} s={s} idx={i} uid={String(it.key || it.id || '')} />
+                  : <pre key={i} className="wline">{((PREFIX[s && s.kind] || '  · ') + String((s && s.t) || '')).trim()}</pre>))}
+                {it.note ? <pre className="wline">{'  ⇢ ' + String(it.note).replace(/\n/g, ' ')}</pre> : null}
+              </div>
+            ) : (
+              <pre className="wplain">{body || '  （还没输出任何进度：她可能刚起跑）'}</pre>
+            )}
+          </aside>
+        </div>,
+        document.body,
       )}
     </details>
   );

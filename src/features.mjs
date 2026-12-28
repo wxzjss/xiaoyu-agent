@@ -140,7 +140,7 @@ export const FEATURES = [
     id: 'skills',
     name: '技能本',
     desc: '放在 data/skills/ 里的「手艺」：写周报的格式、剪视频的流程、审稿的规矩……平时只看见标题和一句话，用到时她自己翻开读。关掉之后她翻不了，已经读过的还在上下文里。',
-    tools: ['use_skill', 'import_dsh_skills'],
+    tools: ['use_skill', 'save_skill', 'delete_skill', 'import_dsh_skills'],
     defaultOn: true,
     hidden: true,
   },
@@ -152,7 +152,7 @@ export const FEATURES = [
     id: 'knowledge',
     name: '知识库',
     desc: '所有会话共用的知识卡：做完一件事顺手把「下次怎么做最快」记成一张卡，以后沾边先翻它。目录只看标题，要细节再精读。',
-    tools: ['knowledge_browse', 'knowledge_read', 'knowledge_save', 'know_search', 'know_add', 'know_delete'],
+    tools: ['knowledge_browse', 'knowledge_read', 'knowledge_save', 'knowledge_delete', 'know_search', 'know_add', 'know_delete'],
     defaultOn: true,
     hidden: true,
   },
@@ -329,33 +329,8 @@ export const FEATURES = [
     tools: ['chronicle_toc', 'chronicle_search', 'chronicle_read'],
     defaultOn: true,
   },
-  {
-    /**
-     * 折叠箱（折掉的原文还能翻回来）。
-     *
-     * 来源：主人要求「让该会话的 ai 自己决定哪些上下文该删、哪些不能删、怎么总结摘要，
-     * 让她自己决定怎么压」（2026-10-28）。
-     *
-     * 「自己决定」光靠提示词是做不到的 —— 折掉的东西本来是真没了。
-     * 所以压缩时把被摘要换掉的原文**原样存盘**（folded.mjs），再给她两个能翻回来的工具：
-     *   folded_list = 看这个会话折了哪些段（第几条到第几条、多少 token、为什么折、摘要开头）
-     *   folded_read = 读某一段的原文（可以只给前缀）
-     *
-     * 【和岁月史书的区别，别搞混】
-     *   岁月史书 = 主人的全部会话，外部账本，翻别人的
-     *   折叠箱   = 这个会话自己被折掉的那几段，自己的衣柜，翻自己收起来的
-     *
-     * 【为什么默认开着】
-     * 和岁月史书同理：只在压缩时被动存盘、不往提示词里塞东西、不调 API 不花钱。
-     * 而且它本身还有个好处 —— 压缩时原文不销毁，失败风险小得多。
-     * 关掉 = 两个工具消失、以后压缩不再存盘；**已经存下的段不删**。
-     */
-    id: 'foldedBox',
-    name: '折叠箱',
-    desc: '压缩上下文时被换成摘要的那些原文，不再销毁了——原样存在盘上，她能自己翻回来。她用 folded_list 看折了哪几段，用 folded_read 读回某一段的原文（代码、原话、数字都在），所以敢放心折。关掉的话她就翻不到了，已经存下的不会删。',
-    tools: ['folded_list', 'folded_read'],
-    defaultOn: true,
-  },
+  /* 【1.1.79·删折叠箱】原 foldedBox 特性（folded_list/folded_read 工具开关）已删除。
+   * 压缩按 Codex 式：被折原文不存盘、翻不回来；留全靠摘要五节清单。要查旧对话去翻史书。 */
   {
     // 纯界面功能，不带工具。默认开着，素材就在 assets/background.mp4。
     /**

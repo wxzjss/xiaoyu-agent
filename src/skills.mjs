@@ -18,7 +18,7 @@
  *   frontmatter 至少要有 name 和 description；when 可选（写"什么时候该用我"）。
  *   正文随便写，建议分步骤、带例子。
  */
-import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, existsSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
 
@@ -275,4 +275,43 @@ export function checkSkills() {
     }
   }
   return problems;
+}
+
+/**
+ * 【1.1.79 加·技能本维护】写/改一份技能（只写用户目录，随包出厂版不碰）。
+ * 老规矩不变：目录名 safeName、SKILL.md 带 frontmatter（name/description），正文走 body。
+ * 新建=目录不存在时自动建；更新=同名整体覆盖（想小改先 use_skill 读全文再整篇写回）。
+ */
+export function saveSkill({ name, description, when, body } = {}) {
+  const dirName = safeName(name);
+  if (!dirName) return { ok: false, error: '技能名不合法：只许字母开头、字母数字横线下划线，40 字以内 measured' };
+  if (!String(description || '').trim()) return { ok: false, error: '缺 description（一句话说清这份手艺是干什么的）' };
+  if (!String(body || '').trim()) return { ok: false, error: '正文是空的，不写空技能' };
+  const dir = join(config.dataDir, 'skills', dirName);
+  try { mkdirSync(dir, { recursive: true }); } catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
+  const fm = ['---', 'name: ' + dirName, 'description: ' + String(description).trim()];
+  if (String(when || '').trim()) fm.push('when: ' + String(when).trim());
+  fm.push('---', '', String(body).replace(/^\s+/, ''));
+  try {
+    writeFileSync(join(dir, 'SKILL.md'), fm.join('\n') + '\n', 'utf8');
+  } catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
+  _cache = { at: 0, list: [] };
+  return { ok: true, name: dirName };
+}
+
+/**
+ * 【1.1.79 加·删技能】只删用户目录里的那份；随包出厂版不碰（删了下次索引还会冒出来，误导）。
+ * 出厂版要停用：先复制一份到用户目录改名，再删用户份——或直接在维护规矩里说清别翻它。
+ */
+export function deleteSkill(name) {
+  const dirName = safeName(name);
+  if (!dirName) return { ok: false, error: '技能名不合法' };
+  const dir = join(config.dataDir, 'skills', dirName);
+  if (!existsSync(join(dir, 'SKILL.md'))) {
+    return { ok: false, error: '用户目录里没有这份技能（可能是随包出厂版，删不了也不该删；它若过期，先在对话里跟主人说）' };
+  }
+  try { rmSync(dir, { recursive: true, force: true }); }
+  catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
+  _cache = { at: 0, list: [] };
+  return { ok: true, name: dirName };
 }

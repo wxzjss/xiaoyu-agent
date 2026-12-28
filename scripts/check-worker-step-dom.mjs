@@ -10,8 +10,8 @@
  * 摆两份数据进去，用**真的鼠标点击**（CDP 派发 click 事件）看它展不展开。
  *
  * 三段：
- *   一、新数据（带 meta）→ 柜子里长出抽屉，点开看得到完整命令与完整输出
- *   二、老数据（只有纯文本）→ 仍是一段 <pre> 流水，不空白不报错
+ *   一、新数据（带 meta）→ 点开卡在右侧抽屉里长出抽屉，点开看得到完整命令与完整输出
+ *   二、老数据（只有纯文本）→ 抽屉里仍是一段 <pre> 流水，不空白不报错
  *   三、点开之后切会话再切回来 → 开合状态还在（useOpen 那套没被我改坏）
  *
  * 用法：node scripts/check-worker-step-dom.mjs
@@ -123,38 +123,44 @@ async function putLive(items) {
 async function caseDrawer() {
   await putLive(liveItems);
 
+  await cdp.eval(`return (function(){
+    var card = document.querySelector('#log details.wcard');
+    if (!card) return null;
+    /* 【1.1.79 右侧抽屉】卡收着时详情不在卡里（行内零渲染），
+       先点开卡，步骤抽屉在 portal 的 .wcardDrawer 里，不在 #log 下面。 */
+    if (!card.open) card.querySelector('summary').click();
+    return null;
+  })();`);
+  await sleep(400);
   const shape = await cdp.eval(`return (function(){
     var card = document.querySelector('#log details.wcard');
     if (!card) return { err: 'no wcard' };
-    var steps = card.querySelectorAll('details.wstep');
+    var drawer = document.querySelector('.wcardDrawer .wsteps');
+    var steps = drawer ? drawer.querySelectorAll('details.wstep') : [];
     var pre = card.querySelector(':scope > pre');
     return {
       hasCard: true,
       stepCount: steps.length,
-      /* 柜子直接挂一段纯 pre（老画法）还是抽屉列表 */
+      inCardSteps: card.querySelectorAll('details.wstep').length,
       hasLoosePre: !!pre,
-      hasWsteps: !!card.querySelector('.wsteps'),
+      hasWsteps: !!drawer,
       summaryTxt: steps.length ? steps[0].querySelector('summary').textContent.trim() : '',
     };
   })();`);
-
   ok(shape && shape.hasCard, '子Agent 的卡（柜子）画出来了', JSON.stringify(shape && shape.err));
-  ok(shape && shape.stepCount >= 1, '柜子里长出了抽屉（details.wstep）', 'stepCount=' + (shape && shape.stepCount));
-  ok(shape && shape.hasWsteps === true, '用的是抽屉列表（.wsteps）而不是一整段 pre');
-  ok(shape && shape.hasLoosePre !== true, '没有同时挂老画法的那段 pre（不重复）');
+  ok(shape && shape.stepCount >= 1 && shape.inCardSteps === 0, '右侧抽屉里长出了抽屉（details.wstep）且详情不在行内', 'stepCount=' + (shape && shape.stepCount) + ' inCard=' + (shape && shape.inCardSteps));
+  ok(shape && shape.hasWsteps === true, '抽屉里用的是步骤列表（.wsteps）而不是一整段 pre');
+  ok(shape && shape.hasLoosePre !== true, '卡上没有老画法的那段行内 pre（不重复）');
   ok(!!(shape && /跑命令/.test(shape.summaryTxt)), '抽屉标题是中文工具名', shape && shape.summaryTxt);
   ok(!!(shape && /完成/.test(shape.summaryTxt)), '抽屉标题带【完成】', shape && shape.summaryTxt);
   ok(!!(shape && /2分|2\.3|2s|2 秒|2秒/.test(shape.summaryTxt)), '抽屉标题带耗时', shape && shape.summaryTxt);
 
   /* 真的点一下（不是 el.open = true 硬改，是派发 click）。
-   * 【2026-11-26 修·先展开外层柜子】wstep 套在 details.wcard 里，
-   * 柜子收起时里面的 summary 点不出效果（真机上主人也是先点柜子再看抽屉）。 */
-  await cdp.eval(`var c=document.querySelector('#log details.wcard'); if(c && !c.open) c.querySelector('summary').click(); return 1;`);
-  await sleep(280);
-  const before = await cdp.eval(`var d=document.querySelector('#log details.wstep'); return d ? d.open : null;`);
-  await cdp.eval(`var d=document.querySelector('#log details.wstep'); if(d){ d.querySelector('summary').click(); } return 1;`);
-  await sleep(260);
-  const after = await cdp.eval(`var d=document.querySelector('#log details.wstep'); return d ? d.open : null;`);
+   * 【1.1.79】卡在上面已经点开、右侧抽屉已出来，wstep 现在在抽屉的 .wsteps 里。 */
+  const before = await cdp.eval(`var d=document.querySelector('.wcardDrawer details.wstep'); return d ? d.open : null;`);
+  await cdp.eval(`var d=document.querySelector('.wcardDrawer details.wstep'); if(d){ d.querySelector('summary').click(); } return 1;`);
+  await sleep(320);
+  const after = await cdp.eval(`var d=document.querySelector('.wcardDrawer details.wstep'); return d ? d.open : null;`);
   ok(before === false && after === true, '默认收起，点一下能展开', 'before=' + before + ' after=' + after);
 
   /* 【2026-11-26 修·这段必须有 return】
@@ -164,7 +170,7 @@ async function caseDrawer() {
    * 教训：cdp.eval 的字符串是**函数体**，不是在浏览器里跑一个表达式 ——
    * 想要值就得自己写 return（同文件其它几处都写了，就这里漏了）。 */
   const body = await cdp.eval(`return (function(){
-    var d = document.querySelector('#log details.wstep[open]');
+    var d = document.querySelector('.wcardDrawer details.wstep[open]');
     if (!d) return null;
     var pre = d.querySelector(':scope > pre');
     return pre ? pre.textContent : null;
@@ -180,15 +186,19 @@ async function caseDrawer() {
 async function caseOldData() {
   await putLive(liveItemsOld);
 
+  /* 【1.1.79】先点开卡，抽屉在 portal 的 .wcardDrawer 里（老数据走 wplain 纯文本） */
+  await cdp.eval(`var c=document.querySelector('#log details.wcard'); if(c && !c.open) c.querySelector('summary').click(); return 1;`);
+  await sleep(400);
   const r = await cdp.eval(`return (function(){
     var card = document.querySelector('#log details.wcard');
     if (!card) return { err: 'no wcard' };
-    var pre = card.querySelector(':scope > pre');
+    var drawer = document.querySelector('.wcardDrawer');
+    var pre = drawer ? drawer.querySelector('pre.wplain') : null;
     return {
       hasCard: true,
-      hasWsteps: !!card.querySelector('.wsteps'),
+      hasWsteps: !!drawer && !!drawer.querySelector('.wsteps'),
       preTxt: pre ? pre.textContent : null,
-      stepCount: card.querySelectorAll('details.wstep').length,
+      stepCount: drawer ? drawer.querySelectorAll('details.wstep').length : -1,
     };
   })();`);
 
@@ -230,22 +240,24 @@ async function caseKeepOpen() {
   })();`);
   await sleep(240);
   await cdp.eval(`(function(){
-    var d = document.querySelector('#log details.wstep');
+    var d = document.querySelector('.wcardDrawer details.wstep');
     if (d && !d.open) d.querySelector('summary').click();
     return 1;
   })();`);
   await sleep(240);
-  const opened = await cdp.eval(`var d=document.querySelector('#log details.wstep'); return d ? d.open : null;`);
+  const opened = await cdp.eval(`var d=document.querySelector('.wcardDrawer details.wstep'); return d ? d.open : null;`);
   ok(opened === true, '（前置）抽屉已经点开', 'open=' + opened);
 
   /* 把同样的数据再喂一遍（模拟一次重画 / 跟播刷新），**一个点击都不做** */
   await putLive(liveItems);
+  await sleep(400);
   const after = await cdp.eval(`return (function(){
     var c = document.querySelector('#log details.wcard');
-    var d = document.querySelector('#log details.wstep');
-    return { wcard: c ? c.open : null, wstep: d ? d.open : null };
+    var d = document.querySelector('.wcardDrawer details.wstep');
+    return { wcard: c ? c.open : null, wstep: d ? d.open : null, drawer: !!document.querySelector('.wcardDrawer') };
   })();`);
   ok(after && after.wstep === true, '重画之后抽屉仍然是开着的（useOpen 记住了）', JSON.stringify(after));
+  ok(after && after.drawer === true, '右侧抽屉重画后仍在（portal 随卡状态一起重挂）', JSON.stringify(after));
   ok(after && after.wcard === true, '外层柜子也还是开着的', JSON.stringify(after));
 }
 

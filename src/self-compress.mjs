@@ -529,7 +529,7 @@ export function selfCompressHint(o = {}) {
   const pct = window > 0 ? ((tokens / window) * 100).toFixed(1) + '%' : '?';
   const parts = [
     '【该你自己压了】',
-    `这一轮历史 ${tokens} token（占窗口 ${pct}），程序已经把最旧的 ${removed} 条原文折好存盘，编号 ${segId}（要翻原话随时能翻），还没真删。`,
+    `这一轮历史 ${tokens} token（占窗口 ${pct}），最旧的 ${removed} 条要折成你写的这段摘要，编号 ${segId}，还没真折。`,
     `现在先动手把这一段亲手写成压缩记忆再接着干：写完程序会把那 ${removed} 条折起来、只留你写的这段（最多 ${SELF_NOTE_MAX} 字）。`,
   ];
   if (o.planText && String(o.planText).trim()) {

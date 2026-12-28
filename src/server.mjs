@@ -365,8 +365,8 @@ import {
 import { ensureLocalUp, warmActiveLocal } from './local-launch.mjs';
 /* 【2026-11-16 严检】本机 DeepSeek 的 import 一并删掉（模块已不存在） */
 import { loadRewinds, effectiveIndexes, createRewind, undoLastRewind, restoreWorkspace, restoreMemory } from './rewind.mjs';
-/* 【2026-11-15 加】折叠存档：让主人能在界面上翻原文、把某一段恢复回会话 */
-import { listSegments, readSegment, clearSession as clearFoldedSession } from './folded.mjs';
+/* 【1.1.79·删翻原文】原折叠存档的服务端入口（list/read/clearSession）已删除；
+ * folded.mjs 只剩 currentSegId 给压缩记忆对段校验用，不再 import 存盘那套。 */
 /* 【2026-11-30 加】展开表按会话记账 —— 会话删了要把那一桶扔掉，
  * 见下面 forgetEverythingAboutSession 的说明。 */
 import { forgetSession as forgetExpandBook } from './tool-expand-book.mjs';
@@ -426,7 +426,6 @@ function forgetEverythingAboutSession(id) {
   step('read-track', () => forgetReadTrack(id));         // 看过哪些文件的记账
   step('persona', () => clearSessionPersona(id));        // 这个会话用过哪套人设
   step('expand-book', () => forgetExpandBook(id));       // 展开过哪些工具（原来从没清过）
-  step('folded', () => clearFoldedSession(id));          // 折叠存档（原来从没清过）
   step('override', () => clearOverride(id));             // 模型 / 思考强度覆盖（原来从没清过）
   step('fish-on', () => forgetFishSession(id));          // 小鱼在不在（原来从没清过）
   step('whale-on', () => forgetWhaleSession(id));        // 叫不叫小鲸（原来从没清过）
@@ -904,30 +903,12 @@ function publicSession(session) {
     if (x && x.role === 'tool' && x.tool_call_id) toolResults.set(String(x.tool_call_id), String(x.content ?? ''));
     if (x && x.role === 'tool' && x.tool_call_id && Number(x._durMs) > 0) toolDurs.set(String(x.tool_call_id), Number(x._durMs));
   }
-  let foldNoteShown = false;   // 折叠存档的交代只补一条
   for (let i = 0; i < all.length; i++) {
     const m = all[i];
-    /* 【2026-11-12 修·主人问「503 那句之后以前的上下文怎么全消失了」】
-     * 不是渲染丢 —— 是**压缩折叠**：445k token 撞了窗口，程序把最旧的 481 条
-     * 原文折进 .state/folded/ 存档，历史开头换成一条「早期对话摘要」（context/summary，
-     * 界面不画）。数据都在（折叠文件翻得回），可屏幕上**一个字的交代都没有**，
-     * 主人看到的就是「上下文突然没了」，还以为是 503 那句话把历史弄坏了。
-     * 现在摘要的位置补一条**可见**的系统提示，把这件事说破。 */
-    if (m && m.context && m.summary && !foldNoteShown) {
-      /* 【2026-12-25 改·主人问「这句有必要吗，能删了吗」】
-       * 原句是「（更早的对话太长，已经折叠存档了 —— 没丢，翻得回；这里是从摘要接着走的。）」，
-       * 一整句挤在对话流里，像谁在解释自己的机制。对标 WorkBuddy：它的上下文压缩
-       * 只在对话流上留一条**极轻的分隔标记**（"Context compressed"），点开才有原文。
-       * 所以这里把长句砍到一句话，翻原文的入口照留（按钮由 SysNote 认「折叠存档」挂）。
-       * 数据一点没少：原文仍在 .state/folded/，她也还能用 folded_list / folded_read 翻。 */
-      turns.push({
-        role: 'assistant',
-        note: true,
-        text: '上下文已压缩（更早的折叠存档没丢，点「翻原文」能翻回来）',
-      });
-      foldNoteShown = true;
-      continue;
-    }
+    /* 【1.1.79·主人要求·删压缩提示】原先这里在摘要位置补一行可见提示、还挂「翻原文」。
+       按 Codex 式效果：压缩只在内部发生（摘要接管窗口），对话流里不再留任何交代，
+       「翻原文」入口与折叠恢复一并删除（见 folded.mjs 头注释：段号指纹保留，存盘/接口/工具删光）。
+       所以这条分支整段去掉：摘要消息保持 context+summary、不上屏，与 1.1.77 的差分节同一路子。 */
     if (!m || m.context) continue;
     /* ══ 【2026-11-15 主人钦点·程序代递的消息一个字都不许上屏】══
      *
@@ -6625,82 +6606,8 @@ const server = createServer(async (req, res) => {
   // ---- 改动 diff：GET /api/turn/:at/diff?id=（preview-fixer · 2026-11-11）----
   // 取那一轮（anchor = 这条 user 消息）登记的写文件快照（messages[at]._ws），
   // 跟当前磁盘内容比一遍，回 unified 风格的行数组。只读，不动任何文件。
-  /* ══════════ 【2026-11-15 加·折叠存档】主人报「重启后消息全没了」 ══════════
-   *
-   * 病根不在重启：压缩折叠把历史里的一大段原文折进 .state/folded/，
-   * 历史开头换成一条摘要，界面上只留一句「折叠存档了」——原文一个字都看不到，
-   * 人就以为「消息被删了」。数据其实一直在盘上。
-   *
-   * 这里给三条路：列出有哪些段、读某一段的原文、把某一段恢复回会话。
-   * 恢复是**有损**的：归档是文本，工具输出还被截断过，所以只还原
-   * 「主人说的话」和「她说的正文」两类，工具调用/结果一律不还原 ——
-   * 硬塞会造出「assistant 有 tool_calls 却没有 tool 结果」的孤儿对，上游直接 400。 */
-  if (req.method === 'GET' && url.pathname === '/api/folded') {
-    const id = String(url.searchParams.get('id') || '');
-    if (!isSessionId(id)) return json(res, 400, { ok: false, error: 'bad session id' });
-    try {
-      return json(res, 200, { ok: true, segments: listSegments(id) });
-    } catch (e) {
-      return json(res, 200, { ok: false, error: '读折叠登记失败：' + String((e && e.message) || e) });
-    }
-  }
-  if (req.method === 'GET' && url.pathname === '/api/folded/text') {
-    const id = String(url.searchParams.get('id') || '');
-    const seg = String(url.searchParams.get('seg') || '');
-    if (!isSessionId(id)) return json(res, 400, { ok: false, error: 'bad session id' });
-    const got = readSegment(id, seg);
-    return json(res, 200, got);
-  }
-  if (req.method === 'POST' && url.pathname === '/api/folded/restore') {
-    const _pay = await body(req).catch(() => ({}));
-    const id = String((_pay && _pay.id) || '');
-    const seg = String((_pay && _pay.seg) || '');
-    const cap = Math.max(20, Math.min(400, Number(_pay && _pay.max) || 200));
-    if (!isSessionId(id)) return json(res, 400, { ok: false, error: 'bad session id' });
-    const session = getSession(id);
-    if (!session) return json(res, 404, { ok: false, error: 'session not found' });
-    const got = readSegment(id, seg);
-    if (!got.ok) return json(res, 200, got);
-    /* 归档是「--- #序号 [role] 时间 ---」+ 正文 的纯文本，按块切。
-     * 只留 user / assistant；`…（中间省略 N 字）…` 是截断标记，跳过。 */
-    const blocks = [];
-    {
-      let cur = null;
-      for (const line of String(got.text || '').split(/\r?\n/)) {
-        const m = /^---\s*#\d+\s*\[([a-zA-Z]+)\]/.exec(line);
-        if (m) { if (cur) blocks.push(cur); cur = { role: m[1], lines: [] }; continue; }
-        if (!cur) continue;
-        if (/^…（中间省略.*）…$/.test(line.trim())) continue;
-        cur.lines.push(line);
-      }
-      if (cur) blocks.push(cur);
-    }
-    const picked = [];
-    for (const b of blocks) {
-      if (b.role !== 'user' && b.role !== 'assistant') continue;
-      const t = b.lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-      if (!t) continue;
-      if (/^【早期对话摘要/.test(t) || /^（下面是程序自动生成/.test(t)) continue;
-      if (/^\[工具调用\]/.test(t)) continue;
-      picked.push({ role: b.role, content: t });
-    }
-    if (!picked.length) return json(res, 200, { ok: false, error: '这一段里没有能还原的对话内容（只有工具流水）' });
-    const use = picked.slice(-cap);
-    const msgs = Array.isArray(session.messages) ? session.messages : (session.messages = []);
-    /* 插在「摘要」那条后面：这样它排在折叠掉的位置上，而不是接在最新的对话尾巴上。
-     * 没有摘要就插在最前面（system 之后）。 */
-    let at = msgs.findIndex((m) => m && m.context && m.summary);
-    at = at >= 0 ? at + 1 : (msgs[0] && msgs[0].role === 'system' ? 1 : 0);
-    const base = Date.now() - use.length * 1000;
-    const restored = use.map((m, i) => ({
-      role: m.role, content: m.content, at: base + i * 1000, _fromFold: got.id,
-    }));
-    msgs.splice(at, 0, ...restored);
-    try { saveSession(session); } catch (e) {
-      return json(res, 200, { ok: false, error: '写回会话失败：' + String((e && e.message) || e) });
-    }
-    return json(res, 200, { ok: true, seg: got.id, restored: restored.length, at });
-  }
+  /* 【1.1.79·主人要求·删翻原文】原 /api/folded、/api/folded/text、/api/folded/restore 三条接口已删除。
+   * 压缩按 Codex 式效果：摘要接管窗口、原文不存盘不恢复、对话流里不留提示（见 folded.mjs 头注释）。 */
   if (req.method === 'GET' && /^\/api\/turn\/\d+\/diff$/.test(url.pathname)) {
     const at = Number(url.pathname.match(/^\/api\/turn\/(\d+)\/diff$/)[1]);
     const id = String(url.searchParams.get('id') || '');

@@ -34,7 +34,8 @@ try {
   const { CRITICAL_RATIO, buildRescueNote, estTokens, planTurnCompact } = await import('../src/compact-core.mjs');
   const { compressHistory, currentCalibration } = await import('../src/compress.mjs');
   const { autoLimitFor, contextWindowOf } = await import('../src/rates.mjs');
-  const { listSegments, readSegment } = await import('../src/folded.mjs');
+  /* 【1.1.79】folded.mjs 只剩 currentSegId（存盘/读段已删）；本门禁改验「不存盘也能折成」。 */
+  const { currentSegId } = await import('../src/folded.mjs');
   const window = contextWindowOf('');
   assert.equal(CRITICAL_RATIO, 0.93, '紧急线应保持在 93%');
 
@@ -62,12 +63,13 @@ try {
       assert.ok(result.after < result.before && messages.length < original.length, `${percent}% 折叠后历史应缩小`);
       assert.ok(messages.some((m) => m.summary && m.context && m.content.includes('合成对话')), `${percent}% 应留下取自原话的摘要`);
       assert.deepEqual(messages.at(-1), original.at(-1), `${percent}% 应保留最近一条原文`);
-      const segments = listSegments(sessionId);
-      assert.equal(segments.length, 1, `${percent}% 应有一份折叠归档`);
-      const archive = readSegment(sessionId, segments[0].id);
-      assert.ok(archive.ok && archive.text.includes(original[segments[0].from].content), `${percent}% 折叠原文应可从归档读回`);
+      /* 【1.1.79】不再有折叠归档可读回（Codex 式）——只断言：段号指纹可复现、且历史里确实没有 folded 残留标记。 */
+      const segA = currentSegId(original, sessionId);
+      const segB = currentSegId(original, sessionId);
+      assert.ok(/^seg-\d+-[0-9a-f]{10}$/.test(segA) && segA === segB, `${percent}% 段号指纹应可复现`);
+      assert.ok(!messages.some((m) => m && m._fromFold), `${percent}% 不应有恢复回来的原文`);
     }
-    console.log(`  [ok] ${percent}% ${expectedFold ? '已折叠并验证归档' : '未到硬线'}`);
+    console.log(`  [ok] ${percent}% ${expectedFold ? '已折叠（不存盘）' : '未到硬线'}`);
   }
   assert.equal(networkCalls, 0, '压缩回归不应尝试网络请求');
   console.log('PASS 压缩真空档回归通过');

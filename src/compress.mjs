@@ -18,7 +18,7 @@ import { autoRatioVerdict, contextWindowOf } from './rates.mjs';
 import { autoVerdictFromCompact } from './compact-core.mjs';
 import { askWhaleCompress } from './whale-judge.mjs';
 // 折掉的原文存盘（见 folded.mjs 顶部）。存盘失败不影响压缩，只是少一层保险。
-import { saveSegment, currentSegId } from './folded.mjs';
+import { currentSegId } from './folded.mjs';   // 【1.1.79】只留段号指纹给压缩记忆对段校验；saveSegment 存盘已删（Codex 式：摘要接管窗口，原文不存盘）
 // 压缩后「刚才看过哪些文件」的提示（见 read-track.mjs 顶部说明）
 import { restoreHint } from './read-track.mjs';
 
@@ -1465,7 +1465,7 @@ export async function compressHistory({
       needSelfCompress: foldCount > 0 && t >= Math.max(1, trigger),
       foldCount,
       // 存档编号先按「真压时会发生的样子」报出去：会话-段号-时间戳，
-      // 这样我写记忆时能直接引用，folded_list 里翻得到。
+      // 这样我写记忆时照抄这个编号开头，程序能对上是哪一段。
       //
       // 【2026-11-05 改】换成稳定指纹 —— 原来是 Date.now()，每次调用都是新号，
       // 于是"按段号校验摘要是不是这一段的"根本无从谈起。指纹只看
@@ -1982,82 +1982,9 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
    * 摘要本身不用存（它是替换品，不是被替换的），尾巴还在上下文里。
    */
   /** 这一轮真正落盘的折叠存档（让返回值能把编号带出去，见文件末尾的 return） */
-  let segInfo = null;
-
-  try {
-    /**
-     * 【2026-10-29 修 · lost 圈错了范围】
-     *
-     * 改这里之前，循环是：for (i = 0; i < messages.length; i++)，
-     * 再拿 keptText 筛。问题是 messages 里还挂着两段根本不是"这次被折掉"的东西：
-     *   · [0, start) 头部（system + 规则副本）—— 它们会被 withSummary 原样保留
-     *   · [cut, ...) 尾巴里被 keep 收下的那部分
-     * 于是 lost 从下标 0 一路圈到末尾，fromIndex 恒为 0，
-     * 每压一次就往 folded/ 里存一份"整份历史"，索引上看着像"把全部历史都折了"。
-     *
-     * 实测（2057 条的修鱼会话）：8 条折叠记录全是 from=0、count 占历史 96%~98%，
-     * 而真正被折掉的只是中间那段。
-     *
-     * 现在只扫 [start, cut)：头部没动、尾巴还在上下文里，都不用存。
-     */
-    const keptText = new Set(keep);
-    const lost = [];
-    for (let i = start; i < cut; i++) {
-      const m = messages[i];
-      if (keptText.has(m)) continue;
-      // 上一轮的摘要不用再存一遍；但「自刨兜底」的摘要要重新摘 ——
-      // 它只是模型没写出来时的代班，留着就把正式摘要堵在门外了（2026-10-30）。
-      if (m?.summary && !m.fallbackSummary) continue;
-      lost.push({ msg: m, at: i });
-    }
-    if (lost.length && sessionId) {
-      /**
-       * token 数：这里不能用 `before - after` —— `after` 在下面才算出来，
-       * 此时还是个暂时性死区里的变量（真踩了：Cannot access 'after' before initialization）。
-       * 直接按丢掉的原文自己估一个，估的本来就是「这段原文原来多重」，反而更准。
-       */
-      const seg = saveSegment({
-        sessionId,
-        fromIndex: lost[0].at,
-        toIndex: lost[lost.length - 1].at + 1,
-        messages: lost.map((x) => x.msg),
-        tokens: estimateTokens(lost.map((x) => x.msg), sessionId),
-        summary: summaryText,
-      fallbackSummary: fallbackUsed,
-        reason: String(trigger || 'compress'),
-      });
-      if (seg) {
-        segInfo = seg;
-        console.log('[compress] 折掉的 ' + lost.length + ' 条原文已存盘：' + seg.id);
-      } else {
-        messages.length = 0;
-        messages.push(...originalMessages);
-        return {
-          compressed: false,
-          before,
-          after: before,
-          limit: cap,
-          trigger,
-          reason: 'archive-failed-keep-original',
-        };
-      }
-    }
-  } catch (err) {
-    console.warn('[compress] 存折叠原文出错了（保留原文）：', String(err?.message ?? err));
-    if (lost.length && sessionId) {
-      messages.length = 0;
-      messages.push(...originalMessages);
-      return {
-        compressed: false,
-        before,
-        after: before,
-        limit: cap,
-        trigger,
-        reason: 'archive-failed-keep-original',
-      };
-    }
-  }
-
+  /* 【1.1.79·删翻原文·改Codex式】原「被折原文存盘 + 存不上整轮不压」整块删除。
+   * 现在：摘要生成成功就直接换窗（Codex compaction 效果）——原文不再落盘、没有存不上回滚这一说。
+   * 摘要五节清单必须留全（主人原话照抄、数、文件、命令原文），因为没留下的细节翻不回来。 */
   messages.length = 0;
   messages.push(...next);
 
@@ -2101,7 +2028,6 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
      * before/after 里 before 可能是外部真数，直接相除不代表任何真实比例。 */
     estBefore: _estimatedBefore, estAfter,
     removed: old.length + dropped, kept: keep.length,
-    ...(segInfo ? { segId: segInfo.id } : {}),
     start: cut,
     ...(thin ? { thinTail: keep.length } : {}),
     ...(after > judgeLine ? { reason: 'still-over-limit' } : {}),

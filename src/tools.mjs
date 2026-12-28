@@ -2658,6 +2658,45 @@ export const tools = [
         : '');
     },
   },
+  {
+    name: 'save_skill',
+    description:
+      '写/改一份技能（「看手艺」那本）。新建：给 name（英文小写横线，如 weekly-report）+ description（一句话）+ body（正文步骤）。'
+      + '更新老技能：同名整体覆盖——先 use_skill 把全文读进来，改完再整篇写回，别凭记忆拼。'
+      + '【1.1.79 维护规矩】用中发现某份技能内容已过期或写错了，不要留着不管：能修正文的就 save_skill 同名覆盖改对；整份过了时就 delete_skill。',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '技能名（目录名，英文小写加横线）' },
+        description: { type: 'string', description: '一句话说清这份手艺干什么（索引里就靠它判断要不要翻）' },
+        when: { type: 'string', description: '什么时候该用我（可选）' },
+        body: { type: 'string', description: '正文：怎么做、分步骤、有什么坑' },
+      },
+      required: ['name', 'description', 'body'],
+    },
+    async run({ name, description, when, body }) {
+      const { saveSkill } = await import('./skills.mjs');
+      const r = saveSkill({ name, description, when, body });
+      if (!r.ok) return { ok: false, output: '没存进去：' + (r.error || '未知原因') };
+      return '技能已保存：' + r.name + '（下轮索引就刷新了）';
+    },
+  },
+  {
+    name: 'delete_skill',
+    description:
+      '删一份技能（「看手艺」那本里的过期/错误条目）。只删用户目录里的，随包出厂版删不了；删之前先想清楚这份是不是真过时了——能改的优先 save_skill 改对。',
+    parameters: {
+      type: 'object',
+      properties: { name: { type: 'string', description: '要删的技能名' } },
+      required: ['name'],
+    },
+    async run({ name }) {
+      const { deleteSkill } = await import('./skills.mjs');
+      const r = deleteSkill(name);
+      if (!r.ok) return { ok: false, output: '没删成：' + (r.error || '未知原因') };
+      return '已删技能：' + r.name;
+    },
+  },
   /* ══ 【2026-11-16 主人：让小鱼Agent兼容 dsh 插件 / 可以导入 dsh 插件】════════════
    *
    * 结论：**插件运行时不做兼容**（dsh 是 cordis IoC 插件，run 体直接吃
@@ -3125,6 +3164,27 @@ export const tools = [
       }
     },
   },
+  {
+    name: 'knowledge_delete',
+    description:
+      '删一张知识卡（「知识库」那本）。按 id 删（knowledge_browse 里看得到 id）。'
+      + '【1.1.79 维护规矩】翻到已过期或写错的知识卡不要留着不管：能改的用 knowledge_save 带 id 更新改对；整张过时的用这个删掉。删前先说清为什么删（哪过期/哪错了）。',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: '要删的卡 id（knowledge_browse 里能看到）' } },
+      required: ['id'],
+    },
+    async run({ id }) {
+      const { deleteCard } = await import('./knowledge.mjs');
+      try {
+        const r = deleteCard(id);
+        if (!r.ok) return { ok: false, output: '没删成：' + (r.error || '未知原因') };
+        return '已删知识卡：【' + (r.card && r.card.title ? r.card.title : String(id)) + '】。';
+      } catch (e) {
+        return { ok: false, output: '删卡出错：' + String(e?.message ?? e) };
+      }
+    },
+  },
   /* ══════════ 会话知识库·手路（know.mjs，主人 2026-11-14 钦点）══════════
    * 与上面 knowledge_* 书架卡的分工：
    *   · 书架卡 = 沉淀给所有会话共享的手册（人写、界面可翻）；
@@ -3181,7 +3241,7 @@ export const tools = [
   },
   {
     name: 'know_delete',
-    description: '从「会话知识库」删一条过时的手路（按 trigger 精确匹配）。删之前先跟主人确认。',
+    description: '从「会话知识库」删一条过时的手路（按 trigger 精确匹配）。【1.1.79 维护规矩】发现手路过期或写错不要留着不管：能改的用 know_add 同 trigger 覆盖改对；整条过时的用这个删。删之前先跟主人确认。',
     parameters: {
       type: 'object',
       properties: { trigger: { type: 'string', description: '要删的那条手路的 trigger（精确匹配）' } },
@@ -3197,105 +3257,9 @@ export const tools = [
       }
     },
   },
-  /**
-   * ────────────────────────────────────────────────────────────
-   *  折叠箱（折掉的原文还能翻回来）
-   * ────────────────────────────────────────────────────────────
-   *
-   * 主人原话（2026-10-28）：「让该会话的 ai 自己决定哪些上下文该删，哪些不能删，
-   * 怎么总结摘要，让她自己决定怎么压，让她自己压」
-   *
-   * 光让她「决定」是不够的：注意力有限是必然的，决定本身救不回丢掉的原文。
-   * 真正的解法是**压掉的段不销毁，存盘，给她一个能翻回来的工具** ——
-   * 这样她才敢放心折，因为折了还能翻。
-   *
-   * 和岁月史书的区别：
-   *   岁月史书 = 主人的全部会话（外部记忆，翻别人的账本）
-   *   折叠箱   = 这个会话自己折掉的那几段（自己的衣柜，翻自己收起来的东西）
-   */
-  {
-    name: 'folded_list',
-    description:
-      '看这个会话「折起来的东西」——之前压缩上下文时被换成摘要的那些原文，都存着，没丢。这里列出每一段：第几条到第几条、原来多少 token、为什么折的、摘要开头一句。想找回某句原话就先看这个，再用 folded_read 读。',
-    parameters: { type: 'object', properties: { session: { type: 'string', description: '会话 id。不填就是当前这个会话' } }, required: [] },
-    async run({ session }) {
-      const { listSegments } = await import('./folded.mjs');
-      try {
-        /**
-         * 用当前会话的 id，不要让模型自己传。
-         *
-         * 她要是随手写个别的 id（比如从岁月史书里抄来的），读到的就是别人衣柜里的东西。
-         * 折叠箱是「自己的」，范围必须钉死在这一轮所在的会话上。
-         *
-         * 【2026-10-28 踩过的坑】这里原先写的是
-         *   `const { currentSessionId } = await import('./tools.mjs')`
-         * —— 在 tools.mjs 内部 import 自己，拿回来的是**另一个模块实例**，
-         * 那份实例的 CTX 是空的，于是 currentSessionId() 永远返回 'default'，
-         * 去查一个不存在的会话，工具就永远报「这个会话还没折过东西」。
-         * 直接调本模块里已有函数就行，别动态 import 自己。
-         */
-        const sid = String(session || currentSessionId() || '').trim();
-        if (!sid) return 'ERROR：不知道是哪个会话，没法看折叠箱。';
-        const list = listSegments(sid);
-        if (!list.length) {
-          return '这个会话还没折过东西（没压缩过，或者压缩时原文都还在尾巴里）。';
-        }
-        const lines = ['【折叠箱 · 这个会话折了 ' + list.length + ' 段】'];
-        for (const e of list) {
-          lines.push('');
-          lines.push('▸ ' + e.id);
-          lines.push('  第 ' + e.from + '–' + (e.to - 1) + ' 条 ｜ 共 ' + e.count + ' 条 ｜ 约 ' + e.tokens + ' token ｜ ' + e.at);
-          lines.push('  原因: ' + (e.reason || '压缩'));
-          if (e.summary) lines.push('  换来的摘要: ' + e.summary);
-        }
-        lines.push('');
-        lines.push('下一步：用 folded_read 传 id（可以只给 seg-12-30 这种前缀）读原文。');
-        return lines.join('\n');
-      } catch (e) {
-        return { ok: false, output: '折叠箱打不开：' + String(e?.message ?? e) };
-      }
-    },
-  },
-  {
-    name: 'folded_read',
-    description:
-      '把折叠箱里某一段的原文读回来。这是唯一能看到「当时到底怎么说的」的办法 —— 摘要只留了四行结论，原文里那些代码、原话、数字全在。id 从 folded_list 拿，可以只给前缀。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '哪一段，从 folded_list 拿。可以只给 seg-12-30 这种前缀' },
-        session: { type: 'string', description: '会话 id。不填就是当前这个会话' },
-      },
-      required: ['id'],
-    },
-    async run({ id, session }) {
-      const { readSegment } = await import('./folded.mjs');
-      try {
-        // 同上：别 import 自己，直接用本模块的 currentSessionId
-        const sid = String(session || currentSessionId() || '').trim();
-        if (!sid) return 'ERROR：不知道是哪个会话，没法读折叠箱。';
-        const r = readSegment(sid, id);
-        if (!r.ok) return '读不到：' + r.error;
-        const head = '【折叠箱 · ' + r.id + '（第 ' + r.from + '–' + (r.to - 1) + ' 条，' + r.size + ' 字节）】';
-        /**
-         * 一次别回太多。
-         *
-         * 实测一段可以是 1.6 万字、甚至几万字（工具结果为主）。一口气塞回去，
-         * 等于刚压下来的上下文立刻又涨回去 —— 这事就白干了。
-         * 所以超长就只给前一段，并告诉她后面还有多少、让她自己决定要不要接着要。
-         */
-        const MAX = 12000;
-        if (r.text.length > MAX) {
-          return head + '\n\n' + r.text.slice(0, MAX)
-            + '\n\n（这一段一共 ' + r.text.length + ' 字，先给前 ' + MAX + ' 字。'
-            + '剩下的如果不是非看不可就别要了 —— 塞回来会把刚压下去的上下文又撑满。）';
-        }
-        return head + '\n\n' + r.text;
-      } catch (e) {
-        return { ok: false, output: '折叠箱读不动：' + String(e?.message ?? e) };
-      }
-    },
-  },
+  /* 【1.1.79·删翻原文】原 folded_list / folded_read 两个工具已删除。
+   * 压缩按 Codex 式：被折原文不再存盘，摘要里没留下的细节查不到，
+   * 所以摘要必须把「话原样、数、文件、命令」留全（五节清单已如此）；要查旧对话去翻史书。 */
   {
     name: 'spawn_worker',
     /* 【2026-11-11 团队模式完整版】办事模式那套「你自己不动手」全删了 ——
@@ -4517,7 +4481,7 @@ async function runToolInner(name, rawArgs, sessionId) {
      *
      * 工具用 `ERROR：` 开头表示"这件事没办成"。以前只有**抛异常**才算失败，
      * 于是这些全被当成成功：restart_self 找不到重启入口、ask_peer 话递不出去、
-     * spawn_worker 不是办事模式、folded_list 不知道是哪个会话、
+     * spawn_worker 不是办事模式、
      * tell_worker 没给 key…… 界面上一片绿 ✓，模型以为办好了，接着往下编。
      *
      * 为什么用前缀而不是给每个工具改返回结构：

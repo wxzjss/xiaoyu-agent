@@ -10104,105 +10104,8 @@ function openTurnDiff(at) {
   });
 }
 
-/**
- * 【2026-11-15 加·「翻原文」：把折叠存档的原文翻出来看，还能恢复回会话】
- *
- * 主人报「重启后消息全没了」，查明是压缩把历史折进 .state/folded/，
- * 屏幕上只剩一句「折叠存档了」——数据一直在盘上，但没有入口，等于丢了。
- * 那条提示旁边现在有颗「翻原文」，调的就是这里。
- *
- * 抽屉里做三件事：列出折过哪几段 → 点一段看原文 → 「恢复到会话」把人话那段插回历史。
- * 恢复是**有损**的（归档是文本、工具输出被截断过），服务端只还原
- * 「主人说的」和「她说的正文」，工具调用/结果一律不还原，免得造出孤儿 tool 消息。
- */
-window.openFoldedArchive = function (sid) {
-  const id = String(sid || (typeof sessionId === 'string' ? sessionId : ''));
-  if (!id) return;
-  fvShow('折叠存档 · 原文', function (body) {
-    fvNote(body, '正在取折叠记录…');
-    const el = function (cls, text) {
-      const d = document.createElement('div');
-      d.className = cls;
-      if (text != null) d.textContent = text;
-      return d;
-    };
-    fetch('/api/folded?id=' + encodeURIComponent(id))
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        if (!body.isConnected) return;
-        if (!j || j.ok === false) return fvNote(body, (j && j.error) || '取不到折叠记录。');
-        const segs = Array.isArray(j.segments) ? j.segments : [];
-        if (!segs.length) return fvNote(body, '这个会话还没有折叠过任何段，没有可翻的原文。');
-        body.textContent = '';
-        const tabs = el('fvTabs');
-        const view = document.createElement('div');
-        body.appendChild(tabs);
-        body.appendChild(view);
-
-        const showSeg = function (segId) {
-          view.textContent = '';
-          view.appendChild(el('dl ctx', '正在读原文…'));
-          fetch('/api/folded/text?id=' + encodeURIComponent(id) + '&seg=' + encodeURIComponent(segId))
-            .then(function (r) { return r.json(); })
-            .then(function (g) {
-              if (!body.isConnected) return;
-              view.textContent = '';
-              if (!g || !g.ok) { view.appendChild(el('dl ctx', (g && g.error) || '读不到这一段。')); return; }
-              view.appendChild(el('dl ctx', '第 ' + g.from + '–' + (g.to - 1) + ' 条，' + String(g.text || '').length + ' 字（原文存档）'));
-              const btn = document.createElement('button');
-              btn.type = 'button';
-              btn.className = 'sysnoteBtn';
-              btn.textContent = '恢复到会话';
-              btn.onclick = function () {
-                btn.disabled = true;
-                btn.textContent = '正在恢复…';
-                fetch('/api/folded/restore', {
-                  method: 'POST',
-                  headers: { 'content-type': 'application/json' },
-                  body: JSON.stringify({ id: id, seg: g.id }),
-                })
-                  .then(function (r) { return r.json(); })
-                  .then(function (x) {
-                    if (x && x.ok) {
-                      btn.textContent = '已恢复 ' + x.restored + ' 条（刷新会话可见）';
-                      /* 【2026-11-28 修·同上】恢复历史段之后也要切会话，附件得跟着存/取。
-                       * 走 switchSessionSafe 而不是裸 switchSession，理由同搜索结果那一处。 */
-                      try { if (typeof switchSessionSafe === 'function') switchSessionSafe(id); } catch (e) {}
-                    } else {
-                      btn.textContent = (x && x.error) || '恢复失败';
-                    }
-                  })
-                  .catch(function () { btn.textContent = '恢复失败（连不上服务）'; });
-              };
-              view.appendChild(btn);
-              const pre = el('dl ctx');
-              pre.style.cssText = 'white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.65;opacity:.92;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,.02)';
-              pre.textContent = String(g.text || '');
-              view.appendChild(pre);
-            })
-            .catch(function () {
-              if (!body.isConnected) return;
-              view.textContent = '';
-              view.appendChild(el('dl ctx', '连不上服务，稍后再试。'));
-            });
-        };
-
-        segs.forEach(function (sg, i2) {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.textContent = sg.id + ' · 第' + sg.from + '–' + (sg.to - 1) + ' 条';
-          b.onclick = function () { showSeg(sg.id); };
-          tabs.appendChild(b);
-        });
-        showSeg(segs[segs.length - 1].id);
-      })
-      .catch(function () {
-        if (body.isConnected) fvNote(body, '连不上服务，稍后再试。');
-      });
-  });
-};
-
-/** diff 渲染：文件 tab + 行首 +/- 上色（加绿删红，全走主题变量）。只读。 */
+/* 【1.1.79·删翻原文】原 window.openFoldedArchive 整段已删除（翻原文弹窗 + 恢复回会话）。
+ * fvShow 通用弹窗本体保留（文件浏览/diff 还在用）；压缩按 Codex 式，原文不存盘不恢复。 */
 function renderDiffView(body, files) {
   if (!body) return;
   body.textContent = '';
@@ -11033,8 +10936,6 @@ const TOOL_NICE = {
   chronicle_toc: '翻史书目录',
   chronicle_search: '翻史书查',
   chronicle_read: '读史书原文',
-  folded_list: '看折叠箱',
-  folded_read: '读折叠原文',
   restart_self: '重启自己',
   // 【2026-10-28】视频那套工具也补中文
   video_probe: '量视频',
@@ -11055,6 +10956,8 @@ const TOOL_NICE = {
   spawn_worker: '派活',
   list_workers: '看派了几个人',
   use_skill: '看手艺',
+  save_skill: '写手艺',
+  delete_skill: '删手艺',
   memory_search: '翻记性',
   spawn_workers: '派好几件活',
   tell_worker: '给干活的人补话',
@@ -11095,6 +10998,7 @@ const TOOL_NICE = {
   bing: '用必应查',
   sogou: '用搜狗查',
   /* 【2026-11-14 补】会话知识库三个工具一直漏在表外，界面露英文 know_search/know_add/know_delete */
+  knowledge_delete: '删知识卡',
   know_search: '翻手路',
   know_add: '记手路',
   know_delete: '删手路',

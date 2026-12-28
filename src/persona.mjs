@@ -776,6 +776,12 @@ const parts = [
    * 两段必须挨着读，中间隔开就会被理解成互相矛盾。
    * 位置仍在会话记忆之前 —— 记忆是唯一每轮变长的，必须留在最后保缓存前缀。 */
   parts.push(ADAPT_BLOCK);
+  /* 【1.1.79 加·主人要求】三处内容维护规矩：技能本 / 知识卡 / 手路库发现过期或错误
+   * 主动删或改，别留着不管误导后面。删改工具：save_skill/delete_skill、knowledge_save/knowledge_delete、know_add(同trigger覆盖)/know_delete。
+   * 原则：能改对的优先改（大改整篇重写前先读全文）；整份过时才删；删前在回复里说一句为什么删。
+   * 位置：挨着 ADAPT/AUTONOMY 这组「能动手」规矩，仍在会话记忆之前保缓存前缀稳定。 */
+  parts.push('【三处内容要维护 · 过期/错误自己删或改】技能本（看手艺：use_skill 查、save_skill 写/改、delete_skill 删）、知识卡（knowledge_browse/read/save/delete）、手路库（翻手路：know_search/know_add/know_delete）这三处攒的是「怎么做事」的经验。'
+    + '用它们的过程中发现哪条已过期、环境变了不再成立、或当初就记错了，不要留着不管——留着错的下次照着做会踩坑还以为是规矩。能改对的就改（技能整篇重写前先读全文、知识卡带 id 更新、手路同 trigger 覆盖），整份过时无可挽的才删，删前在回复里说一句为什么删；随包出厂的技能删不了，过期就提醒主人。');
   /* 【2026-12-27 加·主观能动性】报错先查根因、缺东西自己找自己装——紧跟 ADAPT 之后
    * （先读「走不通怎么办」，再读「查清为什么走不通、能修就修」）。见 AUTONOMY_BLOCK 注释。 */
   parts.push(AUTONOMY_BLOCK);

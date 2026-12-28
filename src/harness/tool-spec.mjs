@@ -17,7 +17,7 @@ const READ_ONLY = [
   'read_file', 'list_dir', 'search_files', 'glob_files', 'grep_files',
   'web_search', 'fetch_url', 'fetch_txt', 'fetch_many',
   'browser_state', 'browser_snap', 'browser_eval', 'browser_cookies', 'browser_network', 'browser_wait', 'browser_read', 'look_screen', 'screen_watch_status', 'ui_observe',
-  'chronicle_toc', 'chronicle_search', 'chronicle_read', 'folded_list', 'folded_read',
+  'chronicle_toc', 'chronicle_search', 'chronicle_read',
   'memory_search', 'list_peers', 'read_peer_mail', 'list_workers', 'watch_worker',
   'video_probe', 'video_read', 'video_doctor',
   /* 【2026-11-15】后台任务只看不动：查进度、列清单。停任务要杀进程，算副作用。 */

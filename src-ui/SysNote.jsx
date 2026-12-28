@@ -35,33 +35,14 @@ export default function SysNote({ it, sid }) {
     return flat.length > 60 ? flat.slice(0, 60) + '…' : flat;
   })();
   const shown = isProcess && !open ? oneLine : fullText;
-  /**
-   * 【2026-11-15 加·折叠存档的入口】
-   *
-   * 主人报「重启后消息全没了」，查明是压缩把历史折进 .state/folded/，
-   * 界面上只剩一句「折叠存档了」——原文一个字都看不到。数据一直在盘上，
-   * 只是没有入口。这里给那条提示挂一颗「翻原文」，点开就能看、能恢复。
-   */
-  const isFoldNote = /折叠存档/.test(String(it.text || ''));
+  /* 【1.1.79·主人要求·删翻原文】原先认「折叠存档」挂「翻原文」按钮这一整段已删。
+   * 压缩按 Codex 式：对话流里不再留任何压缩提示，系统提示行只画报错/限流/断线这些真提示。 */
   return (
     <div className="sysnote">
       <span>{shown}</span>
       {isProcess && fullText.replace(/\s+/g, ' ').trim().length > 60 ? (
         <button type="button" className="sysnoteBtn" onClick={() => setOpen((v) => !v)}>
           {open ? '收起' : '展开'}
-        </button>
-      ) : null}
-      {isFoldNote ? (
-        <button
-          type="button"
-          className="sysnoteBtn"
-          onClick={() => {
-            try {
-              if (typeof window.openFoldedArchive === 'function') window.openFoldedArchive(sid);
-            } catch (e) { /* 按钮自己的错不连累屏幕 */ }
-          }}
-        >
-          翻原文
         </button>
       ) : null}
       {acts.map((a, i) => (

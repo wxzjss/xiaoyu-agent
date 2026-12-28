@@ -99,7 +99,7 @@ const read = (rel) => {
   t.ok('按有没有 tool 字段分流', /function\s+isToolStep\(/.test(s) && /useDrawers/.test(s));
   t.ok(
     '老数据退回纯文本（不能变空白）',
-    /\)\s*:\s*\(\s*<pre>\{body\s*\|\|/.test(s),
+    /wplain/.test(s) && /\{body\s*\|\|/.test(s),
   );
   t.ok('抽屉里画参数 + output 两段', /参数：/.test(s) && /--- output ---/.test(s));
   t.ok('步骤条数没被前端砍（主人钦点不设显示上限）', !/steps\.slice\(-?\d+\)/.test(s));

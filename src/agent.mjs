@@ -2167,7 +2167,22 @@ for (let round = 0; round < config.maxRounds; round++) {
          * 落盘的历史必须完整，主人回来看的时候得跟当时看到的一样。
          */
         const slimmed = slimRoundMessages(messages, { from: turnStart });
-        const sendMessages = slimmed.changed ? slimmed.messages : messages;
+        let sendMessages = slimmed.changed ? slimmed.messages : messages;
+        /* 【1.1.74】上一轮被中断的那条尾巴（_stopReason=interrupted）发请求前追加一条
+         * 程序提示在它后面：把中断原因说死——不是主人按了停止。这条只进 wire、不进
+         * 真历史（messages 不动），且只在「中断是最后一条」时加一次，防重复。 */
+        {
+          const _lm = sendMessages[sendMessages.length - 1];
+          if (_lm && _lm._stopReason === 'interrupted' && !_lm._stopNotified) {
+            _lm._stopNotified = true;
+            sendMessages = sendMessages.concat([{
+              role: 'user',
+              content: '（程序提示：上一轮是被上游断流/系统打断的，不是主人点的停止。'
+                + '不要说「你按了停止」；主人没按。接着把没干完的干完。）',
+              context: true, _sysNote: true,
+            }]);
+          }
+        }
 
         /**
          * 【2026-11-07 加·暴涨时无条件留痕】

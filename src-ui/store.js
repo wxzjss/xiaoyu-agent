@@ -809,6 +809,30 @@ function dropLandedPending(list, turns) {
   const keep = list.filter((p) => {
     const n = norm(p.text);
     if (!n) return false;
+    /* 【1.1.74·截图实锤】轮已收尾（live 已结束）时 settleScreenPending 会调到这里；
+     * 本轮之后历史里若已有 assistant 正文落盘（她答完的那段），而这条乐观账经过时间
+     * 对账仍没对上——压缩会把历史整体重排、「继续」被挤出同文比对窗口，两条判据
+     * （①同文落盘 ②更晚的主人话）都够不着它——它必然已经在历史里画好了（或已被
+     * 压缩折进摘要），乐观副本只会在每轮末尾凭空多挂一颗。
+     * 只收「live 已结束 + 历史尾部确有本轮之后的助理正文」的账，刚发出去且她还没
+     * 开口那一拍（live 还在跑/无助理正文）原样保留。 */
+    try {
+      const st = logState();
+      const lv = st && st.live;
+      const turnEnded = !lv || lv.running === false || lv.done === true;
+      if (turnEnded && arr.length) {
+        let _lastUserIdx = -1;
+        for (let i = arr.length - 1; i >= 0; i--) {
+          if (arr[i] && arr[i].role === 'user') { _lastUserIdx = i; break; }
+        }
+        let _hasReply = false;
+        for (let i = Math.max(0, _lastUserIdx + 1); i < arr.length; i++) {
+          const t = arr[i];
+          if (t && t.role === 'assistant' && !t.sysNote && norm(t.text)) { _hasReply = true; break; }
+        }
+        if (_hasReply && Date.now() - (Number(p.createdAt) || 0) > 3000) return false;
+      }
+    } catch {}
     /* ── 【2026-12-26 加·按时间对账】压缩/折叠会把 turns 整体重排、下标全变，
      * pushLen 那套下标判据对不上（裙摆鱼实锤：两条乐观气泡永不被收、每轮被拼到最下面）。
      * 带 createdAt 的账改拿 user turn 自己的 ts 对（压小后「继续」可能被挤进末尾 6 条，

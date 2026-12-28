@@ -7809,6 +7809,30 @@
     const keep = list.filter((p) => {
       const n = norm(p.text);
       if (!n) return false;
+      try {
+        const st = logState();
+        const lv = st && st.live;
+        const turnEnded = !lv || lv.running === false || lv.done === true;
+        if (turnEnded && arr.length) {
+          let _lastUserIdx = -1;
+          for (let i = arr.length - 1; i >= 0; i--) {
+            if (arr[i] && arr[i].role === "user") {
+              _lastUserIdx = i;
+              break;
+            }
+          }
+          let _hasReply = false;
+          for (let i = Math.max(0, _lastUserIdx + 1); i < arr.length; i++) {
+            const t = arr[i];
+            if (t && t.role === "assistant" && !t.sysNote && norm(t.text)) {
+              _hasReply = true;
+              break;
+            }
+          }
+          if (_hasReply && Date.now() - (Number(p.createdAt) || 0) > 3e3) return false;
+        }
+      } catch {
+      }
       const createdAt = Number(p.createdAt);
       if (Number.isFinite(createdAt) && createdAt > 0) {
         let hit = false;

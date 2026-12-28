@@ -2799,6 +2799,81 @@ function maybePersistContinue(sessionId, ac, finalText) {
   } catch (e) { return false; }
 }
 
+/**
+ * 【1.1.74 加·断流自动接回】上游断流/被打断（非主人点停止）后，程序自己把活接回去，
+ * 不等主人喊「继续」。
+ *
+ * 背景（主人报·鲸落修复鱼）：一轮被上游掐断后，她下轮自己编了句「刚才你按了停止」——
+ * 误把中断归因到主人。程序本来只有「跑完没说话 → 自动催」和「持续模式」两条自动续，
+ * 都在入口判 `ac.signal.aborted` 直接放行，断流这条路一条都不走。
+ *
+ * 判据（与 maybeAutoContinueAfterSilentTurn 同构）：非 abort 原因（reason 非 stop）、
+ * 清单还有没打勾的步（或子 Agent 还在跑——等回执那轮收尾再判）、子 Agent 没在跑、
+ * 次数闸（连续最多 3 次、主人说话清零、隔 60 秒重算、退避拉长）、余额耗尽就落一条
+ * 可见提示喊人——程序层面永远不会「无声地彻底停住」。
+ *
+ * 调用点：主轮 catch 里 ac.aborted 且 reason 非 stop 时、以及 agent 返回 aborted:true
+ * 但上层 signal 未 abort 的回路（防御）。接回轮走 startQueuedTurn（与自动续清单同一条路）。
+ */
+const _resumeBook = new Map();
+function maybeResumeAfterInterrupt(sessionId, ac) {
+  try {
+    if (!sessionId || !ac || !ac.signal || !ac.signal.aborted) return false;
+    if (String(ac.signal.reason ?? '') === 'stop') return false; // 主人真点了停，绝不接回
+    const _now = Date.now();
+    const _rec = _resumeBook.get(sessionId) || { n: 0, at: 0, handoff: 0 };
+    if (_now - Number(_rec.at || 0) > 60000) _rec.n = 0;
+    _rec.n += 1; _rec.at = _now;
+    _resumeBook.set(sessionId, _rec);
+    const _n = _rec.n;
+    const _delay = 1500 + Math.min(_n, 5) * 4000;
+    setTimeout(() => {
+      try {
+        if (runningTurns.has(sessionId)) return;
+        const _s = getSession(sessionId);
+        if (!_s || !Array.isArray(_s.messages)) return;
+        /* 子 Agent 还在跑：先等等——它回来那轮收尾时自然会续（或下次断流再判），
+         * 别在别人干活时又起一轮插队。 */
+        let _busy = false;
+        try { _busy = (listWorkers(sessionId) || []).some((w) => w && w.status === 'running'); } catch {}
+        if (_busy) { diagLog('resume-after-interrupt-skip-busy', sessionId + ' n=' + _n); return; }
+        const _open = liveOpenSteps(sessionId);
+        if (_n >= 3) {
+          if (_now - Number(_rec.handoff || 0) > 300000) {
+            _s.messages.push({
+              role: 'assistant', note: true,
+              content: '（程序提示：上游这会儿连着断了几轮，我先停下自动接回。'
+                + (_open.length ? '清单还剩 ' + _open.length + ' 步没打勾，' : '')
+                + '历史都在；主人说一句「继续」我就接着做。）',
+              at: Date.now(), _resumeHandoff: true,
+            });
+            saveSession(_s);
+            _rec.handoff = _now; _rec.n = 0;
+            diagLog('resume-after-interrupt-handoff', sessionId + ' n=' + _n + ' open=' + _open.length);
+          }
+          return;
+        }
+        const _hint = '上一轮是被上游断流/系统掐断的（不是主人点的停止）'
+          + (_open.length ? '，清单还有 ' + _open.length + ' 步没打勾' : '')
+          + '，直接从断点接着干、做完补上汇报，不用等主人再问，也别说「刚才你按了停止」——主人没按。';
+        _s.messages.push({
+          role: 'user',
+          content: '（程序提示：' + _hint + '）',
+          context: true,
+          _sysNote: true,
+          _resumeAuto: true,
+        });
+        saveSession(_s);
+        diagLog('resume-after-interrupt', sessionId + ' n=' + _n + ' open=' + _open.length);
+        startQueuedTurn(sessionId, null).catch((e) => {
+          try { diagLog('resume-after-interrupt-FAIL', sessionId + ' ' + String((e && e.message || e))); } catch {}
+        });
+      } catch (e) { /* 接不回去不影响这一轮已经落盘的结果 */ }
+    }, _delay).unref?.();
+    return true;
+  } catch (e) { return false; }
+}
+
 /* 【2026-11-16 加】每个会话上次清花名册的时间（60 秒一次，见 /api/team/workers） */
 const _pruneAt = new Map();
 
@@ -4961,9 +5036,10 @@ async function startQueuedTurn(sessionId, queue = null) {
      * （主人点名删）—— 上游专属的两种提示（「抖了在重试」「额度用完」）各自的路还照落，
      * 其余断轮一律静默：send error 带 persisted:true，前端也不补画。 */
     if (ac.signal.aborted) send({ type: 'aborted', reason: String(ac.signal.reason ?? '') });
-    /* 【2026-11-10 修·错误提示画两遍】persisted:true 告诉前端「别再自己补一颗」。
-     * 现在历史里不落了，前端也不画 —— 断轮静默（主人钦定）。 */
     else send({ type: 'error', message: String(e?.message ?? e), persisted: true });
+    /* 【1.1.74】排队轮断流（非主人停）同样程序接回 —— 挪到 if/else 之外：
+     * 语句插在 if 与 else 中间会把 else 的配对冲断（语法错）。 */
+    try { maybeResumeAfterInterrupt(sessionId, ac); } catch {}
     throw e;
   } finally {
     if (live) { live.done = true; live.endedAt = Date.now(); }
@@ -15661,7 +15737,11 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
               const _flatMine = _body.replace(/\s+/g, '');
               const _alreadyIn = !!(_flatMine && _flatLanded && _flatLanded.includes(_flatMine));
               if ((_body && !_alreadyIn) || (!_body && !_landed)) {
-                const _msg = { role: 'assistant', content: _body, _text: _body, _stopped: true, at: Date.now() };
+                /* 【1.1.74】盖中断原因：reason=stop 才是主人真点了停止；其余（系统
+                 * 掐断/上游断流）单独标，发请求前由 agent 中译成程序提示喂回她，
+                 * 免得她下轮自己猜成「你按了停止」。 */
+                const _stopReason = String((ac && ac.signal && ac.signal.reason) || '');
+                const _msg = { role: 'assistant', content: _body, _text: _body, _stopped: true, _stopReason: _stopReason === 'stop' ? 'user' : 'interrupted', at: Date.now() };
                 /* 【2026-12-06】盖轮次号 —— 前端靠 `_turn` 判断「直播那半是不是已经落进历史」，
                  * 不打这个标，重画时同一段话会跟直播残留叠成两条。
                  * 跟 commitToolsNow 那边同一口径，别只改一处。 */
@@ -15692,6 +15772,8 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       dropDraft(sessionId);
         } catch {}
         send({ type: 'aborted' });
+        /* 【1.1.74】断流/被打断（非主人点停）→ 程序自己接回，不等主人喊继续 */
+        try { maybeResumeAfterInterrupt(sessionId, ac); } catch {}
       } else if (err?.handoff) {
         // 撞限流太多次 → 换一个新会话接着干（交接，不并行）
         try {

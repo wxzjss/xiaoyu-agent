@@ -10,8 +10,8 @@ android {
         applicationId 'com.xiaoyu.agent.mobile'
         minSdk 24
         targetSdk 34
-        versionCode 109
-        versionName '1.1.83'
+        versionCode 110
+        versionName '1.1.84'
     }
 
     /**

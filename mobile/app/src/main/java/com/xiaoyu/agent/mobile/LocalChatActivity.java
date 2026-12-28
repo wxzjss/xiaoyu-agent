@@ -4278,6 +4278,12 @@ public class LocalChatActivity extends Activity {
                 b.setVisibility(View.GONE);
             } else {
                 b.setText(me || err ? stripped : ChatMd.render(stripped));
+                /* 【1.1.84 修·带图三行只显示两行】首次 setText 时文本还带 "\n[图片]"，
+                 * tuneBubbleMinWidth 看到硬换行直接退「小鱼？」三字兜底；剥完占位这行
+                 * 文本变干净了却没人重算。带图气泡按图宽（58%屏）定宽时，文字区被压窄，
+                 * 三行折成两行、第三行压到气泡底边被裁掉。剥完后按干净文本重算一次，
+                 * TextWatcher 也会跟着再算（setText 触发），双保险。 */
+                tuneBubbleMinWidth(b, bubbleMax);
             }
         }
         box.addView(b);

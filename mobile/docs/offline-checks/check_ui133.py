@@ -134,11 +134,12 @@ ok("startTurn 仍是先 render() 再挂占位气泡（原顺序约束没破）",
 
 print()
 print("== 三、会话打开分帧渲染（做过 Agent 任务的会话不再卡一小顿） ==")
+# 【1.1.80 改·窗口化】长会话首屏从 winStart 起分帧（短长会话 winStart=0 退回原样），断言跟到新口径
 ok("超过 RENDER_CHUNK_MIN 条走 renderChunk（每帧 RENDER_CHUNK 条）",
    "private static final int RENDER_CHUNK_MIN = 24;" in src
    and "private static final int RENDER_CHUNK = 8;" in src
    and "if (msgs.length() > RENDER_CHUNK_MIN) {" in rend
-   and "renderChunk(gen, msgs, 0, Math.min(RENDER_CHUNK, msgs.length()), jumpTo, hitQuery);" in rend,
+   and "renderChunk(gen, msgs, winStart, Math.min(winStart + RENDER_CHUNK, msgs.length()), jumpTo, hitQuery);" in rend,
    "没有分帧渲染分支")
 rc = body_of(src, "private void renderChunk(")
 ok("renderChunk 每帧画一段、postOnAnimation 排下一帧、代际作废",

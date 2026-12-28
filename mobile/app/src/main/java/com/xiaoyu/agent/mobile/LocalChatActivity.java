@@ -1588,16 +1588,27 @@ public class LocalChatActivity extends Activity {
         } else {
             renderTailBubble = null;
             list.removeAllViews();
+            olderRow = null;
+            loadingRow = null;
+            loadingSpinner = null;
             renderedSessionId = activeSession.id;
             renderedCount = 0;
-            /* 【1.1.32 加·打开做过 Agent 任务的会话不再卡一小会】长会话分帧画：
-             * 每帧只建 RENDER_CHUNK 条，中间让出一帧给绘制和触摸，界面不再整段冻住。 */
+            renderedStart = 0;
+            /* 【1.1.80 加·窗口化渲染（对标电脑版 windowStart）】超过 RENDER_WINDOW 条：
+             * 先只画最近这一窗（从第 winStart 条画到末尾，仍分帧），更早的压在顶部
+             * 「↑ 再往前看更早的」按钮后面，点它分帧往上补——打开长会话不再同步建
+             * 整列几百个 View 干等。搜索跳到的那条若在窗外，窗口往上扩到把它圈进来。
+             * 【1.1.32】≤ 窗口但 > RENDER_CHUNK_MIN 的短长会话仍走分帧整画。 */
+            final int winStart = windowStartFor(msgs.length(), jumpTo);
+            renderedStart = winStart;
+            if (winStart > 0) ensureOlderRow();
             if (msgs.length() > RENDER_CHUNK_MIN) {
                 renderChunkPending = true;
-                renderChunk(gen, msgs, 0, Math.min(RENDER_CHUNK, msgs.length()), jumpTo, hitQuery);
+                if (winStart > 0) ensureLoadingRow();
+                renderChunk(gen, msgs, winStart, Math.min(winStart + RENDER_CHUNK, msgs.length()), jumpTo, hitQuery);
                 return;
             }
-            for (int i = 0; i < msgs.length(); i++) renderOneMessage(i, jumpTo, hitQuery);
+            for (int i = winStart; i < msgs.length(); i++) renderOneMessage(i, jumpTo, hitQuery);
             renderedCount = msgs.length();
         }
         finishRender(jumpTo, hitQuery);
@@ -1710,6 +1721,13 @@ public class LocalChatActivity extends Activity {
                         });
                     } catch (Exception e) { /* 历史里的思考框画不出就不画，不影响正文 */ }
                 }
+                /* 【1.1.80 修·搜索跳条定位补齐】finishRender 靠 jumpTarget 滚到命中条，
+                 * 但以前没人给它赋值（定位一直是空转，靠 hit 描边代替）。现在命中条
+                 * 第一次画出时把它的气泡记下来，finishRender 滚过去。只认 jumpTo 那条，
+                 * 纯关键词命中的不抢滚（主人是翻着找的，滚走反而添乱）。 */
+                if (i == jumpTo && bubble != null && jumpTarget == null) {
+                    jumpTarget = bubble;
+                }
     }
 
     /** 【1.1.32 加】分帧渲染：一帧画一段，画完最后一帧再落位（标题/滚动）。 */
@@ -1729,7 +1747,182 @@ public class LocalChatActivity extends Activity {
             return;
         }
         renderChunkPending = false;
+        /* 【1.1.80】窗口分帧画完：加载行使命完成，摘掉（整列重画时 removeAllViews 已清，
+         * 这里是「没整列重画」的收尾路径，手动摘干净）。 */
+        if (loadingRow != null) {
+            if (loadingRow.getParent() == list) list.removeView(loadingRow);
+            loadingRow = null;
+            loadingSpinner = null;
+        }
         finishRender(jumpTo, hitQuery);
+        /* 【1.1.80 修·老坑】settlePendingTail 以前只在 completeTurn 里被设了 pendingTailTurn
+         * 却没人调用（分帧收尾漏接）：长会话等尾气泡那轮的尾气泡永远等不到、「听她说」
+         * 按钮挂不上。finishRender 是分帧与同步两条路的共同收尾，挂这里一次到位。
+         * 同步路径 pendingTailTurn 为空，这个调用直接返回，无副作用。 */
+        settlePendingTail();
+    }
+
+    /**
+     * 【1.1.80 加·窗口起点】长会话首屏只画最近 RENDER_WINDOW 条；搜索跳条（jumpTo>=0）
+     * 在窗外时把窗口往上扩到把它圈进来（且至少露它这一段），窗内跳条走原 jumpTarget 路。
+     * 纯函数：total <= RENDER_WINDOW 返回 0（不窗口化，原样整列）。
+     */
+    private static int windowStartFor(int total, int jumpTo) {
+        if (total <= RENDER_WINDOW) return 0;
+        int start = total - RENDER_WINDOW;
+        if (jumpTo >= 0 && jumpTo < start) {
+            /* 跳条在窗外：窗口顶对齐到跳条（跳条画进来，定位才找得到它）；
+             * 跳条特别靠前时仍保留最近一窗宽度往后露，上面按钮继续补更早的 */
+            start = Math.max(0, jumpTo);
+            if (total - start > RENDER_WINDOW * 2) {
+                /* 露太多（start 极靠前）：只露「跳条起一窗」到最近一窗之间的空档不画，
+                 * 剩下的靠顶部按钮补——这里不做空档（会断序），直接退回最近窗、
+                 * 靠 finishRender 的 jumpTarget 滚不到时再由主人点按钮补；
+                 * 所以极靠前的跳条不扩大窗口，避免首屏画几百条又卡回去。 */
+                start = total - RENDER_WINDOW;
+            }
+        }
+        return Math.max(0, start);
+    }
+
+    /** 【1.1.80 加】顶部「↑ 再往前看更早的」按钮行：窗外还有更早消息时才在，补齐后摘掉。 */
+    private void ensureOlderRow() {
+        if (olderRow != null && olderRow.getParent() == list) return;
+        olderRow = null;
+        Button b = quietChip("↑ 再往前看更早的");
+        b.setTextColor(Ui.ACCENT);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        b.setContentDescription("加载更早的消息");
+        b.setOnClickListener(v -> loadOlderChunk());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.bottomMargin = Ui.dp(this, 8);
+        list.addView(b, 0, lp);
+        olderRow = b;
+    }
+
+    /**
+     * 【1.1.80 加】打开长会话那一小会的加载行：转圈动画 + 一句「正在打开会话…」，
+     * 代替干巴巴冻在切换界面——分帧画完（renderChunk 收尾）或整列重画时摘掉。
+     */
+    private void ensureLoadingRow() {
+        if (loadingRow != null && loadingRow.getParent() == list) return;
+        loadingRow = null;
+        loadingSpinner = null;
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        android.widget.ProgressBar spinner = new android.widget.ProgressBar(this);
+        spinner.setIndeterminate(true);
+        int sz = Ui.dp(this, 22);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(sz, sz);
+        sp.rightMargin = Ui.dp(this, 8);
+        row.addView(spinner, sp);
+        TextView label = Ui.text(this, "正在打开会话…", 13.5f, Ui.DIM, false);
+        row.addView(label, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, 10);
+        lp.bottomMargin = Ui.dp(this, 10);
+        list.addView(row, lp);
+        loadingRow = row;
+        loadingSpinner = spinner;
+    }
+
+    /**
+     * 【1.1.80 加】点顶部按钮往上补一窗更早消息（电脑版 OLDER_STEP 同款语义）。
+     * 分帧 prepend：一帧先把前 RENDER_CHUNK 条插到顶部按钮行下面，记下「离底距离」
+     * 还原视口（对标电脑版 keepFromBottom），画完最后一帧摘掉按钮（若已到顶）或原样留着。
+     * 代次守卫（renderGen）：切会话/重画时旧的分帧作废，不会往新会话列表里乱插。
+     */
+    private void loadOlderChunk() {
+        if (activeSession == null || list == null) return;
+        JSONArray msgs = activeSession.messages;
+        if (renderedStart <= 0) return;
+        final int gen = renderGen;
+        final int target = Math.max(0, renderedStart - RENDER_OLDER_STEP);
+        final int to = renderedStart;
+        renderedStart = target;
+        /* 离底距离：补之前先记，被替换的旧内容高度不变、只是上面多了新内容，
+         * 滚回「数量 × off」即还在原来那条消息。电脑版 keepFromBottom 同口径。 */
+        final int offBefore = Math.max(0, list.getHeight() - scroll.getHeight() - scroll.getScrollY());
+        final int[] placedHeight = {0};
+        /* 先把按钮摘掉（会重新挂回顶部），避免 prepend 计数错位 */
+        if (olderRow != null && olderRow.getParent() == list) list.removeView(olderRow);
+        olderRow = null;
+        if (loadingRow != null && loadingRow.getParent() == list) list.removeView(loadingRow);
+        loadingRow = null;
+        loadingSpinner = null;
+        ensureLoadingRow();
+        loadOlderChunkFrame(gen, msgs, target, to, offBefore, placedHeight);
+    }
+
+    private void loadOlderChunkFrame(final int gen, final JSONArray msgs, final int from, final int to,
+                                     final int offBefore, final int[] placedHeight) {
+        if (gen != renderGen || activeSession == null || msgs != activeSession.messages) return;
+        final int end = Math.min(from + RENDER_CHUNK, to);
+        /* 记插入前子项数（仅调试锚点，实际定位靠 olderRow/loadingRow 下标） */
+        final int beforeChildren = list.getChildCount();
+        final int insertAt = (olderRow != null && olderRow.getParent() == list)
+                ? list.indexOfChild(olderRow) + 1
+                : (loadingRow != null && loadingRow.getParent() == list
+                        ? list.indexOfChild(loadingRow) + 1 : 0);
+        for (int k = from; k < end; k++) {
+            int at = insertAt + (k - from);
+            renderOneMessageAt(k, at);
+        }
+        /* 新增高度 ≈ list 高度变化（加载行还在，量级对）；下一帧继续 */
+        placedHeight[0] += Math.max(0, list.getHeight());
+        final int addedChildren = list.getChildCount() - beforeChildren;
+        if (end < to) {
+            list.postOnAnimation(() ->
+                    loadOlderChunkFrame(gen, msgs, end, to, offBefore, placedHeight));
+            return;
+        }
+        /* 整窗补完：锚点还原——按「离底距离」滚回去（新内容在上面，视口位置不变） */
+        scroll.post(() -> {
+            if (gen != renderGen || scroll == null || list == null) return;
+            int y = Math.max(0, list.getHeight() - scroll.getHeight() - offBefore);
+            scroll.scrollTo(0, y);
+        });
+        /* 摘加载行；顶到头了摘按钮，没到顶把按钮挂回最上面 */
+        if (loadingRow != null) {
+            if (loadingRow.getParent() == list) list.removeView(loadingRow);
+            loadingRow = null;
+            loadingSpinner = null;
+        }
+        if (renderedStart > 0) {
+            ensureOlderRow();
+        } else {
+            olderRow = null;
+        }
+        updateJumpBottom();
+    }
+
+    /**
+     * 【1.1.80 加】只画第 i 条、插到 list 的第 at 个子项位置（loadOlderChunk 的 prepend 专用）。
+     * renderOneMessage 内部是 addView 追加到末尾——prepend 不能用它，只能先数子项、
+     * 画完把新加的行搬位。实现：记住画前末尾下标，逐条画完后把新行按原序搬到 at 处。
+     * 一次补一帧（RENDER_CHUNK 条），搬运的子项有界，不整列动。
+     */
+    private void renderOneMessageAt(int i, int at) {
+        int before = list.getChildCount();
+        renderOneMessage(i, -1, "");
+        int added = list.getChildCount() - before;
+        if (added <= 0) return;
+        /* 新行现在在末尾 [before, before+added)；逐个摘下按序插回 at 起 */
+        java.util.List<View> moved = new java.util.ArrayList<>();
+        for (int k = 0; k < added; k++) {
+            View v = list.getChildAt(before);
+            list.removeView(v);
+            moved.add(v);
+        }
+        int pos = Math.max(0, Math.min(at, list.getChildCount()));
+        for (View v : moved) {
+            list.addView(v, pos++);
+        }
     }
 
     /** 【1.1.32 加】消息列画完后的收尾：刷新标题 + 跳转/还原滚动位置（原 render() 尾部）。 */
@@ -10165,6 +10358,24 @@ public class LocalChatActivity extends Activity {
     /** 【1.1.32 加】超过这个条数就分帧渲染；每帧画几条。 */
     private static final int RENDER_CHUNK_MIN = 24;
     private static final int RENDER_CHUNK = 8;
+    /**
+     * 【1.1.80 加·窗口化渲染（对标电脑版 windowStart）】
+     * 超过 RENDER_WINDOW 条的会话，打开时只画最近这一窗（渲染记账 renderedStart 起），
+     * 更早的压在顶部一颗「↑ 再往前看更早的」按钮后面，点它（或滚到顶）分帧往上补。
+     * 根源：从第 0 条整列同步建 View，长会话（几百条、每条带 parts/工具行/图片解码）
+     * 主线程要堵好几秒——按钮点了没反应、界面冻住，看着像「卡在切换界面」。
+     * 电脑版同样开长会话只挂最近约 100 轮、滚到顶自动补（LogView 的 OLDER_STEP）。
+     */
+    private static final int RENDER_WINDOW = 60;
+    /** 往上补历史时一次补几条（电脑版 OLDER_STEP=100，这里取 60 与首窗同宽，补一帧的量级可控）。 */
+    private static final int RENDER_OLDER_STEP = 60;
+    /** 窗口化渲染的记账：当前画的是第几条到末尾（renderedCount 仍是「画到第几条」=末尾下标+1）。 */
+    private int renderedStart = 0;
+    /** 顶部「再往前看更早的」按钮行（窗口外还有更早消息时才在）；补齐后摘掉。 */
+    private View olderRow;
+    /** 打开长会话那一小会显示的加载行（转圈动画，画完即摘）。 */
+    private View loadingRow;
+    private android.widget.ProgressBar loadingSpinner;
 
     /** 手指按屏幕就 ++；用来让「图片晚到自动贴底」在主人手动翻看时立刻让位。 */
     private int touchSeq = 0;

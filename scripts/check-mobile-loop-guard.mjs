@@ -102,5 +102,31 @@ ok('结果截断改头尾保留', loop.includes('int headLen = TOOL_RESULT_LIMIT
   && loop.includes('[尾巴开始]'));
 ok('旧只留头截断已删', !/result\.substring\(0, TOOL_RESULT_LIMIT\)/.test(loop));
 
+console.log('== ③e 1.1.80 长会话窗口化渲染（对标电脑版 windowStart） ==');
+/* 手机版消息区是 ScrollView+LinearLayout 无虚拟列表：旧分帧只是把整列同步建 View
+ * 切成每帧 8 条，总量不变仍卡。桌面 LogView 是窗口化（histWin/windowStart + OLDER_STEP，
+ * 初进只挂最近一段、滚到顶自动补、keepFromBottom 还原视口）。本组守手机版同构做法：
+ * ① 首屏只画最近窗、顶部按钮、分帧等待期加载行；② 点按钮往上补一窗（prepend+代次守卫+离底锚点）；
+ * ③ settlePendingTail 接线到分帧收尾（以前没人调用）；④ jumpTarget 命中条赋值（以前没人赋值）。 */
+ok('窗口常量在（首窗60/补窗60）', act.includes('RENDER_WINDOW = 60') && act.includes('RENDER_OLDER_STEP = 60'));
+ok('windowStartFor 纯函数在（短会话不窗口化）', act.includes('private static int windowStartFor(int total, int jumpTo)')
+  && act.includes('if (total <= RENDER_WINDOW) return 0;'));
+ok('render 只从窗口起点分帧画（不再从0整列）', act.includes('final int winStart = windowStartFor(msgs.length(), jumpTo);')
+  && act.includes('renderChunk(gen, msgs, winStart, Math.min(winStart + RENDER_CHUNK, msgs.length()), jumpTo, hitQuery);')
+  && act.includes('for (int i = winStart; i < msgs.length(); i++) renderOneMessage(i, jumpTo, hitQuery);'));
+ok('顶部按钮行在（点它往上补）', act.includes('private void ensureOlderRow()')
+  && act.includes('"↑ 再往前看更早的"') && act.includes('b.setOnClickListener(v -> loadOlderChunk());'));
+ok('加载行在（转圈+正在打开会话）', act.includes('private void ensureLoadingRow()')
+  && act.includes('new android.widget.ProgressBar(this)') && act.includes('"正在打开会话…"'));
+ok('分帧等待期窗口才显示加载行', act.includes('if (winStart > 0) ensureLoadingRow();'));
+ok('往上补一窗：代次守卫+离底锚点', act.includes('private void loadOlderChunk()')
+  && act.includes('if (gen != renderGen || activeSession == null || msgs != activeSession.messages) return;')
+  && act.includes('list.getHeight() - scroll.getHeight() - scroll.getScrollY()'));
+ok('prepend 实现 renderOneMessageAt 在', act.includes('private void renderOneMessageAt(int i, int at)'));
+ok('补齐摘按钮、没到顶挂回顶部', act.includes('if (renderedStart > 0) {') && act.includes('ensureOlderRow();'));
+ok('settlePendingTail 接线到分帧收尾', /renderChunkPending = false;[\s\S]{0,1200}settlePendingTail\(\);/.test(act));
+ok('jumpTarget 命中条赋值在', act.includes('if (i == jumpTo && bubble != null && jumpTarget == null)'));
+ok('整列重画清窗口记账', act.includes('olderRow = null;') && act.includes('loadingRow = null;')
+  && act.includes('renderedStart = 0;'));
 console.log(`\n结果: ${pass} 过 / ${fail} 败`);
 process.exit(fail > 0 ? 1 : 0);

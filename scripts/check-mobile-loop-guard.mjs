@@ -150,5 +150,43 @@ ok('appendOnly 第一道闸是铅封', act.includes('boolean appendOnly = !rende
   })());
   ok('收尾兜底摘残流式行', ct.includes('turn.rowViews') && ct.includes('list.removeView(rv)'));
 }
+
+console.log('== ③g 1.1.83 历史带图回放 + 图文同气泡 + 生图落盘幂等 ==');
+/* 本组守三件事：
+ * ① 历史膨胀口 inflateHistoryMessage 在（读盘/编 data URL/拼 contentOf/读不到退 null），
+ *    且回放循环 amplified 优先于 forModel 两条老口径；
+ * ② 图回同气泡：renderMessageBubbles/renderPartsMessage 不再 addImageBubble，图经参数进第一气泡；
+ * ③ 生图落盘幂等：Turn.replyAppended 字段在、appendAssistantReply 入口拦已落过、put 后置真。 */
+ok('inflateHistoryMessage 在（读盘+编URL+拼数组）',
+  act.includes('private JSONObject inflateHistoryMessage(JSONObject kept, Object keptContent)')
+  && act.includes('imageFile(name)') && act.includes('readAllBytes(f)')
+  && act.includes('Base64.encodeToString(raw, Base64.NO_WRAP)')
+  && act.includes('contentOf(text, urls)'));
+ok('膨胀口读不到退 null（至少两处）', (() => {
+  const i = act.indexOf('private JSONObject inflateHistoryMessage(');
+  const j = act.indexOf('private void openPlusSheet(');
+  const b = i >= 0 && j > i ? act.slice(i, j) : '';
+  return (b.match(/return null;/g) || []).length >= 2;
+})());
+ok('回放 amplified 优先于 forModel',
+  act.includes('JSONObject inflated = inflateHistoryMessage(kept, keptContent);')
+  && act.includes('if (inflated != null)') && act.includes('requestMessages.put(inflated);')
+  && act.includes('forModel(keptContent)'));
+ok('renderMessageBubbles 不再 addImageBubble、图进第一段气泡', (() => {
+  const i = act.indexOf('private TextView renderMessageBubbles(');
+  const j = act.indexOf('private TextView renderPartsMessage(');
+  const b = i >= 0 && j > i ? act.slice(i, j) : '';
+  return !b.includes('addImageBubble') && b.includes('segImages')
+    && b.includes('addBubble(role, segs.get(s), msgIndex, hit, segImages)');
+})());
+ok('renderPartsMessage 不再 addImageBubble、图只消费一次', (() => {
+  const i = act.indexOf('private TextView renderPartsMessage(');
+  const j = act.indexOf('private void addImageBubble(');
+  const b = i >= 0 && j > i ? act.slice(i, j) : '';
+  return !b.includes('addImageBubble(') && b.includes('imagesPending = false;');
+})());
+ok('Turn.replyAppended 字段在', act.includes('boolean replyAppended = false;'));
+ok('appendAssistantReply 入口拦已落过', act.includes('if (turn != null && turn.replyAppended) return;'));
+ok('appendAssistantReply 落盘后置真', act.includes('turn.replyAppended = true;'));
 console.log(`\n结果: ${pass} 过 / ${fail} 败`);
 process.exit(fail > 0 ? 1 : 0);

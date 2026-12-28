@@ -813,6 +813,14 @@ public class LocalChatActivity extends Activity {
         /** 【2026-12-23 加】本轮 generate_image 工具画出来的图片文件名（非空就挂到这条回复上） */
         final List<String> producedImages = new ArrayList<>();
         /**
+         * 【1.1.83 加·防重复落盘】本轮回复是否已经 append 进历史。
+         * 正常收尾（finishTurn）、界面不在时 attach 补记（attachLiveTurn）、停止（stopTurn）
+         * 三条路共用 appendAssistantReply，之前没有任何幂等标记：finishTurn 已落过一次、
+         * 界面重建后 attach 又补记一次 → 多出一条重复 assistant，图挂在后补那条上，
+         * 屏上就是「图没出现在最新消息、跑到旧消息那儿去了」。落盘成功后置真，后续再调直接返回。
+         */
+        boolean replyAppended = false;
+        /**
          * 【1.1.23 加·每个文件独立气泡】本轮 send_file 交给主人的文件（每项 {name, where, size}）。
          * 回复落地时随 assistant 消息存成 files 数组，重开会话也照样画成文件气泡。
          */
@@ -2090,6 +2098,39 @@ public class LocalChatActivity extends Activity {
         return text.substring(0, tail.start())
                 + "（此处原有一张图片，本次对话中看不到）"
                 + text.substring(tail.end());
+    }
+
+    /**
+     * 【1.1.83 加·历史带图回放膨胀口】对齐桌面 src/attach.mjs 的 inflateHistory：
+     * 存档里带图的消息只在 images 数组留裸文件名、正文带 "[图片]" 占位；之前回放
+     * 只把它删成一句「看不到」，于是她在下一轮就找不到主人上一轮发的图了。
+     * 这里发请求前把盘上文件现读现编成 data URL，拼回 contentOf 的多模态数组。
+     * 读不到（文件被清过、换过机）就原样退给 forModel 文字口径，行为跟改前一致。
+     * 只动请求副本，绝不碰存档本体。
+     */
+    private JSONObject inflateHistoryMessage(JSONObject kept, Object keptContent) throws JSONException {
+        List<String> names = namesOf(kept);
+        if (names == null) return null;
+        List<String> urls = new ArrayList<>();
+        for (String name : names) {
+            try {
+                File f = imageFile(name);
+                if (f == null) continue;
+                byte[] raw = readAllBytes(f);
+                if (raw == null || raw.length == 0) continue;
+                String mime = mimeOfName(name);
+                if (mime == null || mime.startsWith("application")) mime = "image/jpeg";
+                urls.add("data:" + mime + ";base64,"
+                        + Base64.encodeToString(raw, Base64.NO_WRAP));
+            } catch (Exception e) {
+                /* 一张读不到不连累其余；全部读不到时由下面判空退文字口径 */
+            }
+        }
+        if (urls.isEmpty()) return null;
+        String text = flatText(keptContent).replaceAll("\\n?\\[图片(?: ×\\d+)?\\]\\s*$", "").trim();
+        if (text.isEmpty()) text = "看看这张图";
+        return new JSONObject().put("role", kept.optString("role"))
+                .put("content", contentOf(text, urls));
     }
 
     // ────────────────────── 侧边栏与底部面板（自绘，不用系统弹窗） ──────────────────────
@@ -4332,29 +4373,29 @@ public class LocalChatActivity extends Activity {
      *   · 正文按她写的 [[气泡]] 切段，每段一个文字气泡（代码围栏/表格/列表都留在同一段里）；
      *   · 每个文件（send_file 交出去的）一个文件卡片气泡。
      * 返回第一个气泡（语音条/思考框/搜索跳转挂在它上面），没有则返回 null。
+     *
+     * 【1.1.83 改·图回同一气泡】主人反馈「连图带话发，她看的不是一个气泡」——
+     * 1.1.23 把图拆成独立气泡，老 addBubble(imageNames) 同框路径（图在上、字在下）被绕过了。
+     * 改回同框：图跟进**第一段**文字气泡的 box；只剩占位符（纯发图）时第一段画成只有图框。
+     * 剥占位这一步仍由本函数兜住（addBubble 内部对同框图也会剥一次，幂等）。
      */
     private TextView renderMessageBubbles(String role, String content, int msgIndex, boolean hit,
                                          List<String> imageNames, JSONArray files) {
         TextView first = null;
         boolean assistant = !"user".equals(role) && !"error".equals(role);
-        if (imageNames != null) {
-            for (String name : imageNames) {
-                File f = imageFile(name);
-                if (f == null) continue;
-                addImageBubble(f.getAbsolutePath(), role);
-            }
-        }
         /* 【1.1.24 修·带图消息下一行多出「[图片]」占位符】
-         * 存档里 flatText 会把图片变成正文末尾的 "[图片]" / "[图片 ×N]"（给眼睛看、给搜索用），
-         * 旧版是在 addBubble 里「画了真图才剥掉」；1.1.23 改成图片单独成气泡后，正文分段调
-         * addBubble 时传的 imageNames 是 null，这一剥就没执行 —— 占位符原样留成一段文字。
-         * 图片已经由上面的 addImageBubble 各自画成气泡了，正文分段前先剥掉末尾占位符。 */
+         * 存档里 flatText 会把图片变成正文末尾的 "[图片]" / "[图片 ×N]"（给眼睛看、给搜索用）；
+         * 1.1.23 改成图片单独成气泡后剥占位的代码被绕过，现随同框图一起在本函数剥掉。 */
         String shownContent = content;
         if (imageNames != null && !imageNames.isEmpty() && shownContent != null) {
             shownContent = shownContent.replaceAll("\\n?\\[图片(?: ×\\d+)?\\]\\s*$", "").trim();
         }
-        for (String seg : splitSegments(shownContent)) {
-            TextView b = addBubble(role, seg, msgIndex, hit, null);
+        List<String> segs = splitSegments(shownContent);
+        if (segs.isEmpty()) segs = new ArrayList<>(java.util.Collections.singletonList(""));
+        for (int s = 0; s < segs.size(); s++) {
+            /* 第一段带图同框，其余段还是纯文字气泡（跟桌面图进第一条气泡一个口径） */
+            List<String> segImages = (s == 0) ? imageNames : null;
+            TextView b = addBubble(role, segs.get(s), msgIndex, hit, segImages);
             if (first == null) first = b;
             if (assistant && b != null) renderTailBubble = b;
         }
@@ -4373,18 +4414,14 @@ public class LocalChatActivity extends Activity {
      * 【1.1.24 加·按段重放历史】把带 parts 的一条 assistant 消息按段画出来：
      * 每段 = 该段思考折叠框 + 该段可点开的工具灰字行 + 该段正文按 [[气泡]] 拆出的气泡。
      * 图片、文件气泡照旧各占一行。返回第一个气泡（语音条/搜索跳转用）。
+     *
+     * 【1.1.83 改】图同样跟进第一段的第一条气泡同框（见 renderMessageBubbles）。
      */
     private TextView renderPartsMessage(JSONArray parts, int msgIndex, boolean hit,
                                         List<String> imageNames, JSONArray files) {
         TextView first = null;
         String role = "assistant";
-        if (imageNames != null) {
-            for (String name : imageNames) {
-                File f = imageFile(name);
-                if (f == null) continue;
-                addImageBubble(f.getAbsolutePath(), role);
-            }
-        }
+        boolean imagesPending = imageNames != null && !imageNames.isEmpty();
         for (int k = 0; k < parts.length(); k++) {
             JSONObject part = parts.optJSONObject(k);
             if (part == null) continue;
@@ -4392,14 +4429,21 @@ public class LocalChatActivity extends Activity {
             List<String> segs = splitSegments(text);
             TextView firstOfPart = null;
             if (segs.isEmpty()) {
-                /* 这一段只有思考/工具、没正文：挂一个隐形的锚点气泡，让思考框和工具行有地方放 */
-                TextView anchor = addBubble(role, " ", msgIndex, hit, null);
-                anchor.setVisibility(View.GONE);
+                /* 这一段只有思考/工具、没正文：挂一个隐形的锚点气泡，让思考框和工具行有地方放。
+                 * 【1.1.83】若图还没找到落点（前几段都没正文），锚点带图只画图框，不藏——
+                 * 否则图会被 GONE 掉，这里单独留行。 */
+                List<String> anchorImages = imagesPending ? imageNames : null;
+                TextView anchor = addBubble(role, " ", msgIndex, hit, anchorImages);
+                if (anchorImages != null) imagesPending = false;
+                if (anchorImages == null) anchor.setVisibility(View.GONE);
                 firstOfPart = anchor;
                 if (first == null) first = anchor;
             } else {
                 for (String seg : segs) {
-                    TextView b = addBubble(role, seg, msgIndex, hit, null);
+                    /* 第一段（且整条第一段）的第一条气泡带图同框 */
+                    List<String> segImages = imagesPending ? imageNames : null;
+                    TextView b = addBubble(role, seg, msgIndex, hit, segImages);
+                    if (segImages != null) imagesPending = false;
                     if (first == null) first = b;
                     if (firstOfPart == null) firstOfPart = b;
                     if (b != null) renderTailBubble = b;
@@ -9572,7 +9616,12 @@ public class LocalChatActivity extends Activity {
                  * 所以发出去之前把占位符改写成一句说明：图看不到，但知道当时有图。
                  * 注意只在「含占位符」时才新建对象 —— 绝不能就地改 kept，那是存档本体。
                  */
-                if (keptContent instanceof String && ((String) keptContent).contains("[图片")) {
+                /* 【1.1.83 改·历史带图现读现编】带 images 的消息先走膨胀口读盘真图；
+                 * 读不到全退（文件被清）再落回原来的两条文字口径，一条不少。 */
+                JSONObject inflated = inflateHistoryMessage(kept, keptContent);
+                if (inflated != null) {
+                    requestMessages.put(inflated);
+                } else if (keptContent instanceof String && ((String) keptContent).contains("[图片")) {
                     requestMessages.put(new JSONObject()
                             .put("role", kept.optString("role"))
                             .put("content", forModel(keptContent)));
@@ -11924,6 +11973,8 @@ public class LocalChatActivity extends Activity {
      * 从 finishTurn 里抽出来，是因为「界面不在时网络先收完」也要能在 attachLiveTurn 里补记。
      */
     private static void appendAssistantReply(Session session, Turn turn, String reply) throws JSONException {
+        /* 【1.1.83 防重复落盘】本轮已落过就不再落第二条（图/文件跟着第一条走，位置才对） */
+        if (turn != null && turn.replyAppended) return;
         JSONObject keep = new JSONObject().put("role", "assistant").put("content", reply);
         /* 思考链也存档：重开这个会话时折叠框里还能点开看当时怎么想的。
          * 只存纯文本，不含任何请求字段 —— 下次发给模型的是 content，不带 reasoning。 */
@@ -11949,6 +12000,8 @@ public class LocalChatActivity extends Activity {
             if (parts != null && parts.length() > 0) keep.put("parts", parts);
         }
         session.messages.put(keep);
+        /* 落盘成功标记：三路（finishTurn / attach 补记 / 停止）只许落一次 */
+        if (turn != null) turn.replyAppended = true;
     }
 
     /** 【1.1.13 抽】失败收尾：不进入历史，占位气泡换成错误气泡（没有气泡时直接出错误气泡）。 */

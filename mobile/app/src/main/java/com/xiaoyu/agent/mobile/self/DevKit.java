@@ -42,7 +42,8 @@ import java.util.zip.ZipOutputStream;
  * Android 构建工具链直接打进 APK 里，用手机自己就能把一个 Java 安卓工程编成能装的 APK：
  *
  *   资源   aapt2      （AndroidIDE 的 aarch64 静态二进制，放在 jniLibs，安装后从 nativeLibraryDir 执行）
- *   编译   ecj.jar    （Eclipse 编译器，dex 化后用 dalvikvm 跑）
+ *   编译   ecj.jar    （Eclipse 编译器，dex 化后进程内跑、子进程兜底）
+ *   运行库 rt.jar     【1.1.92】真 JDK 类 dex 化（给 ecj 自己跑用，见 runInProcess）
  *   转 dex d8.jar     （R8/D8，同上）
  *   对齐   zipalign   （aarch64 静态二进制）
  *   签名   ApkSigner  （纯 Java v2 签名，进程内直接跑，见 ApkSigner.java）
@@ -52,6 +53,8 @@ import java.util.zip.ZipOutputStream;
  *   - aapt2 / zipalign：AndroidIDEOfficial/androidide-tools v34.0.4 的 aarch64 版（自带依赖、静态链接）
  *   - ecj：Eclipse ECJ 3.33.0（Maven Central）
  *   - d8：Android build-tools 34.0.0 lib/d8.jar
+ *   - rt.jar：JDK 17 的 java.base 等模块类经 d8 --release --min-api 24 合成为 dex
+ *     （15225 个类，classes.dex 9.6MB；同 jar 里还带 ecj 的 .rsc 语法表，DexClassLoader 一次装）
  *   - android.jar：Android SDK platform 34
  *   - 调试签名密钥：随机生成的自签 RSA 2048（android/debug 口令那套约定，但**不是**公共 debug key，
  *     每个安装的 App 用的是同一对内置的密钥 —— 这是给主人自用、旁装的，不进商店）
@@ -62,18 +65,25 @@ import java.util.zip.ZipOutputStream;
 public final class DevKit {
 
     private static final String TOOL_DIR = "devkit";
-    private static final String VER = "1";
+    /* 【1.1.92】加了 rt.jar 后版本号 1→2，老安装会重新解出新文件（不加 rt.jar 时
+     * installed() 只查这几个文件在不在、加个 rt.jar 不 bump 也能靠「缺文件」触发重解，
+     * 但分子文件长度都为 0 时才重解——bump 一下更稳，老的 dex 缓存也一并清掉）。 */
+    private static final String VER = "2";
     /**
      * assets/devkit 下要解出来的文件。
      * 注意 libaapt2.so / libzipalign.so 不在这里 —— 它们在 jniLibs，安装时系统解到
      * nativeLibraryDir，那里才允许 exec（Android 10+ 禁止执行 data 目录里的文件）。
      */
     private static final String[] ASSET_FILES = {
-            "android.jar", "ecj.jar", "d8.jar", "debug.key.der", "debug.cert.der"
+            "android.jar", "ecj.jar", "d8.jar", "rt.jar", "debug.key.der", "debug.cert.der"
     };
 
     private DevKit() {
     }
+
+    /* 【1.1.92 加】runInProcess 崩了时的堆栈存根：runInProcess 返回 null 前把栈写这里，
+     * runJava 拿到 dalvikvm 兜底结果后拼到输出头。单线程构建流水线用它足够，不必加锁。 */
+    private static String crashedProcHint = null;
 
     /* ─────────────────────── 目录与工具链 ─────────────────────── */
 
@@ -278,8 +288,30 @@ public final class DevKit {
         try {
             File opt = new File(baseDir(c), "dexopt");
             if (!opt.exists()) opt.mkdirs();
+            /* 【1.1.92·ecj 专用·手机小鱼原话】DevKit 跑 ecj 时缺 JDK 类：android.jar 不全，
+             * 得随工具链带一份真正的 JDK rt.jar，启动时带上它（-bootclasspath rt.jar:android.jar，
+             * 或者把 rt.jar 加进 -cp；不要用 -Xbootclasspath 硬拼手机系统里的 core-oj.jar，
+             * 会缺 ICU 原生类直接 abort）。只读 ecj.jar 那步保留。
+             *
+             * 落法（取「加进 -cp」那条）：ART 里没有能手动拼的 -Xbootclasspath，进程内这条路
+             * 等价做法是 DexClassLoader 的 dex 路径写成「rt.jar:ecj.jar」。DexClassLoader
+             * 按父优先委托（先问 App/boot ClassLoader，找不到才在 rt.jar/ecj.jar 的 dex 里找），
+             * 正好补上 Android 缺的那些 JDK 类（java.util.concurrent 的一部分、javax.* 等），
+             * 已有的继续用系统原生版，不跟框架打架。子进程兜底那条同口径写成 -cp 的冒号拼接。
+             * 注意 rt.jar 进的是 **ecj 自己的运行 classpath**，不是编译用户源码的
+             * -bootclasspath 参数——那个仍是 android.jar（rt.jar 里是 dex 不是 .class，
+             * ecj 的编译 classpath 读不了；拿真 JDK 类当编译 bootclasspath 还会让用户代码
+             * 编得过、到 Android 上跑挂）。d8 不拼 rt.jar：它不直接碰那批类，拼了反而
+             * 可能跟它自己的 kotlin 运行时打架。 */
+            String loadPath = jar.getAbsolutePath();
+            if ("org.eclipse.jdt.internal.compiler.batch.Main".equals(mainClass)) {
+                File rt = assetTarget(c, "rt.jar");
+                if (rt.isFile() && rt.length() > 0) {
+                    loadPath = rt.getAbsolutePath() + File.pathSeparator + jar.getAbsolutePath();
+                }
+            }
             dalvik.system.DexClassLoader cl = new dalvik.system.DexClassLoader(
-                    jar.getAbsolutePath(), opt.getAbsolutePath(), null, DevKit.class.getClassLoader());
+                    loadPath, opt.getAbsolutePath(), null, DevKit.class.getClassLoader());
             cls = cl.loadClass(mainClass);
         } catch (Throwable t) {
             return null;
@@ -372,9 +404,15 @@ public final class DevKit {
             ps.flush();
         }
         if (crashed[0] && !timedOut) {
-            /* 进程内这条路一调就炸（链接/版本问题）：把输出留给 dalvikvm 兜底，不在这儿判死刑 */
+            /* 【1.1.92 改·崩了也留话】进程内这条路一调就炸（链接/版本问题）时不再直接
+             * return null 把栈吞掉：把刚才抓到的堆栈存进 p.out 存根，退回 dalvikvm
+             * 兜底那条由 runJava 把这次的栈拼到子进程输出前面——以前她只看到子进程
+             * 的 exit=134、进程内的真因一次都没露过面，排查全靠猜。 */
+            String crashedOut = new String(cap.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            crashedProcHint = "[进程内跑 ecj/d8 时崩了，异常栈如下（dalvikvm 兜底输出紧随其后）]\n" + crashedOut + "\n";
             return null;
         }
+        crashedProcHint = null;
         p.out = new String(cap.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         return p;
     }
@@ -405,7 +443,20 @@ public final class DevKit {
          * （文件 0444、目录 0555）再给 dalvikvm -cp，并清掉 code_cache 里旧的 odex/dex 免得读旧缓存。 */
         File roJar = readOnlyJar(c, jar);
         List<String> base = new ArrayList<>();
-        base.add(roJar.getAbsolutePath());
+        /* 【1.1.92·ecj 子进程拼 rt.jar】和进程内同一条口径（取手机小鱼原话里的
+         * 「把 rt.jar 加进 -cp」那条）：ecj 主类时 -cp 写成「rt.jar:ecj.jar」
+         * （File.pathSeparator 在 Android 上是冒号）。只读那步保留：
+         * 两个 jar 都得走只读位置再拼（readOnlyJar 返回只读副本路径）。 */
+        if ("org.eclipse.jdt.internal.compiler.batch.Main".equals(mainClass)) {
+            File rt = assetTarget(c, "rt.jar");
+            if (rt.isFile() && rt.length() > 0) {
+                base.add(readOnlyJar(c, rt).getAbsolutePath() + File.pathSeparator + roJar.getAbsolutePath());
+            } else {
+                base.add(roJar.getAbsolutePath());
+            }
+        } else {
+            base.add(roJar.getAbsolutePath());
+        }
         base.add(mainClass);
         base.addAll(args);
 
@@ -425,9 +476,23 @@ public final class DevKit {
                     "-cp"));
             cmd2.addAll(base);
             Proc p2 = exec(cwd, cmd2, timeoutMs);
-            if (p2.code != -1 || !p2.out.startsWith("无法启动进程")) return p2;
+            if (p2.code != -1 || !p2.out.startsWith("无法启动进程")) {
+                /* 【1.1.92】进程内崩过的栈拼到兜底输出头：失败时她要看到的是真因，
+                 * 不是只有个 exit=134 的子进程尸体。 */
+                prependCrashHint(p2);
+                return p2;
+            }
         }
+        prependCrashHint(p);
         return p;
+    }
+
+    /** 【1.1.92】把进程内那条路崩掉的堆栈拼到子进程输出最前面（两处返回点共用）。 */
+    private static void prependCrashHint(Proc p) {
+        if (crashedProcHint != null && crashedProcHint.length() > 0) {
+            p.out = crashedProcHint + (p.out == null ? "" : p.out);
+        }
+        crashedProcHint = null;
     }
 
     private static void chmod(String path, int mode) {
@@ -936,10 +1001,14 @@ public final class DevKit {
     }
 
     /**
-     * 【1.1.47 改·失败给完整输出】主人要求：devkit_build_apk 失败时把 ecj/aapt2/d8 的
+     * 【1.1.47 改·失败给完整输出】【1.1.92 纠偏】主人要求：devkit_build_apk 失败时把 ecj/aapt2/d8 的
      * stdout、stderr、退出码完整交出来，不能只有「exit=134」四个字。
      * 这里给出：失败阶段、退出码、完整输出（stdout+stderr，不截尾）、已跑完阶段日志，
      * 并把整份日志落到 devkit-out/&lt;工程名&gt;-build-error.log 方便她/主人翻。
+     * 1.1.92 纠偏：原注释说「不截尾」，实际 p.out 来自 exec 的 512KB 缓冲、log 是
+     * StringBuilder 全量，更早 <=512KB 时确实不截。这里把话说准——faile() 的
+     * p.out 原样输出不额外砍，日志文件里那份是全量原文；回给模型的文本由
+     * 外层 ToolLoop 再按头尾截（1.1.47 起故意保尾，因为 ecj 报错在尾巴）。
      */
     private static String fail(Context c, File proj, String stage, Proc p, StringBuilder log) {
         StringBuilder sb = new StringBuilder();
@@ -1541,7 +1610,7 @@ public final class DevKit {
                     + "## 构建流水线（devkit_build_apk 自动跑）\n"
                     + "1. `aapt2 compile --dir res -o res.zip`\n"
                     + "2. `aapt2 link -o base.apk -I android.jar --manifest AndroidManifest.xml --java gen --min-sdk-version 24 --target-sdk-version 34 [res.zip] --auto-add-overlay`\n"
-                    + "3. `ecj`（Eclipse 编译器，dalvikvm 跑）编译 `src/**/*.java` + 生成的 `R.java`，classpath 是 android.jar（API 34）\n"
+                    + "3. `ecj`（Eclipse 编译器，进程内跑、子进程兜底）编译 `src/**/*.java` + 生成的 `R.java`，编译 classpath 是 android.jar（API 34）；ecj 自己运行要的 JDK 类由随工具链的 rt.jar 补（缺类会报 ClassNotFound 别自己拼 core-oj.jar）\n"
                     + "4. `d8 --release --min-api 24 --lib android.jar` 把 classes 转成 `classes.dex`\n"
                     + "5. 把 classes.dex 打进 aapt2 的 base.apk（resources.arsc 不压缩），`zipalign -f -p 4` 对齐\n"
                     + "6. `ApkSigner.signV2`（纯 Java v2 签名，用内置自签调试证书）→ 输出到 `devkit-out/<name>.apk`\n\n"

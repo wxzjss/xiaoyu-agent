@@ -8,6 +8,7 @@ import ThinkBlock from './ThinkBlock.jsx';
 import WorkerCard from './WorkerCard.jsx';
 import TeamBar, { teamStopWorker } from './TeamBar.jsx';
 import SysNote from './SysNote.jsx';
+import CsumBar from './CsumBar.jsx';
 import FileCard from './FileCard.jsx';
 import { ToolGroup } from './ToolCard.jsx';
 import RowBoundary from './RowBoundary.jsx';
@@ -873,6 +874,8 @@ function renderRow(r, running, lastItem, sid) {
           );
         }
         if (it.kind === 'note') return <SysNote it={it} sid={sid} />;
+        /* 【1.1.92 加】压缩摘要条：画面保留、上下文已换成摘要（Codex 口径） */
+        if (it.kind === 'csum') return <CsumBar it={it} sid={sid} />;
         /* 她发的文件（A2 收编后）：独立一行，跟工具卡一个节奏 */
         if (it.kind === 'file') return <FileCard it={it} />;
         return null;

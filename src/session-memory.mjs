@@ -20,8 +20,16 @@ const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 /** 滚动摘要上限。超了就把最旧的挪进归档区，不丢，只是不在正文里堆着。 */
 export const DIGEST_LIMIT = 80;
 
-/** 记忆本子的骨架。新建会话就是这一份，固定记忆区先留好空小节。 */
-export const SKELETON = `# 会话记忆
+/**
+ * 工作本子的骨架。新建会话就是这一份，固定记忆区先留好空小节。
+ *
+ * 【2026-12-28 主人令·会话记忆本改名【工作本】】
+ * 这一本从骨架上就只装工作事：任务目标 / 约束 / 当前状态 / 待办 / 上一段想过什么 / 滚动摘要。
+ * 与主人之间重要的事和日常聊天事**不写这里**，那是全局【记忆本】（my-memory.mjs）的事 ——
+ * 两本分工：记忆本=长期全局记人与事，工作本=短期按会话记活儿干到哪。
+ * 落盘路径不变（.state/memory/<sid>.md），回退快照/归档/压缩护栏全挂这份文件，不搬家。
+ */
+export const SKELETON = `# 工作本
 
 ## 固定记忆
 
@@ -36,6 +44,146 @@ export const SKELETON = `# 会话记忆
 
 ## 滚动摘要
 `;
+
+/** 工作本里清单联动条目的标记：待办小节里带步号的行，形如 `- [清单#3] 步骤原文`。 */
+export const WORK_STEP_RE = /\[清单#(\d+)\]/;
+
+/** 在指定小节里找带某步号的那一行（下标），找不到 -1。 */
+function findWorkStepLine(lines, section, stepId) {
+  const head = '### ' + section;
+  const at = lines.findIndex((l) => l.trim() === head);
+  if (at < 0) return -1;
+  const tag = `[清单#${stepId}]`;
+  for (let i = at + 1; i < lines.length; i++) {
+    if (/^#{2,3}\s/.test(lines[i])) break;
+    if (lines[i].includes(tag)) return i;
+  }
+  return -1;
+}
+
+/**
+ * 清单建步/追加时往工作本「待办」补一条带步号的行（已有同步号条目就整行替换，幂等）。
+ * 文本与清单步原文一致 —— 以后按步号找这条、删这条全靠这个标记。
+ * @returns {boolean} 是否真的动了盘
+ */
+export function upsertWorkStep(id, stepId, text) {
+  if (!isId(id) || !Number.isInteger(Number(stepId)) || Number(stepId) <= 0) return false;
+  const one = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!one) return false;
+  try {
+    const cur = ensureMemory(id);
+    const lines = cur.split(/\r?\n/);
+    const line = `- [清单#${Number(stepId)}] ${one}`;
+    const found = findWorkStepLine(lines, '待办', Number(stepId));
+    if (found >= 0) {
+      if (lines[found].trim() === line) return false;
+      lines[found] = line;
+    } else {
+      const head = '### 待办';
+      const at = lines.findIndex((l) => l.trim() === head);
+      if (at < 0) {
+        const dig = lines.findIndex((l) => l.trim() === DIGEST_HEAD);
+        const block = ['', head, line, ''];
+        lines.splice(dig >= 0 ? dig : lines.length, 0, ...block);
+      } else {
+        let end = lines.length;
+        for (let i = at + 1; i < lines.length; i++) {
+          if (/^#{2,3}\s/.test(lines[i])) { end = i; break; }
+        }
+        // 去掉尾部空行/占位行后再接，保持「标题 → 条目 → 空行」排版
+        let tail = end;
+        while (tail > at + 1 && (/^\s*$/.test(lines[tail - 1]) || /^（.*）\s*$/.test(lines[tail - 1]))) tail--;
+        lines.splice(tail, 0, line);
+      }
+    }
+    writeMemory(id, lines.join('\n').replace(/\s*$/, '') + '\n');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 清单一步勾成 done/skipped 时，删工作本「待办」里带该步号的那一条（程序联动，不靠模型自觉）。
+ * 顺手把该步在「当前状态」小节里的进度行也摘掉 —— 活干完了，那行就成了过期状态。
+ * @returns {number} 删掉的行数
+ */
+export function removeWorkByStep(id, stepId) {
+  if (!isId(id) || !Number.isInteger(Number(stepId)) || Number(stepId) <= 0) return 0;
+  try {
+    const cur = readMemory(id);
+    if (cur === null) return 0;
+    const lines = cur.split(/\r?\n/);
+    let removed = 0;
+    for (const sec of ['待办', '当前状态']) {
+      const at = findWorkStepLine(lines, sec, Number(stepId));
+      if (at >= 0) { lines.splice(at, 1); removed += 1; }
+    }
+    if (!removed) return 0;
+    writeMemory(id, lines.join('\n').replace(/\s*$/, '') + '\n');
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 模型随时改工作本：把一句话写进指定小节（整行替换同小节里「同开头」的那行，没有就新加一行）。
+ * 与 appendFixed 的区别：appendFixed 只增不改、且不查重叠就叠第二行；这里「情况变了就改那一行」，
+ * 防止工作本越攒越多过期状态。小节随手给——没有这个小节就补在滚动摘要之前。
+ * @returns {{text: string, added: boolean, replaced: boolean, section: string}}
+ */
+export function upsertWorkNote(id, section, text) {
+  const name = String(section ?? '').replace(/^#+\s*/, '').trim();
+  const one = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!isId(id)) { const e = new Error('会话 id 不合法：' + id); e.status = 400; throw e; }
+  if (!name) { const e = new Error('小节名不能是空的'); e.status = 400; throw e; }
+  const cur = ensureMemory(id);
+  if (!one) return { text: cur, added: false, replaced: false, section: name };
+  const lines = cur.split(/\r?\n/);
+  const line = '- ' + one;
+  const head = '### ' + name;
+  const at = lines.findIndex((l) => l.trim() === head);
+  if (at < 0) {
+    const dig = lines.findIndex((l) => l.trim() === DIGEST_HEAD);
+    const block = ['', head, line, ''];
+    lines.splice(dig >= 0 ? dig : lines.length, 0, ...block);
+  } else {
+    let end = lines.length;
+    for (let i = at + 1; i < lines.length; i++) {
+      if (/^#{2,3}\s/.test(lines[i])) { end = i; break; }
+    }
+    const body = lines.slice(at + 1, end);
+    // 同小节里找「开头相同」的一行：与已有行共同前缀 ≥12 字就算同一条，情况变了整行替换。
+    // （只比新句的前 N 字不行——差异可能就在前 N 字里；比共同前缀长度才稳。）
+    // 清单联动行（- [清单#N] …）是程序维护的，不许被这条路覆写。
+    const commonPrefix = (a, b) => {
+      const n = Math.min(a.length, b.length);
+      let i = 0;
+      while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+      return i;
+    };
+    const hit = body.findIndex((l) => {
+      const t = l.trim();
+      if (!t.startsWith('- ')) return false;
+      if (/^- \[清单#\d+\]/.test(t)) return false;
+      return commonPrefix(t.slice(2), one) >= 12;
+    });
+    if (hit >= 0) {
+      lines[at + 1 + hit] = line;
+      const out = lines.join('\n').replace(/\s*$/, '') + '\n';
+      writeMemory(id, out, { force: true });
+      return { text: out, added: false, replaced: true, section: name };
+    }
+    if (body.some((l) => l.trim() === line)) return { text: cur, added: false, replaced: false, section: name };
+    let tail = end;
+    while (tail > at + 1 && (/^\s*$/.test(lines[tail - 1]) || /^（.*）\s*$/.test(lines[tail - 1]))) tail--;
+    lines.splice(tail, 0, line);
+  }
+  const out = lines.join('\n').replace(/\s*$/, '') + '\n';
+  writeMemory(id, out, { force: true });
+  return { text: out, added: true, replaced: false, section: name };
+}
 
 const isId = (id) => typeof id === 'string' && ID_RE.test(id);
 

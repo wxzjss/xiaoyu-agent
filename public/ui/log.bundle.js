@@ -7283,12 +7283,12 @@
   });
 
   // src-ui/main.jsx
-  var import_react17 = __toESM(require_react());
+  var import_react18 = __toESM(require_react());
   var import_client = __toESM(require_client());
   var import_react_dom2 = __toESM(require_react_dom());
 
   // src-ui/LogView.jsx
-  var import_react16 = __toESM(require_react());
+  var import_react17 = __toESM(require_react());
 
   // src-ui/store.js
   var store_exports = {};
@@ -8006,6 +8006,12 @@
       if (!_hasText) return _items.slice(1);
       return _items;
     }
+    if (turn.csum) {
+      const _ct = String(turn.text || "");
+      if (!_ct && !turn.seg) return out;
+      out.push({ kind: "csum", key: "t-" + abs + "-csum", text: _ct, seg: String(turn.seg || ""), isLive: false });
+      return out;
+    }
     if (turn.role === "system" || turn.context || turn.sysNote) return out;
     const key = "t-" + abs;
     if (turn.role === "user") {
@@ -8473,6 +8479,16 @@
       }
       start = Math.max(0, Math.min(_hubStart, _uStart));
       if (all.length - start > 120) start = all.length - 120;
+      let _csumIdx = -1;
+      for (let _j = 0; _j < all.length; _j++) {
+        if (all[_j] && all[_j].csum) {
+          _csumIdx = _j;
+          break;
+        }
+      }
+      if (_csumIdx >= 0 && _csumIdx < start) {
+        start = Math.max(_csumIdx, all.length - 120, 0);
+      }
     }
     const items = [];
     let lastUserChars = 0;
@@ -10012,9 +10028,75 @@
     ] });
   }
 
-  // src-ui/FileCard.jsx
+  // src-ui/CsumBar.jsx
   var import_react13 = __toESM(require_react());
   var import_jsx_runtime11 = __toESM(require_jsx_runtime());
+  function CsumBar({ it, sid }) {
+    const [open, setOpen] = (0, import_react13.useState)(false);
+    const [rawOpen, setRawOpen] = (0, import_react13.useState)(false);
+    const [rawText, setRawText] = (0, import_react13.useState)("");
+    const [rawOff, setRawOff] = (0, import_react13.useState)(0);
+    const [rawTotal, setRawTotal] = (0, import_react13.useState)(0);
+    const [rawDone, setRawDone] = (0, import_react13.useState)(true);
+    const [rawErr, setRawErr] = (0, import_react13.useState)("");
+    const [busy, setBusy] = (0, import_react13.useState)(false);
+    const seg = String(it.seg || "");
+    const fullText = String(it.text || "").replace(/^[\s　]+|[\s　]+$/g, "");
+    async function loadRaw(off) {
+      if (!sid || !seg || busy) return;
+      setBusy(true);
+      setRawErr("");
+      try {
+        const r = await fetch("/api/csum-text?sid=" + encodeURIComponent(sid) + "&seg=" + encodeURIComponent(seg) + "&off=" + off + "&n=60000");
+        const j = await r.json();
+        if (!j || !j.ok) {
+          setRawErr(String(j && j.error || "\u8BFB\u4E0D\u5230\u539F\u6587"));
+          setRawDone(true);
+          return;
+        }
+        setRawText((prev) => off > 0 ? prev + j.text : j.text);
+        setRawOff(Number(j.off) + Number(j.n));
+        setRawTotal(Number(j.total) || 0);
+        setRawDone(!!j.done);
+      } catch (e) {
+        setRawErr("\u62C9\u539F\u6587\u5931\u8D25\uFF1A" + String(e && e.message || e));
+      } finally {
+        setBusy(false);
+      }
+    }
+    return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "sysnote csumbar", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { children: "\u3010\u8FD9\u6BB5\u5BF9\u8BDD\u5DF2\u538B\u7F29\u3011\u53BB\u6389\u4E86\u66F4\u65E9\u7684\u6765\u56DE\uFF0C\u53EA\u7559\u4E0B\u9762\u8FD9\u4EFD\u6458\u8981\u5728\u4E0A\u4E0B\u6587\u91CC" }),
+      /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("button", { type: "button", className: "sysnoteBtn", onClick: () => setOpen((v) => !v), children: open ? "\u6536\u8D77\u6458\u8981" : "\u770B\u6458\u8981" }),
+      seg ? /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+        "button",
+        {
+          type: "button",
+          className: "sysnoteBtn",
+          onClick: () => {
+            const next = !rawOpen;
+            setRawOpen(next);
+            if (next && rawOff === 0) loadRaw(0);
+          },
+          children: rawOpen ? "\u6536\u8D77\u539F\u6587" : "\u770B\u539F\u6587\uFF08\u5B58\u6863\uFF09"
+        }
+      ) : null,
+      open ? /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "csumtext", children: fullText }) : null,
+      rawOpen ? /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "csumtext", children: [
+        rawErr ? /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { children: rawErr }) : null,
+        !rawErr && rawText ? /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("pre", { children: rawText }) : null,
+        !rawErr && !rawDone ? /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("button", { type: "button", className: "sysnoteBtn", onClick: () => loadRaw(rawOff), disabled: busy, children: busy ? "\u62C9\u53D6\u4E2D\u2026" : "\u7EE7\u7EED\u5F80\u4E0B\u770B\uFF08\u5DF2\u770B " + rawOff + " / " + rawTotal + " \u5B57\uFF09" }) : null,
+        !rawErr && rawDone && rawText ? /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { children: [
+          "\u2014\u2014 \u539F\u6587\u5230\u6B64\u4E3A\u6B62\uFF08\u5171 ",
+          rawTotal,
+          " \u5B57\uFF09"
+        ] }) : null
+      ] }) : null
+    ] });
+  }
+
+  // src-ui/FileCard.jsx
+  var import_react14 = __toESM(require_react());
+  var import_jsx_runtime12 = __toESM(require_jsx_runtime());
   function fileUrl(f, download) {
     if (f.fkey) return "/api/attach/outbox-out?key=" + encodeURIComponent(f.fkey) + (download ? "&download=1" : "");
     const p = String(f.path || "");
@@ -10038,14 +10120,14 @@
   function VoiceRow({ f }) {
     const url = fileUrl(f, false);
     const dl = fileUrl(f, true);
-    return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "msgVoice", children: /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(Vbub, { url, dl, name: String(f.name || "\u8BED\u97F3") }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "msgVoice", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(Vbub, { url, dl, name: String(f.name || "\u8BED\u97F3") }) });
   }
   function Vbub({ url, dl, name }) {
-    const au = (0, import_react13.useRef)(null);
-    const [dur, setDur] = (0, import_react13.useState)(0);
-    const [left, setLeft] = (0, import_react13.useState)(0);
-    const [playing, setPlaying] = (0, import_react13.useState)(false);
-    const [paused, setPaused] = (0, import_react13.useState)(false);
+    const au = (0, import_react14.useRef)(null);
+    const [dur, setDur] = (0, import_react14.useState)(0);
+    const [left, setLeft] = (0, import_react14.useState)(0);
+    const [playing, setPlaying] = (0, import_react14.useState)(false);
+    const [paused, setPaused] = (0, import_react14.useState)(false);
     const secs = (n) => (n > 0 ? Math.max(1, Math.round(n)) : "\u2013") + "\u2033";
     const toggle = () => {
       const a = au.current;
@@ -10071,17 +10153,17 @@
       }
     };
     const pct = dur > 0 ? Math.min(100, (dur - left) / dur * 100) : 0;
-    return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
       "div",
       {
         className: "vbub" + (playing ? " playing" : "") + (paused ? " paused" : ""),
         title: "\u70B9\u4E00\u4E0B\u542C\uFF0C\u518D\u70B9\u4E00\u4E0B\u505C",
         onClick: toggle,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "vwave", children: [0, 1, 2, 3, 4].map((i) => /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("i", {}, i)) }),
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { className: "vsec", children: left > 0 ? secs(left) : secs(dur) }),
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { className: "vtag", children: "\u8BED\u97F3" }),
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "vwave", children: [0, 1, 2, 3, 4].map((i) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("i", {}, i)) }),
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "vsec", children: left > 0 ? secs(left) : secs(dur) }),
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "vtag", children: "\u8BED\u97F3" }),
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
             "a",
             {
               className: "vdl",
@@ -10092,8 +10174,8 @@
               children: "\u2193"
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "vprog", children: /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("b", { style: { width: pct + "%" } }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "vprog", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("b", { style: { width: pct + "%" } }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
             "audio",
             {
               ref: au,
@@ -10138,7 +10220,7 @@
       /* data-xy-*：她单独发出的文件卡也算「消息里的附件」——拖选 Ctrl+C 时 index.html
        * 靠它认出选区并把真文件写进剪贴板（2026-12-28）。f.path 空、只有 outbox key 的
        * 由 index.html 那边按 raw 地址取图兜底（纯文件无路径则如实只给文字）。 */
-      /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
         "div",
         {
           className: "fileCard",
@@ -10154,7 +10236,7 @@
             } catch (e) {
             }
           },
-          children: /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+          children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
             "img",
             {
               className: "fthumb",
@@ -10199,8 +10281,8 @@
     const name = String(f.name || "\u89C6\u9891");
     return (
       /* data-xy-*：见 ImageCard（2026-12-28 拖选复制要认出选区里的附件）。 */
-      /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "fileRow vidBox", title: name + " \xB7 " + size, "data-xy-path": String(f.path || ""), "data-xy-name": String(f.name || ""), "data-xy-kind": String(f.fkind || ""), "data-xy-key": String(f.fkey || ""), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "fileRow vidBox", title: name + " \xB7 " + size, "data-xy-path": String(f.path || ""), "data-xy-name": String(f.name || ""), "data-xy-kind": String(f.fkind || ""), "data-xy-key": String(f.fkey || ""), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
           "video",
           {
             controls: true,
@@ -10217,7 +10299,7 @@
             }
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("a", { className: "vidSave", href: dl, download: name, title: "\u5B58\u4E0B\u6765\uFF1A" + name, children: "\u2193" })
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("a", { className: "vidSave", href: dl, download: name, title: "\u5B58\u4E0B\u6765\uFF1A" + name, children: "\u2193" })
       ] })
     );
   }
@@ -10232,7 +10314,7 @@
     };
     return (
       /* data-xy-*：见 ImageCard（2026-12-28 拖选复制要认出选区里的附件）。 */
-      /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
+      /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
         "div",
         {
           className: "fileCard",
@@ -10251,12 +10333,12 @@
           },
           title: name + " \xB7 " + size + "\uFF08\u70B9\u4E00\u4E0B\u770B\u5185\u5BB9\uFF09",
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fk", children: iconOf(f.fkind, name) }),
-            /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("div", { className: "fmeta", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fname", children: name }),
-              /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "fsize", children: size + " \xB7 \u70B9\u4E00\u4E0B\u770B\u5185\u5BB9" })
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "fk", children: iconOf(f.fkind, name) }),
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "fmeta", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "fname", children: name }),
+              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "fsize", children: size + " \xB7 \u70B9\u4E00\u4E0B\u770B\u5185\u5BB9" })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
               "a",
               {
                 className: "fdl",
@@ -10275,15 +10357,15 @@
   function FileCardInner({ it }) {
     const f = it || {};
     const isVoice = f.fkind === "audio" && (looksVoice(f) || !f.path) || f.fkind !== "video" && f.fkind !== "image" && looksVoice(f);
-    if (isVoice) return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(VoiceRow, { f });
-    if (f.fkind === "image") return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(ImageCard, { f });
-    if (f.fkind === "video") return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(VideoRow, { f });
-    return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(DownCard, { f });
+    if (isVoice) return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(VoiceRow, { f });
+    if (f.fkind === "image") return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ImageCard, { f });
+    if (f.fkind === "video") return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(VideoRow, { f });
+    return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(DownCard, { f });
   }
-  var FileCard_default = (0, import_react13.memo)(FileCardInner);
+  var FileCard_default = (0, import_react14.memo)(FileCardInner);
 
   // src-ui/ToolCard.jsx
-  var import_react14 = __toESM(require_react());
+  var import_react15 = __toESM(require_react());
 
   // src-ui/hubSub.js
   function hubSubTxt(tools) {
@@ -10298,7 +10380,7 @@
   }
 
   // src-ui/ToolCard.jsx
-  var import_jsx_runtime12 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime13 = __toESM(require_jsx_runtime());
   function statusText(s, ms) {
     const dur = fmtDur(Number(ms) || 0);
     const tail = dur ? " \xB7 " + dur : "";
@@ -10325,13 +10407,13 @@
   }
   function ToolCard({ it }) {
     const [open, onToggle] = useOpen(it.key, false);
-    const name = (0, import_react14.useMemo)(() => niceTool(it.name, it.args) || "\u5DE5\u5177", [it.name, it.args]);
-    const peek = (0, import_react14.useMemo)(() => {
+    const name = (0, import_react15.useMemo)(() => niceTool(it.name, it.args) || "\u5DE5\u5177", [it.name, it.args]);
+    const peek = (0, import_react15.useMemo)(() => {
       const t = toolTarget(it.name, it.args);
       if (!t) return "";
       return t === name || name.includes(t) ? "" : t;
     }, [it.name, it.args, name]);
-    const body = (0, import_react14.useMemo)(() => {
+    const body = (0, import_react15.useMemo)(() => {
       const args = formatArgs(it.args);
       let s = args ? "\u53C2\u6570\uFF1A" + tidyToolText(args) : "\uFF08\u65E0\u53C2\u6570\uFF09";
       if (it.output) s += "\n--- output ---\n" + tidyToolText(it.output);
@@ -10341,13 +10423,13 @@
     const tick = useRunTicker(running && (Number(it.startedAt) || 0) > 0);
     const status = running ? runStatus(it.startedAt, SPIN[tick % SPIN.length]) : statusText(it.status, it.ms);
     const cls = running ? statusClass("run") + " live" : statusClass(it.status);
-    return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("details", { className: "tool", open, onToggle, "data-tool-id": it.id || void 0, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("summary", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "name", children: name }),
-        running ? null : peek ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(GrayPeek, { className: "toolpeek", text: peek }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: cls, children: status })
+    return /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("details", { className: "tool", open, onToggle, "data-tool-id": it.id || void 0, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("summary", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { className: "name", children: name }),
+        running ? null : peek ? /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(GrayPeek, { className: "toolpeek", text: peek }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { className: cls, children: status })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("pre", { onClick: closeSelfOnContentClick, children: body })
+      /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("pre", { onClick: closeSelfOnContentClick, children: body })
     ] });
   }
   function ToolGroup({ items }) {
@@ -10357,8 +10439,8 @@
     const _hubKey = "hub-" + (list[0] ? list[0].key : "x");
     const _hubLive = list.some((it) => it && it.isLive);
     const _liveSig = _hubLive ? list.map((it) => String(it && it.key || "")).join("|") : "";
-    const _sigRef = (0, import_react14.useRef)("");
-    (0, import_react14.useEffect)(() => {
+    const _sigRef = (0, import_react15.useRef)("");
+    (0, import_react15.useEffect)(() => {
       if (!_hubLive) {
         _sigRef.current = "";
         return;
@@ -10374,7 +10456,7 @@
     const [open, onToggle] = useOpen(_hubKey, false);
     const _running0 = tools.find((t) => t.status === "run" && (Number(t.startedAt) || 0) > 0) || null;
     const tick = useRunTicker(Boolean(_running0));
-    const stat = (0, import_react14.useMemo)(() => {
+    const stat = (0, import_react15.useMemo)(() => {
       const n = tools.length;
       const runList = tools.filter((t) => t.status === "run");
       const running = runList.length ? runList[runList.length - 1] : null;
@@ -10392,8 +10474,8 @@
     const spinOn = !!stat.running && _startedAt > 0;
     const doorTitle = spinOn ? stat.name.replace(/…$/, "") : stat.name;
     const doorSecs = spinOn ? Math.max(1, Math.round((Date.now() - _startedAt) / 1e3)) : 0;
-    const bodyRef = (0, import_react14.useRef)(null);
-    const followRef = (0, import_react14.useRef)(true);
+    const bodyRef = (0, import_react15.useRef)(null);
+    const followRef = (0, import_react15.useRef)(true);
     const onBodyScroll = () => {
       const el = bodyRef.current;
       if (!el) return;
@@ -10401,16 +10483,16 @@
     };
     const _lastOfList = list.length ? list[list.length - 1] : null;
     const tailSig = _lastOfList ? String(_lastOfList.output || "").length + String(_lastOfList.text || "").length : 0;
-    (0, import_react14.useLayoutEffect)(() => {
+    (0, import_react15.useLayoutEffect)(() => {
       const el = bodyRef.current;
       if (!el || !open) return;
       if (!followRef.current) return;
       el.scrollTop = el.scrollHeight;
     }, [open, list.length, tailSig]);
     if (!tools.length) {
-      return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(import_jsx_runtime12.Fragment, { children: thinks.map((t) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ThinkBlock, { it: t }, t.key)) });
+      return /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(import_jsx_runtime13.Fragment, { children: thinks.map((t) => /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(ThinkBlock, { it: t }, t.key)) });
     }
-    if (tools.length === 1 && !thinks.length) return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ToolCard, { it: tools[0] });
+    if (tools.length === 1 && !thinks.length) return /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(ToolCard, { it: tools[0] });
     const last = tools[tools.length - 1];
     const onHubToggle = (e) => {
       onToggle(e);
@@ -10422,25 +10504,25 @@
         }
       }
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("details", { className: "toolhub", open, onToggle: onHubToggle, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("summary", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "hubname", children: doorTitle }),
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(GrayPeek, { text: stat.running ? "" : niceTool(last.name, last.args) }),
-        spinOn ? /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("span", { className: "hubStatus", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("details", { className: "toolhub", open, onToggle: onHubToggle, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("summary", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { className: "hubname", children: doorTitle }),
+        /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(GrayPeek, { text: stat.running ? "" : niceTool(last.name, last.args) }),
+        spinOn ? /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("span", { className: "hubStatus", children: [
           SPIN[tick % SPIN.length],
           " \u6B63\u5728\u8DD1 \xB7 ",
           doorSecs,
           "s"
-        ] }) : stat.statusTxt ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: stat.statusCls, children: stat.statusTxt }) : stat.subTxt ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "hubSub", children: stat.subTxt }) : null
+        ] }) : stat.statusTxt ? /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { className: stat.statusCls, children: stat.statusTxt }) : stat.subTxt ? /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { className: "hubSub", children: stat.subTxt }) : null
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "hubBody", ref: bodyRef, onScroll: onBodyScroll, onClick: closeSelfOnContentClick, children: list.map((t) => t.kind === "think" ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ThinkBlock, { it: t }, t.key) : /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ToolCard, { it: t }, t.key)) })
+      /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("div", { className: "hubBody", ref: bodyRef, onScroll: onBodyScroll, onClick: closeSelfOnContentClick, children: list.map((t) => t.kind === "think" ? /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(ThinkBlock, { it: t }, t.key) : /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(ToolCard, { it: t }, t.key)) })
     ] });
   }
 
   // src-ui/RowBoundary.jsx
-  var import_react15 = __toESM(require_react());
-  var import_jsx_runtime13 = __toESM(require_jsx_runtime());
-  var RowBoundary = class extends import_react15.default.Component {
+  var import_react16 = __toESM(require_react());
+  var import_jsx_runtime14 = __toESM(require_jsx_runtime());
+  var RowBoundary = class extends import_react16.default.Component {
     constructor(props) {
       super(props);
       this.state = { err: null };
@@ -10457,14 +10539,14 @@
     render() {
       if (this.state.err) {
         const msg = String(this.state.err && this.state.err.message || this.state.err || "\u672A\u77E5\u9519\u8BEF");
-        return /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("div", { className: "sysnote", children: /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { children: "\u26A0 \u8FD9\u4E00\u6761\u6E32\u67D3\u51FA\u9519\u4E86\uFF1A" + msg }) });
+        return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("div", { className: "sysnote", children: /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { children: "\u26A0 \u8FD9\u4E00\u6761\u6E32\u67D3\u51FA\u9519\u4E86\uFF1A" + msg }) });
       }
       return this.props.children;
     }
   };
 
   // src-ui/LogView.jsx
-  var import_jsx_runtime14 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime15 = __toESM(require_jsx_runtime());
   function turnTagOf(it) {
     const k = String(it && it.key || "");
     const m = /^(t-\d+)(?:-|$)/.exec(k);
@@ -10569,13 +10651,13 @@
     return hoistTurnThinks(rows);
   }
   function LogView() {
-    (0, import_react16.useSyncExternalStore)(subscribe, getVersion, getVersion);
+    (0, import_react17.useSyncExternalStore)(subscribe, getVersion, getVersion);
     const snap = getSnapshot();
-    const merged = (0, import_react16.useMemo)(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
-    const rows = (0, import_react16.useMemo)(() => toRows(merged.items), [merged]);
-    const __renderT0 = (0, import_react16.useRef)(0);
+    const merged = (0, import_react17.useMemo)(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
+    const rows = (0, import_react17.useMemo)(() => toRows(merged.items), [merged]);
+    const __renderT0 = (0, import_react17.useRef)(0);
     if (typeof performance !== "undefined" && performance.now) __renderT0.current = performance.now();
-    (0, import_react16.useLayoutEffect)(() => {
+    (0, import_react17.useLayoutEffect)(() => {
       try {
         const w = window;
         const cur = w.__xyFrameCost || (w.__xyFrameCost = {
@@ -10608,17 +10690,17 @@
       } catch (e) {
       }
     }, [rows]);
-    const listRef = (0, import_react16.useRef)(null);
-    const atBottomRef = (0, import_react16.useRef)(true);
-    const userScrolledRef = (0, import_react16.useRef)(false);
-    const lastHeightRef = (0, import_react16.useRef)(0);
-    const lastDistRef = (0, import_react16.useRef)(0);
-    const lastScrollTopRef = (0, import_react16.useRef)(0);
-    const keepFromBottom = (0, import_react16.useRef)(null);
-    const preSwapScrollTop = (0, import_react16.useRef)(0);
-    const selfWriteRef = (0, import_react16.useRef)(0);
-    const prevCountRef = (0, import_react16.useRef)(0);
-    const followRef = (0, import_react16.useRef)(true);
+    const listRef = (0, import_react17.useRef)(null);
+    const atBottomRef = (0, import_react17.useRef)(true);
+    const userScrolledRef = (0, import_react17.useRef)(false);
+    const lastHeightRef = (0, import_react17.useRef)(0);
+    const lastDistRef = (0, import_react17.useRef)(0);
+    const lastScrollTopRef = (0, import_react17.useRef)(0);
+    const keepFromBottom = (0, import_react17.useRef)(null);
+    const preSwapScrollTop = (0, import_react17.useRef)(0);
+    const selfWriteRef = (0, import_react17.useRef)(0);
+    const prevCountRef = (0, import_react17.useRef)(0);
+    const followRef = (0, import_react17.useRef)(true);
     const writeTop = (v) => {
       const el = listRef.current || document.getElementById("log");
       if (!el) return;
@@ -10635,7 +10717,7 @@
       const t = listRef.current.scrollTop;
       if (typeof t === "number" && t >= 0) preSwapScrollTop.current = t;
     }
-    (0, import_react16.useLayoutEffect)(() => {
+    (0, import_react17.useLayoutEffect)(() => {
       const el = listRef.current || document.getElementById("log");
       if (!el) return;
       listRef.current = el;
@@ -10777,7 +10859,7 @@
         }
       };
     }, []);
-    (0, import_react16.useLayoutEffect)(() => {
+    (0, import_react17.useLayoutEffect)(() => {
       const el = listRef.current;
       if (!el) return;
       try {
@@ -10785,8 +10867,8 @@
       } catch (e) {
       }
     }, [merged.totalTurns]);
-    const sidRef = (0, import_react16.useRef)(null);
-    (0, import_react16.useLayoutEffect)(() => {
+    const sidRef = (0, import_react17.useRef)(null);
+    (0, import_react17.useLayoutEffect)(() => {
       const el = listRef.current || document.getElementById("log");
       if (!el) return;
       listRef.current = el;
@@ -10807,7 +10889,7 @@
       lastScrollTopRef.current = el.scrollTop;
     }, [snap.sid]);
     const count = merged.items.length;
-    (0, import_react16.useLayoutEffect)(() => {
+    (0, import_react17.useLayoutEffect)(() => {
       const el = listRef.current;
       if (!el) return;
       if (keepFromBottom.current != null) return;
@@ -10830,10 +10912,10 @@
     }, [count]);
     const OLDER_STEP = 100;
     const OLDER_TRIGGER = 240;
-    const startRef = (0, import_react16.useRef)(0);
+    const startRef = (0, import_react17.useRef)(0);
     startRef.current = merged.start;
-    const olderPending = (0, import_react16.useRef)(false);
-    (0, import_react16.useLayoutEffect)(() => {
+    const olderPending = (0, import_react17.useRef)(false);
+    (0, import_react17.useLayoutEffect)(() => {
       const el = listRef.current || document.getElementById("log");
       if (!el) return;
       const tryLoad = () => {
@@ -10854,7 +10936,7 @@
       if (el.scrollTop <= 0 && el.scrollHeight <= el.clientHeight + 8) tryLoad();
       return () => el.removeEventListener("scroll", onScrollNearTop);
     }, [snap.sid, merged.start]);
-    (0, import_react16.useLayoutEffect)(() => {
+    (0, import_react17.useLayoutEffect)(() => {
       olderPending.current = false;
       const el = listRef.current;
       if (!el || keepFromBottom.current == null) return;
@@ -10862,7 +10944,7 @@
       keepFromBottom.current = null;
     }, [merged.start]);
     const lastItem = merged.items.length ? merged.items[merged.items.length - 1] : null;
-    return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(import_jsx_runtime15.Fragment, { children: [
       rows.map((r) => (
         /**
          * 【2026-11-12 加·行 key 带上会话身份】
@@ -10876,26 +10958,26 @@
          * 加上 sid 前缀之后，换屏时每一行都是新实例：展开态从 openMap 重新读
          * （那边已经按会话分账），别的一并归零。sid 不换时 key 不变，不影响重渲染复用。
          */
-        /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(RowBoundary, { children: renderRow(r, merged.running, lastItem, snap.sid) }, snap.sid + "\0" + r.key)
+        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(RowBoundary, { children: renderRow(r, merged.running, lastItem, snap.sid) }, snap.sid + "\0" + r.key)
       )),
-      /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(TeamBar, { sid: snap.sid, items: merged.items })
+      /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(TeamBar, { sid: snap.sid, items: merged.items })
     ] });
   }
   function renderRow(r, running, lastItem, sid) {
     {
-      if (r.type === "day") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("div", { className: "daySep", role: "separator", children: r.label });
-      if (r.type === "group") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ToolGroup, { items: r.items });
+      if (r.type === "day") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "daySep", role: "separator", children: r.label });
+      if (r.type === "group") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(ToolGroup, { items: r.items });
       const it = r.it;
-      if (it.kind === "user") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(UserBubble, { it });
-      if (it.kind === "say" || it.kind === "mate") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(MateBubble, { it, ask: r.ask });
+      if (it.kind === "user") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(UserBubble, { it });
+      if (it.kind === "say" || it.kind === "mate") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(MateBubble, { it, ask: r.ask });
       if (it.kind === "assistant") {
         const streaming = Boolean(running && it.isLive && lastItem && lastItem.key === it.key);
-        return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(AssistantBubble, { it, ask: r.ask, streaming, modelBadge: r.modelBadge });
+        return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(AssistantBubble, { it, ask: r.ask, streaming, modelBadge: r.modelBadge });
       }
-      if (it.kind === "think") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ThinkBlock, { it });
+      if (it.kind === "think") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(ThinkBlock, { it });
       if (it.kind === "worker") {
         if (it.status === "run") return null;
-        return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+        return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
           WorkerCard,
           {
             it,
@@ -10905,14 +10987,15 @@
           }
         );
       }
-      if (it.kind === "note") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(SysNote, { it, sid });
-      if (it.kind === "file") return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(FileCard_default, { it });
+      if (it.kind === "note") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SysNote, { it, sid });
+      if (it.kind === "csum") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(CsumBar, { it, sid });
+      if (it.kind === "file") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(FileCard_default, { it });
       return null;
     }
   }
 
   // src-ui/main.jsx
-  var import_jsx_runtime15 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime16 = __toESM(require_jsx_runtime());
   function mount() {
     const el = document.getElementById("log");
     if (!el) return false;
@@ -10924,7 +11007,7 @@
     }
     const root = (0, import_client.createRoot)(el);
     window.__logRoot = root;
-    (0, import_react_dom2.flushSync)(() => root.render(/* @__PURE__ */ (0, import_jsx_runtime15.jsx)(LogView, {})));
+    (0, import_react_dom2.flushSync)(() => root.render(/* @__PURE__ */ (0, import_jsx_runtime16.jsx)(LogView, {})));
     try {
       console.info("[log] React \u5DF2\u63A5\u7BA1 #log");
     } catch (e) {
@@ -10939,5 +11022,5 @@
   } catch (e) {
   }
   window.__mateColorsApply = applyMateColor;
-  window.__logDebug = { React: import_react17.default, createRoot: import_client.createRoot, LogView, store: store_exports };
+  window.__logDebug = { React: import_react18.default, createRoot: import_client.createRoot, LogView, store: store_exports };
 })();

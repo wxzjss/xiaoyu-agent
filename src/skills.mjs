@@ -156,6 +156,16 @@ let _cache = { at: 0, list: [] };
  * 带 1.5 秒缓存：persona 每轮都会问一次，而磁盘几乎不会在这 1.5 秒里变。
  * 真改了 skill 想立刻生效，重启一次或者等两秒。
  */
+/**
+ * 【1.1.92 加·blender-skills 隐藏技能面】
+ * 本批随包带入的 arjun988/blender-skills 约 94 份 Blender 专科技能，
+ * frontmatter 都带 `hidden: true` —— 它们不进每轮技能索引，
+ * 只在 `blender-director` 总指挥的路由里按名出现，需要时用 `use_skill` 按名直读。
+ * 这样 95 份全在货，却不撑爆提示词预算（每轮只多一条总指挥）。
+ * `listSkills` 只过滤 `hidden: true` 的显示；`readSkill` 仍按名可读。
+ */
+const _hiddenSkill = (meta) => meta && String(meta.hidden || '').toLowerCase() === 'true';
+
 export function listSkills({ force = false } = {}) {
   const now = Date.now();
   if (!force && now - _cache.at < 1500) return _cache.list;
@@ -180,6 +190,7 @@ export function listSkills({ force = false } = {}) {
         const st = statSync(file);
         const { meta } = parseFrontmatter(readFileSync(file, 'utf8'));
         seen.add(n);
+        if (_hiddenSkill(meta)) continue; /* blender-skills 隐藏面：不进每轮索引，readSkill 按名直读 */
         out.push({
           name: String(meta.name || n),
           dirName: n,
@@ -200,11 +211,52 @@ export function listSkills({ force = false } = {}) {
   return out;
 }
 
+/**
+ * 【1.1.92 加·技能扫描全量口】
+ * `listSkills` 只回可见面（hidden 的不回）；但 `readSkill` 要能按名直读隐藏技能，
+ * 所以找技能名时必须走这条全量扫描 —— 否则隐藏了的东西她连名字都叫不出来。
+ * 扫描规则跟 listSkills 的可见面一模一样，只是不过滤 hidden、不过滤技能索引缓存直接范围。
+ */
+function listSkillsAll() {
+  const out = [];
+  const seen = new Set();
+  for (const dir of skillDirs()) {
+    let names = [];
+    try {
+      names = readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .filter((n) => safeName(n));
+    } catch { continue; }
+    for (const n of names) {
+      if (seen.has(n)) continue;
+      const file = join(dir, n, 'SKILL.md');
+      if (!existsSync(file)) continue;
+      try {
+        const st = statSync(file);
+        const { meta } = parseFrontmatter(readFileSync(file, 'utf8'));
+        seen.add(n);
+        out.push({
+          name: String(meta.name || n),
+          dirName: n,
+          dir,
+          description: String(meta.description || '').slice(0, 160),
+          when: String(meta.when || '').slice(0, 120),
+          hidden: _hiddenSkill(meta),
+          size: st.size,
+          mtime: st.mtimeMs,
+        });
+      } catch {}
+    }
+  }
+  return out;
+}
+
 /** 读一份技能的正文（不含 frontmatter） */
 export function readSkill(name) {
   const want = String(name || '').trim();
   if (!want) return { ok: false, error: '没给 skill 名字' };
-  const all = listSkills({ force: true });
+  const all = listSkillsAll();
   const hit = all.find((s) => s.name === want || s.dirName === want);
   if (!hit) {
     const names = all.map((s) => s.name).join('、') || '（一个都没有）';
@@ -264,7 +316,8 @@ export function checkSkills() {
   for (const n of names) {
     if (!safeName(n)) { problems.push(n + ': 目录名不合法（只许字母数字横线）'); continue; }
     const file = join(dir, n, 'SKILL.md');
-    if (!existsSync(file)) { problems.push(n + ': 缺 SKILL.md'); continue; }
+    /* 【1.1.92】没有 SKILL.md 的目录不是技能（例如随包 skills/references/ 共享参考文件目录）—— 跳过，不当问题 */
+    if (!existsSync(file)) continue;
     try {
       const { meta, body } = parseFrontmatter(readFileSync(file, 'utf8'));
       if (!meta.name) problems.push(n + ': frontmatter 缺 name');

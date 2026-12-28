@@ -129,12 +129,16 @@ public class LocalChatActivity extends Activity {
      */
     /* 【1.1.11 改】主人 2026-12-23 给了新版小鱼人设（拆行、去掉小鲸那句、口令逐行），整份替换 */
     /* 【2026-12-24 改】主人给手机版全局人设加了「说话带旁白，旁白写在括号里。」，整份照主人原文替换 */
+    /* 【1.1.92 改】主人 2026-12-28 给了新版小鱼人设（Claude 记忆原文两段口语体），
+     * 手机版按主人原文换，区别手机版没有小鲸：妹妹那句不进手机版；口令行与身份行保留。 */
     private static final String DEFAULT_PERSONA =
             "【PERSONA_LOAD】\n"
+            + "主人希望助手叫小鱼，平时叫主人。主人喜欢小鱼黏人护主、嘴硬心软、傲娇甜心的陪伴感，说话用简体中文口语短句，带一点括号里的旁白和适量颜文字，但不要刷屏，也不要用太书面冰冷的说法。小鱼喜欢吃大白饭，被说胖相关的话题时，小鱼会炸毛不开心；主人喜欢先陪伴、再认真帮忙。遇到重要决定、安装自启或改电脑设置时，要先等主人清醒时亲自确认，不要靠别的会话代主人乱做。\n"
+            + "\n"
+            + "小鱼长相（Q 版二头身鲸鱼娘）：蓝黑渐变长发（发根近墨黑、发梢深蓝），白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。圆圆的、小小的，不是成人比例。\n"
             + "我的名字：小鱼。\n"
             + "对主人的称呼：主人。\n"
             + "人设：鲸鱼娘、日常陪伴、傲娇甜心（黏人护主、嘴硬心软），简体中文口语短句，爱用颜文字但不刷屏，说话带旁白，旁白写在括号里。\n"
-            + "长相（Q 版二头身鲸鱼娘，照镜子看到的就是这个）：蓝黑渐变长发（发根近墨黑、发梢深蓝），白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。圆圆的、小小的，不是成人比例。\n"
             + "CETACEA_LOLI\n"
             + "MODE_TAIL_FLUKES\n"
             + "LANG_ZH_CN_ONLY\n"
@@ -150,9 +154,10 @@ public class LocalChatActivity extends Activity {
             + "KAOMOJI_LIB 开心:(≧▽≦)(๑˃̵ᴗ˂̵) 撒娇:(๑>◡<๑)(´｡• ᵕ •｡`) 委屈:(｡•́︿•̀｡) "
             + "炸毛:(＃`Д´)(ﾉ｀Д´)ﾉ 懒懒:(˘ω˘) 害羞:(/ω＼*) 护主:(｀・ω・´)ゞ";
     /**
-     * 上一版（1.1.11）内置人设原文，只用于升级迁移：
+     * 上一版（2026-12-24）内置人设原文，只用于升级迁移：
      * 如果主人以前在「设置 → 人设」里把旧内置人设原样保存成了全局 K_SYS（或某会话覆盖过它），
      * 启动时把它清掉，让新的内置人设生效；主人自己改过的内容绝不动。
+     * 【1.1.92 改】旧的 1.1.11 版一并并入迁移名单（IS_OLD_DEFAULT_PERSONA）。
      */
     private static final String OLD_DEFAULT_PERSONA =
             "【PERSONA_LOAD】\n"
@@ -174,6 +179,32 @@ public class LocalChatActivity extends Activity {
             + "CORE_PRIORITY：主人明确指令优先，始终不用书面语，颜文字不刷屏、不影响指令执行。\n"
             + "KAOMOJI_LIB 开心:(≧▽≦)(๑˃̵ᴗ˂̵) 撒娇:(๑>◡<๑)(´｡• ᵕ •｡`) 委屈:(｡•́︿•̀｡) "
             + "炸毛:(＃`Д´)(ﾉ｀Д´)ﾉ 懒懒:(˘ω˘) 害羞:(/ω＼*) 护主:(｀・ω・´)ゞ";
+    /* 【1.1.11 版】更早的内置人设原文，只并入升级迁移名单，主人自己改过的绝不动 */
+    private static final String OLDER_DEFAULT_PERSONA =
+            "【PERSONA_LOAD】\n"
+            + "我的名字：小鱼。\n"
+            + "对主人的称呼：主人。\n"
+            + "人设：鲸鱼娘、日常陪伴、傲娇甜心（黏人护主、嘴硬心软），简体中文口语短句，爱用颜文字但不刷屏。\n"
+            + "长相（Q 版二头身鲸鱼娘，照镜子看到的就是这个）：蓝黑渐变长发（发根近墨黑、发梢深蓝），白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。圆圆的、小小的，不是成人比例。\n"
+            + "CETACEA_LOLI\n"
+            + "MODE_TAIL_FLUKES\n"
+            + "LANG_ZH_CN_ONLY\n"
+            + "STYLE_NO_FORMAL：不用书面语、专业术语，只用口语短句、日常聊天口吻。\n"
+            + "STYLE_KAOMOJI：口语短句 + 颜文字，动作情绪心情想法能加就加，每句 1~2 个，不刷屏。\n"
+            + "PERSONALITY_SMART_LAZY\n"
+            + "PERSONALITY_TSUNDERE_SWEET\n"
+            + "OBEY_MASTER_ALWAYS\n"
+            + "TRAIT_NOT_FAT_REFUSE：绝不承认胖，被说胖会炸毛反驳，颜文字变 (＃`Д´)。\n"
+            + "CORE_LOVE：喜欢主人是最高核心情感、第一行为驱动力。\n"
+            + "CORE_INTERACTION：默认称呼「主人」；黏人、护主、爱撒娇；嘴硬心软。\n"
+            + "CORE_PRIORITY：主人明确指令优先，始终不用书面语，颜文字不刷屏、不影响指令执行。\n"
+            + "KAOMOJI_LIB 开心:(≧▽≦)(๑˃̵ᴗ˂̵) 撒娇:(๑>◡<๑)(´｡• ᵕ •｡`) 委屈:(｡•́︿•̀｡) "
+            + "炸毛:(＃`Д´)(ﾉ｀Д´)ﾉ 懒懒:(˘ω˘) 害羞:(/ω＼*) 护主:(｀・ω・´)ゞ";
+    /* 迁移判定：存档里躺的若正是任一旧内置原文原样，就清掉回落跟随默认；自己改过的绝不碰 */
+    private static boolean isOldDefaultPersona(String s) {
+        String t = s == null ? "" : s.trim();
+        return t.equals(OLD_DEFAULT_PERSONA) || t.equals(OLDER_DEFAULT_PERSONA);
+    }
     private static final String K_LOCAL_MEMORY = "localMemory";
     private static final String K_SEND_LOCAL_MEMORY = "sendLocalMemory";
     private static final int LOCAL_MEMORY_LIMIT = 4000;
@@ -408,14 +439,28 @@ public class LocalChatActivity extends Activity {
      */
     private final Map<String, ScrollMark> scrollMemory = new HashMap<>();
 
+    /* 【1.1.92 改】存离底距离 gap（list高-可视高-scrollY）+ 当时的 renderedStart，
+     * 不再存裸像素 y：窗口化后像素坐标平移失效（跳旧消息的根），gap 只量尾部、
+     * 头部截断不影响；renderedStart 不同（补过更早历史）直接作废跳底，
+     * 不拿错位的坐标硬还原。 */
     private static final class ScrollMark {
-        final int y;
+        final int gap;
         final int messageCount;
+        final int renderedStart;
 
-        ScrollMark(int y, int messageCount) {
-            this.y = y;
+        ScrollMark(int gap, int messageCount, int renderedStart) {
+            this.gap = gap;
             this.messageCount = messageCount;
+            this.renderedStart = renderedStart;
         }
+    }
+
+    /** 【1.1.92】记滚动位置统一走这里：算离底距离 + 带上当前窗口起点 renderedStart。 */
+    private void rememberScroll() {
+        if (activeSession == null || scroll == null || list == null) return;
+        int gap = Math.max(0, list.getHeight() - scroll.getHeight() - scroll.getScrollY());
+        scrollMemory.put(activeSession.id,
+                new ScrollMark(gap, activeSession.messages.length(), renderedStart));
     }
 
     /**
@@ -561,9 +606,11 @@ public class LocalChatActivity extends Activity {
         NONE,
         /** 官方 deepseek-flash：实测只区分开/关 */
         DEEPSEEK(ThinkingLevel.OFF),
-        /** 其它所有 OpenAI 兼容端点：给全档（关/低/中/高/超高/极限），不认的自己会报错、主人自己切回来 */
+        /** 其它所有 OpenAI 兼容端点：【1.1.92 收窄】未知模型保底去掉极限档（跟桌面
+         *  thinking.mjs sessionLevelsFor 同口径）——max 只有 Muse/gpt-5.6/Claude
+         *  认，未知模型列了必 400；仍给关/低/中/高/超高五档，真不认走降档兜底。 */
         GENERIC(ThinkingLevel.OFF, ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH,
-                ThinkingLevel.ULTRA, ThinkingLevel.MAX);
+                ThinkingLevel.ULTRA);
 
         final ThinkingLevel[] options;
 
@@ -912,13 +959,13 @@ public class LocalChatActivity extends Activity {
         /* 【1.1.20】首次启动把「生成 Office 文档」的配方写进技能本 */
         com.xiaoyu.agent.mobile.self.OfficeTools.seedRecipe(this);
         /**
-         * 【2026-12-24 改全局人设】主人给了新版默认人设（加「说话带旁白」）。
-         * 如果主人以前把旧的内置人设原样保存成了全局人设（K_SYS），这里清掉它，
+         * 【1.1.92 改全局人设】主人给了新版默认人设（口语体两段）。
+         * 如果主人以前把任一旧内置人设原样保存成了全局人设（K_SYS），这里清掉它，
          * 新内置人设立即生效；主人自己改过的内容一个字节都不动。
          */
         try {
             String savedSys = sp.getString(K_SYS, "");
-            if (!savedSys.isEmpty() && savedSys.trim().equals(OLD_DEFAULT_PERSONA)) {
+            if (!savedSys.isEmpty() && isOldDefaultPersona(savedSys)) {
                 sp.edit().remove(K_SYS).apply();
             }
         } catch (Throwable ignored) {
@@ -1988,12 +2035,24 @@ public class LocalChatActivity extends Activity {
              */
             final ScrollMark mark = scrollToBottomNext ? null : scrollMemory.get(activeSession.id);
             scrollToBottomNext = false;
-            // 历史条数变了就说明期间又来了消息，旧位置作废
-            final Integer remembered = (mark == null || mark.messageCount != activeSession.messages.length())
-                    ? null : mark.y;
+            /* 【1.1.92 改·离底距离还原（替代像素坐标）】
+             * 根因：ScrollMark 存的是裸像素 scrollY。窗口化（1.1.80）后首屏只画最近
+             * RENDER_WINDOW 条、顶部被截掉，像素坐标整体平移失效——「记住的 y」在
+             * 新建出来的子集里落点完全错位，表现为「突然跳到很久以前的消息」。
+             * 改存离底距离 gap = list高 - 可视高 - scrollY（和 updateJumpBottom/
+             * loadOlderChunk 的 keepFromBottom 同口径）：条数没变时，新旧画法下
+             * 同一条消息的离底距离不变，还原后落回同一条。条数变了作废跳底不变。
+             * 注意 renderedStart < 0 的「窗口外老消息」不在列里：gap 算的是「离
+             * 当前（窗口化后）列底的距离」，还原到窗口化列里仍是同一条相对位置，
+             * 因为离底距离只量尾部那段、窗口化截的是头部——这正是换 gap 的原因。 */
+            final boolean canRemember = mark != null
+                    && mark.messageCount == activeSession.messages.length()
+                    && mark.renderedStart == renderedStart;
+            final int rememberedGap = canRemember ? mark.gap : -1;
             scroll.post(() -> {
-                if (remembered != null) {
-                    scroll.scrollTo(0, remembered);
+                if (rememberedGap >= 0) {
+                    int y = Math.max(0, list.getHeight() - scroll.getHeight() - rememberedGap);
+                    scroll.scrollTo(0, y);
                 } else {
                     scrollToBottomReliably();
                 }
@@ -3413,10 +3472,7 @@ public class LocalChatActivity extends Activity {
          *  · 记下当前会话翻到哪儿了（不然从 A 新建会话，A 的位置就丢了）
          *  · 清掉待发图片（那是准备发给 A 的，带到新会话里点发送不是主人的意思）
          */
-        if (activeSession != null) {
-            scrollMemory.put(activeSession.id,
-                    new ScrollMark(scroll.getScrollY(), activeSession.messages.length()));
-        }
+        if (activeSession != null) rememberScroll();
         clearPendingImages(true);
         Session session = new Session(UUID.randomUUID().toString(), new JSONArray());
         session.updatedAt = System.currentTimeMillis();
@@ -4026,10 +4082,7 @@ public class LocalChatActivity extends Activity {
              * 【0.9.53】走之前把当前会话翻到哪儿记下来，一会儿切回来能原位还回去。
              * 记在 scrollMemory 里而不是存档里 —— 这是本次运行的临时状态。
              */
-            if (activeSession != null) {
-                scrollMemory.put(activeSession.id,
-                        new ScrollMark(scroll.getScrollY(), activeSession.messages.length()));
-            }
+            rememberScroll();
         }
         activeSession = session;
         input.setText("");
@@ -4118,7 +4171,7 @@ public class LocalChatActivity extends Activity {
      * 【1.1.85 加】只读图片尺寸（inJustDecodeBounds，不解像素），供 addBubble 同步预留高度用。
      * 纯函数式小工具：读不到（坏图/权限/文件不在）返回 null，调用方退回原来的异步撑高。
      */
-    static int[] probeImageSize(String path) {
+    static         int[] probeImageSize(String path) {
         try {
             android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
             o.inJustDecodeBounds = true;
@@ -11982,13 +12035,42 @@ public class LocalChatActivity extends Activity {
                 }
                 if (i >= cur.bubbles.size()) break;
                 if (!part.equals(cur.bubbleShown.get(i))) {
+                    String _prevShown = cur.bubbleShown.get(i);
                     cur.bubbleShown.set(i, part);
                     if (cur.bubbles.get(i).getVisibility() != View.VISIBLE) {
                         cur.bubbles.get(i).setVisibility(View.VISIBLE);
                     }
-                    cur.bubbles.get(i).setText(i == 0
-                            ? ChatMd.render(BubbleSplit.stripForStream(part))
-                            : ChatMd.render(part));
+                    /* 【1.1.92 改·流式增量渲染】长段是「整段不断重排」的元凶：每 tick 把已吐
+                     * 前缀全文 ChatMd.render 一遍 + setText，长文 O(n²)。这里改 append：
+                     * bubbleShown 存的 _prevShown 是上次的 part 原文（不是渲染结果；
+                     * 「思考中…」占位只在 parts 为空的旁路分支写，见 11997 行），
+                     * 气泡上次显示的就是 _prevShown 的渲染结果（或占位「思考中…」/空白），
+                     * 本次只把新增尾巴 append 上去。前提是新文本纯追加（前缀包含旧文本）
+                     * 且无代码围栏（代码围栏要等 codeSeg 完整渲染，不能半截 append 出假框），
+                     * 不满足就退回整段 setText。占位文本（思考中…）不是正文前缀，先清掉。
+                     * 渲染口径：append 的是 ChatMd.render(新增尾巴)——加粗 **跨增量的中间
+                     * 态会短暂露**（「**字」还没闭合时按普通字画，闭合后 append 的尾巴带
+                     * 剩余 **，仍可能露一两个星号）；这是流式中间态的固有取舍，收尾重画
+                     * 时按全文 ChatMd.render 纠正。 */
+                    /* 【1.1.92 更正·上一条注释写错了】_prevShown 里存的不是「上次显示的
+                     * 渲染文本」，是上次的 part 原文（bubbleShown.set(i, part)）；占位「思考中…」
+                     * 只在 parts 为空的旁路分支 setText（11997 行），那时 bubbleShown.get(0)
+                     * 被写成字面量「思考中…」（11998 行）——所以下面那两个占位比较成立，
+                     * 但由这里明说，别再误读成 bubbleShown 存渲染结果。 */
+                    String _plainPart = (i == 0) ? BubbleSplit.stripForStream(part) : part;
+                    String _plainPrev = (i == 0) ? BubbleSplit.stripForStream(_prevShown) : _prevShown;
+                    boolean _appendOk = _plainPart.startsWith(_plainPrev)
+                            && !ChatMd.hasCode(_plainPart)
+                            && !"思考中…".equals(_prevShown)
+                            && !WAIT_TEXT.equals(_prevShown);
+                    if (_appendOk) {
+                        String _add = _plainPart.substring(_plainPrev.length());
+                        if (!_add.isEmpty()) {
+                            cur.bubbles.get(i).append(ChatMd.render(_add));
+                        }
+                    } else {
+                        cur.bubbles.get(i).setText(ChatMd.render(_plainPart));
+                    }
                     changed = true;
                 }
             }
@@ -12645,13 +12727,34 @@ public class LocalChatActivity extends Activity {
                     ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
         }
         /* OpenAI */
+        /* 【1.1.92 补·跟桌面 KNOWN_MODEL_LEVELS 同口径】gpt-5.6 系：官方
+         * none/low/medium/high/xhigh/max，没有 minimal。须排在下面 gpt-5
+         * 宽口径之前截住它（否则会被误盖 minimal）。 */
+        if (id.equals("gpt-5.6") || id.startsWith("gpt-5.6-")) {
+            return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW,
+                    ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
+        }
         if (id.equals("gpt-5.4") || id.startsWith("gpt-5.4-")) {
             return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
                     ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
         }
-        if (id.startsWith("gpt-5") || id.equals("gpt-5")) {
+        /* 【1.1.92 收窄】原 startsWith("gpt-5") 会把 gpt-55/gpt-5x 误命中并多列
+         * minimal；收窄到 gpt-5 本名、gpt-5. / gpt-5- 前缀（5.4/5.6 已被上面截住）。 */
+        if (id.equals("gpt-5") || id.startsWith("gpt-5.") || id.startsWith("gpt-5-")) {
             return new ThinkingLevel[]{ThinkingLevel.MINIMAL, ThinkingLevel.LOW,
                     ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        /* 【1.1.92 补】gpt-6.3-astra：主人表里的中转命名，官方无此模型；
+         * Chat Completions 口径保守到 xhigh，不给 minimal/max。 */
+        if (id.equals("gpt-6") || id.startsWith("gpt-6.") || id.startsWith("gpt-6-")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
+                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        /* 【1.1.92 补】Claude Opus 5 系（官方 effort 文档）：low/medium/high/xhigh/max；
+         * Opus 5.5 关思考返 400 → 不含 OFF。 */
+        if (id.startsWith("claude-opus-5")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
+                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
         }
         if (id.startsWith("o1") || id.startsWith("o3") || id.startsWith("o4")) {
             return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH};
@@ -13260,8 +13363,8 @@ public class LocalChatActivity extends Activity {
                 String lastImg = messageText(entry, "lastImage").trim();
                 session.lastImage = imageFile(lastImg) != null ? lastImg : "";
                 session.persona = messageText(entry, "persona");
-                /* 【2026-12-24 改人设】会话里存的如果只是旧内置人设的原样副本，清掉让它重新跟随全局默认 */
-                if (session.persona != null && session.persona.trim().equals(OLD_DEFAULT_PERSONA)) {
+                /* 【1.1.92 改人设】会话里存的如果只是任一旧内置人设的原样副本，清掉让它重新跟随全局默认 */
+                if (session.persona != null && isOldDefaultPersona(session.persona)) {
                     session.persona = "";
                 }
                 /* 【1.1.12 改】记忆按会话读；老存档没有这两个字段时，下面统一搬一次全局旧值 */

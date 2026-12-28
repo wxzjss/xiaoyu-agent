@@ -64,6 +64,27 @@ check('o4-mini → low/medium/high 三档', JSON.stringify(o4) === JSON.stringif
 const o3 = T.knownModelLevels({ model: 'o3-mini' });
 check('o3-mini → low/medium/high', JSON.stringify(o3) === JSON.stringify(['low', 'medium', 'high']));
 
+/* 【1.1.92 补·主人追问「表外模型还露假档位」】gpt-5.6/Claude/gpt-6.3 四条新表 + 收窄回归 */
+const g56 = T.knownModelLevels({ model: 'gpt-5.6-sol' });
+check('gpt-5.6-sol → off/low/medium/high/xhigh/max（无 minimal）', JSON.stringify(g56) ===
+  JSON.stringify(['off', 'low', 'medium', 'high', 'xhigh', 'max']), JSON.stringify(g56));
+check('gpt-5.6-sol 不含 minimal', g56 && !g56.includes('minimal'));
+const g56a = T.knownModelLevels({ model: 'gpt-5.6' });
+check('gpt-5.6 别名同表', JSON.stringify(g56a) === JSON.stringify(g56), JSON.stringify(g56a));
+const g63 = T.knownModelLevels({ model: 'gpt-6.3-astra' });
+check('gpt-6.3-astra → low/medium/high/xhigh（无 minimal/max/off）', JSON.stringify(g63) ===
+  JSON.stringify(['low', 'medium', 'high', 'xhigh']), JSON.stringify(g63));
+const cop = T.knownModelLevels({ model: 'claude-opus-5-5' });
+check('claude-opus-5-5 → low/medium/high/xhigh/max（无 off，关思考官方返400）', JSON.stringify(cop) ===
+  JSON.stringify(['low', 'medium', 'high', 'xhigh', 'max']), JSON.stringify(cop));
+check('gpt-55 不再被宽前缀误命中（known=null）', T.knownModelLevels({ model: 'gpt-55' }) === null);
+check('gpt-5x 不再被宽前缀误命中（known=null）', T.knownModelLevels({ model: 'gpt-5x' }) === null);
+/* 未知模型 openai 方言回落：保守集，不含 minimal/max（1.1.92 收窄，不再全档） */
+const unk = idsOfSafe(T, { model: 'some-unknown-model', baseURL: 'https://relay.example/v1' });
+function idsOfSafe(T2, ep) { return T2.sessionLevelsFor(ep).map((l) => l.id); }
+check('未知模型 openai 回落保守集（无 minimal/max）', !unk.includes('minimal') && !unk.includes('max')
+  && unk.includes('off') && unk.includes('xhigh'), unk.join(','));
+
 /* 未知模型 → null（回落老口径） */
 check('未知模型 known=null', T.knownModelLevels({ model: 'deepseek-v4-flash' }) === null);
 check('空模型 known=null', T.knownModelLevels({ model: '' }) === null);

@@ -402,12 +402,21 @@ export async function detectSessionLevels(ep, fetchModel = fetch, opts = {}) {
  *     muse-spark-1.3、muse-ember-1.0/1.1 支持 max；muse-spark-1.1/1.2 与
  *     *-contributor 不支持 max（只到 xhigh）。
  *   · OpenAI（platform.openai.com/docs/guides/reasoning）：gpt-5 家族到
- *     xhigh（gpt-6.3-astra 的 Responses 还到 max，但 Chat Completions 的 max
- *     会 400——小鱼走 Chat Completions，故只到 xhigh）；o3/o4-mini 只认
- *     low/medium/high；o1 系列 low/medium/high；gpt-5.4 双拒 minimal。
+ *     xhigh；o3/o4-mini 只认 low/medium/high；o1 系列 low/medium/high；
+ *     gpt-5.4 双拒 minimal。
  *     none 是否支持各版本不一（gpt-5.5 的 none 是正式档，gpt-6.1-sol 明文拒），
  *     保守起见这些家族表里不含 none/off——真支持 none 的用户可自配
  *     thinkingLevels 补上。
+ *   · 【2026-12-28 主人追问补】gpt-5.6 系（官方 developers.openai.com/api/docs/
+ *     models/gpt-5.6-sol，2026-12-28 取证）：none/low/medium/high/xhigh/max——
+ *     **没有 minimal**，none 是正式档。故表里带 off+max、不带 minimal。
+ *     gpt-6.3-astra：主人用的中转名，官方无此模型；Chat Completions 口径按
+ *     同代保守处理，只到 xhigh、不给 minimal/max（宁可少列一档，降档链兜底）。
+ *   · Claude Opus 5 系（官方 platform.claude.com/docs/build-with-claude/effort
+ *     与 support.claude.com 思考设置，2026-12-28 取证）：low/medium/high/xhigh/max，
+ *     且 Opus 5.5 **关思考直接 400**（官方明说禁用 thinking 会返错），故不含 off。
+ *     智谱 glm 走 zai 开关方言（fieldsForLevel 已处理），模型名认 glm 前缀 →
+ *     off/low/medium 不在此列；未知 openai 兼容模型回落保守集（见 sessionLevelsFor）。
  * 匹配是**模型名归一后精确/前缀**（去掉 vendor 前缀如 meta/、openai/，
  * 小写），不是主机匹配：同一模型名走哪家网关都认得；名字对不上就回落老口径。
  * 官方改档位的话改这一处即可；表只影响界面列哪几档，不拦截发出去的值
@@ -420,11 +429,22 @@ const KNOWN_MODEL_LEVELS = [
   { re: /^muse-spark-(1\.[12]|1\.3-contributor|1\.2-contributor)$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
   { re: /^muse-ember-1\.[01]$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
   /* OpenAI（官方 guides/reasoning，2026-12-28 取证；Chat Completions 口径只到 xhigh） */
+  /* 【2026-12-28 补·主人追问】gpt-5.6 系：官方 none/low/medium/high/xhigh/max，
+   * 无 minimal。须排在下面 gpt-5 宽口径之前截住它（否则会被误盖 minimal）。 */
+  { re: /^gpt-5\.6(-|$)/, levels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
   { re: /^gpt-5\.4(-|$)/, levels: ['low', 'medium', 'high', 'xhigh'] },
-  /* gpt-5 家族：gpt-5 / gpt-5.x / gpt-5-xxx / gpt-5.4-xxx（5.4 已被上一条截住）；
-   * 「gpt-55」之类不存在的命名不靠这张表（前缀 /^gpt-5/ 会误命中，代价只是多列
-   * minimal，到时 400 会走降档链兜底，故认这个宽前缀）。 */
-  { re: /^gpt-5/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
+  /* gpt-5 家族：gpt-5 / gpt-5.x / gpt-5-xxx（5.4/5.6 已被上面两条截住）。
+   * 【2026-12-28 收窄】原 /^gpt-5/ 会把 gpt-55、gpt-5x 这类不存在的命名误命中并多列
+   * minimal；收窄到 /^gpt-5(\.|-|$)/：gpt-5、gpt-5.x、gpt-5-xxx 仍命中，
+   * 误伤面只剩真实存在的 gpt-5 家族变体，代价由降档链兜底。 */
+  { re: /^gpt-5(\.|-|$)/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
+  /* 【2026-12-28 补】gpt-6.3-astra：主人表里的中转命名，官方无此模型，Chat
+   * Completions 口径保守：只到 xhigh，不给 minimal/max（少列比多列被 400 强，
+   * 降档链照常兜）。其余 gpt-6.x 若日后出现同样落未知保守集，不靠这条。 */
+  { re: /^gpt-6(\.|-|$)/, levels: ['low', 'medium', 'high', 'xhigh'] },
+  /* 【2026-12-28 补】Claude Opus 5 系（官方 effort 文档）：low/medium/high/xhigh/max；
+   * Opus 5.5 关思考返 400 → 不含 off。认 claude-opus-5 前缀（含 -5-5/-5-6 变体名）。 */
+  { re: /^claude-opus-5/, levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
   /* o 系列：o1 / o1-mini / o3 / o3-mini / o4-mini —— 第 3 位可能是 -（o4-mini）或结尾，
    * 所以不能只用 /^o[134](-|$)/（那会把 o4-mini 漏掉回落全档）；认 o1/o3/o4 前缀，
    * o1/o3/o4-mini 这几个号的档位官方就只有 low/medium/high（同上，宽前缀的误伤由降档链兜）。 */
@@ -476,10 +496,15 @@ export function sessionLevelsFor(ep) {
     return LEVELS.filter(({ id }) => id === 'auto' || supported.includes(id));
   }
   /* 没配置也没探测结果：
-   *  · openai 兼容（含所有中转站、Ollama、乱七八糟的网关）→ 全档都放出去试，
-   *    比只给一个「自动」强；真不认的档位网关会报错，主人自己会切回来。
+   *  · openai 兼容（含所有中转站、Ollama、乱七八糟的网关）→ 【2026-12-28 收窄】
+   *    原全档 `LEVELS.slice()` 会把 minimal/max 也列给不支持的模型（主人实测切到
+   *    表外中转模型时看到假档位）。minimal 只有 Meta/gpt-5 家族认、max 只有
+   *    Muse/gpt-5.6/Claude 认——都不在「未知模型」的保底里。不在表里、探测又无果
+   *    的未知模型只给 off/low/medium/high/xhigh 五档，含 off 是因为多数 openai
+   *    兼容网关认 reasoning_effort:none 或忽略该字段；真不认的会被降档链接住。
+   *    已知表命中的模型不走这里（fallback 非空提前返回），不受此收窄影响。
    *  · deepseek / zai / qwen 方言：传输层只有一个开关，给 off + 一档 on 就够。 */
-  if (format === 'openai') return LEVELS.slice();
+  if (format === 'openai') return LEVELS.filter(({ id }) => ['auto', 'off', 'low', 'medium', 'high', 'xhigh'].includes(id));
   return LEVELS.filter(({ id }) => id === 'auto' || id === 'off' || id === 'medium');
 }
 

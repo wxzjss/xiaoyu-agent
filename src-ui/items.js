@@ -307,6 +307,18 @@ function turnToItems(turn, abs, userChars) {
     if (!_hasText) return _items.slice(1);   // 只有文件：丢掉那条空 note，文件照画
     return _items;
   }
+  /* 【1.1.92 加·压缩摘要条】
+   * 服务端 publicSession 把摘要消息（context+summary）交成一条 csum turn：
+   * 模型上下文仍是摘要接管窗口（不变），画面上回一条可展开的折叠条——
+   * 对齐 Codex/Muse 的 /compact（上下文换摘要、画面记录不清除）。
+   * 摘要正文服务端已剥头注并截断 1500 字；展开全文点 CsumBar 里的「看摘要」，
+   * 老段原文走 /api/csum-text 只读分页。空摘要（没字也没段号）不占位。 */
+  if (turn.csum) {
+    const _ct = String(turn.text || '');
+    if (!_ct && !turn.seg) return out;
+    out.push({ kind: 'csum', key: 't-' + abs + '-csum', text: _ct, seg: String(turn.seg || ''), isLive: false });
+    return out;
+  }
   if (turn.role === 'system' || turn.context || turn.sysNote) return out;
   const key = 't-' + abs;
 
@@ -1180,6 +1192,18 @@ export function buildMerged(snap) {
     }
     start = Math.max(0, Math.min(_hubStart, _uStart));
     if (all.length - start > 120) start = all.length - 120;
+    /* 【1.1.92 加·窗口必须罩住压缩摘要条】
+     * csum 条在窗口外（下标 < start）时，画面顶部就看不到「这段对话已压缩」，
+     * 滚轮到顶只剩摘要之后的尾巴——正是主人报的「翻不到以前消息」。
+     * 把起点拉到最早那条 csum 的下标（仍受 120 硬上限钳：拉过头就只拉到上限边）。
+     * 手动翻过的位置（isWindowTouched）照旧尊重，这里不碰。 */
+    let _csumIdx = -1;
+    for (let _j = 0; _j < all.length; _j++) {
+      if (all[_j] && all[_j].csum) { _csumIdx = _j; break; }
+    }
+    if (_csumIdx >= 0 && _csumIdx < start) {
+      start = Math.max(_csumIdx, all.length - 120, 0);
+    }
   }
 
   const items = [];

@@ -21,6 +21,7 @@
 // 免得「出厂状态还要先拷文件」；磁盘插件只放增量。
 
 import { readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, rmSync, cpSync } from 'node:fs';
+import { spawnSync, spawn } from 'node:child_process';
 import { join, resolve, extname, basename, normalize } from 'node:path';
 import { config } from './config.mjs';
 
@@ -94,10 +95,346 @@ export function listPlugins() {
   return out;
 }
 
-/** 给界面的清单：带上启用状态，剥掉本地路径 */
+/* 【1.1.92 补·检查鱼做的 StudioTwin】登记进插件页。
+ *
+ * 背景（2026-12-28 主人报「插件页里没有她做的那个插件」）：检查鱼在会话里把
+ * StudioTwin 装好了——本地桥 D:\模型\studiotwin\bridge\studiotwin-mcp-bridge.mjs、
+ * 技能 realtwin/studiotwin-mcp-skill 也装了，.state/mcp.json 里 studi otwin 一项
+ * 也注册了；但插件页列的是 <数据目录>/plugins 手工插件，MCP 那套没有登记入口，
+ * 所以主人看不到、关不掉、也找不到填 Key 的地方。
+ *
+ * 这里做一份**程序登记**（不是插件目录文件夹）：id=studiotwin、type=feature，
+ * 并进 pluginsView 清单；启用状态直接读 .state/mcp.json 里 studi otwin 的
+ * enabled 字段（mcp.mjs:89 认 enabled:false 跳过该 server），开关写回同一份配置，
+ * 不另存第二套启停状态。桥文件缺失时由 ensureStudioTwinBridge 写回内置桥，
+ * mcp.json 里没有这一项时由 ensureStudioTwinRegistered 补登记（都只补缺、
+ * 绝不覆盖主人已改的）。项目页（地址/说明/填 Key）走 server.mjs 的
+ * /api/plugins/studiotwin/* 三条接口。 */
+export const STUDIOTWIN_ID = 'studiotwin';
+export const STUDIOTWIN_BRIDGE_DIR = 'D:\\模型\\studiotwin\\bridge';
+export const STUDIOTWIN_BRIDGE_FILE = 'D:\\模型\\studiotwin\\bridge\\studiotwin-mcp-bridge.mjs';
+export const STUDIOTWIN_KEY_FILE = 'D:\\模型\\studiotwin\\密钥\\密钥.txt';
+export const STUDIOTWIN_MCP_URL = 'https://api.studiotwin.ai/mcp';
+
+function mcpConfigFile() {
+  return join(config.dataDir, '.state', 'mcp.json');
+}
+function readMcpRaw() {
+  const s = readJson(mcpConfigFile(), null);
+  return (s && typeof s === 'object') ? s : { enabled: true, servers: [] };
+}
+function writeMcpRaw(raw) {
+  writeJson(mcpConfigFile(), raw);
+}
+function studioTwinRow() {
+  const raw = readMcpRaw();
+  const list = Array.isArray(raw.servers) ? raw.servers : [];
+  const row = list.find((s) => s && s.id === STUDIOTWIN_ID) || null;
+  return row;
+}
+/** StudioTwin 当前是否启用：mcp.json 里有项且没被 enabled:false 关掉才算开；
+ * 没项默认视为没装好（界面显「已停用」，点开项目页能补登记）。 */
+export function studioTwinEnabled() {
+  const row = studioTwinRow();
+  if (!row) return false;
+  return row.enabled !== false;
+}
+/** 项目页状态：桥在不在、mcp 登记在不在、Key 填没填（只报在/不在，绝不回显 Key 本身）。 */
+export function studioTwinStatus() {
+  const row = studioTwinRow();
+  let keySet = false;
+  try { keySet = existsSync(STUDIOTWIN_KEY_FILE) && String(readFileSync(STUDIOTWIN_KEY_FILE, 'utf8')).trim().length > 0; } catch { keySet = false; }
+  let bridgeOk = false;
+  try { bridgeOk = existsSync(STUDIOTWIN_BRIDGE_FILE); } catch { bridgeOk = false; }
+  return {
+    id: STUDIOTWIN_ID,
+    name: 'StudioTwin',
+    registered: Boolean(row),
+    enabled: studioTwinEnabled(),
+    bridgeOk,
+    keySet,
+    mcpUrl: STUDIOTWIN_MCP_URL,
+    bridgeFile: STUDIOTWIN_BRIDGE_FILE,
+    keyFile: STUDIOTWIN_KEY_FILE,
+  };
+}
+/** 带上内置桥正文：检查鱼已写的桥为正本，这里只在桥缺失时写回同口径的一份，
+ * 让「没装过桥的机器」点开项目页也能一键补齐；已有桥绝不覆盖。 */
+export function ensureStudioTwinBridge() {
+  try {
+    if (existsSync(STUDIOTWIN_BRIDGE_FILE)) return true;
+    mkdirSync(STUDIOTWIN_BRIDGE_DIR, { recursive: true });
+    writeFileSync(STUDIOTWIN_BRIDGE_FILE, STUDIOTWIN_BRIDGE_SRC, 'utf8');
+    return true;
+  } catch { return false; }
+}
+/** mcp.json 里没有 studi otwin 项时补登记（带桥路径与间隔）；已有项不动。 */
+export function ensureStudioTwinRegistered() {
+  const raw = readMcpRaw();
+  if (!Array.isArray(raw.servers)) raw.servers = [];
+  if (raw.enabled !== true) raw.enabled = true;
+  if (raw.servers.some((s) => s && s.id === STUDIOTWIN_ID)) return true;
+  raw.servers.push({
+    id: STUDIOTWIN_ID,
+    command: 'node',
+    args: [STUDIOTWIN_BRIDGE_FILE],
+    allowAnyCommand: true,
+    timeoutMs: 120000,
+    description: 'StudioTwin 远程 MCP（https://api.studiotwin.ai/mcp，经本地 stdio 桥转发，密钥在 D:\\模型\\studiotwin\\密钥\\密钥.txt）',
+  });
+  try { writeMcpRaw(raw); return true; } catch { return false; }
+}
+/** 插件页开关：写 mcp.json 那一项的 enabled（删字段 = 开）。返回最新状态。 */
+export function setStudioTwinEnabled(on) {
+  ensureStudioTwinBridge();
+  ensureStudioTwinRegistered();
+  const raw = readMcpRaw();
+  const row = (Array.isArray(raw.servers) ? raw.servers : []).find((s) => s && s.id === STUDIOTWIN_ID);
+  if (!row) return { ok: false, error: 'StudioTwin 还没登记进 MCP 配置' };
+  if (on) delete row.enabled; else row.enabled = false;
+  raw.enabled = true;
+  try { writeMcpRaw(raw); } catch (e) { return { ok: false, error: '写不进 MCP 配置：' + String((e && e.message) || e) }; }
+  return { ok: true, enabled: studioTwinEnabled() };
+}
+/** 项目页填 Key：只写密钥文件，不回显、不写日志。主人粘的整串原样存
+ *（桥的 extractKey 自己认 JSON/纯文本/st_ 前缀）。 */
+export function saveStudioTwinKey(key) {
+  const k = String(key || '').trim();
+  if (!k) return { ok: false, error: 'Key 是空的（没有写进去，原来的那把没动）' };
+  try {
+    mkdirSync(resolve(STUDIOTWIN_KEY_FILE, '..'), { recursive: true });
+    writeFileSync(STUDIOTWIN_KEY_FILE, k + '\n', 'utf8');
+  } catch (e) {
+    return { ok: false, error: '写不进密钥文件：' + String((e && e.message) || e) };
+  }
+  ensureStudioTwinBridge();
+  ensureStudioTwinRegistered();
+  return { ok: true, starter: studioTwinStatus() };
+}
+
+/* 【1.1.92 补·主人令内置 Blender MCP】跟 StudioTwin 一个口径：程序登记进插件页，
+ * 启停写 .state/mcp.json 里 blender 那一项的 enabled（mcp.mjs 读到 false 跳过），
+ * 不另存第二套状态。跟 StudioTwin 的区别：没有本地桥，也没有要填的 Key——
+ * Blender MCP 是本机服务（uvx mcp-for-blender 起一个 stdio 服务进程，它再去连
+ * 正在开着的 Blender 图形窗口 localhost:9876 的 addon）。 */
+export const BLENDER_ID = 'blender';
+export const BLENDER_REPO_URL = 'https://github.com/ahujasid/mcp-for-blender';
+export const BLENDER_SETUP_CMD = 'uvx mcp-for-blender setup';
+export const BLENDER_SERVE_CMD = ['mcp-for-blender'];
+
+function blenderRow() {
+  const raw = readMcpRaw();
+  const list = Array.isArray(raw.servers) ? raw.servers : [];
+  return list.find((s) => s && s.id === BLENDER_ID) || null;
+}
+export function blenderEnabled() {
+  const row = blenderRow();
+  if (!row) return false;
+  return row.enabled !== false;
+}
+/** 项目页状态：登记在不在、启用没启用、uvx 在不在 PATH（只查得到命令这一步，
+ * 不真起服务——起服务要连本机 Blender，查不到就老实报摸不到）。 */
+export function blenderStatus() {
+  const row = blenderRow();
+  let uvxOk = false;
+  try {
+    const r = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', ['uvx'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    uvxOk = r && r.status === 0;
+  } catch { uvxOk = false; }
+  return {
+    id: BLENDER_ID,
+    name: 'Blender MCP',
+    registered: Boolean(row),
+    enabled: blenderEnabled(),
+    uvxOk,
+    repoUrl: BLENDER_REPO_URL,
+    serveCmd: BLENDER_SETUP_CMD.replace(' setup', ''),
+    setupCmd: BLENDER_SETUP_CMD,
+    port: 9876,
+  };
+}
+/** mcp.json 里没有 blender 项时补登记（uvx 在命令白名单里、裸名字直接放行）。已有项不动。 */
+export function ensureBlenderRegistered() {
+  const raw = readMcpRaw();
+  if (!Array.isArray(raw.servers)) raw.servers = [];
+  if (raw.enabled !== true) raw.enabled = true;
+  if (raw.servers.some((s) => s && s.id === BLENDER_ID)) return true;
+  raw.servers.push({
+    id: BLENDER_ID,
+    command: 'uvx',
+    args: BLENDER_SERVE_CMD,
+    timeoutMs: 120000,
+    description: 'Blender MCP（ahujasid/mcp-for-blender，uvx mcp-for-blender 起服务，连本机开着的 Blender 图形窗口 localhost:9876）',
+  });
+  try { writeMcpRaw(raw); return true; } catch { return false; }
+}
+/** 插件页开关：写 mcp.json 那一项的 enabled（删字段 = 开）。返回最新状态。 */
+export function setBlenderEnabled(on) {
+  ensureBlenderRegistered();
+  const raw = readMcpRaw();
+  const row = (Array.isArray(raw.servers) ? raw.servers : []).find((s) => s && s.id === BLENDER_ID);
+  if (!row) return { ok: false, error: 'Blender 还没登记进 MCP 配置' };
+  if (on) delete row.enabled; else row.enabled = false;
+  raw.enabled = true;
+  try { writeMcpRaw(raw); } catch (e) { return { ok: false, error: '写不进 MCP 配置：' + String((e && e.message) || e) }; }
+  return { ok: true, enabled: blenderEnabled() };
+}
+/** 跑官方一键安装 `uvx mcp-for-blender setup`：装 uv（缺时）、找本机 MCP 客户端、
+ * 装并启用 Blender addon。setup 是交互式的（让主人挑客户端），在服务端无终端环境里
+ * 跑不起来挑窗那步——这里只做登记补齐 + 探 uvx 在不在，setup 那步在项目页明说要在
+ * 终端里跑；主人真点了「跑 setup」，把完整输出回给前端，失败原样报不吞。 */
+export async function runBlenderSetup() {
+  return new Promise((res) => {
+    let out = '';
+    let done = false;
+    const finish = (payload) => { if (!done) { done = true; res(payload); } };
+    let child = null;
+    try {
+      child = spawn(process.platform === 'win32' ? 'uvx' : 'uvx', ['mcp-for-blender', 'setup'], { windowsHide: true, timeout: 0 });
+    } catch (e) {
+      finish({ ok: false, error: '起不了 uvx：' + String((e && e.message) || e) + '（先装 uv：https://docs.astral.sh/uv/getting-started/installation/）', output: out });
+      return;
+    }
+    const cap = (d) => { out = (out + String(d || '')).slice(-8000); };
+    try { child.stdout.on('data', cap); } catch {}
+    try { child.stderr.on('data', cap); } catch {}
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish({ ok: false, error: 'setup 超时（120 秒还没完——它要在终端里让主人挑客户端，这里跑不起来挑窗那步，请在本机终端里跑：' + BLENDER_SETUP_CMD + '）', output: out });
+    }, 120000);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      finish({ ok: false, error: 'uvx 起不来：' + String((e && e.message) || e) + '（先装 uv，或在终端里跑：' + BLENDER_SETUP_CMD + '）', output: out });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) finish({ ok: true, output: out });
+      else finish({ ok: false, error: 'setup 退出码 ' + code + '（在终端里跑 ' + BLENDER_SETUP_CMD + ' 看完整输出）', output: out });
+    });
+  });
+}
+
+/* 内置桥正文：跟检查鱼写在 D:\模型\studiotwin\bridge\studiotwin-mcp-bridge.mjs
+ * 的那份同口径（stdio 逐行 JSON-RPC → 无状态 Streamable HTTP 转发，密钥从
+ * 环境变量或密钥文件读）。只有桥文件缺失时才写回，已有桥绝不覆盖。 */
+const STUDIOTWIN_BRIDGE_SRC = `// StudioTwin 远程 MCP -> stdio 转发桥（小鱼Agent 内置登记，桥缺失时补写）
+// 小鱼Agent 的 MCP 客户端只支持 stdio，而 https://api.studiotwin.ai/mcp 是
+// 无状态 Streamable HTTP。本桥读 stdin 逐行 JSON-RPC，逐条 POST 到远程端点，
+// 把响应按行写回 stdout。密钥从环境变量 STUDIOTWIN_API_KEY 或密钥文件读，绝不回显。
+import { readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const ENDPOINT = process.env.STUDIOTWIN_MCP_URL || 'https://api.studiotwin.ai/mcp';
+const KEY_FILE = process.env.STUDIOTWIN_KEY_FILE || 'D:\\\\模型\\\\studiotwin\\\\密钥\\\\密钥.txt';
+function extractKey(raw) {
+  if (!raw) return '';
+  const s = String(raw).replace(/^\\uFEFF/, '').trim();
+  if (!s) return '';
+  try {
+    const j = JSON.parse(s);
+    if (j && typeof j === 'object') {
+      for (const k of ['apiKey', 'api_key', 'key', 'token', 'studiotwin', 'secret']) if (j[k] && String(j[k]).trim()) return String(j[k]).trim();
+      for (const v of Object.values(j)) if (v && String(v).trim()) return String(v).trim();
+    }
+  } catch {}
+  const m = s.match(/st_[A-Za-z0-9_\\-]+/);
+  if (m) return m[0];
+  const eq = s.lastIndexOf('=');
+  if (eq >= 0 && eq < s.length - 1) return s.slice(eq + 1).trim().split(/\\s+/)[0];
+  return s.split(/\\s+/)[0];
+}
+function loadKey() {
+  const fromEnv = (process.env.STUDIOTWIN_API_KEY || '').trim();
+  if (fromEnv) return fromEnv;
+  try { return extractKey(readFileSync(KEY_FILE, 'utf8')); } catch { return ''; }
+}
+const API_KEY = loadKey();
+function parseBody(text) {
+  const t = String(text || '').trim();
+  if (!t) return null;
+  try { return JSON.parse(t); } catch {}
+  let last = null;
+  for (const line of t.split(/\\r?\\n/)) {
+    const l = line.trim();
+    if (l.startsWith('data:')) {
+      const d = l.slice(5).trim();
+      if (d && d !== '[DONE]') { try { last = JSON.parse(d); } catch {} }
+    }
+  }
+  return last;
+}
+async function forward(payload) {
+  const res = await fetch(ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream', 'x-api-key': API_KEY },
+    body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    const p = parseBody(text);
+    if (p && p.error) return p;
+    return { jsonrpc: '2.0', id: payload.id !== undefined ? payload.id : null, error: { code: -32603, message: 'StudioTwin MCP HTTP ' + res.status + ': ' + String(text).slice(0, 200) } };
+  }
+  return parseBody(text);
+}
+let chain = Promise.resolve();
+const rl = createInterface({ input: process.stdin, terminal: false });
+rl.on('line', (line) => {
+  const t = String(line || '').trim();
+  if (!t) return;
+  chain = chain.then(async () => {
+    let payload = null;
+    try { payload = JSON.parse(t); } catch {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }) + '\\n');
+      return;
+    }
+    try {
+      const out = await forward(payload);
+      if (out) process.stdout.write(JSON.stringify(out) + '\\n');
+    } catch (e) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: payload.id !== undefined ? payload.id : null, error: { code: -32603, message: String((e && e.message) || e) } }) + '\\n');
+    }
+  });
+});
+`;
+
+/** 给界面的清单：带上启用状态，剥掉本地路径。
+ * 【1.1.92】首位并入 StudioTwin 程序登记（检查鱼产物），它的启用状态读 mcp.json。 */
 export function pluginsView() {
   const enabled = enabledMap();
-  return listPlugins().map(({ dir, ...rest }) => ({ ...rest, enabled: Boolean(enabled[rest.id]) }));
+  const disk = listPlugins().map(({ dir, ...rest }) => ({ ...rest, enabled: Boolean(enabled[rest.id]) }));
+  const bl = {
+    id: BLENDER_ID,
+    type: 'feature',
+    name: 'Blender MCP（建模）',
+    version: '1.0.0',
+    description: '在正在开着的 Blender 图形窗口里跑 Python、建物体、查场景、看画面——走 uvx mcp-for-blender 起的本机服务（连 localhost:9876 的 addon）。主人令内置，点「项目」看地址、安装命令与状态。',
+    entry: '',
+    css: '',
+    preview: null,
+    wallpaper: null,
+    builtin: true,
+    mcp: true,
+    mcpUrl: BLENDER_REPO_URL,
+    project: true,
+    enabled: blenderEnabled(),
+  };
+  const st = {
+    id: STUDIOTWIN_ID,
+    type: 'feature',
+    name: 'StudioTwin（云端资产生成）',
+    version: '1.0.0',
+    description: '云端生成概念图、环境贴图、PBR 材质、3D 网格、角色动作、音效/音乐/混音、视频——走官方远程 MCP（https://api.studiotwin.ai/mcp），本地桥转发。检查鱼装的，点「项目」看地址与填 Key。',
+    entry: '',
+    css: '',
+    preview: null,
+    wallpaper: null,
+    builtin: true,
+    mcp: true,
+    mcpUrl: STUDIOTWIN_MCP_URL,
+    project: true,
+    enabled: studioTwinEnabled(),
+  };
+  return [bl, st, ...disk];
 }
 
 /** 前端加载插件文件用：校验路径别跑出插件目录 */
@@ -113,6 +450,14 @@ export function pluginFile(id, rel) {
 /* ---------------- 增删与开关 ---------------- */
 
 export function removePlugin(id) {
+  /* 【1.1.92】StudioTwin 是程序登记（不是插件目录文件夹），删文件夹删不掉它；
+   * 真想不用就关开关。前端对它也只给「停用」，不给卸载钮。 */
+  if (id === STUDIOTWIN_ID) {
+    return { ok: false, error: 'StudioTwin 是程序自带的登记（走 MCP），不能卸载；不用就关开关' };
+  }
+  if (id === BLENDER_ID) {
+    return { ok: false, error: 'Blender MCP 是程序自带登记（走 MCP），不能卸载；不用就关开关' };
+  }
   const dir = resolve(PLUGINS_DIR, id);
   if (!dir.startsWith(resolve(PLUGINS_DIR)) || !existsSync(dir)) {
     return { ok: false, error: '没这个插件' };
@@ -123,6 +468,16 @@ export function removePlugin(id) {
 }
 
 export function togglePlugin(id, on) {
+  /* 【1.1.92】StudioTwin 走 MCP 配置那套开关（mcp.json 的 enabled 字段），
+   * 不走插件目录的 .state/plugins.json——两套各管各的，别混。 */
+  if (id === STUDIOTWIN_ID) {
+    const r = setStudioTwinEnabled(Boolean(on));
+    return r.ok ? { ok: true } : r;
+  }
+  if (id === BLENDER_ID) {
+    const r = setBlenderEnabled(Boolean(on));
+    return r.ok ? { ok: true } : r;
+  }
   const all = listPlugins();
   if (!all.some((p) => p.id === id)) return { ok: false, error: '没这个插件' };
   setEnabled(id, Boolean(on));

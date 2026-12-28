@@ -2208,6 +2208,17 @@
       color: #e8c083; font-size: 12px; white-space: nowrap;
     }
     .sysnote .sysnoteBtn:hover { background: rgba(217, 164, 91, .24); }
+    /* 【1.1.92 加】压缩摘要条展开区：摘要/只读原文的容器。
+       限高可滚——原文一段动辄上万字，整条铺开会把界面顶穿；
+       字号比系统提示小一档，属「翻账本」不是对话内容。 */
+    .sysnote .csumtext {
+      margin-top: 6px; max-height: 320px; overflow-y: auto;
+      padding: 8px 10px; border-top: 1px dashed rgba(217, 164, 91, .35);
+      color: #c9b896; font-size: 12px; line-height: 1.6;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .sysnote .csumtext pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; }
+    .sysnote .csumtext .sysnoteBtn { margin-left: 0; margin-top: 6px; }
 
     /* 左上角：模型框 + 思考强度框 */
     .topCfg { display: flex; align-items: center; gap: 8px; margin-left: 2px; min-width: 0; }
@@ -3380,6 +3391,39 @@
     /* ---- 导入插件面板（2026-11-12） --------------------------------------
        两张脸：从文件 / 粘贴代码。分段标签在上、1px 描边分块，跟【外观】那张一个口径；
        不用渐变、不堆投影 —— 层次靠描边和留白，不靠发光。 */
+    /* 【1.1.92 加】StudioTwin 项目页：分段小标题 + 键值行，跟导入面板同一描边口径 */
+    #stwinDlg { width: min(620px, 94vw); }
+    #stwinDlg .stwinSec { padding: 12px 0 4px; border-bottom: 1px solid var(--border); }
+    #stwinDlg .stwinSec:last-child { border-bottom: 0; }
+    #stwinDlg .stwinT { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 8px; }
+    #stwinDlg .stwinRow { display: flex; gap: 10px; align-items: baseline; margin: 4px 0; font-size: 12.5px; }
+    #stwinDlg .stwinK { flex: 0 0 96px; color: var(--dim); }
+    #stwinDlg .stwinRow code { color: var(--text); word-break: break-all; }
+    #stwinDlg .stwinP { margin: 4px 0 8px; font-size: 12.5px; line-height: 1.6; color: var(--dim); }
+    #stwinDlg .stwinP code { color: var(--text); }
+    #stwinDlg .stwinBtns { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+    #stwinDlg .stwinKeyRow { display: flex; gap: 8px; margin-top: 6px; }
+    #stwinDlg .stwinKeyRow input {
+      flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 10px;
+      border: 1px solid var(--border); border-radius: 8px;
+      background: var(--input-bg); color: var(--text); font: inherit; font-size: 12.5px;
+    }
+    /* 【1.1.92 加】Blender MCP 项目页：跟 StudioTwin 项目页同一描边口径 */
+    #bldDlg { width: min(620px, 94vw); }
+    #bldDlg .stwinSec { padding: 12px 0 4px; border-bottom: 1px solid var(--border); }
+    #bldDlg .stwinSec:last-child { border-bottom: 0; }
+    #bldDlg .stwinT { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 8px; }
+    #bldDlg .stwinRow { display: flex; gap: 10px; align-items: baseline; margin: 4px 0; font-size: 12.5px; }
+    #bldDlg .stwinK { flex: 0 0 96px; color: var(--dim); }
+    #bldDlg .stwinRow code { color: var(--text); word-break: break-all; }
+    #bldDlg .stwinP { margin: 4px 0 8px; font-size: 12.5px; line-height: 1.6; color: var(--dim); }
+    #bldDlg .stwinP code { color: var(--text); }
+    #bldDlg .stwinBtns { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+    #bldDlg .stwinOut {
+      margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--input-bg); color: var(--text); font-size: 12px; line-height: 1.55;
+      white-space: pre-wrap; word-break: break-all; max-height: 220px; overflow: auto;
+    }
     #plugImportDlg { width: min(600px, 94vw); }
     #plugImportDlg .piTabs {
       display: flex; gap: 2px; padding: 10px 16px 0; border-bottom: 1px solid var(--border); flex: 0 0 auto;
@@ -5417,6 +5461,88 @@
           <div class="featDrop" id="featDrop" hidden>
         <b>松手就导入</b>
         <span>一次拖几个都行 · 功能插件是 .json，主题 / 壁纸是 .zip 包</span>
+      </div>
+</form>
+  </dialog>
+
+  <!-- 【1.1.92 加】StudioTwin 项目页（主人：「增加一个按钮，点击后是一个新页面，
+       里面有该项目地址以及说明，还有填写 key 的地方」）。
+       检查鱼装的：本地桥 + 远程 MCP。这一页只做三件事：看状态、补登记、填 Key。
+       Key 只写不读，页面上永远不回显已存的 Key。 -->
+  <dialog id="stwinDlg">
+    <form method="dialog">
+      <div class="dlgHead">
+        <b>StudioTwin 项目</b><span class="meta" id="stwinMeta">云端资产生成 · MCP</span>
+        <button type="button" class="x" data-close="1">关闭</button>
+      </div>
+      <div class="dlgBody">
+        <div class="stwinSec">
+          <div class="stwinT">项目地址</div>
+          <div class="stwinRow"><span class="stwinK">远程 MCP 服务</span><code id="stwinUrl">https://api.studiotwin.ai/mcp</code></div>
+          <div class="stwinRow"><span class="stwinK">技能（说明书）</span><code>realtwin/studiotwin-mcp-skill</code></div>
+          <div class="stwinRow"><span class="stwinK">本地桥</span><code id="stwinBridgePath">D:\模型\studiotwin\bridge\studiotwin-mcp-bridge.mjs</code></div>
+        </div>
+        <div class="stwinSec">
+          <div class="stwinT">这是什么</div>
+          <p class="stwinP">StudioTwin 是 RealTwin 的云端资产生成平台：概念图、环境贴图、PBR 材质、3D 网格、角色动作、音效 / 音乐 / 视频都走它那边的远程服务生成。本地只放一个转发桥，把小鱼的 MCP 调用送到云端。</p>
+          <p class="stwinP">用之前最新版用法以 <code>realtwin/studiotwin-mcp-skill</code> 这份技能说明为准（工具名和参数它说了算）。Blender 里另有官方 addon（v0.2.0 起，要求 Blender 5.1+），那是给 Blender 用的，跟小鱼这边这条桥是两回事。</p>
+        </div>
+        <div class="stwinSec">
+          <div class="stwinT">状态</div>
+          <div class="stwinRow"><span class="stwinK">本地桥</span><span id="stwinBridgeSt">查中…</span></div>
+          <div class="stwinRow"><span class="stwinK">MCP 登记</span><span id="stwinRegSt">查中…</span></div>
+          <div class="stwinRow"><span class="stwinK">API Key</span><span id="stwinKeySt">查中…</span></div>
+          <div class="stwinBtns">
+            <button type="button" class="ghost3" id="stwinEnsure">补齐桥与登记</button>
+            <span class="hint">桥或登记缺失时点这个补上（只补缺，不覆盖已改的）</span>
+          </div>
+        </div>
+        <div class="stwinSec">
+          <div class="stwinT">填写 API Key</div>
+          <p class="stwinP">把 StudioTwin 的 API Key 粘进来保存。存到 <code>D:\模型\studiotwin\密钥\密钥.txt</code>，本地桥每次连接时自己读；页面上不会回显已存的 Key。</p>
+          <div class="stwinKeyRow">
+            <input type="password" id="stwinKeyInput" autocomplete="off" placeholder="粘贴 API Key（保存后这里会清空）" />
+            <button type="button" class="ghost3" id="stwinKeySave">保存 Key</button>
+          </div>
+          <div class="hint" id="stwinKeyHint">没填过 Key 的话，生成类工具会连不上云端。</div>
+        </div>
+      </div>
+</form>
+  </dialog>
+
+  <!-- 【1.1.92 加】Blender MCP 项目页（主人令内置 ahujasid/mcp-for-blender）。
+       跟 StudioTwin 项目页同一口径：地址、说明、状态、setup 一条口；不需要填 Key
+       （生成服务的 Key 走 Blender addon 偏好设置，不是这里填）。 -->
+  <dialog id="bldDlg">
+    <form method="dialog">
+      <div class="dlgHead">
+        <b>Blender MCP 项目</b><span class="meta" id="bldMeta">建模 · 本机 MCP</span>
+        <button type="button" class="x" data-close="1">关闭</button>
+      </div>
+      <div class="dlgBody">
+        <div class="stwinSec">
+          <div class="stwinT">项目地址</div>
+          <div class="stwinRow"><span class="stwinK">项目主页</span><code id="bldUrl">https://github.com/ahujasid/mcp-for-blender</code></div>
+          <div class="stwinRow"><span class="stwinK">起服务命令</span><code>uvx mcp-for-blender</code></div>
+          <div class="stwinRow"><span class="stwinK">一键安装</span><code>uvx mcp-for-blender setup</code></div>
+          <div class="stwinRow"><span class="stwinK">Blender 端口</span><code>localhost:9876</code></div>
+        </div>
+        <div class="stwinSec">
+          <div class="stwinT">这是什么</div>
+          <p class="stwinP">Blender MCP 让小鱼在正在开着的 Blender 图形窗口里干活：跑一段 Python 建物体、拼场景、查场景信息、看当前画面。前置条件：Blender ≥ 3.0、Python ≥ 3.10。装好后在 Blender 的 3D 视图侧栏 → MCP for Blender → Connect to MCP server 点连接，socket 只绑本机、不鉴权，别暴露到公网。</p>
+          <p class="stwinP">「跑 setup」会拉官方一键安装（缺 uv 装 uv、找本机 MCP 客户端、装并启用 Blender addon）。setup 要在终端里挑客户端，这边没有终端时只能把输出带回来——挑窗那步请在本机终端里跑 <code>uvx mcp-for-blender setup</code>。</p>
+        </div>
+        <div class="stwinSec">
+          <div class="stwinT">状态</div>
+          <div class="stwinRow"><span class="stwinK">MCP 登记</span><span id="bldRegSt">查中…</span></div>
+          <div class="stwinRow"><span class="stwinK">uvx 命令</span><span id="bldUvxSt">查中…</span></div>
+          <div class="stwinBtns">
+            <button type="button" class="ghost3" id="bldEnsure">补登记</button>
+            <button type="button" class="ghost3" id="bldSetup">跑 setup</button>
+            <span class="hint">登记缺失时点「补登记」补上（只补缺，不覆盖已改的）</span>
+          </div>
+          <div class="stwinOut" id="bldOut" hidden></div>
+        </div>
       </div>
 </form>
   </dialog>
@@ -9562,9 +9688,6 @@ function fmtMsgTime(ts) {
 function attachTime(wrap, ts) {
   if (!wrap || !ts) return;
   try {
-    /* 已经挂过就不重复挂（三种气泡的 useEffect 都先判没有 .msgTime 才调；
-     * .msgTime 小字已删，改用 dataset 标记防重，偏移量跟着 ts 走、同条不覆盖） */
-    if (wrap.dataset && wrap.dataset.xyTime) return;
     const d = new Date(Number(ts));
     if (!Number.isFinite(d.getTime()) || d.getTime() <= 0) return;
     const full = fmtMsgTime(ts);
@@ -9579,8 +9702,57 @@ function attachTime(wrap, ts) {
       clear = d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 星期' + wd
         + ' ' + full.slice(11);
     } catch { clear = full; }
+    /* 【2026-12-28 纠偏·已挂过就更正，不再直接 return】
+     * 直播条目先按开工时刻挂上、落盘后 ts 换成正式时间时，旧实现直接 return
+     * 会把开工时刻钉死；改成：已有标记且同值才跳过，不同值就更新 title。 */
+    try {
+      if (wrap.dataset && wrap.dataset.xyTime === full) return;
+    } catch {}
     try { wrap.title = clear; } catch {}
     try { if (wrap.dataset) wrap.dataset.xyTime = full; } catch {}
+    /* 【2026-12-28 纠偏·inner title 遮蔽时间】
+     * 浏览器原生 tooltip 取「鼠标所在最里层元素」的 title —— 气泡里图片
+     * （title=路径）、模型标（title=这一轮用的模型）、思考开关自带 title 时，
+     * 停在它们上面弹的是内层内容、弹不出外层的时间（主人报「移到消息上不显示时间」）。
+     * 这里把带 title 的子元素标题暂存、悬停时让时间优先：inner.title 置空，
+     * 鼠标离开该元素再还原。只在 wrap 范围内动，不碰别的气泡。 */
+    try {
+      if (!wrap.querySelectorAll) return;
+      const inners = wrap.querySelectorAll('[title]');
+      inners.forEach((el) => {
+        if (el === wrap) return;
+        if (el.dataset && el.dataset.xyTimeStash !== undefined) return;
+        try { el.dataset.xyTimeStash = el.title || ''; } catch {}
+        try { el.title = ''; } catch {}
+      });
+      /* 鼠标进到子元素时浏览器会读该元素当「tooltip 宿主」——title 已清空，
+       * 就会往上找 wrap 的 title（时间）。mouseout 时还原内层原标题。 */
+      try {
+        if (wrap.dataset && !wrap.dataset.xyTimeDelegated) {
+          wrap.dataset.xyTimeDelegated = '1';
+          wrap.addEventListener('mouseout', (ev) => {
+            try {
+              const t = ev.target;
+              if (t && t.dataset && t.dataset.xyTimeStash !== undefined && t !== wrap) {
+                const orig = t.dataset.xyTimeStash;
+                delete t.dataset.xyTimeStash;
+                t.title = orig;
+              }
+            } catch {}
+          }, true);
+          wrap.addEventListener('mouseover', (ev) => {
+            try {
+              const t = ev.target;
+              if (t && t.title !== undefined && t !== wrap && t.dataset
+                && t.dataset.xyTimeStash === undefined && t.title) {
+                t.dataset.xyTimeStash = t.title;
+                t.title = '';
+              }
+            } catch {}
+          }, true);
+        }
+      } catch {}
+    } catch {}
   } catch {}
 }
 
@@ -18045,8 +18217,11 @@ function apPlugCard(p) {
   badge.textContent = p.enabled ? '已启用' : '已停用';
   const kind = document.createElement('span');
   kind.className = 'badge mach';
-  kind.textContent = typeName + '插件';
-  kind.title = '这一条是插件目录里的（不是程序自带的），可以卸载';
+  /* 【1.1.92】StudioTwin 是程序登记（走 MCP），不是插件目录文件夹。 */
+  kind.textContent = p.mcp ? 'MCP 插件' : (typeName + '插件');
+  kind.title = p.mcp
+    ? '这一条是程序登记的 MCP 插件（走远程服务），点「项目」看地址和填 Key；不用就关开关'
+    : '这一条是插件目录里的（不是程序自带的），可以卸载';
   name.append(nm, badge, kind);
   const desc = document.createElement('div');
   desc.className = 'featDesc';
@@ -18054,12 +18229,22 @@ function apPlugCard(p) {
   text.append(name, desc);
   main.append(ico, text);
 
-  // 目录型插件都是主人自己放进去的，所以都能卸载（功能插件里内置的那些不能）
+  // 目录型插件都是主人自己放进去的，所以都能卸载（功能插件里内置的那些不能）。
+  // 【1.1.92】StudioTwin 是程序登记（MCP），不给卸载，改给「项目」按钮——
+  // 点开是项目页：服务地址、技能说明、填 Key。
   const del = document.createElement('button');
   del.type = 'button';
   del.className = 'featDelBtn';
-  del.textContent = '卸载';
-  del.dataset.apRemove = p.id;
+  if (p.mcp) {
+    del.textContent = '项目';
+    del.dataset.apProject = p.id;
+    del.title = p.id === 'blender'
+      ? '打开 Blender MCP 项目页：看项目地址、安装命令与状态'
+      : '打开 StudioTwin 项目页：看服务地址、说明，填 API Key';
+  } else {
+    del.textContent = '卸载';
+    del.dataset.apRemove = p.id;
+  }
   del.style.opacity = '1';
 
   const sw = document.createElement('button');
@@ -18072,6 +18257,125 @@ function apPlugCard(p) {
   row.append(main, del, sw);
   return row;
 }
+
+/* 【1.1.92 加】StudioTwin 项目页打开与三钮接线。
+ * 状态接口只报在/不在（桥、登记、Key），绝不回显 Key 本身；保存后输入框清空。 */
+const stwinDlg = document.getElementById('stwinDlg');
+function stwinPaintStatus(s) {
+  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  if (!s) return;
+  set('stwinBridgeSt', s.bridgeOk ? '已就位（本地桥在）' : '缺失——点下面「补齐桥与登记」');
+  set('stwinRegSt', s.registered ? (s.enabled ? '已登记并启用' : '已登记（已停用，去插件列表开开关）') : '还没登记——点下面「补齐桥与登记」');
+  set('stwinKeySt', s.keySet ? '已填（不回显）' : '还没填——下面粘贴保存');
+  if (s.bridgeFile) set('stwinBridgePath', s.bridgeFile);
+  if (s.mcpUrl) set('stwinUrl', s.mcpUrl);
+}
+async function stwinRefreshStatus() {
+  try {
+    const r = await fetch('/api/plugins/studiotwin/status').then((x) => x.json());
+    if (r && r.ok) stwinPaintStatus(r);
+  } catch {}
+}
+function openStudioTwinProject() {
+  if (!stwinDlg) return;
+  try { if (!stwinDlg.open) stwinDlg.showModal(); } catch {}
+  stwinRefreshStatus();
+}
+const stwinEnsureBtn = document.getElementById('stwinEnsure');
+if (stwinEnsureBtn) stwinEnsureBtn.addEventListener('click', async () => {
+  stwinEnsureBtn.disabled = true;
+  let ok = false, bad = '';
+  try {
+    const r = await fetch('/api/plugins/studiotwin/ensure', { method: 'POST' });
+    const j = await r.json().catch(() => null);
+    ok = r.ok && !!(j && j.ok);
+    if (j && j.bridgeOk !== undefined) stwinPaintStatus(j);
+    if (!ok) bad = (j && j.error) || ('HTTP ' + r.status);
+  } catch (err) { bad = String(err?.message ?? err); }
+  stwinEnsureBtn.disabled = false;
+  if (!ok) toast('补齐没成：' + (bad || '未知原因'));
+  else { toast('桥与登记已补齐'); await loadApPlugins(); renderFeatList(); }
+});
+const stwinKeySaveBtn = document.getElementById('stwinKeySave');
+const stwinKeyInput = document.getElementById('stwinKeyInput');
+if (stwinKeySaveBtn) stwinKeySaveBtn.addEventListener('click', async () => {
+  const key = stwinKeyInput ? String(stwinKeyInput.value || '') : '';
+  if (!key.trim()) { toast('Key 是空的，先粘贴再保存'); return; }
+  stwinKeySaveBtn.disabled = true;
+  let ok = false, bad = '';
+  try {
+    const r = await fetch('/api/plugins/studiotwin/key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key }),
+    });
+    const j = await r.json().catch(() => null);
+    ok = r.ok && !!(j && j.ok);
+    if (!ok) bad = (j && j.error) || ('HTTP ' + r.status);
+    if (j && j.starter) stwinPaintStatus(j.starter);
+  } catch (err) { bad = String(err?.message ?? err); }
+  if (stwinKeyInput) stwinKeyInput.value = '';
+  stwinKeySaveBtn.disabled = false;
+  toast(ok ? 'Key 已保存' : '没存进去：' + (bad || '未知原因'));
+  if (ok) { await loadApPlugins(); renderFeatList(); }
+});
+
+/* 【1.1.92 加】Blender MCP 项目页打开与两钮接线（地址/说明/状态/setup 一条口）。 */
+const bldDlg = document.getElementById('bldDlg');
+function bldPaintStatus(s) {
+  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  if (!s) return;
+  set('bldRegSt', s.registered ? (s.enabled ? '已登记并启用' : '已登记（已停用，去插件列表开开关）') : '还没登记——点下面「补登记」');
+  set('bldUvxSt', s.uvxOk ? '已就位（uvx 在 PATH 里）' : '找不到 uvx——先装 uv（官方安装器）');
+  if (s.repoUrl) set('bldUrl', s.repoUrl);
+}
+async function bldRefreshStatus() {
+  try {
+    const r = await fetch('/api/plugins/blender/status').then((x) => x.json());
+    if (r && r.ok) bldPaintStatus(r);
+  } catch {}
+}
+function openBlenderProject() {
+  if (!bldDlg) return;
+  try { if (!bldDlg.open) bldDlg.showModal(); } catch {}
+  bldRefreshStatus();
+}
+const bldEnsureBtn = document.getElementById('bldEnsure');
+if (bldEnsureBtn) bldEnsureBtn.addEventListener('click', async () => {
+  bldEnsureBtn.disabled = true;
+  let ok = false, bad = '';
+  try {
+    const r = await fetch('/api/plugins/blender/ensure', { method: 'POST' });
+    const j = await r.json().catch(() => null);
+    ok = r.ok && !!(j && j.ok);
+    if (j && j.registered !== undefined) bldPaintStatus(j);
+    if (!ok) bad = (j && j.error) || ('HTTP ' + r.status);
+  } catch (err) { bad = String(err?.message ?? err); }
+  bldEnsureBtn.disabled = false;
+  if (!ok) toast('补登记没成：' + (bad || '未知原因'));
+  else { toast('Blender MCP 已登记'); await loadApPlugins(); renderFeatList(); }
+});
+const bldSetupBtn = document.getElementById('bldSetup');
+if (bldSetupBtn) bldSetupBtn.addEventListener('click', async () => {
+  bldSetupBtn.disabled = true;
+  const outEl = document.getElementById('bldOut');
+  if (outEl) { outEl.hidden = false; outEl.textContent = '正在跑 uvx mcp-for-blender setup（最长 120 秒）…'; }
+  let ok = false;
+  let bad = '';
+  let outTxt = '';
+  try {
+    const r = await fetch('/api/plugins/blender/setup', { method: 'POST' });
+    const j = await r.json().catch(() => null);
+    ok = r.ok && !!(j && j.ok);
+    if (!ok) bad = (j && j.error) || ('HTTP ' + r.status);
+    outTxt = (j && j.output) || '';
+    if (j && j.registered !== undefined) bldPaintStatus(j);
+  } catch (err) { bad = String(err?.message ?? err); }
+  bldSetupBtn.disabled = false;
+  if (outEl) outEl.textContent = (bad ? bad + '\n' : '') + outTxt;
+  toast(ok ? 'setup 跑完了' : 'setup 没跑成：' + (bad || '未知原因'));
+  if (ok) { await loadApPlugins(); renderFeatList(); }
+});
 
 /** 动了外观插件之后把外观重落一遍：停用的可能正是当前这套主题/壁纸。 */
 async function featReapplyAppearance() {
@@ -20070,6 +20374,19 @@ if (featList) {
    * 走 /api/plugins —— 跟功能插件的 /api/features/set 是两套存储，别混。
    * 动完要把外观重落一遍：停用的可能正是当前这套主题/壁纸，
    * 不重落的话界面会停在一个「已经不存在的主题」上。 */
+  /* 【1.1.92 加】StudioTwin 卡上的「项目」钮：打开项目页（地址/说明/填 Key）。
+   * 单独一个监听器（不跟开关/卸载挤同一个函数）——开关处理里有 await 链，
+   * 挤在一起容易互相干扰；这里只管开页。 */
+  featList.addEventListener('click', (ev) => {
+    const pj = ev.target.closest('[data-ap-project]');
+    if (!pj) return;
+    ev.preventDefault();
+    const id = pj.dataset.apProject;
+    if (id === 'blender') { openBlenderProject(); return; }
+    if (id !== 'studiotwin') return;
+    openStudioTwinProject();
+  });
+
   featList.addEventListener('click', async (ev) => {
     const tg = ev.target.closest('[data-ap-toggle]');
     if (tg) {

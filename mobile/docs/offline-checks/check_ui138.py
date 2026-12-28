@@ -78,8 +78,8 @@ ok("appendAssistantReply 函数体取到", len(ap) > 300)
 ok("appendAssistantReply 落盘后置真", "turn.replyAppended = true;" in ap and "session.messages.put(keep);" in ap)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号随当前版（1.1.84起）", "versionName '1.1.91'" in gradle or "versionName '1.1.90'" in gradle or "versionName '1.1.89'" in gradle or "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle or "versionName '1.1.86'" in gradle or "versionName '1.1.85'" in gradle or "versionName '1.1.84'" in gradle or "versionName '1.1.83'" in gradle)
-ok("手机 versionCode 随当前版", "versionCode 117" in gradle or "versionCode 116" in gradle or "versionCode 115" in gradle or "versionCode 114" in gradle or "versionCode 113" in gradle or "versionCode 112" in gradle or "versionCode 111" in gradle or "versionCode 110" in gradle or "versionCode 109" in gradle)
+ok("手机版本号随当前版（1.1.84起）", "versionName '1.1.92'" in gradle or "versionName '1.1.91'" in gradle or "versionName '1.1.90'" in gradle or "versionName '1.1.89'" in gradle or "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle or "versionName '1.1.86'" in gradle or "versionName '1.1.85'" in gradle or "versionName '1.1.84'" in gradle or "versionName '1.1.83'" in gradle)
+ok("手机 versionCode 随当前版", "versionCode 118" in gradle or "versionCode 117" in gradle or "versionCode 116" in gradle or "versionCode 115" in gradle or "versionCode 114" in gradle or "versionCode 113" in gradle or "versionCode 112" in gradle or "versionCode 111" in gradle or "versionCode 110" in gradle or "versionCode 109" in gradle)
 
 print()
 if fails:

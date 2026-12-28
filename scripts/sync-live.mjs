@@ -173,7 +173,9 @@ function finger(file) {
 const targets = [];
 // vendor/ 放的是运行期要 exec 的外部程序（video-watch 的 vw.py + 替身 magick.bat），
 // 跟 src 一样属于「没有就跑不起来」的那一类，必须一起同步。
-for (const sub of ['src', 'public', 'electron', 'persona', 'assets', 'scripts', 'vendor']) {
+// skills/ 是随包技能（skills.mjs 的 skillDirs 第二份），运行时扫 code/skills——
+// 不进同步表的话，随包新技能永远到不了老用户手里（同 11-22 那次的坑同一形状）。
+for (const sub of ['src', 'public', 'electron', 'persona', 'assets', 'skills', 'scripts', 'vendor']) {
   const abs = join(ROOT, sub);
   if (!existsSync(abs)) continue;
   for (const f of walk(abs)) {
@@ -287,7 +289,7 @@ for (const rel of targets) {
    * 主进程是「壳」，换个版本本来就该跟着安装包走；让它能被热更改写，
    * 等于把「起不来」这件事装进了更新里。所以这里把 electron/ 明确排除。
    */
-  if (!/^(src|persona|scripts|vendor|package\.json)/.test(rel)) continue;
+  if (!/^(src|persona|skills|assets|scripts|vendor|package\.json)/.test(rel)) continue;
   syncTo(CODE, rel);
 }
 

@@ -1146,8 +1146,8 @@ export const tools = [
        * 要写压缩记忆：直接在回复里写【压缩记忆·seg-xxx】，程序会自己收进本子。
        */
       if (isSessionMemoryBook(abs)) {
-        return '没写：' + path + ' 是程序维护的会话记忆本（固定记忆 + 滚动摘要都在里面），'
-          + '整份覆盖会把它清空。要写压缩记忆就把【压缩记忆·seg-xxx】直接写在回复里，程序会收进本子。';
+        return '没写：' + path + ' 是程序维护的会话工作本（固定记忆 + 滚动摘要都在里面），'
+          + '整份覆盖会把它清空。要写压缩记忆就把【压缩记忆·seg-xxx】直接写在回复里，程序会收进本子；要改工作本里某一句就用 workbook_note 工具，程序只改那一行，不会把整本冲掉。';
       }
       /**
        * 【2026-11-27 恢复·P1-2】覆盖前对账：读过、且读完之后被外部改过 → **照写，但明说一句**。
@@ -2603,7 +2603,7 @@ export const tools = [
   {
     name: 'memory_add',
     description:
-      '往全局【闲聊记忆】里记一条（跨所有会话共用，最多 80 条，满了最旧的自动滚出去归档）。记的是主人平时的喜好、习惯、称呼、约定、身边人、日常近况和闲聊里提过的事 —— 别记寒暄和任务进度（任务进度写每个会话自己的【会话记忆本】）。什么时候记由当时的我判断。',
+      '往全局【记忆本】里记一条（跨所有会话共用、长期，最多 80 条滚动，满了最旧的自动滚出去归档）。【记忆本只记】与主人之间重要的事和日常聊天事：主人的喜好、习惯、称呼、约定、身边人、日常近况、闲聊里提过的长期信息。【不记】工作进度、任务状态、报错细节——那些是当前会话【工作本】的事（程序自动维护，清单勾完自动删）。什么时候记由当时的我判断。',
     parameters: {
       type: 'object',
       properties: {
@@ -2761,7 +2761,7 @@ export const tools = [
   {
     name: 'memory_search',
     description:
-      '往全局【闲聊记忆】里搜（含已经滚进归档的老记录）。平时只看得到最近 22 条，更早的要用这个查 —— 想问"以前是不是聊过这件事/记过主人的什么喜好"，就搜关键词（空格分开几个词更准）。也会搜到固定记忆里那几条永久事实。命中标着「归档·日期」的就是很早以前记的。工作任务的进度去【会话记忆本】找，不在这儿。',
+      '往全局【记忆本】里搜（含已经滚进归档的老记录）。平时只看得到最近 22 条，更早的要用这个查 —— 想问"以前是不是聊过这件事/记过主人的什么喜好"，就搜关键词（空格分开几个词更准）。也会搜到固定记忆里那几条永久事实。命中标着「归档·日期」的就是很早以前记的。工作任务的进度去当前会话【工作本】找，不在这儿。',
     parameters: {
       type: 'object',
       properties: {
@@ -2784,7 +2784,7 @@ export const tools = [
   {
     name: 'memory_pin',
     description:
-      '把一件事钉进全局【闲聊记忆】的固定区（永久保留，不会被滚动淘汰，跨会话都记得）。主人说「以后都这样」「永远别」「记住」这类长期有效的个人喜好/约定时用它；普通的一轮闲聊小结用 memory_add。',
+      '把一件事钉进全局【记忆本】的固定区（永久保留，不会被滚动淘汰，跨所有会话都记得）。主人说「以后都这样」「永远别」「记住」这类长期有效的个人喜好/约定时用它；普通的一轮闲聊小结用 memory_add。工作进度别钉这里 —— 那是当前会话【工作本】的事。',
     parameters: {
       type: 'object',
       properties: {
@@ -2814,6 +2814,86 @@ export const tools = [
       } catch (e) {
         // 【2026-11-05】同上：钉失败不是成功
         return { ok: false, output: '没钉上：' + String(e?.message ?? e) };
+      }
+    },
+  },
+  /**
+   * 【2026-12-28 主人令·记忆本要能改、工作本要能随手改】
+   *
+   * 记忆本不是一成不变的：日常聊天里主人说的话会改口径（喜好变了、习惯变了、称呼换了），
+   * 那一轮的我就要把旧条目改掉或删掉，而不是只能再加一条新的跟旧的打架。
+   * 所以补 memory_fix：按编号（R0001）改一条滚动摘要，或按「原话片段」删一条 ——
+   * 滚动和固定区都管得着（固定区按原话片段定位删/改）。
+   *
+   * 工作本（当前会话自己的那本）单独给 workbook_note：同小节同开头只留一行，
+   * 情况变了就改那一行——当前状态/卡点/下一步这些最容易过期，随手改掉它，
+   * 别让工作本越攒越多过期状态。程序维护区（清单联动条、上一段想过什么、每轮摘要）
+   * 它不碰，那些由程序自己管。
+   */
+  {
+    name: 'memory_fix',
+    description:
+      '改/删全局【记忆本】里已有的条目（跨所有会话共用、长期）。action:"update" 按编号 id 改一条滚动摘要（如 R0007，编号在每轮注入的【记忆本】里能看到）；action:"remove" 按 id 或按原话片段删一条（滚动条按 id 删，固定区按原话片段删）；action:"update_fixed" 按原话片段把固定区里钉住的那句改成新话。主人日常聊天改口径（喜好/习惯/约定变了）时用它把旧条目改掉，别再叠一条新的跟旧的打架。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['update', 'update_fixed', 'remove'], description: 'update=改滚动条（要 id），update_fixed=改固定区（要原话片段），remove=删（给 id 或原话片段）' },
+        id: { type: 'string', description: '滚动条编号，如 R0007（仅 update / remove 按编号时用）' },
+        find: { type: 'string', description: '固定区定位用：原话片段（子串匹配，命中唯一一条才动；删多条会报错让你收窄）' },
+        text: { type: 'string', description: '改成什么（update / update_fixed 必填）' },
+      },
+      required: ['action'],
+    },
+    async run({ action, id, find, text }) {
+      const { updateRollingEntry, updateFixedEntry, removeMemoryEntry } = await import('./my-memory.mjs');
+      try {
+        const act = String(action || 'remove');
+        if (act === 'update') {
+          if (!id) return { ok: false, output: 'ERROR：update 要给 id（滚动条编号，如 R0007）' };
+          if (!text) return { ok: false, output: 'ERROR：update 要给 text（改成什么）' };
+          const r = updateRollingEntry(id, text);
+          if (!r.ok) return { ok: false, output: 'ERROR：' + r.error };
+          return `改了：${r.id} 现在是「${r.text}」。`;
+        }
+        if (act === 'update_fixed') {
+          if (!find) return { ok: false, output: 'ERROR：update_fixed 要给 find（固定区里那句的原话片段）' };
+          if (!text) return { ok: false, output: 'ERROR：update_fixed 要给 text（改成什么）' };
+          const r = updateFixedEntry(find, text);
+          if (!r.ok) return { ok: false, output: 'ERROR：' + r.error };
+          return `固定区那句改了：现在是「${r.text}」。`;
+        }
+        const r = removeMemoryEntry({ id, find });
+        if (!r.ok) return { ok: false, output: 'ERROR：' + r.error };
+        return `删了 ${r.removed} 条（${r.where}）。`;
+      } catch (e) {
+        return { ok: false, output: '没改成：' + String(e?.message ?? e) };
+      }
+    },
+  },
+  {
+    name: 'workbook_note',
+    description:
+      '改当前会话【工作本】里的一句话：写进指定小节（任务目标 / 用户约束偏好 / 当前状态 / 待办等，没这个小节就补一个）。工作本只记工作事、按会话来的、短期的——情况变了就用它把那一行改掉（同小节同开头只留一行，不另起一条）。清单勾完一步，程序自动删工作本对应那条，不用你自己去删。与主人之间重要的事和日常聊天事别记工作本，那是全局【记忆本】的。',
+    parameters: {
+      type: 'object',
+      properties: {
+        section: { type: 'string', description: '写进哪个小节（任务目标 / 当前状态 / 待办 / 用户约束偏好 等）' },
+        text: { type: 'string', description: '要记的一句话（建议一句话，≤240 字）。上次同小节开头相同的那一行会被整行替换。' },
+      },
+      required: ['section', 'text'],
+    },
+    async run({ section, text }) {
+      const sid = String((ctxNow() || CTX).sessionId || '').trim();
+      if (!sid) return 'ERROR：这一轮没拿到会话 id，工作本不敢写（怕跟别的会话串）。请在这轮里重试一次。';
+      const { upsertWorkNote, ensureMemory } = await import('./session-memory.mjs');
+      try {
+        ensureMemory(sid);
+        const r = upsertWorkNote(sid, section, text);
+        if (r.replaced) return `工作本「${r.section}」那一行已改掉：${text}`;
+        if (r.added) return `工作本「${r.section}」记下了：${text}`;
+        return `工作本「${r.section}」里已经有这句了，没重复记。`;
+      } catch (e) {
+        return { ok: false, output: '没记上：' + String(e?.message ?? e) };
       }
     },
   },
@@ -3186,8 +3266,8 @@ export const tools = [
     },
   },
   /* ══════════ 会话知识库·手路（know.mjs，主人 2026-11-14 钦点）══════════
-   * 与上面 knowledge_* 书架卡的分工：
-   *   · 书架卡 = 沉淀给所有会话共享的手册（人写、界面可翻）；
+   * 与上面 knowledge_* 知识卡的分工：
+   *   · 知识卡 = 沉淀给所有会话共享的手册（人写、界面可翻）；
    *   · 手路   = 「这次是怎么干成的」步骤账（下次遇到同类任务线索递到手边）。
    * trigger 索引已常驻系统提示（knowIndexBlock），模型看到沾边的就先搜。 */
   {
@@ -4395,7 +4475,7 @@ async function runToolInner(name, rawArgs, sessionId) {
    * 是「假装没记过」。主人要的是前者。
    */
   const memoryReadOnlyHint = '记忆本现在是关着的（只读）：记忆本能看，但不能往里写。要记就先在顶部【功能】里把「记忆本」打开。';
-  if (['memory_add', 'memory_pin'].includes(name) && featureOnFor(sessionId, 'memory') === false) {
+  if (['memory_add', 'memory_pin', 'memory_fix', 'workbook_note'].includes(name) && featureOnFor(sessionId, 'memory') === false) {
     return { ok: false, output: memoryReadOnlyHint };
   }
   /**

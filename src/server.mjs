@@ -2,9 +2,9 @@
 
 import { createServer } from 'node:http';
 import { readFile, open as pvOpen } from 'node:fs/promises';
-import { writeFileSync, createReadStream, statSync, readFileSync as pvReadFileSync, readdirSync, readFileSync as __rotRead, writeFileSync as __rotWrite, mkdirSync as __mkPaste } from 'node:fs';
+import { writeFileSync, createReadStream, statSync, readFileSync as pvReadFileSync, readdirSync, readFileSync as __rotRead, writeFileSync as __rotWrite, mkdirSync as __mkPaste, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join, resolve, relative, extname, isAbsolute as isAbsolutePath } from 'node:path';
+import { join, resolve, relative, extname, basename, isAbsolute as isAbsolutePath } from 'node:path';
 import { config } from './config.mjs';
 import { createArchiveWork } from './archive-work.mjs';
 /* 【#478-丙】每轮收尾补发 turn/end 影子日志（排查旁路，不进上下文）。journal 自身
@@ -298,6 +298,17 @@ import {
   createPluginFromCode,
   getAppearance,
   setAppearance,
+  /* 【1.1.92】StudioTwin 项目页（检查鱼产物）：状态 / 补登记 / 填 Key */
+  STUDIOTWIN_ID,
+  studioTwinStatus,
+  ensureStudioTwinBridge,
+  ensureStudioTwinRegistered,
+  saveStudioTwinKey,
+  /* 【1.1.92】Blender MCP 项目页（主人令内置）：登记 / 启停 / setup */
+  BLENDER_ID,
+  blenderStatus,
+  ensureBlenderRegistered,
+  runBlenderSetup,
 } from './plugins.mjs';
 import { getTTSState, writeTTS, speak } from './tts.mjs';
 import { runtimeInfo, installRuntime, removeRuntime, readyPythons, readyFfmpeg, ensureVoiceRuntimeInBackground } from './voice-runtime.mjs';
@@ -905,10 +916,37 @@ function publicSession(session) {
   }
   for (let i = 0; i < all.length; i++) {
     const m = all[i];
-    /* 【1.1.79·主人要求·删压缩提示】原先这里在摘要位置补一行可见提示、还挂「翻原文」。
-       按 Codex 式效果：压缩只在内部发生（摘要接管窗口），对话流里不再留任何交代，
-       「翻原文」入口与折叠恢复一并删除（见 folded.mjs 头注释：段号指纹保留，存盘/接口/工具删光）。
-       所以这条分支整段去掉：摘要消息保持 context+summary、不上屏，与 1.1.77 的差分节同一路子。 */
+    /* 【1.1.92 改·主人报「小白曦滚轮翻不到以前消息」】
+       1.1.79 按当时令删了压缩提示与翻原文后，摘要消息（context+summary）在界面上
+       整条消失：滚轮到顶只剩摘要之后的尾巴，看起来像「以前的消息全没了」。
+       Codex/Muse 的 /compact 是「模型上下文换摘要、画面上的记录不清除」
+       （Muse Code 官方文档明说 compact 后画面的记录不会清掉）。
+       这里改为：摘要消息交成一条 `csum` turn（只带给界面看、不进模型上下文的
+       字段照常），前端画成可展开的折叠条，展开可看摘要、点「看原文」只读翻旧段。
+       判据仍是 summary+context 双标记（程序兜底摘要同一形状）；正文里抠段号给
+       前端调 /api/csum-text 用，抠不到段号的老摘要就只显摘要、不给原文入口。
+       其余 context 消息（_sysNote 等程序代递话）仍整条不上屏，口径不动。 */
+    if (m && m.summary === true && m.context === true) {
+      const _raw = typeof m.content === 'string' ? m.content : '';
+      const _seg = (_raw.match(/【压缩记忆·(seg-[\w-]+)】/) || [])[1] || '';
+      /* 正文交给界面：剥掉程序给模型的头注（「下面是程序自动生成的…」两段套话），
+       * 只留从「【早期对话摘要」起的真摘要；截断 1500 字，界面展开看全文可再拉。 */
+      let _body = _raw;
+      const _cut = _raw.indexOf('【早期对话摘要');
+      if (_cut >= 0) _body = _raw.slice(_cut);
+      turns.push({
+        role: 'user',
+        csum: true,
+        seg: _seg,
+        text: _body.length > 1500 ? _body.slice(0, 1500) : _body,
+        /* 【2026-12-28 时间口径补齐】主流程 user 带 at、assistant 落盘带 _at；
+         * 三处 turn 的 ts 一律走 at → _at → 0，跟 user 那条原有兜底对齐。
+         * 少这一步，小白曦最后一句这类正常回复 ts=0 → 前端不挂时间提示。 */
+        ts: typeof m.at === 'number' ? m.at : (typeof m._at === 'number' ? m._at : 0),
+        rewindId: i,
+      });
+      continue;
+    }
     if (!m || m.context) continue;
     /* ══ 【2026-11-15 主人钦点·程序代递的消息一个字都不许上屏】══
      *
@@ -1033,7 +1071,7 @@ function publicSession(session) {
         role: 'assistant',
         note: true,
         text: String(m.content || ''),
-        ts: typeof m.at === 'number' ? m.at : 0,
+        ts: typeof m.at === 'number' ? m.at : (typeof m._at === 'number' ? m._at : 0),
         out: Array.isArray(m._out) ? m._out : [],
       });
       continue;
@@ -1041,7 +1079,7 @@ function publicSession(session) {
     else if (m.role === 'assistant') turns.push({
       turn: typeof m._turn === 'string' ? m._turn : undefined, 
       role: 'assistant',
-      ts: typeof m.at === 'number' ? m.at : 0,
+      ts: typeof m.at === 'number' ? m.at : (typeof m._at === 'number' ? m._at : 0),
       text,
       /* 【2026-11-15 主人报·历史的柜子展开后没有思考链】
        * 落盘的 assistant 消息把思考存在 _reasoning 里，publicSession 以前不带出来，
@@ -6604,7 +6642,48 @@ const server = createServer(async (req, res) => {
   // 取那一轮（anchor = 这条 user 消息）登记的写文件快照（messages[at]._ws），
   // 跟当前磁盘内容比一遍，回 unified 风格的行数组。只读，不动任何文件。
   /* 【1.1.79·主人要求·删翻原文】原 /api/folded、/api/folded/text、/api/folded/restore 三条接口已删除。
-   * 压缩按 Codex 式效果：摘要接管窗口、原文不存盘不恢复、对话流里不留提示（见 folded.mjs 头注释）。 */
+   * 压缩按 Codex 式效果：摘要接管窗口、原文不存盘不恢复、对话流里不留提示（见 folded.mjs 头注释）。
+   *
+   * 【1.1.92 改·主人报「滚轮翻不到以前消息」】
+   * 1.1.79 之后原文不再新存盘，但 1.1.79 之前的老会话（如小白曦 39 段约 13MB）
+   * 旧段还躺在 .state/folded/<sid>/ 里、界面却没入口。加一条**只读**接口：
+   *   GET /api/csum-text?sid=<会话>&seg=<段号>&off=<字符偏移>&n=<每页字数>
+   * 按段号在该会话 folded/index.json 里查段、读段文件分页返回原文。
+   * 只读、不恢复进上下文、不吃任何路径参数（sid/seg 全过白名单正则，段文件路径
+   * 只从索引的 file 字段取且必须在本会话目录内）。没有旧段的会话回 ok:false
+   * 「这一段没有存原文」，界面就只显摘要那条。 */
+  if (req.method === 'GET' && url.pathname === '/api/csum-text') {
+    const sid = String(url.searchParams.get('sid') || '');
+    const seg = String(url.searchParams.get('seg') || '');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid) || !/^seg-\d+-[0-9a-f]+$/.test(seg)) {
+      return json(res, 400, { ok: false, error: 'bad sid or seg' });
+    }
+    const dir = join(config.dataDir, '.state', 'folded', sid);
+    let entry = null;
+    try {
+      const idx = JSON.parse(readFileSync(join(dir, 'index.json'), 'utf8'));
+      if (Array.isArray(idx)) entry = idx.find((e) => e && e.id === seg) || null;
+    } catch { /* 没索引 = 没存过原文 */ }
+    if (!entry || typeof entry.file !== 'string') {
+      return json(res, 200, { ok: false, error: '这一段没有存原文（压缩时点的存档已按新口径不再留盘）' });
+    }
+    /* 路径白名单：索引里记的 file 必须是本会话 folded 目录内的 .txt 才读 */
+    const abs = join(dir, basename(entry.file));
+    if (!abs.startsWith(dir) || !abs.endsWith('.txt')) {
+      return json(res, 403, { ok: false, error: 'bad segment path' });
+    }
+    let txt = '';
+    try { txt = readFileSync(abs, 'utf8'); } catch { return json(res, 200, { ok: false, error: '原文文件不在了' }); }
+    const off = Math.max(0, Math.min(Number(url.searchParams.get('off')) || 0, txt.length));
+    const n = Math.max(1000, Math.min(Number(url.searchParams.get('n')) || 60000, 120000));
+    const page = txt.slice(off, off + n);
+    return json(res, 200, {
+      ok: true, seg, off, n: page.length, total: txt.length,
+      done: off + page.length >= txt.length,
+      from: entry.from ?? null, to: entry.to ?? null,
+      text: page,
+    });
+  }
   if (req.method === 'GET' && /^\/api\/turn\/\d+\/diff$/.test(url.pathname)) {
     const at = Number(url.pathname.match(/^\/api\/turn\/(\d+)\/diff$/)[1]);
     const id = String(url.searchParams.get('id') || '');
@@ -9702,6 +9781,47 @@ const server = createServer(async (req, res) => {
         const p = await body(req);
         const out = createPluginFromCode(p);
         return json(res, out.ok ? 200 : 400, out);
+      } catch (err) {
+        return json(res, 500, { ok: false, error: String(err?.message ?? err) });
+      }
+    }
+    /* 【1.1.92】StudioTwin 项目页三条接口（必须排在下面 /<id> 之前，否则
+     * 「studiotwin」会被当成插件 id 吞掉）：
+     *   GET  /api/plugins/studiotwin/status → 桥/登记/Key 三态（只报在否，不回 Key）
+     *   POST /api/plugins/studiotwin/ensure → 补桥 + 补 MCP 登记（只补缺、不覆盖）
+     *   POST /api/plugins/studiotwin/key    body {key} → 写密钥文件 */
+    if (req.method === 'GET' && url.pathname === '/api/plugins/' + STUDIOTWIN_ID + '/status') {
+      return json(res, 200, { ok: true, ...studioTwinStatus() });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/plugins/' + STUDIOTWIN_ID + '/ensure') {
+      const b = ensureStudioTwinBridge();
+      const r = ensureStudioTwinRegistered();
+      return json(res, 200, { ok: b && r, bridgeOk: b, registered: r, ...studioTwinStatus() });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/plugins/' + STUDIOTWIN_ID + '/key') {
+      try {
+        const p = await body(req);
+        const out = saveStudioTwinKey(p?.key);
+        return json(res, out.ok ? 200 : 400, { ...out, plugins: pluginsView() });
+      } catch (err) {
+        return json(res, 500, { ok: false, error: String(err?.message ?? err) });
+      }
+    }
+    /* 【1.1.92】Blender MCP 项目页三条接口（同样必须排在下面 /<id> 通配之前）：
+     *   GET  /api/plugins/blender/status → 登记/启用/uvx 三态
+     *   POST /api/plugins/blender/ensure → 只补登记（不覆盖主人已改的）
+     *   POST /api/plugins/blender/setup  → 跑官方 uvx mcp-for-blender setup（把完整输出回给前端） */
+    if (req.method === 'GET' && url.pathname === '/api/plugins/' + BLENDER_ID + '/status') {
+      return json(res, 200, { ok: true, ...blenderStatus() });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/plugins/' + BLENDER_ID + '/ensure') {
+      const r = ensureBlenderRegistered();
+      return json(res, 200, { ok: r, registered: r, ...blenderStatus() });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/plugins/' + BLENDER_ID + '/setup') {
+      try {
+        const out = await runBlenderSetup();
+        return json(res, out.ok ? 200 : 400, { ...out, plugins: pluginsView(), ...blenderStatus() });
       } catch (err) {
         return json(res, 500, { ok: false, error: String(err?.message ?? err) });
       }
@@ -17675,6 +17795,9 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       /* 【2026-11-26 加·MCP 外部工具接入】不 await：外部 server 要 spawn + 握手，
        * 而上一行 running: 是隔离实例判「服务起来了」的唯一凭据，await 会让全量回归变慢/误判超时。
        * 放在服务端而不是 electron/main.cjs：node src/server.mjs 与回归实例都不经过 Electron。 */
+      /* 【1.1.92】Blender MCP 开机自动补登记（只补缺、不覆盖已有项）——必须在
+       * loadAndRegisterMcpTools 之前做，否则这轮的工具表里没有 blender。 */
+      try { ensureBlenderRegistered(); } catch { /* 补登记失败不影响启动 */ }
       try {
         import('./mcp.mjs')
           .then((m) => m.loadAndRegisterMcpTools())

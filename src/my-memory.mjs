@@ -411,10 +411,10 @@ export function memoryExists() {
 
 /** 新骨架。第一次用时写进去。 */
 function template() {
-  return `# 闲聊记忆
+  return `# 记忆本
 
-> 全局共用的闲聊记忆，换多少会话都记得：记主人平时的喜好、习惯、称呼、约定、身边人和闲聊里提过的事。
-> 某一次任务的目标/进度/报错不要写这里 —— 那是每个会话自己的【会话记忆本】。
+> 全局共用的【记忆本】，跨所有会话、长期有效，换多少会话都记得：只记与主人之间重要的事和日常聊天事 —— 主人的喜好、习惯、称呼、约定、身边人、日常近况。内容不是一成不变的：主人日常聊天里改口径（喜好/习惯变了），就用 memory_fix 把旧条目改掉或删掉，别叠一条新的打架。
+> 工作进度不要写这里 —— 那是每个会话自己的【工作本】（目标、干到哪、卡在哪；清单勾完一步，工作本对应条目自动删）。
 
 ${ZONE_FIXED}（永久保留，定期合并去重）
 
@@ -630,9 +630,9 @@ export function renderMemory({ fixed = '', roll = [], detail = '', archive = [] 
     : detailAll;
 
   return [
-    '# 闲聊记忆',
+    '# 记忆本',
     '',
-    '> 全局共用，换多少会话都记得：记主人平时的喜好、习惯、称呼、约定和闲聊里提过的事；任务进度写【会话记忆本】。',
+    '> 全局共用、长期有效，跨所有会话都记得：只记与主人之间重要的事和日常聊天事（喜好、习惯、称呼、约定、近况）。内容可随日常聊天修改（memory_fix 改/删旧条目）；工作进度写【工作本】，不写这里。',
     '',
     `${ZONE_FIXED}（永久保留，定期合并去重）`,
     '',
@@ -1563,6 +1563,119 @@ function trimDetailKeepingArchive(allLines, limit = DETAIL_LIMIT, day) {
 }
 
 /**
+ * 【2026-12-28 主人令·记忆本不是一成不变的：既有条目要能改、能删】
+ *
+ * 旧口径只有「往里加」：主人日常聊天里改口径（喜好/习惯/约定变了），
+ * 新的只能再叠一条，跟旧条目打架，注入时两条一起读 —— 等于没改。
+ * 所以补三个出口（memory_fix 工具走这里）：按编号改滚动条、按原话片段改固定区、
+ * 按编号或片段删一条。关着（memoryOff）一律拒写，跟 appendRolling 同守门。
+ *
+ * 滚动条原文带编号与时间戳，改时只换正文、编号和时间戳保持（知道这条改过，
+ * 要查哪天记的还查得到；时间戳是记的那天，不是改的那天，别冒充）。
+ * 固定区按子串定位：片段必须唯一命中，命中多条就报错要求收窄 ——
+ * 删/改错条比不改更糟，宁可让她把片段写准。
+ */
+const _MF_DATE_RE = /^\d{4}-\d{1,2}-\d{1,2}(\s+\d{1,2}:\d{2})?\s*/u;
+
+function _mfNormId(id) {
+  const m = String(id ?? '').trim().toUpperCase().match(/^R(\d{1,6})$/);
+  return m ? 'R' + m[1].padStart(4, '0') : null;
+}
+
+/** 按编号改一条滚动摘要。@returns {{ok, id?, text?, error?}} */
+export function updateRollingEntry(id, text) {
+  if (memoryOff()) return { ok: false, error: OFF_HINT };
+  const want = _mfNormId(id);
+  if (!want) return { ok: false, error: 'id 格式不对（应如 R0007）：' + String(id ?? '') };
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return { ok: false, error: 'text 是空的，没东西可改成。' };
+  ensureFile();
+  const { fixed, roll, detail, archive } = parseMemory(readTextNoBom(activeFile()));
+  const at = roll.findIndex((r) => r.id === want);
+  if (at < 0) return { ok: false, error: `没有编号 ${want} 这条（本子里最新编号到 ${roll.length ? roll[roll.length - 1].id : '无'}，去翻翻看编号是不是记错了）。` };
+  const old = String(roll[at].text || '');
+  const head = (old.match(/^-\s*R\d+\s*(\[[^\]]*\]\s*)?/) || [])[0] || `- ${want} `;
+  const line = `${head}摘要：${clean}`;
+  const nextRoll = roll.map((r, i) => (i === at ? { ...r, text: line } : r));
+  /**
+   * 【连坐：详细区同编号行跟改】appendRolling 把一句同时写进滚动区和最近详细区，
+   * 只改滚动区的话详细区还留着旧句副本，注入时新旧并存（2026-12-28 哨兵实测抓到）。
+   * 详细区同编号的行整行换成改后的新句（保持「- Rxxxx [时间] 正文」形状）。
+   */
+  const detailLines = String(detail ?? '').split('\n').map((l) => {
+    const t = l.trim();
+    if (!new RegExp(`^-\\s*${want}\\b`).test(t)) return l;
+    return line;
+  });
+  writeMemAtomic(activeFile(), renderMemory({ fixed, roll: nextRoll, detail: detailLines.join('\n'), archive }), 'utf8');
+  return { ok: true, id: want, text: clean };
+}
+
+/* 固定区片段定位口径：只认「- 」开头的正文条，## 标题行与说明行不算命中。
+ * （骨架标题里常带「主人」二字，按整行数会误报多命中；哨兵实测抓到过。） */
+function _mfFixedHits(lines, frag) {
+  return lines
+    .map((l, i) => ({ l, i }))
+    .filter(({ l }) => /^\s*-\s/.test(l) && l.includes(frag));
+}
+
+/** 按原话片段改固定区钉住的那句（片段唯一命中才动）。@returns {{ok, text?, error?}} */
+export function updateFixedEntry(find, text) {
+  if (memoryOff()) return { ok: false, error: OFF_HINT };
+  const frag = String(find ?? '').trim();
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim().replace(_MF_DATE_RE, '');
+  if (!frag) return { ok: false, error: 'find 是空的，定位不到要改的那句。' };
+  if (!clean) return { ok: false, error: 'text 是空的，没东西可改成。' };
+  ensureFile();
+  const { fixed, roll, detail, archive } = parseMemory(readTextNoBom(activeFile()));
+  const lines = fixed ? fixed.split('\n') : [];
+  const hits = _mfFixedHits(lines, frag);
+  if (!hits.length) return { ok: false, error: `固定区里没找到含「${frag}」的那句（去翻翻记忆本原文，片段打准一点）。` };
+  if (hits.length > 1) return { ok: false, error: `含「${frag}」的有 ${hits.length} 条，片段不够唯一 —— 把片段再收窄一点再试。` };
+  const at = hits[0].i;
+  const stamp = (String(lines[at]).match(/^\s*-\s*(\d{4}-\d{1,2}-\d{1,2})\s*/u) || [])[1] || '';
+  lines[at] = `- ${stamp ? stamp + ' ' : ''}${clean}`;
+  const nextFixed = keepPopulatedHeads(lines).join('\n').trim();
+  const spaced = tidySections(nextFixed);
+  const _dt = trimDetailKeepingArchive(detail, DETAIL_LIMIT);
+  const _da = _dt.hook ? mergeArchiveIndex(archive, _dt.hook) : archive;
+  writeMemAtomic(activeFile(), renderMemory({ fixed: spaced, roll, detail: _dt.kept, archive: _da }), 'utf8');
+  return { ok: true, text: clean };
+}
+
+/** 删一条：给编号删滚动条，给片段删固定区那句（片段唯一命中才动）。@returns {{ok, removed, where?, error?}} */
+export function removeMemoryEntry({ id, find } = {}) {
+  if (memoryOff()) return { ok: false, error: OFF_HINT };
+  ensureFile();
+  const parsed = parseMemory(readTextNoBom(activeFile()));
+  const want = id ? _mfNormId(id) : null;
+  if (want) {
+    const at = parsed.roll.findIndex((r) => r.id === want);
+    if (at < 0) return { ok: false, error: `没有编号 ${want} 这条（本子里最新编号到 ${parsed.roll.length ? parsed.roll[parsed.roll.length - 1].id : '无'}）。` };
+    const nextRoll = parsed.roll.filter((_, i) => i !== at);
+    /* 连坐：详细区同编号副本一并删（appendRolling 双写，只删滚动区会留副本） */
+    const keepRe = new RegExp(`^-\\s*${want}\\b`);
+    const nextDetail = String(parsed.detail ?? '').split('\n')
+      .filter((l) => !keepRe.test(l.trim())).join('\n');
+    writeMemAtomic(activeFile(), renderMemory({ fixed: parsed.fixed, roll: nextRoll, detail: nextDetail, archive: parsed.archive }), 'utf8');
+    return { ok: true, removed: 1, where: `滚动条 ${want}` };
+  }
+  const frag = String(find ?? '').trim();
+  if (!frag) return { ok: false, error: '删要给 id（滚动条编号）或 find（固定区原话片段），两个都没给。' };
+  const lines = parsed.fixed ? parsed.fixed.split('\n') : [];
+  const hits = _mfFixedHits(lines, frag);
+  if (!hits.length) return { ok: false, error: `固定区里没找到含「${frag}」的那句。` };
+  if (hits.length > 1) return { ok: false, error: `含「${frag}」的有 ${hits.length} 条，片段不够唯一 —— 收窄片段再试。` };
+  lines.splice(hits[0].i, 1);
+  const nextFixed = keepPopulatedHeads(lines).join('\n').trim();
+  const spaced = tidySections(nextFixed);
+  const _dt = trimDetailKeepingArchive(parsed.detail, DETAIL_LIMIT);
+  const _da = _dt.hook ? mergeArchiveIndex(parsed.archive, _dt.hook) : parsed.archive;
+  writeMemAtomic(activeFile(), renderMemory({ fixed: spaced, roll: parsed.roll, detail: _dt.kept, archive: _da }), 'utf8');
+  return { ok: true, removed: 1, where: '固定区那句' };
+}
+
+/**
  * 往滚动摘要加一条。
  *
  * 这是「写盘」这个显式动作里做的裁剪（上限的第二道保险）：
@@ -1877,17 +1990,17 @@ export function memoryText(who = null, maxChars = MAX_CHARS, sessionId = '') {
     }
   }
   const banner = off
-    ? '【闲聊记忆】（全局·跨所有会话共用；这不是这次对话的内容，是我平时攒下来的）\n⚠ 记忆本现在是**关着**的（只读）：这本子我只能看，不能往里写，也不能改。'
-    : '【闲聊记忆】（全局·跨所有会话共用；这不是这次对话的内容，是我平时攒下来的）\n这里只记跨会话也用得上的闲聊与个人事：主人的喜好、习惯、称呼、约定、身边人、日常近况。某次任务的目标/进度/报错不写这里 —— 那些在【会话记忆本】里。';
+    ? '【记忆本】（全局·跨所有会话共用、长期；这不是这次对话的内容，是我平时攒下来的）\n⚠ 记忆本现在是**关着**的（只读）：这本子我只能看，不能往里写，也不能改。'
+    : '【记忆本】（全局·跨所有会话共用、长期；这不是这次对话的内容，是我平时攒下来的）\n这里只记与主人之间重要的事和日常聊天事：主人的喜好、习惯、称呼、约定、身边人、日常近况。内容不是一成不变的，主人改口径时就用 memory_fix 改掉旧条目。工作进度不写这里 —— 那些在当前会话的【工作本】里（清单勾完一步，工作本对应条目自动删）。';
   const footer = off
     ? '\n（上面这些是关掉之前记下的。现在不要调 memory_add / memory_pin，也别用 write_file 去改本子 —— 写了也不会进去。）'
     : '';
   const shownPath = targetFile || activeFile();
   if (!text) {
     const head = off
-      ? ['【闲聊记忆】', `文件：${shownPath}`, '（现在还是空的。⚠ 记忆本关着，我现在只能看，不能往里写。）']
+      ? ['【记忆本】', `文件：${shownPath}`, '（现在还是空的。⚠ 记忆本关着，我现在只能看，不能往里写。）']
       : [
-          '【闲聊记忆】',
+          '【记忆本】',
           `文件：${shownPath}`,
           /**
            * 【2026-10-29：这一行里的「主人」也是漏点】

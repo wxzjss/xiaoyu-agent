@@ -119,13 +119,16 @@ export const FEATURES = [
      */
     id: 'memory',
     name: '记忆本',
-    desc: '两本记忆：按会话分开的【会话记忆本】（每个会话一本，只记这段对话的任务和进展）+ 全局共用的【闲聊记忆】（跨所有会话，记主人平时的喜好、习惯、称呼、约定和闲聊里提过的事）。关掉之后只读：两本照看得到，但一个字也不许再写，本子本身不删。',
+    desc: '两本本子：全局共用的【记忆本】（跨所有会话、长期，只记与主人之间重要的事和日常聊天事——喜好、习惯、称呼、约定、近况；内容可随日常聊天修改，不记工作进度）+ 按会话来的【工作本】（只记工作事：目标、干到哪、卡在哪；短期，清单完成一项工作本对应条目自动删）。关掉之后只读：两本照看得到，但一个字也不许再写，本子本身不删。',
     /* 【2026-11-05 修·新工具必须登记，否则她永远用不了】
      * memory_search 是这一轮新加的：记忆从"每轮全量注入 12000 字"改成
      * "只注入最近 22 条 + 自己查"。可这个开关表是白名单 ——
      * 不写进来，工具就是"关着"的状态，她会看到「现在是关着的，用不了」，
-     * 等于把刚装上的眼睛又捂回去。 */
-    tools: ['memory_add', 'memory_pin', 'memory_search'],
+     * 等于把刚装上的眼睛又捂回去。
+     *
+     * 【2026-12-28 主人令】两个新工具也登记在这一行：memory_fix（改/删记忆本既有条目）、
+     * workbook_note（改当前会话工作本一句话）。不登记 = 白名单外 = 永远调不到。 */
+    tools: ['memory_add', 'memory_pin', 'memory_search', 'memory_fix', 'workbook_note'],
     defaultOn: true,
     hidden: true,
     // 专业模式下这两支笔一并收走：专业模式连人设都不带，记忆也不读，
@@ -1379,6 +1382,14 @@ export function isToolEnabled(name, sessionId = '') {
  * 两句话都真，但只说一半。所以这里把所有拥有者的名字都列出来（用「、」连）。
  * 一个拥有者都没有的老工具，退回 TOOL_FEATURE 那条老路。
  */
+/* 【2026-12-28 主人令·工具名要是中文】无功能归属的工具（元工具 / 运行时 MCP）的中文显示名。
+ * META_TOOLS 不在 FEATURES 表里、上方 owners 查不到，会露英文原名；
+ * MCP 工具（mcp__blender__…）同理。走查表给它们补中文名——查不到时保持空串，
+ * 上层（agent.mjs toolCn）宁可露英文也不能吞掉是哪件事。 */
+const TOOL_CN_FALLBACK = new Map([
+  ['expand_tools', '展开工具参数'],
+]);
+
 export function featureNameOfTool(name) {
   const key = String(name ?? '');
   const owners = TOOL_OWNERS.get(key);
@@ -1387,7 +1398,18 @@ export function featureNameOfTool(name) {
     if (names.length) return names.join('、');
   }
   const id = TOOL_FEATURE.get(key);
-  return id ? byIdMap().get(id)?.name ?? id : '';
+  if (id) return byIdMap().get(id)?.name ?? id;
+  /* 无归属工具走中文名兜底表：元工具与 MCP 一类 */
+  if (TOOL_CN_FALLBACK.has(key)) return TOOL_CN_FALLBACK.get(key);
+  if (key.startsWith('mcp__')) {
+    const rest = key.slice(5);
+    const sep = rest.indexOf('__');
+    const server = sep >= 0 ? rest.slice(0, sep) : rest;
+    const tool = sep >= 0 ? rest.slice(sep + 2) : '';
+    const cnServer = server === 'studiotwin' ? 'StudioTwin 云端生成' : ({ blender: 'Blender 建模' })[server] || server;
+    return tool ? (cnServer + '·' + tool) : cnServer;
+  }
+  return '';
 }
 
 /** 关掉的功能名单，给系统提示用。给了 sessionId 就按会话算。 */

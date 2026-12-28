@@ -3,6 +3,9 @@
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, unlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
+/* 【2026-12-28 工作本联动】清单建步补条、勾完删条都直接调工作本模块（静态 import，
+ * 两边无循环依赖：session-memory 只依赖 config）。键就是会话 id。 */
+import { upsertWorkStep, removeWorkByStep } from './session-memory.mjs';
 
 const DIR = join(config.dataDir, '.state', 'plan');
 // txt 清单目录：每个会话一份（以前是全体共用一份，谁最后动谁说了算）
@@ -970,10 +973,25 @@ export function planAction(key, args = {}) {
       notes: state.notes,
     };
     savePlan(key, next);
+    /* 【2026-12-28 主人令·工作本与清单强关联】
+     * 清单里新增的每一步，程序顺手在该会话工作本「待办」补一条带步号的行
+     * （只补这次真接上的 fresh 步 —— 按步文本对回去找它刚拿到的 id；
+     * 补失败不影响清单，回执里会点名哪几条没补上）。
+     * 勾完一步删条在 update 分支做（做完即删，不攒）。 */
+    const workMissed = [];
+    try {
+      for (const t of fresh) {
+        const st = next.steps.find((s) => s.text === t);
+        if (st && !upsertWorkStep(key, st.id, st.text)) workMissed.push(st.id);
+      }
+    } catch { /* 工作本这边读不到就不补，清单本体照样已存 */ }
     const tip = skipped > 0
       ? `\n（跳过 ${skipped} 条重复的，没再记一遍：\n· ${hitOld.join('\n· ')}）`
       : '';
-    return { text: `清单接上了（老的一步没删）：\n${formatPlan(next)}${tip}`, state: next };
+    const workNote = workMissed.length
+      ? `\n（工作本待办补条没成的步号：${workMissed.join(', ')} —— 下次动工作本时再补，别自己往工作本里乱灌流水）`
+      : '';
+    return { text: `清单接上了（老的一步没删）：\n${formatPlan(next)}${tip}${workNote}`, state: next };
   }
 
   if (action === 'update' || action === 'step' || action === 'mark') {
@@ -1028,7 +1046,18 @@ export function planAction(key, args = {}) {
     /* savePlan 内部先走 archiveFinishedSteps（done 超十条归档+摘除、id 不重排），
      * 改的是同一个 state 对象，返回的文案/状态跟落盘天然一致。 */
     savePlan(key, state);
-    return { text: `第 ${id} 步 → ${status}${_tickLine}\n${formatPlan(state)}`, state };
+    /* 【2026-12-28 主人令·清单干完一条，工作本同步删一条】
+     * 第 id 步变成 done 或 skipped（改道作废也算这步不用再记在待办里了）当场删：
+     * 工作本「待办」与「当前状态」里带该步号的行一起摘掉，程序做，不等模型自觉。
+     * 反悔改回 doing/pending 时不补回 —— 清单原文还在，回执里也说清了。 */
+    let _workRemoved = 0;
+    if (status === 'done' || status === 'skipped') {
+      try { _workRemoved = removeWorkByStep(key, id); } catch { _workRemoved = 0; }
+    }
+    const _workLine = _workRemoved > 0
+      ? `\n（工作本里这步的 ${ _workRemoved } 行已同步删掉 —— 清单完成一项，工作本删一项。）`
+      : '';
+    return { text: `第 ${id} 步 → ${status}${_tickLine}${_workLine}\n${formatPlan(state)}`, state };
   }
 
   if (action === 'replan') {
@@ -1077,10 +1106,34 @@ export function planAction(key, args = {}) {
         state,
       };
     }
-    for (const text of fresh) state.steps.push({ id: nextStepId(state), text, status: 'pending', note: '' });
+    const freshIds = [];
+    for (const text of fresh) {
+      const st = { id: nextStepId(state), text, status: 'pending', note: '' };
+      state.steps.push(st);
+      freshIds.push(st.id);
+    }
     savePlan(key, state);
+    /* 【2026-12-28 工作本联动】改道作废的老步（skipped）当场删工作本对应行；
+     * 新接上的 fresh 步补带步号的待办行 —— 跟 create/update 同一条规矩。 */
+    let _rw = 0;
+    try {
+      for (const st of state.steps) {
+        if (st.status === 'skipped' && String(st.note || '').startsWith('replan：')) {
+          _rw += removeWorkByStep(key, st.id);
+        }
+      }
+    } catch {}
+    const workMissed2 = [];
+    try {
+      for (const fid of freshIds) {
+        const st = state.steps.find((s) => s.id === fid);
+        if (st && !upsertWorkStep(key, st.id, st.text)) workMissed2.push(st.id);
+      }
+    } catch {}
+    const _rwLine = _rw > 0 ? `\n（工作本里作废的 ${ _rw } 行已删掉。）` : '';
+    const _wmLine = workMissed2.length ? `\n（工作本待办补条没成的步号：${workMissed2.join(', ')}）` : '';
     return {
-      text: `改了路线（原因：${reason}）：${marked} 步标成 skipped（一条没删），接上 ${fresh.length} 步新方案。\n${formatPlan(state)}`,
+      text: `改了路线（原因：${reason}）：${marked} 步标成 skipped（一条没删），接上 ${fresh.length} 步新方案。${_rwLine}${_wmLine}\n${formatPlan(state)}`,
       state,
     };
   }
@@ -1102,7 +1155,10 @@ export function planAction(key, args = {}) {
     // 【2026-11-15 根治】id 取「现有最大 id + 1」。老写法 length+1 在归档摘走中间几条后会撞上已有 id，
     // 一撞 update 就 find 到错的那一步。
     state.steps.push({ id: nextStepId(state), text, status: 'pending', note: '', pinned: !!args.pin });
+    const _addedId = state.steps[state.steps.length - 1].id;
     savePlan(key, state);
+    /* 【2026-12-28 工作本联动】add 也补带步号的一行，跟 create 同口径。 */
+    try { upsertWorkStep(key, _addedId, text); } catch {}
     return { text: `加了一步：\n${formatPlan(state)}`, state };
   }
 

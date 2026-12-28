@@ -9928,6 +9928,21 @@ public class LocalChatActivity extends Activity {
                 target.lastImage = newest;
                 File f = imageFile(newest);
                 if (f != null) refPath = f.getAbsolutePath();
+            } else if (userText == null) {
+                /* 【1.1.87 修·主人报：带图发送失败后点「重试」，出来的不是参考图要求的图】
+                 * 重试不带新图，上面带图分支走不到——以前只能靠 looksLikeEditPrompt 关键词
+                 * 兜底拿「最近一张图」：提示词不带关键词就纯文字重画，带了又可能拿错图。
+                 * 其实主人第一次发的图就存进了那条用户消息的存档（images[]，9913 行附近），
+                 * 重试时从存档把最后一张捞回来当参考图，跟第一次发送同口径；
+                 * 存档没带图（纯文字那句）才回落到关键词兜底。 */
+                String rp = lastUserImagePath(target);
+                if (!rp.isEmpty()) {
+                    refPath = rp;
+                } else if (!target.lastImage.isEmpty()
+                        && com.xiaoyu.agent.mobile.net.ImageGen.looksLikeEditPrompt(prompt)) {
+                    File f = imageFile(target.lastImage);
+                    if (f != null) refPath = f.getAbsolutePath();
+                }
             } else if (!target.lastImage.isEmpty()
                     && com.xiaoyu.agent.mobile.net.ImageGen.looksLikeEditPrompt(prompt)) {
                 File f = imageFile(target.lastImage);
@@ -9952,6 +9967,27 @@ public class LocalChatActivity extends Activity {
         final String p = prompt;
         final String r = refPath;
         new Thread(() -> runImageTurn(turn, p, model, base, key, r), "local-image").start();
+    }
+
+    /**
+     * 【1.1.87】重试时从存档取「最初那句话」带的那张参考图：倒序找最后一条
+     * 带 images[] 的用户消息，取数组最后一张（跟正常发送「用最后一张」同口径），
+     * 经 imageFile 换绝对路径；取不到（那句本来就没图、或图文件不在了）回空串，
+     * 调用方再回落到 looksLikeEditPrompt 关键词兜底。
+     */
+    private String lastUserImagePath(Session session) {
+        for (int i = session.messages.length() - 1; i >= 0; i--) {
+            JSONObject m = session.messages.optJSONObject(i);
+            if (m == null || !"user".equals(m.optString("role"))) continue;
+            /* 存档 images[] 只在真带图时才 put（见 startImageTurn/startTurn 落盘处） */
+            JSONArray arr = m.optJSONArray("images");
+            if (arr == null || arr.length() == 0) continue;
+            String name = arr.optString(arr.length() - 1, "");
+            if (name.isEmpty()) continue;
+            File f = imageFile(name);
+            if (f != null) return f.getAbsolutePath();
+        }
+        return "";
     }
 
     /** 重新生成时取最后一条用户消息的文字：去掉 [图片] 占位，留真实那句话。 */

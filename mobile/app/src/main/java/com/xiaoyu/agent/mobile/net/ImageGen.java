@@ -13,6 +13,8 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 
@@ -34,6 +36,13 @@ public final class ImageGen {
     private ImageGen() {}
 
     public static final int TIMEOUT_MS = 180000;
+
+    /**
+     * 【1.1.88】多参考图上限：跟电脑版 src/gen-image.mjs 的 MAX_REF_IMAGES 同值（16）。
+     * OpenAI Images edits 支持 1~16 张图片数组，字段 image / image[]；A6API 本机双图
+     * image[] 实测 200。两边口径必须一致。
+     */
+    public static final int MAX_REF_IMAGES = 16;
 
     /**
      * 这句话是不是在「改已有的图」。
@@ -86,18 +95,40 @@ public final class ImageGen {
     /** 带参考图改图（单张）。imageBytes 是参考图原始字节。 */
     public static byte[] edit(String base, String key, String model, String prompt,
                               byte[] imageBytes, String fileName) throws Exception {
+        List<byte[]> imgs = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        imgs.add(imageBytes);
+        names.add(fileName);
+        return editMulti(base, key, model, prompt, imgs, names);
+    }
+
+    /**
+     * 【1.1.88】多参考图改图：images 按顺序全部传，上限 MAX_REF_IMAGES（超出截断、保顺序）。
+     * 单张仍发字段 image（跟电脑版 editImage 同口径，兼容只认单图的网关），
+     * 多张发 image[] 数组（一份 part 一个 image[]）。names[i] 是第 i 张的原文件名（定 mime 用）。
+     */
+    public static byte[] editMulti(String base, String key, String model, String prompt,
+                                   List<byte[]> images, List<String> names) throws Exception {
+        if (images == null || images.isEmpty()) {
+            throw new IllegalArgumentException("没有参考图，走不了改图");
+        }
+        int count = Math.min(images.size(), MAX_REF_IMAGES);
         String boundary = "----xyimg" + Long.toHexString(new Random().nextLong());
         ByteArrayOutputStream body = new ByteArrayOutputStream();
         addField(body, boundary, "model", model);
         addField(body, boundary, "prompt", prompt);
         addField(body, boundary, "n", "1");
-        String safeName = (fileName == null || fileName.isEmpty() ? "image" : fileName).replaceAll("[\"\\r\\n]", "_");
-        String mime = mimeOf(safeName);
-        body.write(("--" + boundary + "\r\n"
-                + "Content-Disposition: form-data; name=\"image\"; filename=\"" + safeName + "\"\r\n"
-                + "Content-Type: " + mime + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
-        body.write(imageBytes);
-        body.write("\r\n".getBytes(StandardCharsets.UTF_8));
+        String field = count > 1 ? "image[]" : "image";
+        for (int i = 0; i < count; i++) {
+            String fileName = names != null && i < names.size() ? names.get(i) : "";
+            String safeName = (fileName == null || fileName.isEmpty() ? "image" : fileName).replaceAll("[\"\\r\\n]", "_");
+            String mime = mimeOf(safeName);
+            body.write(("--" + boundary + "\r\n"
+                    + "Content-Disposition: form-data; name=\"" + field + "\"; filename=\"" + safeName + "\"\r\n"
+                    + "Content-Type: " + mime + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write(images.get(i));
+            body.write("\r\n".getBytes(StandardCharsets.UTF_8));
+        }
         body.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
         byte[] payload = body.toByteArray();
         HttpURLConnection c = open(endpoint(base, true), "multipart/form-data; boundary=" + boundary, key, payload.length);

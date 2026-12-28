@@ -829,8 +829,9 @@ public class LocalChatActivity extends Activity {
         long lastDraftSave = 0L;
         /** 【1.1.13 加】这一轮是生图（不是聊天）：界面重建后走 finishImageTurn 收尾 */
         boolean imageTurn;
-        /** 【1.1.13 加】界面不在时暂存生图结果（参考图 / 落盘文件名） */
-        String imageRefPath = "";
+        /** 【1.1.13 加】界面不在时暂存生图结果（参考图 / 落盘文件名）；
+         *  【1.1.88】参考图改路径列表（多图全量），字段名保留 imageRefPath 不动存档结构。 */
+        List<String> imageRefPath = new ArrayList<>();
         String imageSavedName;
 
         Turn(Session session, String url, String key, byte[] payload) {
@@ -9410,11 +9411,14 @@ public class LocalChatActivity extends Activity {
                 /* 还在画图：先摆个占位气泡继续等 */
                 turn.bubble = addBubble("assistant",
                         turn.imageRefPath == null || turn.imageRefPath.isEmpty() ? "正在画图…" : "正在改图…");
+                /* 【1.1.88】imageRefPath 已是 List<String>，空判断不变 */
                 return true;
             }
             /* 网已经收完/收错：借 finishImageTurn 收尾（它会自己重画整列） */
             turn.bubble = addBubble("assistant", "画好了，图在下面");
-            finishImageTurn(turn, turn.imageRefPath == null ? "" : turn.imageRefPath,
+            /* 【1.1.88】传参考图列表（空 = 纯文字画新图） */
+            finishImageTurn(turn, turn.imageRefPath == null
+                    ? new ArrayList<String>() : turn.imageRefPath,
                     turn.imageSavedName, turn.finalError);
             return true;
         }
@@ -9880,10 +9884,12 @@ public class LocalChatActivity extends Activity {
      *   · 没参考图 → /images/generations 纯文字画
      *   · 有参考图 → /images/edits 改图
      * 参考图怎么挑，跟桌面端媒体分流轮同一套判据：
-     *   ① 这次消息里带了图 → 用最后一张（主人刚发的那张）；
-     *   ② 没带图 → 只有「像在改图」的话（改/最近那张/背景…）且本会话最近一张图还在盘上，才拿它改；
+     *   ① 这次消息里带了图 → 全部按顺序作参考（上限 16，跟电脑版 1.1.81 同口径，1.1.88 改）；
+     *   ② 重试（没带新图）→ 从存档 images[] 捞回最初那批图全量（1.1.87 修）；
+     *   ③ 都没有 → 只有「像在改图」的话（改/最近那张/背景…）且本会话最近一张图还在盘上，才拿它改；
      *      否则就当作纯文字画新图（「画一只鲸鱼」不会莫名叠到上一张上）。
      * 画完/改完把新图记成会话最近一张图，下回「把最近那张改成…」才接得上。
+     * （「最近一张图」语义不变：仍记最后一张，只影响续改兜底，不影响多图参考。）
      */
     private void startImageTurn(String userText, List<String> images) {
         Session target = activeSession;
@@ -9901,7 +9907,8 @@ public class LocalChatActivity extends Activity {
             return;
         }
         String prompt;
-        String refPath = "";
+        /* 【1.1.88】参考图改成路径列表（多图按顺序全传，上限 16）；空 = 纯文字画新图 */
+        List<String> refPaths = new ArrayList<>();
         Turn turn;
         try {
             List<String> keptNames = saveImagesForArchive(images);
@@ -9923,30 +9930,35 @@ public class LocalChatActivity extends Activity {
                 if (prompt.isEmpty()) return;
             }
             if (!keptNames.isEmpty()) {
-                /* 主人这次带来了图：它既是参考图，也成为会话新的「最近一张图」 */
+                /* 主人这次带来了图：【1.1.88】全部按顺序作参考（上限 16，跟电脑版同口径）；
+                 * 最后一张仍记为会话「最近一张图」（续改语义不变）。 */
                 String newest = keptNames.get(keptNames.size() - 1);
                 target.lastImage = newest;
-                File f = imageFile(newest);
-                if (f != null) refPath = f.getAbsolutePath();
+                int refCount = Math.min(keptNames.size(),
+                        com.xiaoyu.agent.mobile.net.ImageGen.MAX_REF_IMAGES);
+                for (int i = 0; i < refCount; i++) {
+                    File f = imageFile(keptNames.get(i));
+                    if (f != null) refPaths.add(f.getAbsolutePath());
+                }
             } else if (userText == null) {
                 /* 【1.1.87 修·主人报：带图发送失败后点「重试」，出来的不是参考图要求的图】
                  * 重试不带新图，上面带图分支走不到——以前只能靠 looksLikeEditPrompt 关键词
                  * 兜底拿「最近一张图」：提示词不带关键词就纯文字重画，带了又可能拿错图。
-                 * 其实主人第一次发的图就存进了那条用户消息的存档（images[]，9913 行附近），
-                 * 重试时从存档把最后一张捞回来当参考图，跟第一次发送同口径；
+                 * 其实主人第一次发的图就存进了那条用户消息的存档（images[]），重试时从存档
+                 * 把那批图全量捞回来当参考图（1.1.88 改全量，上限 16），跟第一次发送同口径；
                  * 存档没带图（纯文字那句）才回落到关键词兜底。 */
-                String rp = lastUserImagePath(target);
+                List<String> rp = lastUserImagePaths(target);
                 if (!rp.isEmpty()) {
-                    refPath = rp;
+                    refPaths.addAll(rp);
                 } else if (!target.lastImage.isEmpty()
                         && com.xiaoyu.agent.mobile.net.ImageGen.looksLikeEditPrompt(prompt)) {
                     File f = imageFile(target.lastImage);
-                    if (f != null) refPath = f.getAbsolutePath();
+                    if (f != null) refPaths.add(f.getAbsolutePath());
                 }
             } else if (!target.lastImage.isEmpty()
                     && com.xiaoyu.agent.mobile.net.ImageGen.looksLikeEditPrompt(prompt)) {
                 File f = imageFile(target.lastImage);
-                if (f != null) refPath = f.getAbsolutePath();
+                if (f != null) refPaths.add(f.getAbsolutePath());
             }
             turn = new Turn(target, "", key, new byte[0]);
             turn.messages = new JSONArray();
@@ -9963,9 +9975,9 @@ public class LocalChatActivity extends Activity {
         save();
         scrollToBottomNext = true;
         render();
-        turn.bubble = addBubble("assistant", refPath.isEmpty() ? "正在画图…" : "正在改图…");
+        turn.bubble = addBubble("assistant", refPaths.isEmpty() ? "正在画图…" : "正在改图…");
         final String p = prompt;
-        final String r = refPath;
+        final List<String> r = new ArrayList<>(refPaths);
         new Thread(() -> runImageTurn(turn, p, model, base, key, r), "local-image").start();
     }
 
@@ -9974,20 +9986,38 @@ public class LocalChatActivity extends Activity {
      * 带 images[] 的用户消息，取数组最后一张（跟正常发送「用最后一张」同口径），
      * 经 imageFile 换绝对路径；取不到（那句本来就没图、或图文件不在了）回空串，
      * 调用方再回落到 looksLikeEditPrompt 关键词兜底。
+     * 【1.1.88】多图版见 lastUserImagePaths（全量），单图版保留兼容（哨兵/其他兜底）。
      */
     private String lastUserImagePath(Session session) {
+        List<String> all = lastUserImagePaths(session);
+        return all.isEmpty() ? "" : all.get(all.size() - 1);
+    }
+
+    /**
+     * 【1.1.88】重试捞图全量版：倒序找最后一条带 images[] 的用户消息，
+     * 按存档顺序返回全部图（上限 16，跟电脑版 MAX_REF_IMAGES 同口径），
+     * 每一张经 imageFile 换绝对路径，盘上没有的跳过；一条都没有回空列表，
+     * 调用方再回落到 looksLikeEditPrompt 关键词兜底。
+     */
+    private List<String> lastUserImagePaths(Session session) {
+        List<String> out = new ArrayList<>();
         for (int i = session.messages.length() - 1; i >= 0; i--) {
             JSONObject m = session.messages.optJSONObject(i);
             if (m == null || !"user".equals(m.optString("role"))) continue;
             /* 存档 images[] 只在真带图时才 put（见 startImageTurn/startTurn 落盘处） */
             JSONArray arr = m.optJSONArray("images");
             if (arr == null || arr.length() == 0) continue;
-            String name = arr.optString(arr.length() - 1, "");
-            if (name.isEmpty()) continue;
-            File f = imageFile(name);
-            if (f != null) return f.getAbsolutePath();
+            int count = Math.min(arr.length(),
+                    com.xiaoyu.agent.mobile.net.ImageGen.MAX_REF_IMAGES);
+            for (int k = 0; k < count; k++) {
+                String name = arr.optString(k, "");
+                if (name.isEmpty()) continue;
+                File f = imageFile(name);
+                if (f != null) out.add(f.getAbsolutePath());
+            }
+            if (!out.isEmpty()) return out;
         }
-        return "";
+        return out;
     }
 
     /** 重新生成时取最后一条用户消息的文字：去掉 [图片] 占位，留真实那句话。 */
@@ -10001,18 +10031,25 @@ public class LocalChatActivity extends Activity {
         return "";
     }
 
-    private void runImageTurn(Turn turn, String prompt, String model, String base, String key, String refPath) {
+    private void runImageTurn(Turn turn, String prompt, String model, String base, String key, List<String> refPaths) {
         String saved = null;
         String err = null;
         try {
             turn.throwIfCancelled();
             byte[] out;
-            if (refPath.isEmpty()) {
+            if (refPaths == null || refPaths.isEmpty()) {
                 out = com.xiaoyu.agent.mobile.net.ImageGen.generate(base, key, model, prompt);
             } else {
-                File rf = new File(refPath);
-                out = com.xiaoyu.agent.mobile.net.ImageGen.edit(
-                        base, key, model, prompt, readAllBytes(rf), rf.getName());
+                /* 【1.1.88】多图全传（按顺序，上限 16）；单图路径保留 edit 兼容口 */
+                List<byte[]> imgs = new ArrayList<>();
+                List<String> names = new ArrayList<>();
+                for (String rp : refPaths) {
+                    File rf = new File(rp);
+                    imgs.add(readAllBytes(rf));
+                    names.add(rf.getName());
+                }
+                out = com.xiaoyu.agent.mobile.net.ImageGen.editMulti(
+                        base, key, model, prompt, imgs, names);
             }
             if (turn.cancelled) return;
             saved = com.xiaoyu.agent.mobile.net.ImageGen.save(imagesDir(), out);
@@ -10025,21 +10062,22 @@ public class LocalChatActivity extends Activity {
         if (turn.cancelled) return;
         final String savedName = saved;
         final String finalErr = err;
-        postImageResult(turn, refPath, savedName, finalErr);
+        postImageResult(turn, refPaths, savedName, finalErr);
     }
 
-    private void finishImageTurn(Turn turn, String refPath, String savedName, String error) {
+    private void finishImageTurn(Turn turn, List<String> refPaths, String savedName, String error) {
         if (!isCurrentTurn(turn)) return;
+        boolean hasRef = refPaths != null && !refPaths.isEmpty();
         if (error != null || savedName == null) {
             endLiveTurn(turn);
             setBusy(false);
             removeReplyBubble(turn);
-            addErrorBubble((refPath.isEmpty() ? "画图失败：" : "改图失败：")
+            addErrorBubble((!hasRef ? "画图失败：" : "改图失败：")
                     + (error == null ? "没拿到图片" : error));
             scrollToBottomReliably();
             return;
         }
-        String reply = refPath.isEmpty() ? "画好了，图在下面" : "改好了，图在下面";
+        String reply = !hasRef ? "画好了，图在下面" : "改好了，图在下面";
         try {
             JSONObject keep = new JSONObject().put("role", "assistant").put("content", reply);
             keep.put("images", new JSONArray().put(savedName));
@@ -10795,15 +10833,15 @@ public class LocalChatActivity extends Activity {
         });
     }
 
-    private static void postImageResult(final Turn turn, final String refPath,
+    private static void postImageResult(final Turn turn, final List<String> refPaths,
                                         final String savedName, final String error) {
         MAIN.post(() -> {
             LocalChatActivity host = sCurrent;
             if (host != null && !host.destroyed && host.activeTurn == turn) {
-                host.finishImageTurn(turn, refPath, savedName, error);
+                host.finishImageTurn(turn, refPaths, savedName, error);
                 return;
             }
-            turn.imageRefPath = refPath == null ? "" : refPath;
+            turn.imageRefPath = refPaths == null ? new ArrayList<String>() : new ArrayList<String>(refPaths);
             turn.imageSavedName = savedName;
             turn.finalError = error;
             turn.netDone = true;

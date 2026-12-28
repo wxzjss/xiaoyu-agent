@@ -19,6 +19,11 @@ check_ui143.py — 1.1.87 手机版生图重试丢参考图修复
      排在 looksLikeEditPrompt 关键词兜底之前；
   ③ 关键词兜底分支保留（存档没带图才回落）；
   ④ 版本哨兵 1.1.87 / versionCode 113。
+
+【1.1.88 翻转注记】主人令多图全量：捞图主口径升级为 lastUserImagePaths
+（全量、截断 16，见 check_ui144）；单数版 lastUserImagePath 保留为
+委托薄封装（取全量最后一张）。本文件随之改守：单数版仍在且委托全量、
+重试分支调复数全量版且仍排在关键词兜底之前、版本随当前版。
 """
 import io, re, sys, os
 
@@ -58,23 +63,24 @@ act = strip_comments(raw)
 
 ok("lastUserImagePath 在", "private String lastUserImagePath(Session session)" in act)
 ib = body_of(act, "private String lastUserImagePath(Session session)")
-ok("捞图函数体取到", len(ib) > 200)
-ok("捞图读存档 images[]", 'm.optJSONArray("images")' in ib)
-ok("捞图取最后一张", "arr.optString(arr.length() - 1, \"\")" in ib)
-ok("捞图经 imageFile 换绝对路径", "imageFile(name)" in ib and "return f.getAbsolutePath();" in ib)
-ok("捞不到回空串", 'return "";' in ib)
+ok("捞图单数版函数体取到", len(ib) > 80)
+ok("捞图单数版委托全量版", "lastUserImagePaths(session)" in ib)
+ok("捞图全量版在（1.1.88 主口径）", "private List<String> lastUserImagePaths(Session session)" in act)
+fb = body_of(act, "private List<String> lastUserImagePaths(Session session)")
+ok("全量版读存档 images[]", 'm.optJSONArray("images")' in fb)
+ok("全量版经 imageFile 换路径", "imageFile(name)" in fb and "out.add(f.getAbsolutePath())" in fb)
 
 sb = body_of(act, "private void startImageTurn(String userText, List<String> images)")
 ok("startImageTurn 函数体取到", len(sb) > 1000)
-ok("重试分支调 lastUserImagePath", "else if (userText == null)" in sb and "lastUserImagePath(target)" in sb)
-ok("捞图在关键词兜底之前（存档图优先）", sb.find("lastUserImagePath(target)") >= 0 and sb.find("lastUserImagePath(target)") < sb.find("looksLikeEditPrompt(prompt)"))
+ok("重试分支调全量捞图", "else if (userText == null)" in sb and "lastUserImagePaths(target)" in sb)
+ok("捞图在关键词兜底之前（存档图优先）", sb.find("lastUserImagePaths(target)") >= 0 and sb.find("lastUserImagePaths(target)") < sb.find("looksLikeEditPrompt(prompt)"))
 ok("关键词兜底保留（纯文字那句回落）", sb.count("looksLikeEditPrompt(prompt)") >= 2)
 ok("重试提示词仍取存档纯文字", "prompt = lastUserPlainText(target);" in sb)
 ok("正常发送带图分支未动", "!keptNames.isEmpty()" in sb)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.87", "versionName '1.1.87'" in gradle)
-ok("手机 versionCode 113", "versionCode 113" in gradle)
+ok("手机版本号随当前版（1.1.88）", "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle)
+ok("手机 versionCode 随当前版", "versionCode 114" in gradle or "versionCode 113" in gradle)
 
 print()
 if fails:

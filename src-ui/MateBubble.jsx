@@ -72,13 +72,33 @@ export default function MateBubble({ it, ask }) {
         {it.spectator ? <span className="specTag">旁观</span> : null}
         {it.tag ? <span className="interjectTag">{it.tag}</span> : null}
       </div>
-      <MessageAttachments attachments={it.atts} />
       {editing ? (
-        <EditArea text={bubbles.join('\n\n')} at={it.rewindId} msgAt={it.ts} />
+        <>
+          <MessageAttachments attachments={it.atts} />
+          <EditArea text={bubbles.join('\n\n')} at={it.rewindId} msgAt={it.ts} />
+        </>
       ) : (
-        bubbles.map((t, i) => (
-          <MdDiv key={'b' + i} className={'bubble' + (i > 0 ? ' cont' : '')} text={t} />
-        ))
+        <>
+          {/* 【1.1.81】图进同一气泡：图墙只进第一条气泡（其余气泡纯文字），与 UserBubble 同口径。
+           * 正文仍是 MdDiv（mdInto 会整块替换它自己的子节点），图墙必须放在它外面、
+           * 只共用外层 .bubble 容器——外层带 bubble+md 两类让 .bubble.md 的排版规则照常命中内层 .mdp。 */}
+          {bubbles.length ? (
+            bubbles.map((t, i) => (
+              i === 0 ? (
+                <div key={'b0'} className="bubble md">
+                  <MessageAttachments attachments={it.atts} />
+                  <MdDiv text={t} />
+                </div>
+              ) : (
+                <MdDiv key={'b' + i} className={'bubble cont'} text={t} />
+              )
+            ))
+          ) : (
+            (Array.isArray(it.atts) && it.atts.length)
+              ? <div className="bubble"><MessageAttachments attachments={it.atts} /></div>
+              : <MessageAttachments attachments={it.atts} />
+          )}
+        </>
       )}
     </div>
   );

@@ -14091,15 +14091,17 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
                 /* 参考图从哪来：① 这条消息带的图（优先，主人指着这张要改）
                  * ② 这条没带图，但说「把最近那张改成…」→ 用会话最近一张
                  * ③ 都没有 → 老老实实文生图 */
-                let _ref = '';
+                /* 【1.1.81 多图参考】主人这条带几张图就把几张全当参考（gen-image 内按上限 16 截断、按顺序传 image[]），
+                 * 不再只取最后一张。所以 editImage 的 images 是数组 + 顺序指代（提示词里说第一张/第二张才稳） */
+                let _refs = [];
                 try {
                   const _uImgs = userMsgRef && Array.isArray(userMsgRef._images)
                     ? userMsgRef._images.filter(Boolean) : [];
-                  if (_uImgs.length) _ref = _uImgs[_uImgs.length - 1];
-                  else if (session._lastImage && looksLikeEditPrompt(_prompt)) _ref = session._lastImage;
+                  if (_uImgs.length) _refs = _uImgs.slice(0, 16);
+                  else if (session._lastImage && looksLikeEditPrompt(_prompt)) _refs = [session._lastImage];
                 } catch {}
-                _gen = _ref
-                  ? await editImage({ prompt: _prompt, images: [_ref], ep: _mEp, prefix: 'chat', signal: ac.signal })
+                _gen = _refs.length
+                  ? await editImage({ prompt: _prompt, images: _refs, ep: _mEp, prefix: 'chat', signal: ac.signal })
                   : await generateImage({ prompt: _prompt, ep: _mEp, prefix: 'chat', signal: ac.signal });
               } else {
                 const { generateVideo } = await import('./gen-video.mjs');

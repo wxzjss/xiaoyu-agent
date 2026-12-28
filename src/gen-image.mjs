@@ -107,6 +107,66 @@ export function savePng(b64, hint = 'img') {
 }
 
 /**
+ * 【1.1.81 修·只回 url 的网关真下载落盘】
+ * 实测 gpt-image-2.6-sunburst（api-a6api.asia）：/images/generations 与 /images/edits
+ * 都回 200 + {data:[{url}]}，**不回 b64_json**。老代码两处 url 分支直接判失败
+ * （「这个网关得配 b64 才行」）——图明明出了、还回了地址，却报失败。
+ * 改：url 分支真去把图下回来存成文件，跟 b64 路径同一套落盘/回执。
+ * 下载带真实 UA（有 CDN 对默认 UA 回 403）；下回来按魔数认格式存，
+ * 不是图（多半是验证页 HTML）认出就报错，不拿 HTML 当图存盘。
+ */
+const IMG_MAGIC = [
+  { ext: 'png', mime: 'image/png', test: (b) => b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 },
+  { ext: 'jpg', mime: 'image/jpeg', test: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { ext: 'webp', mime: 'image/webp', test: (b) => b.length > 12 && String(b.subarray(0, 4)) === 'RIFF' && String(b.subarray(8, 12)) === 'WEBP' },
+  { ext: 'gif', mime: 'image/gif', test: (b) => b.length > 6 && (String(b.subarray(0, 6)) === 'GIF87a' || String(b.subarray(0, 6)) === 'GIF89a') },
+];
+
+/** 把二进制缓冲按魔数存进 genimg 目录（与 savePng 同名规矩，扩展名按真实格式）。 */
+export function saveImageBuffer(buf, hint = 'img') {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
+  if (b.length < 100) throw new Error('上游回了个空的图');
+  if (b.length > 40 * 1024 * 1024) throw new Error('图太大（超过 40MB），不存了');
+  const kind = IMG_MAGIC.find((k) => { try { return k.test(b); } catch { return false; } });
+  if (!kind) throw new Error('下回来的不是图（多半是验证页或错误页）');
+  const tag = createHash('sha1').update(b).digest('hex').slice(0, 10);
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const safe = String(hint).replace(/[\\/:*?"<>|]/g, '_').slice(0, 24) || 'img';
+  const path = join(imageDir(), `${stamp}-${safe}-${tag}.${kind.ext}`);
+  writeFileSync(path, b);
+  let width = 0;
+  let height = 0;
+  if (kind.ext === 'png' && b.length > 24 && b[0] === 0x89) {
+    width = b.readUInt32BE(16);
+    height = b.readUInt32BE(20);
+  }
+  return { path, bytes: b.length, width, height };
+}
+
+/** 把上游只给的 url 下载回来并落盘；下不到就把真实失败原因抛给调用方翻译，绝不假装成功。 */
+export async function downloadImageUrl(url, prefix = 'img', signal = null) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => { try { ac.abort(new Error('timeout')); } catch {} }, 90_000);
+  const onAbort = () => { try { ac.abort(signal?.reason || new Error('aborted')); } catch {} };
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    const res = await fetch(String(url), {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'image/png,image/jpeg,image/webp,image/gif,*/*;q=0.1',
+      },
+      signal: ac.signal,
+    });
+    if (!res.ok) throw new Error('下载生成图失败（HTTP ' + res.status + '）');
+    const buf = Buffer.from(await res.arrayBuffer());
+    return saveImageBuffer(buf, prefix);
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
  * 真去画一张。
  *
  * @param {object} opts
@@ -218,11 +278,14 @@ export async function generateImage({ prompt, ep = null, size = DEFAULT_SIZE, pr
     }
   }
   if (d.url) {
-    // 有的网关只给 URL，不下发 base64；这里不二次下载，把地址交回去让上层决定
-    return {
-      ok: false,
-      error: '上游只给了图片地址（没给 base64），这个网关得配 b64 才行：' + String(d.url).slice(0, 120),
-    };
+    /* 【1.1.81 修】只给 url 的网关（如 gpt-image-2.6-sunburst 走 a6api）：
+     * 真把图下回来存盘，跟 b64 路径同口径回执；下不到才报失败（带真实原因）。 */
+    try {
+      const saved = await downloadImageUrl(d.url, prefix, signal);
+      return { ok: true, ...saved, revised: d.revised_prompt || '', ms: Date.now() - started, viaUrl: true };
+    } catch (e) {
+      return { ok: false, error: '上游只给了图片地址、下载没下来：' + (e?.message ?? e) };
+    }
   }
   return { ok: false, error: '上游回来的东西里既没有 b64_json 也没有 url' };
 }
@@ -240,10 +303,13 @@ const REF_MIME = {
  *
  * @param {{prompt:string, images:string[], ep?:object, prefix?:string, signal?:AbortSignal}} opts
  */
+/** 【1.1.81 多图参考】单次参考图上限：公开文档口径 1~16 张（A6 双图实测 200）。超量时按传入顺序截断，保请求体不撑爆。 */
+export const MAX_REF_IMAGES = 16;
+
 export async function editImage({ prompt, images = [], ep = null, prefix = 'edit', signal = null } = {}) {
   const text = String(prompt || '').trim();
   if (!text) return { ok: false, error: '要改成什么？prompt 是空的' };
-  const list = (Array.isArray(images) ? images : [images]).map((p) => String(p || '').trim()).filter(Boolean);
+  const list = (Array.isArray(images) ? images : [images]).map((p) => String(p || '').trim()).filter(Boolean).slice(0, MAX_REF_IMAGES);
   if (!list.length) return { ok: false, error: '改图需要一张参考图，但一张都没给' };
   const use = ep || imageEndpoint();
   if (!use) return { ok: false, error: '还没配生图模型：在右上角模型面板里加一条，并把它标成「生图」' };
@@ -339,7 +405,13 @@ export async function editImage({ prompt, images = [], ep = null, prefix = 'edit
     }
   }
   if (d.url) {
-    return { ok: false, error: '上游只给了图片地址（没给 base64），这个网关得配 b64 才行：' + String(d.url).slice(0, 120) };
+    /* 【1.1.81 修】同 generateImage：只给 url 就真下载落盘 */
+    try {
+      const saved = await downloadImageUrl(d.url, prefix, signal);
+      return { ok: true, ...saved, revised: d.revised_prompt || '', ms: Date.now() - started, edited: true, viaUrl: true };
+    } catch (e) {
+      return { ok: false, error: '上游只给了图片地址、下载没下来：' + (e?.message ?? e) };
+    }
   }
   return { ok: false, error: '上游回来的东西里既没有 b64_json 也没有 url' };
 }

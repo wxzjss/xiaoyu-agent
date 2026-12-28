@@ -9077,8 +9077,13 @@
             String(it.who || "\u4E3B\u4EBA"),
             it.tag ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "interjectTag", children: it.tag }) : null
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(MessageAttachments, { attachments: it.atts }),
-          editing ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(EditArea, { text: String(it.text || ""), at: it.rewindId, msgAt: it.ts }) : String(it.text || "") ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "bubble", children: String(it.text || "") }) : null
+          editing ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(MessageAttachments, { attachments: it.atts }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(EditArea, { text: String(it.text || ""), at: it.rewindId, msgAt: it.ts })
+          ] }) : String(it.text || "") || Array.isArray(it.atts) && it.atts.length ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "bubble", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(MessageAttachments, { attachments: it.atts }),
+            String(it.text || "")
+          ] }) : null
         ]
       }
     );
@@ -9400,8 +9405,13 @@
             it.spectator ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "specTag", children: "\u65C1\u89C2" }) : null,
             it.tag ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "interjectTag", children: it.tag }) : null
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(MessageAttachments, { attachments: it.atts }),
-          editing ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(EditArea, { text: bubbles.join("\n\n"), at: it.rewindId, msgAt: it.ts }) : bubbles.map((t, i) => /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(MdDiv, { className: "bubble" + (i > 0 ? " cont" : ""), text: t }, "b" + i))
+          editing ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(MessageAttachments, { attachments: it.atts }),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(EditArea, { text: bubbles.join("\n\n"), at: it.rewindId, msgAt: it.ts })
+          ] }) : /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(import_jsx_runtime5.Fragment, { children: bubbles.length ? bubbles.map((t, i) => i === 0 ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "bubble md", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(MessageAttachments, { attachments: it.atts }),
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(MdDiv, { text: t })
+          ] }, "b0") : /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(MdDiv, { className: "bubble cont", text: t }, "b" + i)) : Array.isArray(it.atts) && it.atts.length ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { className: "bubble", children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(MessageAttachments, { attachments: it.atts }) }) : /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(MessageAttachments, { attachments: it.atts }) })
         ]
       }
     );

@@ -81,9 +81,10 @@ export function MessageAttachments({ attachments }) {
 /**
  * 主人说的话（含附件、插话标记、改名、回退/编辑/分支/删除）。
  *
- * 结构跟原来的 addEl 那条路完全一致（`.msg.user > .role + .msgAttach + .bubble`），
- * 样式一个类名都不用改。差别只有一处：**节点由 React 按 key 复用**，
- * 不再「先删后建」，所以不存在中间态。
+ * 【1.1.81】附件改进同一气泡：图墙（`.msgAttach`）移到 `.bubble` 内部上半，
+ * 视觉上「同气泡里图在上、字在下」。没文字只发图时气泡本身仍要画（只装图）。
+ * 编辑态不受影响：编辑框仍是独立节点，附件在编辑时照旧画在气泡外上方（在编辑就先别分心）。
+ * 节点仍由 React 按 key 复用，不「先删后建」。
  */
 export default function UserBubble({ it }) {
   const wrap = useRef(null);
@@ -123,11 +124,20 @@ export default function UserBubble({ it }) {
         {String(it.who || '主人')}
         {it.tag ? <span className="interjectTag">{it.tag}</span> : null}
       </div>
-      <MessageAttachments attachments={it.atts} />
       {editing ? (
-        <EditArea text={String(it.text || '')} at={it.rewindId} msgAt={it.ts} />
+        <>
+          <MessageAttachments attachments={it.atts} />
+          <EditArea text={String(it.text || '')} at={it.rewindId} msgAt={it.ts} />
+        </>
       ) : (
-        String(it.text || '') ? <div className="bubble">{String(it.text || '')}</div> : null
+        (String(it.text || '') || (Array.isArray(it.atts) && it.atts.length))
+          ? (
+            <div className="bubble">
+              <MessageAttachments attachments={it.atts} />
+              {String(it.text || '')}
+            </div>
+          )
+          : null
       )}
     </div>
   );

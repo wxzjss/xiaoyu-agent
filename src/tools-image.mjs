@@ -40,12 +40,15 @@ export const imageGenTool = {
     + 'prompt 写清楚要画/要改什么（把主人要的画面、风格、细节写进去）。'
     + '画一张全新的图不要传 reference；要改/参考已有图时：'
     + 'reference 传 "last" 表示用这个会话最近一张图（主人刚发来的图片也算在这张里），'
-    + '也可以传主人消息里给出的图片绝对路径。成功后会直接把图片发给主人，你只需简短说一声，不用再 send_file。',
+    + '也可以传主人消息里给出的图片绝对路径。'
+    + '要多张参考图一起用时传 references（图片绝对路径数组，按顺序），提示词里可用「第一张图/第二张图」指代顺序。'
+    + '成功后会直接把图片发给主人，你只需简短说一声，不用再 send_file。',
   parameters: {
     type: 'object',
     properties: {
       prompt: { type: 'string', description: '要画什么 / 要改成什么样，写清楚画面、风格和细节' },
       reference: { type: 'string', description: '可选。改图时填 "last"（这个会话最近一张图）或图片的绝对路径；画新图留空' },
+      references: { type: 'array', items: { type: 'string' }, description: '可选。多张参考图一起用时传图片绝对路径数组（按顺序，最多 16 张）；和 reference 二选一，references 优先' },
     },
     required: ['prompt'],
   },
@@ -74,9 +77,25 @@ export const imageGenTool = {
       }
     }
 
+    /* 【1.1.81 多图参考】references 数组优先于单张 reference；上限 16（gen-image 内还有一道同口径截断） */
+    let refs = [];
+    {
+      const rawArr = Array.isArray(args.references) ? args.references : [];
+      const cand = rawArr.map((p) => String(p || '').trim()).filter(Boolean).slice(0, 16);
+      for (const rawP of cand) {
+        const rp = await resolveReference(rawP, sid);
+        if (!rp) continue;
+        if (fileKindOf(rp) !== 'image') return 'ERROR：参考文件不是图片：' + rp;
+        refs.push(rp);
+      }
+      if (refs.length) ref = refs.join(', ');
+    }
+
     let res;
     try {
-      res = ref
+      res = refs.length
+        ? await editImage({ prompt, images: refs, ep, prefix: 'gen', signal: ctx?.signal || _c.signal || null })
+        : ref
         ? await editImage({ prompt, images: [ref], ep, prefix: 'gen', signal: ctx?.signal || _c.signal || null })
         : await generateImage({ prompt, ep, prefix: 'gen', signal: ctx?.signal || _c.signal || null });
     } catch (e) {
@@ -110,7 +129,9 @@ export const imageGenTool = {
       try { if (push) push({ type: 'sentfile', file: pub, note: '画好了' }); } catch {}
     } catch { /* 推送失败不影响把结果告诉模型；至少路径在文字里 */ }
 
-    const how = ref
+    const how = refs.length > 1
+      ? ('参考了 ' + refs.length + ' 张参考图（按顺序传的）')
+      : ref
       ? (autoRef ? '参考了会话最近一张图' : '参考图：' + basename(ref))
       : '新画的一张';
     return '画好了，图片已经直接发给主人（聊天里会看到图片卡片，不用再 send_file 一遍）。\n'

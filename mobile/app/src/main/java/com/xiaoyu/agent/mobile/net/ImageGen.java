@@ -49,17 +49,27 @@ public final class ImageGen {
      *
      * 判据照抄桌面端 src/media-state.mjs 的 looksLikeEditPrompt —— 两边口径必须
      * 一样，不然同一句话在电脑上会改图、在手机上却重新画一张，主人会疯。
+     *
+     * 【1.1.89·主人令：没发图、只说文字要求「根据之前的图改」，也要能改】
+     * 跟 ChatGPT/Gemini「上一张图在上下文里、模型自己消解指代」同一体验的字面落地：
+     * 在生图会话里、且本会话已有最近图时，这句话默认就是在指代它。
+     * 两层判据：① 强「画新」表达优先否决（重新画一张新的/从头画/不要参考上一张…）；
+     * ② 其余命中指代词/编辑动词/续接词/子句承接（把…改、让它…）/对比调整（再亮一点…）
+     * 任一类即算改图；都不命中才算纯文字画新图（「画一只鲸鱼」保持原样）。
+     * 三个正则与桌面版 FRESH_GEN_RE / EDIT_HINT_RE / EDIT_CLAUSE_RE / EDIT_COMPARE_RE 逐字同口径。
      */
     public static boolean looksLikeEditPrompt(String prompt) {
         if (prompt == null) return false;
-        String p = prompt.toLowerCase(Locale.ROOT);
-        String[] keys = {
-                "改", "修", "优化", "调整", "换成", "换为", "变成", "加上", "加个", "去掉", "删除",
-                "继续改", "继续修", "这张", "那张", "上一张", "最近", "刚才", "刚刚", "图里", "图中",
-                "背景", "细节", "改一下", "edit", "modify", "change", "redraw", "continue",
-                "this image", "that image", "previous", "last image", "the image"
-        };
-        for (String k : keys) if (p.contains(k)) return true;
+        String p = prompt.trim();
+        if (p.isEmpty()) return false;
+        if (p.matches("(?s).*(重新画|重画|重新画一张|从头画|从零画|凭空画|全新(的|一张)|一张新的|不要参考|不参考(上一张|这张|那张)|别参考|不用参考|自由发挥|任意发挥|fresh|from scratch|brand new|new image).*")) return false;
+        if (p.matches("(?s).*(改|修|优化|调整|换成|换为|变成|加上|加个|去掉|删除|移除|替换|改成|改一下|继续改|继续修|继续调|继续完善|接着改|接着调|接着完善|再改|再调|再修一下|这张|那张|上一张|上张|原图|刚才那张|刚刚那张|最近那张|最近一张|最近的图|刚画的|刚生成的|图里|图中|背景|细节|它|其|顺便).*")) return true;
+        String lower = p.toLowerCase(Locale.ROOT);
+        String[] enKeys = {"edit", "modify", "change", "redraw", "continue", "this image", "that image",
+                "previous", "last image", "the image", "make it"};
+        for (String k : enKeys) if (lower.contains(k)) return true;
+        if (p.matches("(?s).*(把|让|将)[^，。！？\\n]{0,24}(改|换|调|修|变成|换成|调整|优化).*")) return true;
+        if (p.matches("(?s).*(再|更)(大|小|亮|暗|清楚|清晰|柔和|浓|淡|鲜艳|高|低)(一点|些)?.*")) return true;
         return false;
     }
 

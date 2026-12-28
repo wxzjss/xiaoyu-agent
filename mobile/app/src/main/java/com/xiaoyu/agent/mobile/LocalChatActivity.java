@@ -5758,7 +5758,7 @@ public class LocalChatActivity extends Activity {
      * 【2026-12-23 1.1.8 加·全屏看图】
      *
      * 点聊天里的图 / 文件区里的图 → 挂一层全屏（近黑底）看，可双指捏合、双击放大、放大后拖动。
-     * 右上角 ⋮ 弹「保存到相册 / 保存到手机本地」，左上角 × 或返回键关掉。
+     * 右上角 ⋮ 弹「用其他应用打开 / 保存到相册 / 保存到手机本地」（1.1.86 补第一项），左上角 × 或返回键关掉。
      */
     private void openImageViewer(String path, String name) {
         java.io.File f = new java.io.File(path);
@@ -5796,7 +5796,7 @@ public class LocalChatActivity extends Activity {
         layer.addView(close, clp);
 
         TextView more = Ui.text(this, "⋮", 22, 0xFFFFFFFF, true);
-        more.setContentDescription("更多操作：保存到相册 / 保存到手机本地");
+        more.setContentDescription("更多操作：用其他应用打开 / 保存到相册 / 保存到手机本地");
         more.setGravity(Gravity.CENTER);
         more.setPadding(touch, touch, touch, touch);
         more.setOnClickListener(v -> showImageMenu(viewerPath, viewerName));
@@ -6081,19 +6081,59 @@ public class LocalChatActivity extends Activity {
         viewerName = null;
     }
 
-    /** 【1.1.8 加】图片的菜单：保存到相册 / 保存到手机本地（长按气泡和看图页 ⋮ 共用）。 */
+    /**
+     * 【1.1.8 加】图片的菜单（长按气泡和看图页 ⋮ 共用）。
+     * 【1.1.86 改】补「用其他应用打开」一项（主人点名）——文件菜单 showFileMenu 早就有
+     * openWithOtherApp 这条经 FileProvider 的路，图片菜单漏接了，现接上同一条。
+     */
     private void showImageMenu(final String path, final String name) {
         if (TextUtils.isEmpty(path)) return;
         final String label = TextUtils.isEmpty(name) ? new java.io.File(path).getName() : name;
         new AlertDialog.Builder(this)
                 .setTitle(label)
-                .setItems(new String[]{"保存到相册", "保存到手机本地（选文件夹）"}, (d, which) -> {
+                .setItems(new String[]{"用其他应用打开", "保存到相册", "保存到手机本地（选文件夹）"}, (d, which) -> {
                     java.io.File f = new java.io.File(path);
-                    if (which == 0) saveImageToGallery(f, label);
+                    if (which == 0) openWithOtherApp(f);
+                    else if (which == 1) saveImageToGallery(f, label);
                     else exportImageFile(f, label);
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /**
+     * 【1.1.86 加·生成图自动存工作目录】
+     *
+     * 手机版生成的图（gen-*.png）一直只落在私有 chat-images/，本会话的「文件区」
+     * （工作目录 xiaoyu-files/sessions/<会话号>/）里看不到——主人问「能不能自动保存在
+     * 工作目录」。现在每画成一张，就在**出图那个会话**的工作目录留一份同名副本：
+     * 文件区面板里立刻能看到，她后续工具（read_file/send_file/OfficeTools）也能直接读到。
+     * chat-images 仍是聊天显示与存取的唯一正本，本副本只是镜像：
+     *   · 拷贝失败（盘满/权限）只记日志，不让画图这件事跟着失败；
+     *   · 副本可被主人自行删除，不影响聊天里的图。
+     * 调用方都在回合/生图线程上（ImageGenTool.run、runImageTurn），拷贝不卡 UI；
+     * sessionId 显式传入，不依赖 ThreadLocal 当前会话（界面不在时回合线程的作用域
+     * 不一定是出图会话）。同名冲突（gen- 带时间戳+随机数，几乎不会撞）时覆盖同名即可。
+     */
+    private void mirrorImageToWorkDir(String sessionId, String fileName) {
+        if (TextUtils.isEmpty(fileName)) return;
+        try {
+            java.io.File src = imageFile(fileName);
+            if (src == null) return;
+            java.io.File dstDir = com.xiaoyu.agent.mobile.files.MobileFiles.sessionRoot(this, sessionId);
+            if (dstDir == null) return;
+            java.io.File dst = new java.io.File(dstDir, fileName);
+            /* 已经是同一份（src 本身已在工作目录——正常路径不会，现存路径全在 chat-images）就别白拷 */
+            if (src.getAbsolutePath().equals(dst.getAbsolutePath())) return;
+            try (java.io.FileInputStream in = new java.io.FileInputStream(src);
+                 java.io.FileOutputStream os = new java.io.FileOutputStream(dst)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            }
+        } catch (Exception e) {
+            android.util.Log.w("xiaoyu", "生成图自动存工作目录失败 name=" + fileName + " err=" + e);
+        }
     }
 
     /** 【1.1.8 加】文件预览页 ⋮ 的菜单：用其他应用打开 / 保存到手机本地（走系统「保存到…」）。 */
@@ -9940,6 +9980,8 @@ public class LocalChatActivity extends Activity {
             }
             if (turn.cancelled) return;
             saved = com.xiaoyu.agent.mobile.net.ImageGen.save(imagesDir(), out);
+            /* 【1.1.86】直接生图会话的成图同样自动存本会话工作目录（mirrorImageToWorkDir） */
+            mirrorImageToWorkDir(turn.session == null ? "" : turn.session.id, saved);
         } catch (Exception e) {
             String msg = e.getMessage();
             err = (msg == null || msg.isEmpty()) ? e.getClass().getSimpleName() : msg;
@@ -10980,6 +11022,8 @@ public class LocalChatActivity extends Activity {
                 Session s = activeSession;
                 if (s != null) s.lastImage = fileName;
                 if (producedImages != null) producedImages.add(fileName);
+                /* 【1.1.86】生成图自动在本会话工作目录留一份（文件区立刻可见，见 mirrorImageToWorkDir） */
+                mirrorImageToWorkDir(s == null ? "" : s.id, fileName);
             }
         }));
         /* 联网：web_search / fetch_url —— 这个永远有，不依赖任何运行时状态 */

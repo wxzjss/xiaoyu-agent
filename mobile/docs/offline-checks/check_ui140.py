@@ -18,7 +18,7 @@ check_ui140.py — 1.1.85 带图三行只显示两行（真根：图异步解码
      loadImageInto 之前；
   ③ loadImageInto 之后补边距那行不再无条件 WRAP_CONTENT 覆盖（读回已设的 ilp）；
   ④ 1.1.84 的剥占位重算仍在（parts 路径需要，留作双保险）；
-  ⑤ 版本哨兵 1.1.85 / versionCode 111。
+  ⑤ 版本哨兵（1.1.86 起随当前版：versionName '1.1.86' / versionCode 112）。
 """
 import io, re, sys, os
 
@@ -81,8 +81,8 @@ i_tune = ab.find("tuneBubbleMinWidth(b, bubbleMax);", i_set)
 ok("剥占位 setText 后仍重算 tuneBubbleMinWidth（1.1.84 双保险保留）", i_set >= 0 and i_tune > i_set)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.85", "versionName '1.1.85'" in gradle)
-ok("手机 versionCode 111", "versionCode 111" in gradle)
+ok("手机版本号 1.1.86", "versionName '1.1.86'" in gradle)
+ok("手机 versionCode 112", "versionCode 112" in gradle)
 
 print()
 if fails:

@@ -110,7 +110,7 @@ print()
 print("== 二、发送增量渲染（点发送不再卡一下） ==")
 rend = body_of(src, "private void render()")
 ok("render() 有 appendOnly 判定：同会话 + 只多最后一条 + 无搜索跳转 + 无未完成分帧",
-   "boolean appendOnly = jumpTo < 0 && renderedSessionId != null" in rend
+   "boolean appendOnly = !renderForceFull && jumpTo < 0 && renderedSessionId != null" in rend
    and "renderedSessionId.equals(activeSession.id)" in rend
    and "renderedCount > 0 && renderedCount == msgs.length() - 1" in rend
    and "&& list.getChildCount() > 0 && !renderChunkPending;" in rend,

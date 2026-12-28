@@ -90,7 +90,7 @@ def main():
        "BubbleSplit.stripForStream(" in body_of(src, "renderLiveSeg"))
     ct = body_of(src, "completeTurn")
     ok("收尾统一重画并记录尾气泡",
-       "render();" in ct and "turn.bubble = renderTailBubble;" in ct
+       ("render();" in ct or "renderForceFull();" in ct) and "turn.bubble = renderTailBubble;" in ct
        and "scrollToBottomNext = true;" in ct and "pinToBottomFor(2500);" in ct)
 
     print("== 二、说话节奏指令（日常≤15字分气泡 / 工作自由） ==")

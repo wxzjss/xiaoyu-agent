@@ -1487,6 +1487,16 @@ public class LocalChatActivity extends Activity {
     }
 
     /** 切换会话时重画历史，流式回复只更新自己的气泡。 */
+    /** 【1.1.82 修·收尾两份小气泡】强制整列重画入口：流式那套气泡整批删掉再按落盘消息重画，绝不许走增量补条。 */
+    private void renderForceFull() {
+        renderForceFull = true;
+        try {
+            render();
+        } finally {
+            renderForceFull = false;
+        }
+    }
+
     private void render() {
         /* 【1.1.21 加·工作目录按会话】界面层（文件区面板 / 导出）跟着当前会话走；
          * 工具回合线程由 runTurn 里 enterSession 单独管，互不干扰。 */
@@ -1505,7 +1515,7 @@ public class LocalChatActivity extends Activity {
         /* 【1.1.32 加·发送不再卡一下】增量渲染：发送只是在历史末尾加了一条 user 消息，
          * 以前也走整列重画（removeAllViews + 逐条重建整列），长会话肉眼可见卡一下才出现。
          * 现在如果「还是同一个会话、只多了最后一条、没有搜索跳转」，就只把这一条接在末尾。 */
-        boolean appendOnly = jumpTo < 0 && renderedSessionId != null
+        boolean appendOnly = !renderForceFull && jumpTo < 0 && renderedSessionId != null
                 && renderedSessionId.equals(activeSession.id)
                 && renderedCount > 0 && renderedCount == msgs.length() - 1
                 && list.getChildCount() > 0 && !renderChunkPending;
@@ -10353,6 +10363,8 @@ public class LocalChatActivity extends Activity {
     private int renderedCount = -1;
     private int renderGen = 0;
     private boolean renderChunkPending = false;
+    /** 【1.1.82 加】renderForceFull() 入口置位的一次性铅封：render() 读到为真绝不走 appendOnly（completeTurn 收尾用）。 */
+    private boolean renderForceFull = false;
     /** 【1.1.32 加】分帧渲染时等尾气泡的那一轮（completeTurn 里 render 后要拿 renderTailBubble）。 */
     private Turn pendingTailTurn;
     /** 【1.1.32 加】超过这个条数就分帧渲染；每帧画几条。 */
@@ -11755,7 +11767,13 @@ public class LocalChatActivity extends Activity {
         boolean atBottom = isNearBottom();
         /* 【1.1.16】重画前明确「这次要到底」，别让 render() 去读 scrollMemory 旧坐标 */
         scrollToBottomNext = true;
-        render();
+        /* 【1.1.82 修·两份小气泡】收尾必须强制整列重画：流式阶段建的那套气泡
+         * （每段一句 [[气泡]] 切出来的小气泡 + 工具行 + 思考框）整批删掉，再按落盘消息
+         * 重画一遍。以前调普通 render()，记账（renderedCount）若恰好等于「末尾-1」
+         * 就误判 appendOnly 只补画末条，流式那套不删、落盘那套再画一份 → 屏幕两份小气泡。
+         * 根上加铅封：renderForceFull() 绝不许走增量补条。 */
+        renderedCount = -1;
+        renderForceFull();
         if (renderChunkPending) {
             /* 【1.1.32 加】长会话分帧渲染还没画完：尾气泡等 finishRender 落位后由 settlePendingTail 补上 */
             pendingTailTurn = turn;
@@ -11769,6 +11787,16 @@ public class LocalChatActivity extends Activity {
         /* 【1.1.23 加】重画后拿最后一条正文气泡给「听她说」按钮当锚点
          * 【1.1.32】分帧渲染未完成时这里不覆盖（等 settlePendingTail） */
         if (!renderChunkPending) turn.bubble = renderTailBubble;
+        /* 【1.1.82 修·兜底自检】流式行若还有残在列里（不在上面整列重画的窗口内），
+         * 说明这次重画没把它们删干净——直接从 list 摘掉，宁可少画也不留两份。 */
+        try {
+            if (turn.rowViews != null) {
+                for (View rv : new java.util.ArrayList<>(turn.rowViews)) {
+                    if (rv != null && rv.getParent() == list) list.removeView(rv);
+                }
+                turn.rowViews.clear();
+            }
+        } catch (Exception ignored) {}
         /**
          * 【2026-11-23 加·她说完之后能出声】
          *

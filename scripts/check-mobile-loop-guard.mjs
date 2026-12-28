@@ -128,5 +128,27 @@ ok('settlePendingTail 接线到分帧收尾', /renderChunkPending = false;[\s\S]
 ok('jumpTarget 命中条赋值在', act.includes('if (i == jumpTo && bubble != null && jumpTarget == null)'));
 ok('整列重画清窗口记账', act.includes('olderRow = null;') && act.includes('loadingRow = null;')
   && act.includes('renderedStart = 0;'));
+
+console.log('== ③f 1.1.82 收尾两份小气泡（completeTurn 强制整列重画） ==');
+/* 根因：completeTurn 结尾调普通 render()，renderedCount 若恰等于 msgs.length()-1 就命中
+ * appendOnly 只补画末条，流式那套气泡不删、落盘那套再画一份 → 屏幕两份小气泡。
+ * 本组守：① renderForceFull 入口+铅封字段在；② appendOnly 第一道闸是 !renderForceFull；
+ * ③ completeTurn 校正 renderedCount=-1 并调 renderForceFull()（同函数内顺序）；④ 收尾兜底摘流式行。 */
+ok('renderForceFull 入口在（置位/复位成对）', act.includes('private void renderForceFull() {')
+  && act.includes('renderForceFull = true;') && act.includes('renderForceFull = false;'));
+ok('铅封字段在', act.includes('private boolean renderForceFull = false;'));
+ok('appendOnly 第一道闸是铅封', act.includes('boolean appendOnly = !renderForceFull && jumpTo < 0'));
+{
+  const ctStart = act.indexOf('private void completeTurn(');
+  const ctEnd = act.indexOf('private void attachSpeakButton(');
+  const ct = ctStart >= 0 && ctEnd > ctStart ? act.slice(ctStart, ctEnd) : '';
+  ok('completeTurn 函数体取到', ct.length > 500);
+  ok('收尾先校正 renderedCount=-1 再调 renderForceFull()', (() => {
+    const a = ct.indexOf('renderedCount = -1;');
+    const b = ct.indexOf('renderForceFull();');
+    return a >= 0 && b > a && ct.indexOf('render();', a) < 0;
+  })());
+  ok('收尾兜底摘残流式行', ct.includes('turn.rowViews') && ct.includes('list.removeView(rv)'));
+}
 console.log(`\n结果: ${pass} 过 / ${fail} 败`);
 process.exit(fail > 0 ? 1 : 0);

@@ -1,5 +1,11 @@
 # 变更记录
 
+## 1.1.82
+
+- **修·手机版收尾小气泡出现两份（大气泡修好后复发成新形态）**：主人报——以前是「一个大气泡下面带小气泡」，现在是「两份小气泡」。取证定性：`completeTurn` 结尾本应把流式阶段建的那整套气泡（每段 `[气泡]` 切出来的小气泡 + 工具行 + 思考框）删掉、按落盘消息整列重画一次才对，但它调的是普通 `render()`，而 `render()` 的增量判定 `appendOnly` 只认记账 `renderedCount == msgs.length() - 1`——1.1.80 窗口化改了记账口径后，在某些会话上这条判据在收尾那一刻恰好成立，于是整列重画被跳过、只走「末尾补一条」，流式的那份不删、落盘的那份再画一份，屏幕上就是两份小气泡（刷新/切回会话走整列重画便恢复正形，与症状一致）。根因修：`render()` 增量判定第一道闸加铅封字段 `renderForceFull`；新增 `renderForceFull()` 一次性强制整列重画入口（置位→`render()`→复位成对）；`completeTurn` 改走它，并先把 `renderedCount` 校正为 `-1`（既禁增量又防此后普通发送误判）。收尾再加一道兜底自检：流式行若还有残在列上（`turn.rowViews`），直接从 `list` 摘掉，宁可少画也绝不留两份。
+- 门禁：`check-mobile-loop-guard` 新增 ③f 组（铅封入口/字段、appendOnly 首闸、completeTurn 顺序、兜底摘行）；新增手机离机哨兵 `check_ui137` 8 项；同步 `check_ui123` 收尾断言（认 `renderForceFull()`）与 `check_ui133` appendOnly 字面到新口径、`check_ui128` 版本哨兵升到 1.1.82/108（均为语义不变）。实测边界：装 1.1.82 后发一条多段回复（带 `[气泡]` 分段 + 工具调用），确认收尾只有一份气泡、不再上下两份。
+- **手机版** versionCode 108 / 1.1.82；**电脑版** 仅版本号对齐，功能无改。
+
 ## 1.1.81
 
 - **修·生图只回 url 的网关（gpt-image-2.6-sunburst / A6API）图明明出了却报失败**：实测该网关 `/images/generations` 与 `/images/edits` 都回 200 + `{data:[{url}]}`、**不回 b64_json**；老代码两处 url 分支直接判失败（「这个网关得配 b64 才行」）。改：`src/gen-image.mjs` 新增 `downloadImageUrl`（带真实浏览器 UA 下载，有 CDN 对默认 UA 回 403）+ `saveImageBuffer`（按魔数认格式存盘，不是图不存），`generateImage`/`editImage` 的 url 分支真去把图下回来落盘、跟 b64 路径同一套回执；下不到才报失败并带真实原因。

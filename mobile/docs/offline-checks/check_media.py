@@ -154,13 +154,17 @@ check("F2", "b.setText(me || err ? stripped : ChatMd.render(stripped));" in raw,
       "去图片占位符后的正文也过渲染", "stripped 分支没渲染")
 # 【1.1.23 改】流式改成先过 BubbleSplit.stripForStream 再 ChatMd.render（把 [[气泡]] 标记换成换行）
 # 【1.1.28 改】零宽字符：流式/恢复/收尾都先 ChatMd.stripInvisible 再 render；语义断言不锁字面
+# 【1.1.76 改】收尾预渲染只放拆好的第一段（_firstSeg），不再把含 [[气泡]] 的全文 setText
+# ↑ 进单个气泡——旧字面 ChatMd.render(_visReply) 会让含标记全文冻在屏上（流式大气泡）。
 check("F3", raw.count("ChatMd.render(") >= 4
       and "ChatMd.render(BubbleSplit.stripForStream(" in raw
       and re.search(r"turn\.replyTarget\.substring\(0,\s*turn\.shownReply\)", raw) is not None
       and "ChatMd.render(turn.finalReply)" not in raw
-      and re.search(r"ChatMd\.render\(_visReply\)", raw) is not None
+      and "ChatMd.render(_visReply)" not in raw
+      and "ChatMd.render(_firstSeg)" in raw
+      and "splitSegments(_visReply)" in raw
       and "turn.finalReply" in raw,
-      "流式更新与收尾都过渲染（流式不打星号、不露 [[气泡]] 标记）", "流式/收尾路径漏了渲染")
+      "流式更新与收尾都过渲染（流式不打星号、不露 [[气泡]] 标记；收尾只渲染第一段）", "流式/收尾路径漏了渲染")
 check("F4", "StyleSpan" in md_raw and "Typeface.BOLD" in md_raw and "SpannableStringBuilder" in md_raw
       and "indexOf(\"**\", open + 2)" in md_raw,
       "ChatMd：成对 ** 转 StyleSpan(BOLD)，未配对原样保留（流式安全）", "ChatMd 实现不符")

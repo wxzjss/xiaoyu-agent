@@ -46,5 +46,42 @@ ok('主人原话300整句在', act.includes('DIGEST_USER_CHARS = 300') && act.in
 ok('小鱼长回复头尾拼接在', act.includes('…（中略）…') && act.includes('t.substring(t.length() - half)'));
 ok('老判据未删（COMPACT_KEEP/trimDigest）', act.includes('COMPACT_KEEP = 24') && act.includes('private static String trimDigest('));
 
+console.log('== ③b 1.1.76 压缩压傻修复 ==');
+/* 【1.1.76】主人报：老会话坏、新会话好——压缩只压正文、工具记录全丢，
+ * digest 只剩开场白，她醒来从头重新探路。修：parts 工具记录折进 digest。 */
+ok('digestToolLines 在（parts 工具记录折进 digest）', act.includes('private static String digestToolLines(JSONObject m)')
+  && act.includes('m.optJSONArray("parts")') && act.includes('DIGEST_TOOL_MAX_PER_MSG = 8'));
+ok('工具记录每条头尾保留（结果 ≤240）', act.includes('DIGEST_TOOL_CHARS = 240')
+  && act.includes('result.substring(result.length() - half)'));
+ok('压缩循环里正文为空也连工具行一起压', act.includes('if (t.isEmpty() && toolLines.isEmpty()) continue;')
+  && act.includes('String toolLines = digestToolLines(m);'));
+/* trimDigest 改保头保尾：旧版从最前面裁，最早那条任务交代先丢 */
+ok('trimDigest 保头保尾裁中间', act.includes('DIGEST_HEAD_CHARS = 2500')
+  && act.includes('中间旧记录已省略'));
+ok('小鱼条目放宽到 240 字', act.includes('DIGEST_ITEM_CHARS = 240'));
+/* 检索：短输入（「继续」2 字）不注入无关旧片段 + 标题明确别重复探路 */
+ok('短输入不检索注入', act.includes('query.replaceAll("\\\\s+", "").length() < 6'));
+ok('检索标题注明别重复探路', act.includes('不要重复执行里面的探路动作'));
+
+console.log('== ③c 1.1.76 流式大气泡中间态 ==');
+/* completeTurn 预渲染以前把含 [[气泡]] 的全文塞进单个气泡，分帧重画挡住时冻在屏上 */
+ok('收尾预渲染只放第一段（splitSegments 切段）', act.includes('java.util.List<String> _segs = splitSegments(_visReply);')
+  && act.includes('turn.bubble.setText(ChatMd.render(_firstSeg));'));
+ok('含标记全文不再直接 setText 进单个气泡', !act.includes('turn.bubble.setText(ChatMd.render(_visReply));'));
+
+console.log('== ④ 1.1.76 打转侧边修复（不加新闸） ==');
+ok('失败不推进水位（rgNoteResult ok 门控）', /if \(ok && rgIsStateChange\(name\)\) rgStateSeq\+\+;/.test(loop));
+ok('进展不再看正文字数（>18 旧判据已删）', !/text\.trim\(\)\.length\(\) > 18/.test(loop));
+ok('进展=水位推进（seqBeforeRound 比较，只驱动只读催动手清零）', loop.includes('int seqBeforeRound = rgStateSeq;')
+  && loop.includes('progressed = rgStateSeq > seqBeforeRound;'));
+/* 【1.1.76 订正】不新增「转满 N 圈自动停」闸：12-26 的旧闸是空转之后才加的补救，
+ * 1.1.47 删闸的决定（干活也被误刹）不翻案。防空转只靠三规则拦单次——这里反向守住新闸别回来。 */
+ok('不新增零推进自动停闸（无 ZERO_PROGRESS_ROUNDS/zeroNote）', !loop.includes('ZERO_PROGRESS_ROUNDS')
+  && !loop.includes('zeroNote') && !loop.includes('zeroProgressRounds'));
+ok('结果截断改头尾保留', loop.includes('int headLen = TOOL_RESULT_LIMIT / 2 - 100;')
+  && loop.includes('int tailLen = TOOL_RESULT_LIMIT / 2 - 100;')
+  && loop.includes('[尾巴开始]'));
+ok('旧只留头截断已删', !/result\.substring\(0, TOOL_RESULT_LIMIT\)/.test(loop));
+
 console.log(`\n结果: ${pass} 过 / ${fail} 败`);
 process.exit(fail > 0 ? 1 : 0);

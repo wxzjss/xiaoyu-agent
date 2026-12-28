@@ -212,6 +212,27 @@ function execOnce(sid, tool, args, out, ok = true) {
   execOnce(F3, 'run_command', '{"command":"cat b.json"}', failOut, false);
   const mx = execOnce(F3, 'read_file', '{"path":"a.json"}', OUT_A, true);
   t.ok('4d. 换工具后不拦（近似链按工具分条）', mx === null, 'mx=' + JSON.stringify(mx));
+  /* 【1.1.76】失败的写类不推进水位：连败 2 次写类后续同指纹再调应仍被规则二拦
+   * （旧行为每次失败都推进、计数清零、永远拦不住反复失败重试）。 */
+  resetRepeat();
+  const F4 = 'test-sid-f4';
+  const WF = JSON.stringify({ path: 'w.txt', content: '同一份写坏的内容' });
+  noteResult(F4, 'write_file', WF, 'ERROR: 写入失败', false);
+  noteResult(F4, 'write_file', WF, 'ERROR: 写入失败', false);
+  const wf3 = checkBeforeCall(F4, 'write_file', WF);
+  t.ok('4e. 失败写类不推进水位（第 3 次仍被拦）',
+    !!wf3 && wf3.blocked === true, 'wf3=' + JSON.stringify(wf3 && { rule: wf3.rule }));
+  /* 成功写类推进水位：旧水位那两笔失败近似链应被冲掉——旧水位连败 2 次、
+   * 写成功、再记 1 笔新失败、然后近似第 3 次：新水位内只有 1 笔失败（<2），
+   * 不该到规则三阈值。写成功前的 2 笔在轨迹里仍留着（推进水位不删轨迹），
+   * 规则三只看当前水位内的失败 → 不被误拦。若被拦说明水位没真冲掉旧链。 */
+  resetRepeat();
+  noteResult(F4, 'run_command', '{"command":"cat a.json"}', failOut, false);
+  noteResult(F4, 'run_command', '{"command":"cat b.json"}', failOut, false);
+  noteResult(F4, 'write_file', WF, '写入成功', true);
+  noteResult(F4, 'run_command', '{"command":"cat c.json"}', failOut, false);
+  const rf = checkBeforeCall(F4, 'run_command', '{"command":"cat d.json"}');
+  t.ok('4f. 成功写推进水位冲掉旧失败链（新水位只 1 笔失败不拦）', !(rf && rf.blocked === true), 'rf=' + JSON.stringify(rf));
 }
 
 /* ───────────────── 5. 清账与会话隔离 ───────────────── */

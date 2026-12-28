@@ -81,7 +81,10 @@ for (const [input, want] of CASES) {
 }
 
 // ── ③ auto（默认）解析成 null = 一个思考字段都不发，听上游自己的档位 ──
-t.ok('auto + 有工具 → null（不发，听上游）', mod.resolveLevel('auto', { hasTools: true }) === null);
+/* 【1.1.76 订正】上一版曾在 auto 干活轮上加回显式 high——那是改主人 12-26
+ * 「默认 = 什么都不发」的既定语义，已撤回。保持 null 口径（干活轮规划变浅
+ * 只能靠主人把新会话默认/显式档位调高来治，不在 resolveLevel 偷改）。 */
+t.ok('auto + 有工具 → null（不发，听上游；12-26 语义不变）', mod.resolveLevel('auto', { hasTools: true }) === null);
 t.ok('auto + 没工具 → null（不发，听上游）', mod.resolveLevel('auto', { hasTools: false }) === null);
 t.ok('auto + toolHeavy → null（不发，听上游）', mod.resolveLevel('auto', { toolHeavy: true }) === null);
 t.ok('auto + 空 ctx → null', mod.resolveLevel('auto', {}) === null);

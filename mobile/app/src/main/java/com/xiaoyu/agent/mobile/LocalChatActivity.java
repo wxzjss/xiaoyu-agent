@@ -186,14 +186,23 @@ public class LocalChatActivity extends Activity {
      * 条数没超、字符已经把窗口顶爆了。所以再加一条：未压缩部分总字符超这个数也压。 */
     /** 未压缩原文总字符（msgPlain 口径）超过这么多也触发压缩 */
     private static final int COMPACT_CHARS_LIMIT = 12000;
-    /** 压缩记录里一条消息最多留多少字 */
-    private static final int DIGEST_ITEM_CHARS = 120;
+    /** 压缩记录里一条消息最多留多少字（1.1.76：120→240，头尾各一半——结论常在尾巴） */
+    private static final int DIGEST_ITEM_CHARS = 240;
     /* 【1.1.75 加·主人原话优先】digest 里主人说的话比小鱼的回复值钱（原样整句、限 300 字，
      * 和电脑版 SUMMARY_USER_LINE_MAX=300 同口径）；小鱼的长回复头尾各留一半。 */
     /** digest 里主人原话一条最多留多少字（整句优先） */
     private static final int DIGEST_USER_CHARS = 300;
-    /** digest 总长上限：超了从最前面按整行裁掉 */
+    /** digest 总长上限：超了保头保尾裁中间（头是最初的任务交代，永不裁） */
     private static final int DIGEST_MAX_CHARS = 6000;
+    /** 【1.1.76 加】trimDigest 保头字数：会话开头的任务交代钉在这里，裁多了也不丢 */
+    private static final int DIGEST_HEAD_CHARS = 2500;
+    /* 【1.1.76 加·工具记录进 digest】压缩只压正文不压工具记录时，digest 里只剩
+     * 「我先看看…」的开场白、没有一件做成的事，她醒来只能从头重新探路（每轮重新立项）。
+     * 所以把 parts 里的工具记录折进 digest：每段一行「工具名 → 结果头尾各120字」。 */
+    /** 每条工具记录在 digest 里最多留多少字（头尾各一半） */
+    private static final int DIGEST_TOOL_CHARS = 240;
+    /** 一条消息最多折几条工具记录进 digest（防一轮几十个调用把 digest 撑爆） */
+    private static final int DIGEST_TOOL_MAX_PER_MSG = 8;
     /** 关键词检索最多找回几条旧消息片段 */
     private static final int RETRIEVE_MAX = 5;
     /** 每条找回的片段最多留多少字 */
@@ -8749,14 +8758,63 @@ public class LocalChatActivity extends Activity {
         return t.replaceAll("\\s+", " ").trim();
     }
 
-    /** digest 超长时从最前面按整行裁掉，只留最近的记录。 */
+    /**
+     * digest 超长时保头保尾裁中间（1.1.76 改）：旧版从最前面裁，最早那条——也就是
+     * 主人最初交代任务的那句——先被裁掉，长会话跑久了她连「要做什么」都忘了。
+     * 现在头部 DIGEST_HEAD_CHARS 字（任务交代）钉住不动，只裁中间，尾巴留最近的记录。
+     * 中间插一行省略说明，让她知道中间压掉了一些旧记录（原文还在存档里、检索能找回）。
+     */
     private static String trimDigest(String d) {
         if (d == null) return "";
         if (d.length() <= DIGEST_MAX_CHARS) return d;
-        int from = d.length() - DIGEST_MAX_CHARS;
-        int nl = d.indexOf('\n', from);
-        if (nl >= 0 && nl + 1 < d.length()) from = nl + 1;
-        return d.substring(from);
+        String omit = "\n…（中间旧记录已省略，原文还在存档里）…\n";
+        int tailBudget = DIGEST_MAX_CHARS - DIGEST_HEAD_CHARS - omit.length();
+        if (tailBudget < 200) tailBudget = 200;
+        int headEnd = DIGEST_HEAD_CHARS;
+        /* 头部尽量落在整行结尾，别把一句话切成两半 */
+        int nl = d.indexOf('\n', headEnd);
+        if (nl >= 0 && nl - headEnd < 120) headEnd = nl + 1;
+        int tailStart = d.length() - tailBudget;
+        /* 尾巴尽量从整行开头起 */
+        int nl2 = d.indexOf('\n', tailStart);
+        if (nl2 >= 0 && nl2 + 1 < d.length()) tailStart = nl2 + 1;
+        if (tailStart <= headEnd) return d.substring(0, Math.min(headEnd, d.length()));
+        return d.substring(0, headEnd) + omit + d.substring(tailStart);
+    }
+
+    /**
+     * 【1.1.76 加】把一条消息 parts 里的工具记录折成 digest 行：每段一行
+     * 「· 工具名：结果头尾各一半（≤240字）」。老消息没有 parts 就返回空行——
+     * 压缩对没有工具记录的消息行为不变。结果字段名在三个世代存档里摸清了：
+     * 1.1.24 起 {name, summary, args, result}，更早的只有 {name, args} 所以这里读不到结果就只写工具名。
+     */
+    private static String digestToolLines(JSONObject m) {
+        JSONArray parts = m == null ? null : m.optJSONArray("parts");
+        if (parts == null || parts.length() == 0) return "";
+        StringBuilder sb = new StringBuilder();
+        int budget = DIGEST_TOOL_MAX_PER_MSG;
+        for (int k = 0; k < parts.length() && budget > 0; k++) {
+            JSONObject part = parts.optJSONObject(k);
+            if (part == null) continue;
+            JSONArray tools = part.optJSONArray("tools");
+            if (tools == null) continue;
+            for (int t = 0; t < tools.length() && budget > 0; t++) {
+                JSONObject rec = tools.optJSONObject(t);
+                if (rec == null) continue;
+                budget--;
+                String name = rec.optString("name", "工具");
+                String result = rec.optString("result", "");
+                result = result.replaceAll("\\s+", " ").trim();
+                if (result.length() > DIGEST_TOOL_CHARS) {
+                    int half = DIGEST_TOOL_CHARS / 2;
+                    result = result.substring(0, half) + "…（中略）…" + result.substring(result.length() - half);
+                }
+                if (sb.length() > 0) sb.append('\n');
+                sb.append("  · ").append(name);
+                if (!result.isEmpty()) sb.append("：").append(result);
+            }
+        }
+        return sb.toString();
     }
 
     /**
@@ -8795,10 +8853,10 @@ public class LocalChatActivity extends Activity {
             JSONObject m = s.messages.optJSONObject(i);
             if (m == null) continue;
             String t = msgPlain(m);
-            if (t.isEmpty()) continue;
             /* 【1.1.75】主人原话：整句优先到 DIGEST_USER_CHARS（300），别截成半句——
              * 主人交代过的事被截半句，后面照摘要办事会跑偏，电脑版同口径。
-             * 小鱼长回复：头 60 + 尾 60 拼接（结论常在尾巴），中间标省略，别只留开头。 */
+             * 小鱼长回复：头 60 + 尾 60 拼接（结论常在尾巴），中间标省略，别只留开头。
+             * 【1.1.76】正文为空也别 continue：只有工具痕迹的那段，工具记录恰恰要进 digest。 */
             boolean isUser = !"assistant".equals(m.optString("role"));
             if (isUser) {
                 if (t.length() > DIGEST_USER_CHARS) t = t.substring(0, DIGEST_USER_CHARS) + "…";
@@ -8806,8 +8864,16 @@ public class LocalChatActivity extends Activity {
                 int half = DIGEST_ITEM_CHARS / 2;
                 t = t.substring(0, half) + "…（中略）…" + t.substring(t.length() - half);
             }
+            String toolLines = digestToolLines(m);
+            if (t.isEmpty() && toolLines.isEmpty()) continue;
             if (sb.length() > 0) sb.append('\n');
-            sb.append(isUser ? "主人：" : "小鱼：").append(t);
+            if (!t.isEmpty()) sb.append(isUser ? "主人：" : "小鱼：").append(t);
+            /* 【1.1.76】紧跟一条：这条消息里真跑过的工具与结果（parts 折进 digest）。
+             * 只压正文不压工具时她只剩开场白、从头重新探路——这是「每轮重新立项」的根。 */
+            if (!toolLines.isEmpty()) {
+                if (!t.isEmpty()) sb.append('\n');
+                sb.append(toolLines);
+            }
         }
         s.digest = trimDigest(sb.toString());
         s.digestCount = cut;
@@ -8870,8 +8936,14 @@ public class LocalChatActivity extends Activity {
      */
     private String retrieveOld(Session s, String query) {
         if (s == null || s.digestCount <= 0) return "";
+        /* 【1.1.76】输入太短就别检索：主人只发一句「继续」时切不出有意义的关键词，
+         * 捞回来的全是无关旧片段——等于把旧探路过程当参考喂回去，只会强化重探。
+         * 去掉空白后少于 6 个字直接不查（「继续」2 字、「再试试」3 字都在此列）。 */
+        if (query == null || query.replaceAll("\\s+", "").length() < 6) return "";
         List<String> keys = keywordsOf(query);
         if (keys.isEmpty()) return "";
+        /* 关键词太少也别查：二元组切下来不到 3 个，多半是闲聊短句，命中的全是噪声 */
+        if (keys.size() < 3) return "";
         int n = Math.min(s.digestCount, s.messages.length());
         int need = keys.size() <= 2 ? 1 : 2;
         List<Integer> bestIdx = new ArrayList<>();
@@ -9249,7 +9321,7 @@ public class LocalChatActivity extends Activity {
             String recalled = retrieveOld(target, recallQuery);
             if (!recalled.isEmpty()) {
                 systemContext += (systemContext.isEmpty() ? "" : "\n\n")
-                        + "从更早对话里按本轮关键词找回的相关片段（供参考）：\n" + recalled;
+                        + "从更早对话里按本轮关键词找回的相关片段（仅供回顾，不要重复执行里面的探路动作——做过的事看压缩记录里的工具行）：\n" + recalled;
             }
             String skillIndex = com.xiaoyu.agent.mobile.self.SkillBook.indexBlock(this);
             if (!skillIndex.isEmpty()) {
@@ -11366,14 +11438,21 @@ public class LocalChatActivity extends Activity {
         /* 【1.1.28 加】纯零宽字符（U+200B）不算回复正文：不 setText，免得留一个空白气泡；
          * 随后的 render() 也会因为剥完为空而跳过这条消息（只有工具/思考就画工具/思考）。 */
         String _visReply = ChatMd.stripInvisible(turn.finalReply);
+        /* 【1.1.76 修·流式大气泡冻在屏上】收尾预渲染以前把含 [[气泡]] 标记的全文
+         * setText 进当前单个气泡、等下一帧 render() 重画拆分；长会话走分帧渲染时
+         * 重画那一帧被挡在后面，屏幕就停在满屏标记的大气泡上（图：大气泡+原样露的标记）。
+         * 改：预渲染只放拆好的第一段——分帧挡住时停住的也是拆好的段，不再难看；
+         * 完整拆分仍由下面 render() 的 renderOneMessage/renderPartsMessage 做。 */
+        java.util.List<String> _segs = splitSegments(_visReply);
+        String _firstSeg = _segs.isEmpty() ? _visReply : _segs.get(0);
         if (!_visReply.isEmpty()
-                && ChatMd.hasCode(_visReply) && turn.bubble != null
+                && ChatMd.hasCode(_firstSeg) && turn.bubble != null
                 && turn.bubble.getParent() instanceof LinearLayout) {
-            /* 带代码围栏：先按老路径把代码框画上（随后统一重画仍会按 [[气泡]] 拆成多个气泡） */
-            renderAssistantBody((LinearLayout) turn.bubble.getParent(), turn.bubble, _visReply);
-        } else if (turn.bubble != null && !_visReply.isEmpty()) {
-            /* 收尾先按老路径把全文渲染到当前气泡（同一帧不闪空白），紧接着下面统一重画拆分 */
-            turn.bubble.setText(ChatMd.render(_visReply));
+            /* 带代码围栏：先按老路径把第一段的代码框画上（随后统一重画仍会按 [[气泡]] 拆成多个气泡） */
+            renderAssistantBody((LinearLayout) turn.bubble.getParent(), turn.bubble, _firstSeg);
+        } else if (turn.bubble != null && !_firstSeg.isEmpty()) {
+            /* 收尾先把第一段渲染到当前气泡（同一帧不闪空白、不留半截标记），紧接着下面统一重画拆分 */
+            turn.bubble.setText(ChatMd.render(_firstSeg));
         }
         if (turn.thinkBody != null) {
             int n = turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()

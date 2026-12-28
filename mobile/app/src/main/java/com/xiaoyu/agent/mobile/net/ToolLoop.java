@@ -276,10 +276,13 @@ public final class ToolLoop {
         }
     }
 
-    /** 【跑完记一笔】唯一的记账口：写类先推进水位再记；最多留最近 RG_TRAJ_MAX 笔。被拦那次不调这里。 */
+    /** 【跑完记一笔】唯一的记账口：写类先推进水位再记；最多留最近 RG_TRAJ_MAX 笔。被拦那次不调这里。
+     * 【1.1.76 改】只有真成功了才推进水位：失败的构建/命令没改任何状态，
+     * 若也推进，三规则的「自上次状态变更以来」计数会被每次失败清零——
+     * 反复失败重试永远攒不满拦截阈值（截图 ecj 死循环的直接通道）。 */
     private void rgNoteResult(String name, String rawArgs, String output, boolean ok) {
         try {
-            if (rgIsStateChange(name)) rgStateSeq++;
+            if (ok && rgIsStateChange(name)) rgStateSeq++;
             rgCalls.add(new RgCall(name, rgKey(name, rawArgs), rgFingerprint(output), ok, rgStateSeq));
             while (rgCalls.size() > RG_TRAJ_MAX) rgCalls.remove(0);
         } catch (Exception ignored) {
@@ -492,7 +495,11 @@ public final class ToolLoop {
             messages.put(assistant);
 
             int executed = 0;
-            boolean progressed = text != null && text.trim().length() > 18;
+            /* 【1.1.76 改·不再按正文字数判进展】旧判据「正文 >18 字」让每轮开场白
+             * (30 来字)都算进展、只读计数永远清零，催动手被绕过。进展只认一件事：
+             * 这一圈状态水位有没有真推进（写类工具真成功）。字数与开场自述无关。 */
+            int seqBeforeRound = rgStateSeq;
+            boolean progressed = false;
             JSONObject lastToolMsg = null;
             for (int i = 0; i < toolCalls.length(); i++) {
                 if (cancel.cancelled()) throw new CancelledException();
@@ -550,10 +557,14 @@ public final class ToolLoop {
             /* 【1.1.47 删·空转自动停】以前这里按「连续 20 圈且 10 分钟没进展」返回一段
              * 「判断是空转，自动停在这儿了」——主人实测在干活也被误刹，整道闸删掉。
              * 这里只保留只读催动手的计数清零。 */
+            /* 【1.1.76】进展 = 水位推进（写类真成功），字数不算——只驱动只读催动手
+             * 的清零/累加，不新增任何自动停闸（1.1.47 删旧闸的默认：防空转靠三规则
+             * 那一次拦、靠主人随时按停止，不设「转满 N 圈就停」）。 */
+            progressed = rgStateSeq > seqBeforeRound;
             if (progressed) {
                 readOnlyRounds = 0;
-            } else {
-                if (executed > 0) readOnlyRounds++;
+            } else if (executed > 0) {
+                readOnlyRounds++;
             }
             /**
              * 【1.1.33 加·只读不干活】连着几圈都在读/看、一条都没写，就在最后一条工具结果
@@ -910,9 +921,19 @@ public final class ToolLoop {
             result = "失败：没有这个工具（" + name + "）";
         }
         if (result.length() > TOOL_RESULT_LIMIT) {
-            /* 【1.1.33 改】截断说明要能指导下一步，别让模型原样重试同一个调用 */
-            result = result.substring(0, TOOL_RESULT_LIMIT)
-                    + "\n...[结果太长，已截断。别原样再调一次同一个工具；缩小范围（加过滤条件，或用 offset/limit 只取需要的那段）再查]";
+            /* 【1.1.76 改·头尾各留一半，不再只留头】旧版只留头部 4000 字：
+             * 1.1.47 起 DevKit 失败给完整输出（头是流程日志、ecj 报错在尾巴），
+             * 头截断正好把真正的报错切掉——她只看到「卡在 ecj」又换探针死循环。
+             * 改成头 1900 + 尾 1900（中间 200 字留给截断说明，合计仍约上限）：
+             * 头看清做到哪一步，尾看清报错原文。read_file 已被 READ_PASS_LIMIT 夹住，
+             * 续读提示在尾巴，头尾截断后尾巴仍在、offset 不丢。 */
+            int cutChars = result.length() - TOOL_RESULT_LIMIT;
+            int headLen = TOOL_RESULT_LIMIT / 2 - 100;
+            int tailLen = TOOL_RESULT_LIMIT / 2 - 100;
+            result = result.substring(0, headLen)
+                    + "\n...[中间 " + cutChars + " 字已省略，未进上下文。别原样再调一次同一个工具；"
+                    + "要看中间那段就缩小范围（加过滤条件，或用 offset/limit 只取需要的那段）；报错原文在下面尾巴里。]\n...[尾巴开始]\n"
+                    + result.substring(result.length() - tailLen);
         }
         return result;
     }

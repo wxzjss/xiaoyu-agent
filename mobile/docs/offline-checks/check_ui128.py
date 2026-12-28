@@ -100,9 +100,13 @@ ok("renderLiveSeg 流式切段先剥",
    "流式时 U+200B 会把气泡写成看不见的空白")
 ok("恢复路径 shown 剥完为空 → 用占位文案",
    "_shownVis.isEmpty() ? \"正在等待回复…\" : _shownVis" in src, "恢复时会显示空白气泡")
+# 【1.1.76】收尾预渲染只放拆好的第一段（_firstSeg）：旧字面 ChatMd.render(_visReply)
+# 会把含 [[气泡]] 的全文塞进单个气泡，分帧挡住时冻在屏上 —— 改断言锁新口径：
+# _visReply 剥完为空就不 setText；非空只渲染 _firstSeg（拆好的第一段）。
 ok("completeTurn 纯零宽回复不 setText",
    "String _visReply = ChatMd.stripInvisible(turn.finalReply);" in src and "_visReply.isEmpty()" in src
-   and "ChatMd.render(_visReply)" in src, "completeTurn 还会把 U+200B 写进气泡")
+   and "ChatMd.render(_firstSeg)" in src and "ChatMd.render(_visReply)" not in src,
+   "completeTurn 还会把 U+200B 写进气泡")
 comp = body_of(raw, "completeTurn")
 ok("completeTurn 里不再直接 ChatMd.render(turn.finalReply)",
    "ChatMd.render(turn.finalReply)" not in comp, "老写法残留")
@@ -188,9 +192,9 @@ else:
         shutil.rmtree(tmp, ignore_errors=True)
 
 print()
-print("== 四、版本号 1.1.34 / versionCode 72 ==")
-ok("versionName 1.1.34 且 versionCode 72",
-   "versionName '1.1.34'" in gradle and "versionCode 72" in gradle, "版本号没升")
+print("== 四、版本号 1.1.76 / versionCode 102 ==")
+ok("versionName 1.1.76 且 versionCode 102",
+   "versionName '1.1.76'" in gradle and "versionCode 102" in gradle, "版本号没升")
 
 print("\n结果：%d 过 / %d 败" % (passed, failed))
 sys.exit(1 if failed else 0)

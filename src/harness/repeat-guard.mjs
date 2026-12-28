@@ -442,7 +442,10 @@ export function noteResult(sessionId, toolName, args, output, ok) {
     const sid = String(sessionId || 'default');
     const name = String(toolName || '');
     const L = getLedger(sid);
-    const changed = isStateChange(name, args);
+    /* 【1.1.76 改】只有真成功了才推进水位：失败的写类（写坏了/命令挂了）没改任何状态，
+     * 若也推进，三规则「自上次状态变更以来」的计数会被每次失败清零，
+     * 反复失败重试永远攒不满拦截阈值。与手机版 ToolLoop 同口径。 */
+    const changed = !!ok && isStateChange(name, args);
     if (changed) L.stateSeq++;
     L.seq++;
     L.calls.push({

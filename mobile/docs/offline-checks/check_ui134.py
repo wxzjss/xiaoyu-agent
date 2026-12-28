@@ -111,8 +111,10 @@ ok("存在 READ_ONLY_NUDGE_ROUNDS 常量",
    re.search(r"private static final int READ_ONLY_NUDGE_ROUNDS\s*=\s*\d+;", loop) is not None,
    "常量缺失")
 run = body_of(loop, "public String run()")
+# 【1.1.76】只读计数改成 else-if 累加（进展=水位推进时清零，否则 executed>0 累加）——
+# 旧字面 "if (executed > 0) readOnlyRounds++;" 已随结构改成下面的 else-if 形式。
 ok("run() 统计连续只读圈数 readOnlyRounds",
-   "int readOnlyRounds = 0;" in run and "if (executed > 0) readOnlyRounds++;" in run,
+   "int readOnlyRounds = 0;" in run and "} else if (executed > 0) {" in run and "readOnlyRounds++;" in run,
    "没统计只读圈数")
 ok("有进展时 readOnlyRounds 清零",
    "readOnlyRounds = 0;" in body_of(run, "if (progressed)"),

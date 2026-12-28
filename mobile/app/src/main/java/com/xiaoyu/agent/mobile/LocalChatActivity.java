@@ -290,6 +290,14 @@ public class LocalChatActivity extends Activity {
 
     private LinearLayout list;          // 消息都挂这儿
     private ScrollView scroll;
+    /* 【1.1.94 加·分帧渲染期间先藏列，定位完再露面】
+     * 长会话打开时是 8 条一帧逐批画完、最后才在 finishRender 里滚到底；
+     * 中间几帧屏幕停在窗口顶部（第几百条附近），主人看到的就是「先停在很早以前、
+     * 再自动滚到最新」。这里在分帧开始时把 list 透明度压到 0（仍参与布局 measurement，
+     * 高度/滚动计算完全不变），finishRender 的定位回调落地后下一帧再恢复——
+     * 第一眼看到的直接就是落位后的画面。加载行在 list 之外，不受影响；
+     * 同步整画（≤24 条短会话，一帧画完）不藏，不多此一举。 */
+    private boolean listHiddenForChunk = false;
     /** 【1.1.29 加】消息区外层容器：装着 scroll，右下角浮一颗「↓ 最新」跳底按钮（不碰 root 子序）。 */
     private FrameLayout messageWrap;
     /** 【1.1.29 加】右下角「↓ 最新」：离底部太远才露出来，点一下回到底部。 */
@@ -1585,6 +1593,13 @@ public class LocalChatActivity extends Activity {
                 && list.getChildCount() > 0 && !renderChunkPending;
         final int gen = ++renderGen;
         renderChunkPending = false;
+        /* 【1.1.94 防漏】上一帧藏列还没被定位回调恢复就被新 render 接管：
+         * renderChunk 的代次守卫会让旧分帧作废、finishRender 永不触发，列表会一直透明。
+         * 新 render 入口先无条件还回可见，后面该藏的分支再藏。 */
+        if (listHiddenForChunk) {
+            listHiddenForChunk = false;
+            if (list != null) list.setAlpha(1f);
+        }
 
         if (msgs.length() == 0) {
             list.removeAllViews();
@@ -1656,6 +1671,7 @@ public class LocalChatActivity extends Activity {
             renderedSessionId = activeSession.id;
             renderedCount = 0;
         } else if (appendOnly) {
+            revealListIfHidden();
             renderTailBubble = null;
             renderOneMessage(msgs.length() - 1, -1, "");
             renderedCount = msgs.length();
@@ -1672,13 +1688,20 @@ public class LocalChatActivity extends Activity {
              * 先只画最近这一窗（从第 winStart 条画到末尾，仍分帧），更早的压在顶部
              * 「↑ 再往前看更早的」按钮后面，点它分帧往上补——打开长会话不再同步建
              * 整列几百个 View 干等。搜索跳到的那条若在窗外，窗口往上扩到把它圈进来。
-             * 【1.1.32】≤ 窗口但 > RENDER_CHUNK_MIN 的短长会话仍走分帧整画。 */
+             * 【1.1.94 改·主人要求「以前的消息不加载，只加载最新那部分，往前看再手动补」】
+             * 24~60 条的中长会话同样走分帧（>RENDER_CHUNK_MIN 就分帧），
+             * int 窗口宽度仍是 RENDER_WINDOW(60)，winStart 在 60 条以内自然为 0 = 整窗，
+             * 「只加载最新的那部分」由藏列盖住逐帧上屏来保证第一眼即落位画面。
+             * 【1.1.94 加·藏列】分帧期间 list 透明度压 0，finishRender 定位完再恢复，
+             * 不再先露窗口顶部那几帧再哗地滚到底。 */
             final int winStart = windowStartFor(msgs.length(), jumpTo);
             renderedStart = winStart;
             if (winStart > 0) ensureOlderRow();
             if (msgs.length() > RENDER_CHUNK_MIN) {
                 renderChunkPending = true;
-                if (winStart > 0) ensureLoadingRow();
+                list.setAlpha(0f);
+                listHiddenForChunk = true;
+                ensureLoadingRow();
                 renderChunk(gen, msgs, winStart, Math.min(winStart + RENDER_CHUNK, msgs.length()), jumpTo, hitQuery);
                 return;
             }
@@ -2008,7 +2031,10 @@ public class LocalChatActivity extends Activity {
             jumpTarget = null;
             scroll.post(() -> {
                 int y = target.getTop() - Ui.dp(this, 40);
-                scroll.smoothScrollTo(0, Math.max(0, y));
+                /* 【1.1.94】藏列分帧时列表看不见，平滑滚没有意义还慢一帧，直接落位 */
+                if (listHiddenForChunk) scroll.scrollTo(0, Math.max(0, y));
+                else scroll.smoothScrollTo(0, Math.max(0, y));
+                revealListIfHidden();
             });
         } else {
             /**
@@ -2042,8 +2068,19 @@ public class LocalChatActivity extends Activity {
                 }
                 /* 【1.1.29 加】重画落位后按新高度决定「↓ 最新」露不露 */
                 updateJumpBottom();
+                revealListIfHidden();
             });
         }
+    }
+
+    /* 【1.1.94 加】定位回调落地后恢复消息列露面：推迟到下一帧，
+     * 让 scrollTo 的那一帧先在藏列状态下完成布局，第一眼看到的即是落位画面。 */
+    private void revealListIfHidden() {
+        if (!listHiddenForChunk || list == null) return;
+        listHiddenForChunk = false;
+        list.postOnAnimation(() -> {
+            if (list != null) list.setAlpha(1f);
+        });
     }
 
 

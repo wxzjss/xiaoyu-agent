@@ -192,9 +192,9 @@ else:
         shutil.rmtree(tmp, ignore_errors=True)
 
 print()
-print("== 四、版本号 1.1.93 / versionCode 119 ==")
-ok("versionName 1.1.93 且 versionCode 119",
-   "versionName '1.1.93'" in gradle and "versionCode 119" in gradle, "版本号没升")
+print("== 四、版本号 1.1.94 / versionCode 120 ==")
+ok("versionName 1.1.93 且 versionCode 120",
+   "versionName '1.1.94'" in gradle and "versionCode 120" in gradle, "版本号没升")
 
 print("\n结果：%d 过 / %d 败" % (passed, failed))
 sys.exit(1 if failed else 0)

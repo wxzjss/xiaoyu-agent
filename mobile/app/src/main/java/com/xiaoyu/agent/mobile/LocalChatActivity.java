@@ -182,8 +182,16 @@ public class LocalChatActivity extends Activity {
     private static final int COMPACT_KEEP = 24;
     /** 未压缩的消息超过这么多条，就把最早的一批压进 digest */
     private static final int COMPACT_LIMIT = 36;
+    /* 【1.1.75 加·字符量第二触发】光按条数触发会漏：36 条里若有几条长文/工具结果原文，
+     * 条数没超、字符已经把窗口顶爆了。所以再加一条：未压缩部分总字符超这个数也压。 */
+    /** 未压缩原文总字符（msgPlain 口径）超过这么多也触发压缩 */
+    private static final int COMPACT_CHARS_LIMIT = 12000;
     /** 压缩记录里一条消息最多留多少字 */
     private static final int DIGEST_ITEM_CHARS = 120;
+    /* 【1.1.75 加·主人原话优先】digest 里主人说的话比小鱼的回复值钱（原样整句、限 300 字，
+     * 和电脑版 SUMMARY_USER_LINE_MAX=300 同口径）；小鱼的长回复头尾各留一半。 */
+    /** digest 里主人原话一条最多留多少字（整句优先） */
+    private static final int DIGEST_USER_CHARS = 300;
     /** digest 总长上限：超了从最前面按整行裁掉 */
     private static final int DIGEST_MAX_CHARS = 6000;
     /** 关键词检索最多找回几条旧消息片段 */
@@ -4792,6 +4800,21 @@ public class LocalChatActivity extends Activity {
             + "没有现成工具或 MCP 时：有联网搜索就先搜现成方案，能下载安装就自己装；实在没有，就用现有工具自己写个最小可用的替代（脚本、命令行、直连接口、自写 MCP）把事办完——「没有现成工具」不是「做不到」。\n"
             + "真修不了再如实说：①报错原文 ②查过什么 ③卡在哪 ④建议怎么办。";
 
+    /**
+     * 【1.1.75 加·主人要求「手机版能不能让它工作话少一些」】
+     *
+     * 手机版此前没有话少开关，只有 bubbleCap/reportCap 里两句口头规矩（「简明扼要」），
+     * 开关关时也不拼这条。默认关（不改主人现有习惯）；设置页「话少模式」打开后，
+     * startTurn 把这条拼在人设前面（contains 防重复），管的是**干活时的汇报话量**，
+     * 跟人设里的闲聊节奏（15 字拆气泡）不冲突：这里压的是汇报/过程叙述。
+     */
+    private static final String K_TALKLESS = "talkLess";
+    private static final String TALKLESS_RULE =
+            "【话少模式】\n"
+            + "干活的时候少说话：能一句说清就一句，不铺垫、不复述主人刚说的话、不逐项播报过程。\n"
+            + "做完只汇报结果：做了什么、成了没有、东西在哪；失败就一句说清卡在哪。不列清单、不展开过程。\n"
+            + "问答也短：先给结论，要解释再补一两句。不确定的地方直说「不确定」，别绕。";
+
     private void showSessionModel() {
         if (activeTurn != null) {
             Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
@@ -6738,6 +6761,15 @@ public class LocalChatActivity extends Activity {
         cb.setOnCheckedChangeListener((b, checked) ->
                 sp.edit().putBoolean(K_TTS_AUTO, checked).apply());
         card.addView(cb);
+
+        /* 【1.1.75 加】话少模式开关 —— 和「自动念一遍」同排同形，默认关。
+         * 管的是干活汇报的话量，拼在人设前面（见 TALKLESS_RULE）；关时不拼、零变化。 */
+        boolean talkLess = sp.getBoolean(K_TALKLESS, false);
+        android.widget.CheckBox cbTalk = Ui.checkbox(this, "话少模式（干活少播报、只报结果）");
+        cbTalk.setChecked(talkLess);
+        cbTalk.setOnCheckedChangeListener((b, checked) ->
+                sp.edit().putBoolean(K_TALKLESS, checked).apply());
+        card.addView(cbTalk);
 
         TextView autoTip = Ui.text(this,
                 "开着的话，每条回复都会合成语音并在气泡上多一个「听」按钮（不自动播，免得吵）。",
@@ -8734,8 +8766,29 @@ public class LocalChatActivity extends Activity {
      */
     private void maybeCompact(Session s) {
         int total = s.messages.length();
-        if (total - s.digestCount <= COMPACT_LIMIT) return;
+        int uncompressed = total - s.digestCount;
+        /* 【1.1.75】双触发：条数超 COMPACT_LIMIT，或未压缩原文字符超 COMPACT_CHARS_LIMIT。
+         * 都没超才不压（短聊不白压）；任一超了就压（长文不漏压、不会顶爆窗口）。 */
+        boolean byCount = uncompressed > COMPACT_LIMIT;
+        boolean byChars = false;
+        if (!byCount) {
+            int chars = 0;
+            for (int i = s.digestCount; i < total; i++) {
+                JSONObject m = s.messages.optJSONObject(i);
+                if (m == null) continue;
+                chars += msgPlain(m).length();
+                if (chars > COMPACT_CHARS_LIMIT) { byChars = true; break; }
+            }
+        }
+        if (!byCount && !byChars) return;
+        /* 长聊（条数触发）留最近 COMPACT_KEEP 条原文；字符触发的多半是少数长消息，
+         * 最近条数本来就没超那么多——这时 cut=total-COMPACT_KEEP 可能够不着长消息所在位置，
+         * 改「压一半」：把未压缩前一半压掉，保证长消息真被压走而不是原样留在请求里。 */
         int cut = total - COMPACT_KEEP;
+        if (cut <= s.digestCount) {
+            cut = s.digestCount + Math.max(1, uncompressed / 2);
+            if (cut > total) cut = total;
+        }
         if (cut <= s.digestCount) return;
         StringBuilder sb = new StringBuilder(s.digest == null ? "" : s.digest);
         for (int i = s.digestCount; i < cut; i++) {
@@ -8743,9 +8796,18 @@ public class LocalChatActivity extends Activity {
             if (m == null) continue;
             String t = msgPlain(m);
             if (t.isEmpty()) continue;
-            if (t.length() > DIGEST_ITEM_CHARS) t = t.substring(0, DIGEST_ITEM_CHARS) + "…";
+            /* 【1.1.75】主人原话：整句优先到 DIGEST_USER_CHARS（300），别截成半句——
+             * 主人交代过的事被截半句，后面照摘要办事会跑偏，电脑版同口径。
+             * 小鱼长回复：头 60 + 尾 60 拼接（结论常在尾巴），中间标省略，别只留开头。 */
+            boolean isUser = !"assistant".equals(m.optString("role"));
+            if (isUser) {
+                if (t.length() > DIGEST_USER_CHARS) t = t.substring(0, DIGEST_USER_CHARS) + "…";
+            } else if (t.length() > DIGEST_ITEM_CHARS) {
+                int half = DIGEST_ITEM_CHARS / 2;
+                t = t.substring(0, half) + "…（中略）…" + t.substring(t.length() - half);
+            }
             if (sb.length() > 0) sb.append('\n');
-            sb.append("assistant".equals(m.optString("role")) ? "小鱼：" : "主人：").append(t);
+            sb.append(isUser ? "主人：" : "小鱼：").append(t);
         }
         s.digest = trimDigest(sb.toString());
         s.digestCount = cut;
@@ -9033,6 +9095,8 @@ public class LocalChatActivity extends Activity {
         if (!sys.contains("【干活的速度】")) sys = WORK_PACE_RULE + "\n\n" + sys;
         /* 【1.1.65 加·主人要求·主观能动性（电脑版同款）】报错先查根因、缺东西自己找自己装：拼在人设前面，每次请求都带（见 AUTONOMY_RULE 注释）。 */
         if (!sys.contains("【报错先查根因")) sys = AUTONOMY_RULE + "\n\n" + sys;
+        /* 【1.1.75 加·话少模式（默认关，设置页开）】开了才拼；contains 防重复，和上面三条同一路。 */
+        if (sp.getBoolean(K_TALKLESS, false) && !sys.contains("【话少模式】")) sys = TALKLESS_RULE + "\n\n" + sys;
         Session target = activeSession;
         String model = modelFor(target);
         /* 【1.1.51 改·切换模型时自动测】发请求也走动态表：@applyThinking(JSONObject, ThinkingLevel[], ThinkingLevel)——存的档位不在现在这家支持的表里就不发（落回默认）。 */

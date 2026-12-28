@@ -67,6 +67,232 @@ public final class ToolLoop {
     private static final int READ_PASS_LIMIT = 3400;
     /** 连着这么多圈只在读/看（没写没改）就催一次「该动手了」（对齐电脑版「别拿调查替代行动」） */
     private static final int READ_ONLY_NUDGE_ROUNDS = 5;
+
+    /* ───────── 【1.1.75 加·重复守卫三规则（电脑版 1.1.69/1.1.74 同款移植）】 ─────────
+     * 此前手机版只有上面那条「连读 5 轮催动手」——只提醒、永不拦，整轮不限轮，
+     * 同参重读 / 状态没变反复拿同一份结果 / 失败改一点点再磨，全没人拦（会空转）。
+     * 现在照电脑版 harness/repeat-guard.mjs 的单本账 + 三规则口径移植（账本跟
+     * 本次 run() 走、不落盘——手机版进程一次一轮，ToolLoop 实例即一轮）：
+     *   ① 同参重复：本次 参数key 自上次状态变更以来已执行 ≥2 次（第 3 次）→ 拦这一次；
+     *      写类工具同 key 全轨迹 ≥2 次 → 拦（同一目标同一内容反复写）。
+     *   ② 状态无变化：同工具轨迹尾部最近 3 笔结果指纹全同、全有值、且全在上次
+     *      状态变更之后 → 第 4 次拦。
+     *   ③ 失败近似磨：同工具自上次状态变更以来连续 ≥2 笔失败，且本次参数与最近
+     *      一笔失败高度相似（bigram Dice ≥0.86）→ 拦。
+     * 统一动作：只拦这一次（不执行、合成配对 BLOCKED 结果回填）、整轮继续，永不
+     * 自动停轮。被拦那次没真跑，不记账。例外只留 watch 型等待工具（手机版没有
+     * watch_worker 等价物——子 Agent 等回执走 SubAgentTool 的同步/回调，不是本循环
+     * 的工具调用——所以手机版不设例外）。 */
+    /** 规则一：同 key 已执行几次才拦本次（2 = 第 3 次拦；电脑版 SAME_KEY_LIMIT 同值） */
+    private static final int RG_SAME_KEY_LIMIT = 2;
+    /** 规则二：轨迹尾部同指纹几笔才拦本次（3 = 第 4 次拦；SAME_FP_STREAK 同值） */
+    private static final int RG_SAME_FP_STREAK = 3;
+    /** 规则三：失败近似磨的相似度门槛（NEAR_RATIO 同值 0.86） */
+    private static final double RG_NEAR_RATIO = 0.86;
+    /** 轨迹最多记几笔（与电脑版 TRAJ_MAX=40 同口径，够三规则判定） */
+    private static final int RG_TRAJ_MAX = 40;
+    /** 写类工具：真跑完一笔即状态变更（手机版全集核对：写/删/移/建目录/发文件/造文件/跑命令/生图/
+     *  存技能/造工具/装APK/下文件；download_file/web 抓取是"拿数据"不算状态变更，归只读侧） */
+    private static final java.util.Set<String> RG_WRITE_TOOLS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "write_file", "delete_file", "move_file", "make_dir", "send_file",
+            "make_pdf", "make_docx", "make_pptx", "make_xlsx",
+            "run_command", "generate_image", "save_skill",
+            "forge_tool", "drop_forged_tool",
+            "devkit_new_project", "devkit_build_apk", "devkit_install_apk", "devkit_export_project"));
+
+    /** 一本账的一行：工具名 + 参数 key + 结果指纹 + 成败 + 状态水位。 */
+    private static final class RgCall {
+        final String tool; final String key; final String fp; final boolean ok; final int stateSeq;
+        RgCall(String tool, String key, String fp, boolean ok, int stateSeq) {
+            this.tool = tool; this.key = key; this.fp = fp; this.ok = ok; this.stateSeq = stateSeq;
+        }
+    }
+
+    /** 本轮（run()）的轨迹 + 状态水位。实例级：一轮一个 ToolLoop、一本账，不跨轮记。 */
+    private final java.util.List<RgCall> rgCalls = new java.util.ArrayList<>();
+    private int rgStateSeq = 0;
+
+    /** 写类工具真跑完推进水位——「有没有真进展」只看它，不看相邻性（夹别的工具不解冻）。 */
+    private boolean rgIsStateChange(String name) {
+        return RG_WRITE_TOOLS.contains(name);
+    }
+
+    /** 参数归一成可比对字符串：能解析 JSON 就深排序后取（键序不同内容相同必须同 key）；解析不了退回原文。 */
+    private static String rgKey(String name, String rawArgs) {
+        String a = rawArgs == null ? "{}" : rawArgs;
+        try {
+            Object v = new JSONObject(a);
+            a = rgDeepSort(v);
+        } catch (Exception ignored) {
+            a = a.trim();
+        }
+        return name + "\u0000" + a;
+    }
+
+    private static String rgDeepSort(Object v) throws Exception {
+        if (v instanceof JSONObject) {
+            JSONObject o = (JSONObject) v;
+            java.util.List<String> keys = new java.util.ArrayList<>();
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) keys.add(it.next());
+            java.util.Collections.sort(keys);
+            StringBuilder sb = new StringBuilder("{");
+            boolean first = true;
+            for (String k : keys) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(JSONObject.quote(k)).append(':').append(rgDeepSort(o.opt(k)));
+            }
+            return sb.append('}').toString();
+        }
+        if (v instanceof JSONArray) {
+            JSONArray arr = (JSONArray) v;
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < arr.length(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(rgDeepSort(arr.opt(i)));
+            }
+            return sb.append(']').toString();
+        }
+        if (v == null || v == JSONObject.NULL) return "null";
+        if (v instanceof String) return JSONObject.quote((String) v);
+        return String.valueOf(v);
+    }
+
+    /** 结果指纹：归一空白后 sha256 前 16 hex（与电脑版 resultFingerprint 同长度口径）。空结果 → 空串（规则二不认）。 */
+    private static String rgFingerprint(String output) {
+        if (output == null) return "";
+        String t = output.replaceAll("\\s+", " ").trim();
+        if (t.isEmpty()) return "";
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(t.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) sb.append(String.format("%02x", d[i] & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** bigram Dice（与电脑版 diceSimilarity 同算法）：短串退回逐字。 */
+    private static double rgDice(String a, String b) {
+        if (a == null) a = ""; if (b == null) b = "";
+        if (a.length() < 2 || b.length() < 2) {
+            if (a.isEmpty() && b.isEmpty()) return 1.0;
+            return a.equals(b) ? 1.0 : 0.0;
+        }
+        java.util.Map<String, Integer> ca = new java.util.HashMap<>(), cb = new java.util.HashMap<>();
+        for (int i = 0; i + 1 < a.length(); i++) ca.merge(a.substring(i, i + 2), 1, Integer::sum);
+        for (int i = 0; i + 1 < b.length(); i++) cb.merge(b.substring(i, i + 2), 1, Integer::sum);
+        int inter = 0;
+        for (java.util.Map.Entry<String, Integer> e : ca.entrySet()) {
+            Integer n = cb.get(e.getKey());
+            if (n != null) inter += Math.min(e.getValue(), n);
+        }
+        return (2.0 * inter) / (ca.size() + cb.size());
+    }
+
+    /** 参数摘要（拦截理由里看，限长防整条命令塞爆）。 */
+    private static String rgArgPreview(String rawArgs) {
+        String a = rawArgs == null ? "" : rawArgs.replaceAll("\\s+", " ").trim();
+        return a.length() > 200 ? a.substring(0, 200) + "…" : a;
+    }
+
+    /**
+     * 【执行前判定】这次调用跑还是拦。只查账本、不记账。
+     * @return 命中时的拦截理由（blockReason）；不命中返回 null。
+     */
+    private String rgCheckBefore(String name, String rawArgs) {
+        try {
+            if (name == null || name.isEmpty() || rgCalls.isEmpty()) return null;
+            String key = rgKey(name, rawArgs);
+            boolean isWrite = RG_WRITE_TOOLS.contains(name);
+
+            /* 规则一计数：普通工具按「自上次状态变更以来」（stateSeq 与当前相同那段倒数，断点即停）；
+             * 写类按 key 全轨迹计数（写动作自推进水位，按当前水位倒数只数到自己，会漏拦同内容反复写）。 */
+            int sameKey = 0;
+            for (int i = rgCalls.size() - 1; i >= 0; i--) {
+                RgCall c = rgCalls.get(i);
+                if (c.key.equals(key)) sameKey++;
+                if (!isWrite && c.stateSeq != rgStateSeq) break;
+            }
+            if (sameKey >= RG_SAME_KEY_LIMIT) {
+                int count = sameKey + 1;
+                if (isWrite) {
+                    return "这一次没执行：同参数的「" + name + "」已经写过第 " + count + " 次了"
+                            + "（同一目标、同一内容反复写）。换个目标、换内容，或者先去读回核对再决定下一步。参数：" + rgArgPreview(rawArgs);
+                }
+                return "这一次没执行：你已经用完全相同的参数调「" + name + "」第 " + count + " 次了"
+                        + "（期间没有任何状态变更）。手上那几份结果够用就往下做事；"
+                        + "不够用就换个角度/换参数/换工具，别再原样重发。参数：" + rgArgPreview(rawArgs);
+            }
+
+            /* 规则二：状态无变化——同工具轨迹尾部最近 3 笔同指纹、全有值、全在当前水位 → 第 4 次拦。 */
+            java.util.List<RgCall> traj = new java.util.ArrayList<>();
+            for (int i = rgCalls.size() - 1; i >= 0 && traj.size() < RG_SAME_FP_STREAK; i--) {
+                RgCall c = rgCalls.get(i);
+                if (!c.tool.equals(name)) continue;
+                if (c.stateSeq != rgStateSeq) break;
+                if (c.fp.isEmpty()) break;
+                traj.add(c);
+            }
+            if (traj.size() >= RG_SAME_FP_STREAK) {
+                String fp0 = traj.get(0).fp;
+                boolean allSame = true;
+                for (RgCall c : traj) if (!c.fp.equals(fp0)) { allSame = false; break; }
+                if (allSame) {
+                    return "这一次没执行：你连着 " + RG_SAME_FP_STREAK + " 次用「" + name + "」拿到了几乎一样的结果"
+                            + "，且期间状态零变化（没有写文件、没有改任何状态）。换工具、换参数、换角度，或者先去做别的一步，别再拿同一批结果了。";
+                }
+            }
+
+            /* 规则三：失败近似磨——同工具当前水位内连续 ≥2 笔失败，且本次参数与最近一笔失败相似度 ≥0.86。 */
+            int failStreak = 0;
+            String lastFailArgs = null;
+            for (int i = rgCalls.size() - 1; i >= 0; i--) {
+                RgCall c = rgCalls.get(i);
+                if (!c.tool.equals(name)) continue;
+                if (c.stateSeq != rgStateSeq) break;
+                if (c.ok) break;
+                failStreak++;
+                if (lastFailArgs == null) {
+                    int cut = c.key.indexOf('\u0000');
+                    lastFailArgs = cut >= 0 ? c.key.substring(cut + 1) : c.key;
+                }
+            }
+            if (failStreak >= RG_SAME_KEY_LIMIT && lastFailArgs != null) {
+                String curArgs = key.substring(key.indexOf('\u0000') + 1);
+                double r = rgDice(lastFailArgs, curArgs);
+                if (r >= RG_NEAR_RATIO) {
+                    return "这一次没执行：你已经连着 " + failStreak + " 次失败后改一点点参数再试「" + name + "」"
+                            + "（与上次参数相似度 " + Math.round(r * 100) + "%）。别再磨了：要么换工具，要么换思路，"
+                            + "要么说清卡在哪走替代路径。参数：" + rgArgPreview(rawArgs);
+                }
+            }
+            return null;
+        } catch (Exception e) {
+            return null; /* 守卫自己出问题，绝不能连累干活 */
+        }
+    }
+
+    /** 【跑完记一笔】唯一的记账口：写类先推进水位再记；最多留最近 RG_TRAJ_MAX 笔。被拦那次不调这里。 */
+    private void rgNoteResult(String name, String rawArgs, String output, boolean ok) {
+        try {
+            if (rgIsStateChange(name)) rgStateSeq++;
+            rgCalls.add(new RgCall(name, rgKey(name, rawArgs), rgFingerprint(output), ok, rgStateSeq));
+            while (rgCalls.size() > RG_TRAJ_MAX) rgCalls.remove(0);
+        } catch (Exception ignored) {
+            /* 记账失败绝不连累干活 */
+        }
+    }
+
+    /** 工具结果失败吗（与上面 execute 的「失败：」前缀对齐：结果以失败开头算失败）。 */
+    private static boolean rgIsFailure(String result) {
+        if (result == null) return true;
+        String t = result.trim();
+        return t.startsWith("失败");
+    }
     /** 模型只思考不吐正文时的兜底回复（不是最终答案，调用方会再问一次） */
     public static final String EMPTY_REPLY = "（模型这次只想了想，没有说出回复。可以再发一次试试。）";
 
@@ -285,10 +511,30 @@ public final class ToolLoop {
                             .put("content", "失败：这一轮工具调用太多了，只执行了前 " + MAX_CALLS + " 个"));
                     continue;
                 }
+                /* 【1.1.75】重复守卫三规则（电脑版同款）：同参第 3 次 / 状态没变第 4 次 /
+                 * 失败近似磨 → 只拦这一次、不执行、合成配对 BLOCKED 结果回填，整轮继续。
+                 * 被拦那次没真跑，不记账；界面行照常画（onToolDetail），result 就是拦截理由。 */
+                String rgBlock = rgCheckBefore(name, rawArgs);
+                if (rgBlock != null) {
+                    String blockedResult = "Tool call blocked by PreToolUse hook: " + rgBlock;
+                    if (listener != null) {
+                        listener.onTool(name, summarize(name, rawArgs));
+                        listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, blockedResult);
+                    }
+                    JSONObject bMsg = new JSONObject()
+                            .put("role", "tool")
+                            .put("tool_call_id", id)
+                            .put("content", blockedResult);
+                    messages.put(bMsg);
+                    lastToolMsg = bMsg;
+                    continue;
+                }
                 executed++;
 
                 if (listener != null) listener.onTool(name, summarize(name, rawArgs));
                 String result = execute(name, rawArgs);
+                /* 【1.1.75】真跑完记一笔（唯一记账口）：指纹/成败/状态水位全靠它判下一次。 */
+                rgNoteResult(name, rawArgs, result, !rgIsFailure(result));
                 /* 【1.1.24 改】给界面带原始参数 + 完整结果（灰字点开能看内容） */
                 if (listener != null) listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, result);
 

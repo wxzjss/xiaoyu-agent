@@ -18,11 +18,17 @@ function readToken() {
   const cands = [
     join(homedir(), 'GitHub仓库', 'ghp.txt'),
     'C:\\GitHub仓库\\ghp.txt',
+    /* 【1.1.94 修·本机 token 实际落点】上面两个口径在本机都落空：`ghp.txt` 现在是个目录，
+     * 真文件在 `C:\GitHub仓库\ghp.txt\ghp.txt` 里（40 字节）。补上嵌套口径，
+     * 并对目录候选自动跳过（readFileSync 读目录抛 EISDIR，不要让整个发版崩在读 token）。 */
+    'C:\\GitHub仓库\\ghp.txt\\ghp.txt',
   ];
   for (const f of cands) {
     if (!existsSync(f)) continue;
-    const m = readFileSync(f, 'utf8').match(/gh[pousr]_[A-Za-z0-9]{20,}/);
-    if (m) return m[0];
+    try {
+      const m = readFileSync(f, 'utf8').match(/gh[pousr]_[A-Za-z0-9]{20,}/);
+      if (m) return m[0];
+    } catch { /* 目录等读不了的候选跳过，试下一个口径 */ }
   }
   return null;
 }

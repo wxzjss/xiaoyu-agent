@@ -4089,6 +4089,22 @@ public class LocalChatActivity extends Activity {
      *  · 否则（长句本来就该折行）→ 退回「小鱼？」3 字兜底，绝不把气泡撑爆。
      * 字符含 `**` 粗体等 Span 时走 Layout.getDesiredWidth（认 Span 宽度）。
      */
+    /**
+     * 【1.1.85 加】只读图片尺寸（inJustDecodeBounds，不解像素），供 addBubble 同步预留高度用。
+     * 纯函数式小工具：读不到（坏图/权限/文件不在）返回 null，调用方退回原来的异步撑高。
+     */
+    static int[] probeImageSize(String path) {
+        try {
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeFile(path, o);
+            if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+            return new int[]{o.outWidth, o.outHeight};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private void tuneBubbleMinWidth(TextView b, int maxWidth) {
         if (b == null) return;
         CharSequence cs = b.getText();
@@ -4247,12 +4263,37 @@ public class LocalChatActivity extends Activity {
         }
         if (!shownImages.isEmpty()) {
             int maxW = (int) (getResources().getDisplayMetrics().widthPixels * 0.58f);
+            /* 【1.1.85 修·带图三行只显示两行】
+             * 主人真机反馈（1.1.83/1.1.84 同框后）：带图三行文字只显示两行，纯文字同句三行全在。
+             * 1.1.84 猜「剥占位后没重算最小宽」并补了一次 tune——没打中：用户消息走
+             * renderMessageBubbles，占位在进 addBubble 前就被剥掉（4397 行），那次 setText
+             * 的文本一直是干净的，重算等于空转。
+             * 真根在异步落位：图走 loadImageInto 后台解码，缓存未命中时第一帧先按「没图」量：
+             * 占位文字框按气泡 box 的 WRAP_CONTENT 收到窄宽，文字在窄宽下折成三行并按三行
+             * 布局；图落位后 box 不重测（ImageView 撑高、TextView 维持旧布局宽），文字区只有
+             * 两行高、第三行被气泡底边裁掉，与「纯文字正常」形成对照。发送那一帧图的解码还没落，
+             * finishRender→scrollToBottomReliably 的 900ms 贴底窗也赶不上慢解码，
+             * 「顶出视口」与「裁剪」叠加，对外都是只见两行。
+             * 修法：画图前主线程同步只读 bounds 给每张图定死显式宽高（解码像素不在这一帧
+             * 出现，只占位——Bounds 解码不读像素，比整图解码便宜得多），第一帧测量就带上
+             * 图的最终高度，文字与气泡在同一帧定版，贴底时序不再依赖解码速度。
+             * 缓存命中时 bitmap 已就绪，量一次 bounds 仍最便宜，不改同步填图路径。 */
+            int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.45f);
             for (String path : shownImages) {
                 ImageView iv = new ImageView(this);
                 iv.setAdjustViewBounds(true);
                 iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 iv.setMaxWidth(maxW);
-                iv.setMaxHeight((int) (getResources().getDisplayMetrics().heightPixels * 0.45f));
+                iv.setMaxHeight(maxH);
+                /* 同步预留高度（bounds 只读尺寸、不解像素，见上）。读不到尺寸就保持旧行为：
+                 * 不设显式高，loadImageInto 解码完再撑高，由贴底窗口兜底。 */
+                int[] size = probeImageSize(path);
+                if (size != null) {
+                    int iw = Math.min(maxW, size[0]);
+                    int ih = (int) Math.round(size[1] * (iw / (double) Math.max(1, size[0])));
+                    ih = Math.max(1, Math.min(maxH, ih));
+                    iv.setLayoutParams(new LinearLayout.LayoutParams(iw, ih));
+                }
                 iv.setContentDescription("消息里的图片，点一下放大，长按保存");
                 /* 圆角：跟气泡的 12dp 一致，图片边角不再硬切 */
                 iv.setBackground(Ui.round(Ui.LINE, 10, this));
@@ -4266,8 +4307,12 @@ public class LocalChatActivity extends Activity {
                     return true;
                 });
                 loadImageInto(iv, path, maxW);
-                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                /* 【1.1.85】上面同步量过尺寸时 LayoutParams 已带显式宽高（见循环头注释），
+                 * 这里只补下边距，别用 WRAP_CONTENT 把预留高度冲掉；没量到才退回 WRAP_CONTENT。 */
+                LinearLayout.LayoutParams ilp = iv.getLayoutParams() instanceof LinearLayout.LayoutParams
+                        ? (LinearLayout.LayoutParams) iv.getLayoutParams()
+                        : new LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 ilp.bottomMargin = Ui.dp(this, 6);
                 iv.setLayoutParams(ilp);
                 box.addView(iv);
@@ -4278,11 +4323,10 @@ public class LocalChatActivity extends Activity {
                 b.setVisibility(View.GONE);
             } else {
                 b.setText(me || err ? stripped : ChatMd.render(stripped));
-                /* 【1.1.84 修·带图三行只显示两行】首次 setText 时文本还带 "\n[图片]"，
-                 * tuneBubbleMinWidth 看到硬换行直接退「小鱼？」三字兜底；剥完占位这行
-                 * 文本变干净了却没人重算。带图气泡按图宽（58%屏）定宽时，文字区被压窄，
-                 * 三行折成两行、第三行压到气泡底边被裁掉。剥完后按干净文本重算一次，
-                 * TextWatcher 也会跟着再算（setText 触发），双保险。 */
+                /* 【1.1.84/1.1.85】这里保留一次重算：parts 路径（assistant 带图）进 addBubble
+                 * 时文本还带占位，这次按干净文本重算最小宽是对的；用户消息路径占位已在
+                 * renderMessageBubbles 剥掉，这次重算相当于空转，无害。带图三行只剩两行的
+                 * 真主因是上面的异步落位预留高度（1.1.85），不在这。 */
                 tuneBubbleMinWidth(b, bubbleMax);
             }
         }
@@ -10097,6 +10141,11 @@ public class LocalChatActivity extends Activity {
 
     /**
      * 后台解码一张图塞进 ImageView，按目标宽度降采样。
+     *
+     * 【1.1.85】气泡里的图调用方已同步预留好宽高（probeImageSize，见 addBubble）：
+     * 这里填 bitmap 后不该再改尺寸——ImageView 带显式 LayoutParams 时 setImageBitmap
+     * 只换 drawable、布局尺寸不变，第一帧就是最终高度，文字不会被异步撑高顶掉。
+     * 只有没预留（量不到尺寸）的图才退回 WRAP_CONTENT 旧行为，由下面的贴底跟随兜底。
      *
      * 为什么不用 Glide/Picasso：这个项目一个第三方依赖都没加（APK 才 2.2 MB），
      * 为了几张聊天截图引一个图片库不值当。inSampleSize 这十几行就够用了。

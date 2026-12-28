@@ -6,7 +6,7 @@ check_ui139.py — 1.1.84 带图消息三行只显示两行：剥占位后按干
   ① addBubble 带图分支里，先剥末尾 [图片] 占位、setText 干净文本，
      紧接着 tuneBubbleMinWidth(b, bubbleMax) 重算（在同一 else 块内）
   ② 纯图空文本走 GONE 分支，不重算（GONE 后 minWidth 无意义，见注释）
-  ③ 版本哨兵 1.1.84 / versionCode 110
+  ③ 版本哨兵（1.1.85 起随当前版：versionName '1.1.85' / versionCode 111）
 """
 import io, re, sys, os
 
@@ -54,8 +54,8 @@ ok("剥占位 setText 后重算 tuneBubbleMinWidth（顺序对）", i_set >= 0 a
 ok("重算只在非空 else 块内（GONE 分支不重算）", "b.setVisibility(View.GONE);" in ab)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.84", "versionName '1.1.84'" in gradle)
-ok("手机 versionCode 110", "versionCode 110" in gradle)
+ok("手机版本号 1.1.85", "versionName '1.1.85'" in gradle)
+ok("手机 versionCode 111", "versionCode 111" in gradle)
 
 print()
 if fails:

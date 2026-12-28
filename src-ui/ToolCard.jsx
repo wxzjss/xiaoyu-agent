@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useOpen, closeOpenKeys } from './useOpen.js';
+import { useOpen, closeOpenKeys, closeSelfOnContentClick } from './useOpen.js';
 /* 【2026-11-25】柜子要在「新一轮的卡进来」时划掉旧的开合账 —— 见 ToolGroup 里那段注释 */
 import { openMap } from './store.js';
 import { useSharedTick } from './sharedTick.js';
@@ -101,7 +101,8 @@ export function ToolCard({ it }) {
         {running ? null : (peek ? <GrayPeek className="toolpeek" text={peek} /> : null)}
         <span className={cls}>{status}</span>
       </summary>
-      <pre>{body}</pre>
+      {/* 【1.1.78】点展开后的内容区自动闭合（选文字时不闭，见 useOpen.closeSelfOnContentClick） */}
+      <pre onClick={closeSelfOnContentClick}>{body}</pre>
     </details>
   );
 }
@@ -354,7 +355,8 @@ export function ToolGroup({ items }) {
       {/* 【2026-11-11 加·hubBody】柜子里可能塞很多东西（思考块 + 十几张工具卡），
           以前是「内容多长柜子就多高」，长活一张柜子能顶满几屏。
           现在套一层 .hubBody，CSS 给它封顶 + 内部滚动（跟思考链的框一个规矩）。 */}
-      <div className="hubBody" ref={bodyRef} onScroll={onBodyScroll}>
+      {/* 【1.1.78】点柜子内容区空白处也会关柜（点内层卡先关内层，closest 取最近的 details） */}
+      <div className="hubBody" ref={bodyRef} onScroll={onBodyScroll} onClick={closeSelfOnContentClick}>
         {list.map((t) => (
           t.kind === 'think'
             ? <ThinkBlock key={t.key} it={t} />

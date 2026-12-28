@@ -205,8 +205,8 @@ public class LocalChatActivity extends Activity {
     private static final int DIGEST_TOOL_MAX_PER_MSG = 8;
     /** 关键词检索最多找回几条旧消息片段 */
     private static final int RETRIEVE_MAX = 5;
-    /** 每条找回的片段最多留多少字 */
-    private static final int RETRIEVE_SNIPPET_CHARS = 180;
+    /** 每条找回的片段最多留多少字（【1.1.78】180→600：改手动 retrieve_old 后返回原文给模型看） */
+    private static final int RETRIEVE_SNIPPET_CHARS = 600;
     /** 【1.1.12 加】全局默认思考强度（设置页里改；会话没单独选时用它） */
     private static final String K_THINK = "thinkingDefault";
     /** 外观：面板不透明度（0 最透、100 最实）。跟电脑端那个 --surface 是一个意思 */
@@ -491,6 +491,12 @@ public class LocalChatActivity extends Activity {
          */
         String digest = "";
         int digestCount = 0;
+        /** 【1.1.78 加·世界状态差分记账】稳定节（人设+能力说明+压缩记录+技能索引）与
+         *  易变节（上下文实况块）的哈希，只用来判「变没变」；只活内存不落盘——
+         *  _ws 节不进 messages 存档，进程重启后 wsDirty=true 首轮必全量追加一次。 */
+        String wsStableHash = "";
+        String wsVolatileHash = "";
+        boolean wsDirty = true;
         /**
          * 【1.1.12 加·按会话接口地址/密钥】
          * 空串 = 留空跟随设置页里的全局值；填了只在这个会话覆盖。
@@ -8750,9 +8756,24 @@ public class LocalChatActivity extends Activity {
 
     /* ────────────── 【1.1.12 加·会话记忆：自动压缩 + 关键词检索】────────────── */
 
+    /** 【1.1.78 加·世界状态节哈希】SHA-256（xy-ws-v1 前缀，与桌面端 wsHash 同口径），只判「变没变」。 */
+    private static String wsHash(String text) {
+        String s = "xy-ws-v1\0" + (text == null ? "" : text);
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte b : d) sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode());
+        }
+    }
+
     /** 一条消息拍平成可读单行文字（去掉多余空白，图片占位符保留句子意思）。 */
     private static String msgPlain(JSONObject m) {
         if (m == null) return "";
+        if (m.has("wsId")) return ""; /* 【1.1.78】世界状态节不进字符统计/digest */
         String t = flatText(m.opt("content"));
         if (t == null) return "";
         return t.replaceAll("\\s+", " ").trim();
@@ -8852,6 +8873,7 @@ public class LocalChatActivity extends Activity {
         for (int i = s.digestCount; i < cut; i++) {
             JSONObject m = s.messages.optJSONObject(i);
             if (m == null) continue;
+            if (m.has("wsId")) continue; /* 【1.1.78】世界状态节与摘要同口径不进 digest */
             String t = msgPlain(m);
             /* 【1.1.75】主人原话：整句优先到 DIGEST_USER_CHARS（300），别截成半句——
              * 主人交代过的事被截半句，后面照摘要办事会跑偏，电脑版同口径。
@@ -8877,6 +8899,7 @@ public class LocalChatActivity extends Activity {
         }
         s.digest = trimDigest(sb.toString());
         s.digestCount = cut;
+        s.wsDirty = true; /* 【1.1.78】压缩推进后强制下一轮全量刷新易变节（对标桌面压缩后重渲染） */
     }
 
     /** 从本轮输入里抽关键词：中文按相邻两字切（二元组），英文/数字按词，去重限量。 */
@@ -8933,17 +8956,17 @@ public class LocalChatActivity extends Activity {
     /**
      * 关键词检索：只翻「已经压进 digest、不再随请求发送」的那些旧消息（下标 < digestCount），
      * 按命中关键词个数取最相关的几条原文片段，按时间顺序返回。没压过（digestCount=0）就返回空。
+     * 【1.1.78 改手动】只有模型调 retrieve_old 工具时才查（不再每轮自动注入）；want 控制最多几条（1~8）。
      */
-    private String retrieveOld(Session s, String query) {
+    private String retrieveOld(Session s, String query, int want) {
         if (s == null || s.digestCount <= 0) return "";
-        /* 【1.1.76】输入太短就别检索：主人只发一句「继续」时切不出有意义的关键词，
-         * 捞回来的全是无关旧片段——等于把旧探路过程当参考喂回去，只会强化重探。
-         * 去掉空白后少于 6 个字直接不查（「继续」2 字、「再试试」3 字都在此列）。 */
-        if (query == null || query.replaceAll("\\s+", "").length() < 6) return "";
+        /* 【1.1.78 改·手动检索】自动注入已删：只有模型自己调 retrieve_old 时才查，
+         * query 是它选的检索词——短查（人名/文件名）也有意义，不再套自动注入的 <6 字门槛；
+         * 噪声风险由「模型主动决定查什么词」兜住，查错可换词再查（还过三规则守卫）。 */
+        if (query == null || query.replaceAll("\\s+", "").isEmpty()) return "";
         List<String> keys = keywordsOf(query);
         if (keys.isEmpty()) return "";
-        /* 关键词太少也别查：二元组切下来不到 3 个，多半是闲聊短句，命中的全是噪声 */
-        if (keys.size() < 3) return "";
+        int wantN = want <= 0 ? RETRIEVE_MAX : Math.max(1, Math.min(want, 8));
         int n = Math.min(s.digestCount, s.messages.length());
         int need = keys.size() <= 2 ? 1 : 2;
         List<Integer> bestIdx = new ArrayList<>();
@@ -8962,7 +8985,7 @@ public class LocalChatActivity extends Activity {
             while (pos < bestScore.size() && bestScore.get(pos) >= score) pos++;
             bestIdx.add(pos, i);
             bestScore.add(pos, score);
-            if (bestIdx.size() > RETRIEVE_MAX) {
+            if (bestIdx.size() > wantN) {
                 bestIdx.remove(bestIdx.size() - 1);
                 bestScore.remove(bestScore.size() - 1);
             }
@@ -8974,7 +8997,10 @@ public class LocalChatActivity extends Activity {
             JSONObject m = s.messages.optJSONObject(idx);
             if (m == null) continue;
             String t = msgPlain(m);
-            if (t.length() > RETRIEVE_SNIPPET_CHARS) t = t.substring(0, RETRIEVE_SNIPPET_CHARS) + "…";
+            if (t.length() > RETRIEVE_SNIPPET_CHARS) {
+                int half = RETRIEVE_SNIPPET_CHARS / 2;
+                t = t.substring(0, half) + "…（中略）…" + t.substring(t.length() - (RETRIEVE_SNIPPET_CHARS - half));
+            }
             if (sb.length() > 0) sb.append('\n');
             sb.append("· ").append("assistant".equals(m.optString("role")) ? "小鱼" : "主人")
                     .append("：").append(t);
@@ -9296,6 +9322,12 @@ public class LocalChatActivity extends Activity {
                     + "如果中途失败了或者只做成了一部分，也要如实说清楚卡在哪、还差什么，别装没这回事。"
                     + "不能只调用工具却一句话不说，也不能用「知道了/好的/收到」这种裸回执收尾。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + reportCap;
+            /* 【1.1.78 加·手动检索说明】自动注入已删，翻已压缩原文改模型自己调 retrieve_old。 */
+            String retrieveCap = "翻更早对话的原文（手动检索）：本会话已经被压缩成记录的那部分，"
+                    + "需要原文细节时用 retrieve_old(query, want?) 自己查——query 写要找的人名/文件名/原话关键词（越具体命中越准），"
+                    + "want 是最多返回几条（不填默认 5、最多 8）。查不到就换更具体的词再查一次；"
+                    + "程序不再每轮自动往系统里塞旧片段。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + retrieveCap;
             /**
              * 【2026-11-23 加·她自己攒的本事索引】
              *
@@ -9317,12 +9349,9 @@ public class LocalChatActivity extends Activity {
                         + "本会话更早对话的压缩记录（前 " + sentFrom + " 条消息已压缩，原文不再逐条发送）：\n"
                         + digestText;
             }
-            String recallQuery = userText != null ? userText : lastUserPlainText(target);
-            String recalled = retrieveOld(target, recallQuery);
-            if (!recalled.isEmpty()) {
-                systemContext += (systemContext.isEmpty() ? "" : "\n\n")
-                        + "从更早对话里按本轮关键词找回的相关片段（仅供回顾，不要重复执行里面的探路动作——做过的事看压缩记录里的工具行）：\n" + recalled;
-            }
+            /* 【1.1.78 删】原来的「按本轮关键词自动找回旧片段塞进 system」已删：
+             * 自动塞的片段模型分不清是新指令还是旧探路、还容易强化重探；
+             * 改手动 retrieve_old 工具（buildRegistry 挂载），她需要原文时自己查、查错可换词再查。 */
             String skillIndex = com.xiaoyu.agent.mobile.self.SkillBook.indexBlock(this);
             if (!skillIndex.isEmpty()) {
                 systemContext += (systemContext.isEmpty() ? "" : "\n\n") + skillIndex;
@@ -9332,6 +9361,7 @@ public class LocalChatActivity extends Activity {
             }
             for (int i = sentFrom; i < target.messages.length(); i++) {
                 JSONObject kept = target.messages.getJSONObject(i);
+                if (kept.has("wsId")) continue; /* 【1.1.78】世界状态节只活在单轮请求里，不进历史回放 */
                 Object keptContent = kept.opt("content");
                 /**
                  * 【0.9.52】存档里的图片只剩占位符（"[图片]" / "[图片 ×2]"），那是给眼睛看的。
@@ -9399,16 +9429,30 @@ public class LocalChatActivity extends Activity {
              * 拼在 system 最末尾（每轮都变，放前面会顶掉人设/记忆的缓存）。
              */
             {
+                /* 【1.1.78 改·世界状态差分渲染（手机版）】实况块不再焊在 system[0] 末尾
+                 * （那会让 system 每轮变字节、整段前缀缓存作废），改成队尾独立的一条。
+                 * 手机版每轮从存档重建请求、_ws 只活在这一轮请求里，所以最新易变节每轮
+                 * 都要重新追加一次（哈希没变就只是不带取代头）；稳定节（system 全文 +
+                 * 历史回放）逐字节不动，前缀缓存能吃满。哈希只记账判断「变没变」用。 */
                 long realAtMs = target.lastPromptAt;
                 String ctxText = ContextMeter.liveBlock(model, target.messages.length(),
                         requestMessages.length(), target.digestCount,
                         target.digest == null ? 0 : target.digest.length(), requestMessages,
                         target.lastPromptTokens, realAtMs, System.currentTimeMillis());
-                JSONObject sysMsg = requestMessages.optJSONObject(0);
-                if (sysMsg != null && "system".equals(sysMsg.optString("role"))) {
-                    sysMsg.put("content", systemContext + (systemContext.isEmpty() ? "" : "\n\n") + ctxText);
-                } else {
-                    requestMessages.put(0, new JSONObject().put("role", "system").put("content", ctxText));
+                if (ctxText != null && !ctxText.trim().isEmpty()) {
+                    String stableHash = wsHash(systemContext);
+                    if (!stableHash.equals(target.wsStableHash == null ? "" : target.wsStableHash)) {
+                        target.wsStableHash = stableHash;
+                        target.wsDirty = true;
+                    }
+                    String ctxHash = wsHash(ctxText);
+                    String ctxBody = ctxText;
+                    if (target.wsDirty || !ctxHash.equals(target.wsVolatileHash == null ? "" : target.wsVolatileHash)) {
+                        ctxBody = "【ctxlive·最新】下面这节取代同名上一节，冲突时以本节为准（上面同名旧节作废）：\n" + ctxText;
+                    }
+                    requestMessages.put(new JSONObject().put("role", "user").put("content", ctxBody));
+                    target.wsVolatileHash = ctxHash;
+                    target.wsDirty = false;
                 }
             }
             JSONObject body = new JSONObject().put("model", model)
@@ -10623,6 +10667,32 @@ public class LocalChatActivity extends Activity {
         reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccessAndWait));
         /* 【1.1.10 加】时间 / 天气 / 精确位置（get_location 授权走 askLocationAccess 弹窗） */
         reg.addAll(com.xiaoyu.agent.mobile.life.LifeTools.tools(this, this::askLocationAccessAndWait));
+        /* 【1.1.78 加·手动检索工具】翻已压缩旧对话的原文：模型自己决定查什么词、查错可换词再查。
+         * 替代原「每轮按本轮输入自动塞旧片段进 system」（自动塞的片段容易被当新指令/强化重探）。 */
+        reg.add(new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
+            @Override public String name() { return "retrieve_old"; }
+            @Override public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("retrieve_old",
+                        "翻本会话已经被压缩、平时不再发送的更早对话原文。"
+                        + "query 写要找的人名/文件名/原话里的具体词（越具体命中越准）；"
+                        + "want 是最多返回几条（不填默认 5、最多 8）。查不到就换更具体的词再查一次。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(
+                                "query", com.xiaoyu.agent.mobile.net.ToolRegistry.str("要检索的关键词，如人名、文件名、原话片段"),
+                                "want", com.xiaoyu.agent.mobile.net.ToolRegistry.num("最多返回几条（可选，默认 5、最多 8）")),
+                        "query");
+            }
+            @Override public String run(org.json.JSONObject args) {
+                Session s = activeSession;
+                String q = args == null ? "" : args.optString("query", "");
+                int want = args == null ? 0 : args.optInt("want", 0);
+                String found = retrieveOld(s, q, want);
+                if (found.isEmpty()) {
+                    return "没翻到：这个会话还没压缩过更早的对话，或者关键词没命中。"
+                            + "先看系统里「更早对话的压缩记录」里的工具行；要再查就换更具体的词（人名/文件名/原话）重查一次。";
+                }
+                return "从已压缩的更早对话里找回的原文片段（仅供回顾，不要重复执行里面的探路动作——做过的事看压缩记录里的工具行）：\n" + found;
+            }
+        });
         /* 内置浏览器：8 个工具，没 attach 成功就不给（给了也会全失败，不如不给） */
         if (browser != null && browser.isReady()) {
             reg.addAll(browser.tools());

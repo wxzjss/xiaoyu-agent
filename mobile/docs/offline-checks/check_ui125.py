@@ -141,9 +141,10 @@ def main():
        "ContextMeter.liveBlock(model, target.messages.length()," in st
        and "target.lastPromptTokens" in st and "target.lastPromptAt" in st
        and "requestMessages.length(), target.digestCount," in st)
-    ok("startTurn：上下文实况拼在 system 消息最末尾（没有 system 时补一条 role=system）",
-       'sysMsg.put("content", systemContext + (systemContext.isEmpty() ? "" : "\\n\\n") + ctxText);' in st
-       and 'requestMessages.put(0, new JSONObject().put("role", "system").put("content", ctxText));' in st)
+    ok("startTurn：上下文实况已改队尾追加（1.1.78 差分，不再焊 system 末尾）",
+       'sysMsg.put("content", systemContext' not in st
+       and 'requestMessages.put(new JSONObject().put("role", "user").put("content", ctxBody));' in st
+       and "【ctxlive·最新】" in st)
     ok("Session 有 lastPromptTokens / lastPromptAt，并在 save/load 里持久化",
        "int lastPromptTokens = 0;" in src and "long lastPromptAt = 0L;" in src
        and 'entry.put("lastPromptTokens"' in src and 'entry.put("lastPromptAt"' in src

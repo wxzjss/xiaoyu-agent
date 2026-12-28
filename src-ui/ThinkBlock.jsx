@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { useOpen } from './useOpen.js';
+import { useOpen, closeSelfOnContentClick } from './useOpen.js';
 import { ThinkMeta } from './GrayText.jsx';
 
 function titleOf(text) {
@@ -41,7 +41,8 @@ export default function ThinkBlock({ it }) {
         <span className="thinkTitle">{title}</span>
         <ThinkMeta body={it.text} />
       </summary>
-      <div className="thinkBody">{String(it.text || '')}</div>
+      {/* 【1.1.78】点展开后的思考正文自动闭合（选文字时不闭） */}
+      <div className="thinkBody" onClick={closeSelfOnContentClick}>{String(it.text || '')}</div>
     </details>
   );
 }

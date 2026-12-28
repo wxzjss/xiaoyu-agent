@@ -80,7 +80,7 @@ check("A4", "legacyMemoryTargets" in load
 
 # ── B 自动压缩 + 检索 ──
 compact = body_of("private void maybeCompact(Session s)")
-retrieve = body_of("private String retrieveOld(Session s, String query)")
+retrieve = body_of("private String retrieveOld(Session s, String query, int want)")
 kw = body_of("private static List<String> keywordsOf(String q)")
 check("B1", "COMPACT_LIMIT" in compact and "COMPACT_KEEP" in compact
       and "DIGEST_ITEM_CHARS" in compact and "s.digestCount = cut;" in compact
@@ -89,13 +89,13 @@ check("B1", "COMPACT_LIMIT" in compact and "COMPACT_KEEP" in compact
       "自动压缩没实现")
 
 check("B2", "maybeCompact(target);" in start
-      and "retrieveOld(target, recallQuery)" in start
       and "本会话更早对话的压缩记录" in start
-      and "从更早对话里按本轮关键词找回的相关片段" in start
       and "final int sentFrom = Math.max(0, Math.min(target.digestCount" in start
-      and "for (int i = sentFrom; i < target.messages.length(); i++)" in start,
-      "发请求时带压缩摘要、按关键词找回旧片段、并跳过已压缩原文",
-      "startTurn 没有接入压缩摘要或检索")
+      and "for (int i = sentFrom; i < target.messages.length(); i++)" in start
+      and "retrieve_old" in start
+      and "retrieveOld(target, recallQuery)" not in start,
+      "发请求时带压缩摘要并跳过已压缩原文；翻旧原文改为手动 retrieve_old 工具（不再自动注入）",
+      "startTurn 没有接入压缩摘要或手动检索")
 
 check("B3", "RETRIEVE_MAX" in retrieve and "s.digestCount" in retrieve
       and "addCjkBigrams" in kw and "0x4e00" in kw,

@@ -50,3 +50,26 @@ export function useOpen(key, defaultOpen) {
 
   return [open, onToggle];
 }
+
+/**
+ * 【1.1.78·主人要求】点展开后的里面的内容就自动闭合（和手机版同款手感）。
+ *
+ * 原来只有点标题行（summary）才管开关；展开后想关得把鼠标挪回标题行点。
+ * 现在内容区任意处点一下就把自己关上。
+ *
+ * 实现：摘掉 details 的 open 属性 → 原生 toggle 事件照常触发 → onToggle
+ * 把 openMap/state 同步成关（走原有单数据源，不另立状态）。
+ *
+ * 护栏：正在选文字时不闭（复制参数/输出是正经需求，selection 非空就放行）；
+ * 选了文字后又点同一个动作 = 取消选区放行；柜子里点内层卡只关内层那张、
+ * 点空白区关整个柜子。高度/限高一律不动（主人已明确）。
+ */
+export function closeSelfOnContentClick(e) {
+  try {
+    const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (sel && !sel.isCollapsed && String(sel.toString() || '').trim()) return;
+    const host = e?.currentTarget?.closest?.('details');
+    if (!host || !host.open) return;
+    host.removeAttribute('open');
+  } catch (err) { /* 点不动就让它开着，不影响浏览 */ }
+}

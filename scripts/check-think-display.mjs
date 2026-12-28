@@ -59,7 +59,7 @@ t.ok('没有 400 字悬停截断', !ui.includes('slice(0, 400)') && !THINK.inclu
 t.ok('标题走 thinkTitleOf（唯一一份实现，在 hub.js）',
   /export function thinkTitleOf\(flat\)/.test(HUB) && /\{1,400\}/.test(HUB));
 t.ok('思考块借的就是那一份（不另写一套取标题规则）', /window\.thinkTitleOf/.test(THINK));
-t.ok('正文不截（整段原文直接交给 thinkBody）', /thinkBody">\{String\(it\.text \|\| ''\)\}/.test(THINK));
+t.ok('正文不截（整段原文直接交给 thinkBody）', /thinkBody"[^>]*>\{String\(it\.text \|\| ''\)\}/.test(THINK));
 t.ok('悬停不再挂 title 属性（全文就在正文里，不需要悬停才给）',
   !/title=\{/.test(THINK.split('thinkBody')[0]));
 

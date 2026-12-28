@@ -59,9 +59,28 @@ ok('压缩循环里正文为空也连工具行一起压', act.includes('if (t.is
 ok('trimDigest 保头保尾裁中间', act.includes('DIGEST_HEAD_CHARS = 2500')
   && act.includes('中间旧记录已省略'));
 ok('小鱼条目放宽到 240 字', act.includes('DIGEST_ITEM_CHARS = 240'));
-/* 检索：短输入（「继续」2 字）不注入无关旧片段 + 标题明确别重复探路 */
-ok('短输入不检索注入', act.includes('query.replaceAll("\\\\s+", "").length() < 6'));
-ok('检索标题注明别重复探路', act.includes('不要重复执行里面的探路动作'));
+/* 【1.1.78 改手动】自动注入已删：翻已压缩原文只能由模型调 retrieve_old 工具，
+ * 旧「短输入不注入」断言随之退休；标题话术挪到工具返回里（查到的片段同样别重复探路）。 */
+ok('每轮自动检索注入已删', !act.includes('从更早对话里按本轮关键词找回的相关片段（仅供回顾'));
+ok('retrieve_old 签名带 want 条数', act.includes('private String retrieveOld(Session s, String query, int want)'));
+ok('手动检索标题注明别重复探路', act.includes('仅供回顾，不要重复执行里面的探路动作'));
+ok('retrieve_old 工具已挂注册表', act.includes('return "retrieve_old";') && act.includes('ToolRegistry.num("最多返回几条'));
+ok('自动<6字短输入门槛已退休（手动后query是模型选的词）', !act.includes('length() < 6'));
+ok('系统说明含手动检索用法', act.includes('retrieveCap') && act.includes('翻更早对话的原文（手动检索）'));
+
+console.log('== ③d 1.1.78 世界状态差分（手机版同法） ==');
+/* 手机版每轮从存档重建请求、system 不落盘：差分落点 = 实况块（易变节）从焊在
+ * system[0] 末尾改到队尾独立消息，稳定节逐字节不动吃前缀缓存；_ws 只活单轮请求。 */
+ok('实况块不再焊 system[0] 末尾', !act.includes('sysMsg.put("content", systemContext'));
+ok('易变节队尾追加 ctxlive', act.includes('【ctxlive·最新】下面这节取代同名上一节'));
+ok('稳定节哈希记账在（wsHash+wsStableHash）', act.includes('private static String wsHash(String text)')
+  && act.includes('target.wsStableHash = stableHash'));
+ok('压缩推进置 wsDirty（下一轮强制刷新）', act.includes('s.wsDirty = true'));
+ok('_ws 节不进 digest/统计/历史回放', act.includes('if (m.has("wsId")) return "";')
+  && act.includes('if (m.has("wsId")) continue;'));
+ok('检索片段放宽 600 头尾保留', act.includes('RETRIEVE_SNIPPET_CHARS = 600')
+  && act.includes('t.substring(t.length() - (RETRIEVE_SNIPPET_CHARS - half))'));
+
 
 console.log('== ③c 1.1.76 流式大气泡中间态 ==');
 /* completeTurn 预渲染以前把含 [[气泡]] 的全文塞进单个气泡，分帧重画挡住时冻在屏上 */

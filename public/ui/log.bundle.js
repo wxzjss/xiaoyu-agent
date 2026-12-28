@@ -9456,6 +9456,16 @@
     );
     return [open, onToggle];
   }
+  function closeSelfOnContentClick(e) {
+    try {
+      const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+      if (sel && !sel.isCollapsed && String(sel.toString() || "").trim()) return;
+      const host = e?.currentTarget?.closest?.("details");
+      if (!host || !host.open) return;
+      host.removeAttribute("open");
+    } catch (err) {
+    }
+  }
 
   // src-ui/GrayText.jsx
   var import_react7 = __toESM(require_react());
@@ -9499,7 +9509,7 @@
         /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "thinkTitle", children: title }),
         /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(ThinkMeta, { body: it.text })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "thinkBody", children: String(it.text || "") })
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "thinkBody", onClick: closeSelfOnContentClick, children: String(it.text || "") })
     ] });
   }
 
@@ -10222,7 +10232,7 @@
         running ? null : peek ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(GrayPeek, { className: "toolpeek", text: peek }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: cls, children: status })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("pre", { children: body })
+      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("pre", { onClick: closeSelfOnContentClick, children: body })
     ] });
   }
   function ToolGroup({ items }) {
@@ -10308,7 +10318,7 @@
           "s"
         ] }) : stat.statusTxt ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: stat.statusCls, children: stat.statusTxt }) : stat.subTxt ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "hubSub", children: stat.subTxt }) : null
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "hubBody", ref: bodyRef, onScroll: onBodyScroll, children: list.map((t) => t.kind === "think" ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ThinkBlock, { it: t }, t.key) : /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ToolCard, { it: t }, t.key)) })
+      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "hubBody", ref: bodyRef, onScroll: onBodyScroll, onClick: closeSelfOnContentClick, children: list.map((t) => t.kind === "think" ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ThinkBlock, { it: t }, t.key) : /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(ToolCard, { it: t }, t.key)) })
     ] });
   }
 

@@ -3,8 +3,9 @@
 1.1.92（人设换版）哨兵：手机版全局默认人设 = 主人 2026-12-28 给的新版原文（去掉小鲸那句）。
 
 校验点：
-  1. DEFAULT_PERSONA = 主人新版原文两段 + 保留的口令行；妹妹小鲸那一句不进手机版
-     （区别就是「手机版没有小鲸」），「小白曦」当角色不许出现；
+  1. DEFAULT_PERSONA = 主人新版原文两段（【2026-12-29 主人令】身份行+口令行整块已删，
+     只留两段 prose）；妹妹小鲸那一句不进手机版（区别就是「手机版没有小鲸」），
+     「小白曦」当角色不许出现；
   2. OLD_DEFAULT_PERSONA / OLDER_DEFAULT_PERSONA 在册，两份旧内置原文原样并入升级迁移名单，
      isOldDefaultPersona 统一两路判定（全局 K_SYS + 会话副本），主人自己改过的人设不受影响；
   3. personaFor 的回落链没变：会话 → 全局 K_SYS → 内置 DEFAULT_PERSONA；
@@ -79,7 +80,7 @@ def body_ok(body, persona_has_bai):
     tail_ok = all(ln in body for ln in TAI_LINES) and KAOMOJI_TAIL in body
     if not tail_ok:
         return False
-    # 盘上两份旧原文的「人设：」行都不带「说话带旁白」半句（那半句只在新版 DEFAULT 与旧 EXPECTED 里）
+    # 盘上两份旧原文的「人设：」行都不带「说话带旁白」半句（那半句只在已删除的旧新版里留过）
     has_bai = "说话带旁白，旁白写在括号里" in body
     return has_bai == persona_has_bai
 
@@ -94,10 +95,10 @@ def main():
        cur is not None and cur.splitlines()[0] == "【PERSONA_LOAD】")
     ok("新版第 1 段 prose 在册（主人原文）", cur is not None and PROSE_1 in cur)
     ok("新版长相段 prose 在册（主人原文）", cur is not None and PROSE_2 in cur)
-    ok("身份行在册（含「说话带旁白，旁白写在括号里。」）",
-       cur is not None and "人设：鲸鱼娘、日常陪伴、傲娇甜心（黏人护主、嘴硬心软），简体中文口语短句，爱用颜文字但不刷屏，说话带旁白，旁白写在括号里。" in cur)
-    ok("口令行全尾保留",
-       cur is not None and all(ln in cur for ln in TAI_LINES) and KAOMOJI_TAIL in cur)
+    ok("身份行已删（主人令只留两段）",
+       cur is not None and "我的名字：小鱼。" not in cur and "对主人的称呼：主人。" not in cur)
+    ok("口令行已删（主人令只留两段）",
+       cur is not None and not any(ln in cur for ln in TAI_LINES) and KAOMOJI_TAIL not in cur)
     ok("手机版无小鲸角色句（妹妹小鲸不进手机版）",
        cur is not None and "妹妹" not in cur and "小鲸跟我是一族的" not in cur)
     ok("新版不把「小白曦」当成员提及", cur is not None and "小白曦" not in cur)

@@ -247,6 +247,11 @@ check("F7", 'validateThinking(base, model, keyFor(activeSession), thinkingFor(ac
       "顶栏文案按动态表 validate（不支持的存档落回默认、不显示错档）",
       "顶栏文案没走动态表")
 
+check("F8", "ThinkingSupport.GENERIC.options" not in probe
+      and "found == null || found.length == 0 ? null : found" in probe,
+      "探测无果存 null 不存 GENERIC 保底表（1.1.93 根治：防假「已探完」盖掉已知表丢最高档）",
+      "探测无果又拿保底表冒充结果，已知表会被盖掉")
+
 # ── E 空会话自动清理 ──
 blank = body_of("private static boolean isBlankDraft(Session s)")
 check("E1", "s.messages.length() == 0" in blank and 's.title.trim().isEmpty()' in blank

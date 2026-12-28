@@ -396,55 +396,83 @@ export async function detectSessionLevels(ep, fetchModel = fetch, opts = {}) {
  * 本表 > 方言保底。探测一旦有结果盖过本表，所以本表只在「探测不到」时生效，
  * 不会拿旧情报压住新事实。
  *
- * 表里只收官方一手文档写死的（引用日期 2026-12-28）：
+ * 表里只收官方一手文档写死的（引用日期 2026-12-28，2026-12-29 主人要求严检后
+ * 逐个重开官方模型页复核，下列修正以复核日为准）：
  *   · Meta Muse 家族（dev.meta.ai/docs/reasoning）：minimal/low/medium/high/
  *     xhigh/max，none 一律不支持（发了 400）。其中 muse-wonder-1.0、
  *     muse-spark-1.3、muse-ember-1.0/1.1 支持 max；muse-spark-1.1/1.2 与
  *     *-contributor 不支持 max（只到 xhigh）。
- *   · OpenAI（platform.openai.com/docs/guides/reasoning）：gpt-5 家族到
- *     xhigh；o3/o4-mini 只认 low/medium/high；o1 系列 low/medium/high；
- *     gpt-5.4 双拒 minimal。
- *     none 是否支持各版本不一（gpt-5.5 的 none 是正式档，gpt-6.1-sol 明文拒），
- *     保守起见这些家族表里不含 none/off——真支持 none 的用户可自配
- *     thinkingLevels 补上。
- *   · 【2026-12-28 主人追问补】gpt-5.6 系（官方 developers.openai.com/api/docs/
- *     models/gpt-5.6-sol，2026-12-28 取证）：none/low/medium/high/xhigh/max——
- *     **没有 minimal**，none 是正式档。故表里带 off+max、不带 minimal。
- *     gpt-6.3-astra：主人用的中转名，官方无此模型；Chat Completions 口径按
- *     同代保守处理，只到 xhigh、不给 minimal/max（宁可少列一档，降档链兜底）。
- *   · Claude Opus 5 系（官方 platform.claude.com/docs/build-with-claude/effort
- *     与 support.claude.com 思考设置，2026-12-28 取证）：low/medium/high/xhigh/max，
- *     且 Opus 5.5 **关思考直接 400**（官方明说禁用 thinking 会返错），故不含 off。
- *     智谱 glm 走 zai 开关方言（fieldsForLevel 已处理），模型名认 glm 前缀 →
- *     off/low/medium 不在此列；未知 openai 兼容模型回落保守集（见 sessionLevelsFor）。
+ *   · OpenAI 各官方模型页（developers.openai.com/api/docs/models/<model>，页面
+ *     原文 "Reasoning.effort supports:" 一行）：
+ *       gpt-5     = minimal/low/medium/high（无 none/xhigh/max）；
+ *       gpt-5.1   = none/low/medium/high；
+ *       gpt-5.2   = none/low/medium/high/xhigh；
+ *       gpt-5.4   = none/low/medium/high/xhigh（无 minimal；mini/nano 同页同表）；
+ *       gpt-5.4-pro = medium/high/xhigh；
+ *       gpt-5.5   = none/low/medium/high/xhigh（无 minimal）；
+ *       gpt-5.5-pro = medium/high/xhigh；
+ *       gpt-5.6   = none/low/medium/high/xhigh/max（无 minimal）；
+ *       gpt-6.1-sol = low/medium/high/xhigh/max（无 none/minimal）；
+ *       gpt-6.3-astra：Chat Completions 只到 xhigh（max 会 400，Responses 才有），
+ *                     本应用走 Chat Completions 故只列 low/medium/high/xhigh。
+ *     o 系列（o1/o3/o4-mini）：官方老指南口径只认 low/medium/high（模型页未单列
+ *     支持表），维持三档；gpt-5 / gpt-5-mini / gpt-5-nano 里 mini、nano 两页未
+ *     单列支持表，**不从 gpt-5 本名推**，落回放保底（见下方收窄注）。
+ *   · Claude（官方 platform.claude.com/docs/en/build-with-claude/thinking/
+ *     reference/configuration 逐模型表，2026-12-29 复核）：Opus 5.5 / Opus 5.6
+ *     的 "disabled" 列是 400 error（关思考直接 400），effort 全档 low..max →
+ *     表里不含 off。原 Opus 5（5.0）"disabled" 仅在 high 及以下 effort 可用
+ *     （条件式）——本表仍保守不列 off，免得用户在高档上点「关」吃 400。智谱 glm
+ *     走 zai 开关方言（fieldsForLevel 已处理），不在此表；未知 openai 兼容模型
+ *     回落保守集（见 sessionLevelsFor）。
  * 匹配是**模型名归一后精确/前缀**（去掉 vendor 前缀如 meta/、openai/，
  * 小写），不是主机匹配：同一模型名走哪家网关都认得；名字对不上就回落老口径。
  * 官方改档位的话改这一处即可；表只影响界面列哪几档，不拦截发出去的值
  * （值不被认时降档链照常兜底）。
  */
 const KNOWN_MODEL_LEVELS = [
-  /* Meta（官方 dev.meta.ai/docs/reasoning，2026-12-28 取证） */
+  /* Meta（官方 dev.meta.ai/docs/reasoning，2026-12-29 复核） */
   { re: /^muse-wonder-1\.0$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
   { re: /^muse-spark-1\.3$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
   { re: /^muse-spark-(1\.[12]|1\.3-contributor|1\.2-contributor)$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
   { re: /^muse-ember-1\.[01]$/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
-  /* OpenAI（官方 guides/reasoning，2026-12-28 取证；Chat Completions 口径只到 xhigh） */
-  /* 【2026-12-28 补·主人追问】gpt-5.6 系：官方 none/low/medium/high/xhigh/max，
-   * 无 minimal。须排在下面 gpt-5 宽口径之前截住它（否则会被误盖 minimal）。 */
+  /* OpenAI（官方模型页 developers.openai.com/api/docs/models/<model>，
+   * 2026-12-29 主人要求严检后逐页重开复核；每条带页面原文 "Reasoning.effort
+   * supports:" 的值。-pro 变体页单列 medium/high/xhigh，须排在同号本名前截住；
+   * 带日期快照后缀（-2026-03-05 等）靠 (-|$) 一并命中本名）。 */
+  { re: /^gpt-5\.4-pro(-|$)/, levels: ['medium', 'high', 'xhigh'] },
+  { re: /^gpt-5\.5-pro(-|$)/, levels: ['medium', 'high', 'xhigh'] },
   { re: /^gpt-5\.6(-|$)/, levels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
-  { re: /^gpt-5\.4(-|$)/, levels: ['low', 'medium', 'high', 'xhigh'] },
-  /* gpt-5 家族：gpt-5 / gpt-5.x / gpt-5-xxx（5.4/5.6 已被上面两条截住）。
-   * 【2026-12-28 收窄】原 /^gpt-5/ 会把 gpt-55、gpt-5x 这类不存在的命名误命中并多列
-   * minimal；收窄到 /^gpt-5(\.|-|$)/：gpt-5、gpt-5.x、gpt-5-xxx 仍命中，
-   * 误伤面只剩真实存在的 gpt-5 家族变体，代价由降档链兜底。 */
-  { re: /^gpt-5(\.|-|$)/, levels: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
-  /* 【2026-12-28 补】gpt-6.3-astra：主人表里的中转命名，官方无此模型，Chat
-   * Completions 口径保守：只到 xhigh，不给 minimal/max（少列比多列被 400 强，
-   * 降档链照常兜）。其余 gpt-6.x 若日后出现同样落未知保守集，不靠这条。 */
-  { re: /^gpt-6(\.|-|$)/, levels: ['low', 'medium', 'high', 'xhigh'] },
-  /* 【2026-12-28 补】Claude Opus 5 系（官方 effort 文档）：low/medium/high/xhigh/max；
-   * Opus 5.5 关思考返 400 → 不含 off。认 claude-opus-5 前缀（含 -5-5/-5-6 变体名）。 */
-  { re: /^claude-opus-5/, levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  /* 【2026-12-29 严检修正】gpt-5.4 本名/mini/nano 官方页都是
+   * none/low/medium/high/xhigh——旧表误藏了 off（none 是正式档），补回。 */
+  { re: /^gpt-5\.4(-|$)/, levels: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  /* 【2026-12-29 严检修正】gpt-5.5 本名官方页是 none/low/medium/high/xhigh
+   * ——旧表给的 minimal 是假档（官方双拒）、off 是真档却误藏了。 */
+  { re: /^gpt-5\.5(-|$)/, levels: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  { re: /^gpt-5\.2(-|$)/, levels: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  /* 【2026-12-29 严检修正】gpt-5.1 只到 high（官方页），旧宽口径多列了 xhigh。 */
+  { re: /^gpt-5\.1(-|$)/, levels: ['off', 'low', 'medium', 'high'] },
+  /* 【2026-12-29 严检修正】gpt-5 本名只到 high（官方页 minimal/low/medium/high）。
+   * 【收窄】旧宽口径 /^gpt-5(\.|-|$)/ 会把 gpt-5.3 这类没单页复核过的子版本、
+   * 以及 gpt-5-mini/nano（其页面未单列支持表）一并误盖本表。注意别写成
+   * /^gpt-5(-|$)/——那同样会误命中 gpt-5-mini。现在只认本名与带日期快照的本名
+   * （gpt-5-2025-08-07 式）；其余未复核子版本**返回 null 落回保底集**（保底是
+   * 宁可多列、靠降档链兜底的保守集；拿没单页核过的版本冒充官方表才是错的）。
+   * 手机版同口径（本名 equals 或 gpt-5-202 前缀）。 */
+  { re: /^gpt-5(-202|$)/, levels: ['minimal', 'low', 'medium', 'high'] },
+  /* 【2026-12-29 严检修正】gpt-6.1-sol 官方页：low/medium/high/xhigh/max（无
+   * none/minimal）；须排在下面 gpt-6 宽口径之前截住。 */
+  { re: /^gpt-6\.1-sol(-|$)/, levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  /* 【2026-12-28 补·12-29 复核保留】gpt-6.3-astra：官方指南明说 Chat Completions
+   * 口径只认 low/medium/high/xhigh（max 只在 Responses API），本应用走
+   * Chat Completions 故不列 max/off/minimal（少列比多列被 400 强，降档链兜底）。
+   * 【收窄】旧 /^gpt-6(\.|-|$)/ 把 6.1-sol 等都误盖成这张四档表；现收窄到本名，
+   * 其余 gpt-6.x 未逐页复核者落回放（返 null 走保底），不硬盖。 */
+  { re: /^gpt-6\.3-astra(-|$)/, levels: ['low', 'medium', 'high', 'xhigh'] },
+  /* 【2026-12-28 补·12-29 复核保留】Claude Opus 5.5/5.6（官方 thinking 配置逐模型表）：
+   * "disabled" 列 400 error → 不含 off；effort 五档 low..max。认 claude-opus-5-5/
+   * 5-6（点号版 claude-opus-5.5 同理归一后是 5.5，靠 (-|$) 命中）。 */
+  { re: /^claude-opus-5[.-][56](-|$)/, levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
   /* o 系列：o1 / o1-mini / o3 / o3-mini / o4-mini —— 第 3 位可能是 -（o4-mini）或结尾，
    * 所以不能只用 /^o[134](-|$)/（那会把 o4-mini 漏掉回落全档）；认 o1/o3/o4 前缀，
    * o1/o3/o4-mini 这几个号的档位官方就只有 low/medium/high（同上，宽前缀的误伤由降档链兜）。 */

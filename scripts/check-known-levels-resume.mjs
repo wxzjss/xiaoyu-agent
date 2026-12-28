@@ -52,13 +52,17 @@ check('muse-spark-1.2 只到 xhigh（无 max）', spark12 && !spark12.includes('
 const wonder = T.knownModelLevels({ model: 'muse-wonder-1.0' });
 check('muse-wonder-1.0 含 max', wonder && wonder.includes('max'));
 
-/* knownModelLevels：OpenAI 家族 */
+/* knownModelLevels：OpenAI 家族（官方页逐个复核，2026-12-29）
+ * gpt-5.4 本名/mini/nano 官方页都是 none/low/medium/high/xhigh，无 minimal 有 off。 */
 const g54 = T.knownModelLevels({ model: 'gpt-5.4' });
-check('gpt-5.4 无 minimal', g54 && !g54.includes('minimal') && g54.includes('low'));
+check('gpt-5.4 → off/low/medium/high/xhigh（无 minimal，有 off）', JSON.stringify(g54) ===
+  JSON.stringify(['off', 'low', 'medium', 'high', 'xhigh']), JSON.stringify(g54));
 const g54x = T.knownModelLevels({ model: 'gpt-5.4-2026-01' });
-check('gpt-5.4-*（带后缀）同样无 minimal', g54x && !g54x.includes('minimal'));
+check('gpt-5.4-*（带后缀）同样无 minimal 有 off', g54x && !g54x.includes('minimal') && g54x.includes('off'));
+/* gpt-5.5 本名官方页 none/low/medium/high/xhigh——无 minimal（旧表给 minimal 是错的）。 */
 const g55 = T.knownModelLevels({ model: 'gpt-5.5' });
-check('gpt-5.5 含 minimal 不含 off/max', g55 && g55.includes('minimal') && !g55.includes('off') && !g55.includes('max'));
+check('gpt-5.5 → off/low/medium/high/xhigh（无 minimal/max）', JSON.stringify(g55) ===
+  JSON.stringify(['off', 'low', 'medium', 'high', 'xhigh']), JSON.stringify(g55));
 const o4 = T.knownModelLevels({ model: 'o4-mini' });
 check('o4-mini → low/medium/high 三档', JSON.stringify(o4) === JSON.stringify(['low', 'medium', 'high']), JSON.stringify(o4));
 const o3 = T.knownModelLevels({ model: 'o3-mini' });
@@ -79,6 +83,26 @@ check('claude-opus-5-5 → low/medium/high/xhigh/max（无 off，关思考官方
   JSON.stringify(['low', 'medium', 'high', 'xhigh', 'max']), JSON.stringify(cop));
 check('gpt-55 不再被宽前缀误命中（known=null）', T.knownModelLevels({ model: 'gpt-55' }) === null);
 check('gpt-5x 不再被宽前缀误命中（known=null）', T.knownModelLevels({ model: 'gpt-5x' }) === null);
+/* 【2026-12-29 主人要求严检·逐官方页复核后】gpt-5.1/5.2/5 本名 + pro 分家 + gpt-6.1-sol + 收窄回归 */
+check('gpt-5.1 → off/low/medium/high（只到 high）', JSON.stringify(T.knownModelLevels({ model: 'gpt-5.1' })) ===
+  JSON.stringify(['off', 'low', 'medium', 'high']), JSON.stringify(T.knownModelLevels({ model: 'gpt-5.1' })));
+check('gpt-5.2 → off/low/medium/high/xhigh', JSON.stringify(T.knownModelLevels({ model: 'gpt-5.2' })) ===
+  JSON.stringify(['off', 'low', 'medium', 'high', 'xhigh']));
+check('gpt-5 本名 → minimal/low/medium/high（只到 high）', JSON.stringify(T.knownModelLevels({ model: 'gpt-5' })) ===
+  JSON.stringify(['minimal', 'low', 'medium', 'high']));
+check('gpt-5-2025-08-07 日期快照同本名表', JSON.stringify(T.knownModelLevels({ model: 'gpt-5-2025-08-07' })) ===
+  JSON.stringify(['minimal', 'low', 'medium', 'high']));
+check('gpt-5-mini 未单页复核 → null 落保底（不盖本名表）', T.knownModelLevels({ model: 'gpt-5-mini' }) === null);
+check('gpt-5.3 未单页复核 → null 落保底', T.knownModelLevels({ model: 'gpt-5.3' }) === null);
+check('gpt-5.4-pro → medium/high/xhigh（pro 分家、无 off）', JSON.stringify(T.knownModelLevels({ model: 'gpt-5.4-pro' })) ===
+  JSON.stringify(['medium', 'high', 'xhigh']));
+check('gpt-5.5-pro → medium/high/xhigh（pro 分家、无 off）', JSON.stringify(T.knownModelLevels({ model: 'gpt-5.5-pro' })) ===
+  JSON.stringify(['medium', 'high', 'xhigh']));
+check('gpt-6.1-sol → low/medium/high/xhigh/max（无 off/minimal）', JSON.stringify(T.knownModelLevels({ model: 'gpt-6.1-sol' })) ===
+  JSON.stringify(['low', 'medium', 'high', 'xhigh', 'max']));
+check('claude-opus-5.5 点号名同表', JSON.stringify(T.knownModelLevels({ model: 'claude-opus-5.5' })) ===
+  JSON.stringify(['low', 'medium', 'high', 'xhigh', 'max']));
+check('claude-opus-5（5.0 条件式关思考）→ null 落保底（不硬盖无 off 表）', T.knownModelLevels({ model: 'claude-opus-5' }) === null);
 /* 未知模型 openai 方言回落：保守集，不含 minimal/max（1.1.92 收窄，不再全档） */
 const unk = idsOfSafe(T, { model: 'some-unknown-model', baseURL: 'https://relay.example/v1' });
 function idsOfSafe(T2, ep) { return T2.sessionLevelsFor(ep).map((l) => l.id); }

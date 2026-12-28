@@ -78,8 +78,8 @@ ok("第一项走 openWithOtherApp（FileProvider 同一条路）", "if (which ==
 ok("保存到相册仍在第二项、保存到手机本地仍在第三项", "else if (which == 1) saveImageToGallery(f, label);" in sm and "else exportImageFile(f, label);" in sm)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.92", "versionName '1.1.92'" in gradle)
-ok("手机 versionCode 118", "versionCode 118" in gradle)
+ok("手机版本号 1.1.93", "versionName '1.1.93'" in gradle)
+ok("手机 versionCode 119", "versionCode 119" in gradle)
 
 print()
 if fails:

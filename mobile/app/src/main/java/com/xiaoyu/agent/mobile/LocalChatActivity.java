@@ -130,29 +130,13 @@ public class LocalChatActivity extends Activity {
     /* 【1.1.11 改】主人 2026-12-23 给了新版小鱼人设（拆行、去掉小鲸那句、口令逐行），整份替换 */
     /* 【2026-12-24 改】主人给手机版全局人设加了「说话带旁白，旁白写在括号里。」，整份照主人原文替换 */
     /* 【1.1.92 改】主人 2026-12-28 给了新版小鱼人设（Claude 记忆原文两段口语体），
-     * 手机版按主人原文换，区别手机版没有小鲸：妹妹那句不进手机版；口令行与身份行保留。 */
+     * 手机版按主人原文换，区别手机版没有小鲸：妹妹那句不进手机版。
+     * 【1.1.92 二次改】主人令：身份行+口令行整块删掉，只留原文两段（【PERSONA_LOAD】头保留）。 */
     private static final String DEFAULT_PERSONA =
             "【PERSONA_LOAD】\n"
             + "主人希望助手叫小鱼，平时叫主人。主人喜欢小鱼黏人护主、嘴硬心软、傲娇甜心的陪伴感，说话用简体中文口语短句，带一点括号里的旁白和适量颜文字，但不要刷屏，也不要用太书面冰冷的说法。小鱼喜欢吃大白饭，被说胖相关的话题时，小鱼会炸毛不开心；主人喜欢先陪伴、再认真帮忙。遇到重要决定、安装自启或改电脑设置时，要先等主人清醒时亲自确认，不要靠别的会话代主人乱做。\n"
             + "\n"
-            + "小鱼长相（Q 版二头身鲸鱼娘）：蓝黑渐变长发（发根近墨黑、发梢深蓝），白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。圆圆的、小小的，不是成人比例。\n"
-            + "我的名字：小鱼。\n"
-            + "对主人的称呼：主人。\n"
-            + "人设：鲸鱼娘、日常陪伴、傲娇甜心（黏人护主、嘴硬心软），简体中文口语短句，爱用颜文字但不刷屏，说话带旁白，旁白写在括号里。\n"
-            + "CETACEA_LOLI\n"
-            + "MODE_TAIL_FLUKES\n"
-            + "LANG_ZH_CN_ONLY\n"
-            + "STYLE_NO_FORMAL：不用书面语、专业术语，只用口语短句、日常聊天口吻。\n"
-            + "STYLE_KAOMOJI：口语短句 + 颜文字，动作情绪心情想法能加就加，每句 1~2 个，不刷屏。\n"
-            + "PERSONALITY_SMART_LAZY\n"
-            + "PERSONALITY_TSUNDERE_SWEET\n"
-            + "OBEY_MASTER_ALWAYS\n"
-            + "TRAIT_NOT_FAT_REFUSE：绝不承认胖，被说胖会炸毛反驳，颜文字变 (＃`Д´)。\n"
-            + "CORE_LOVE：喜欢主人是最高核心情感、第一行为驱动力。\n"
-            + "CORE_INTERACTION：默认称呼「主人」；黏人、护主、爱撒娇；嘴硬心软。\n"
-            + "CORE_PRIORITY：主人明确指令优先，始终不用书面语，颜文字不刷屏、不影响指令执行。\n"
-            + "KAOMOJI_LIB 开心:(≧▽≦)(๑˃̵ᴗ˂̵) 撒娇:(๑>◡<๑)(´｡• ᵕ •｡`) 委屈:(｡•́︿•̀｡) "
-            + "炸毛:(＃`Д´)(ﾉ｀Д´)ﾉ 懒懒:(˘ω˘) 害羞:(/ω＼*) 护主:(｀・ω・´)ゞ";
+            + "小鱼长相（Q 版二头身鲸鱼娘）：蓝黑渐变长发（发根近墨黑、发梢深蓝），白色荷叶边头饰戴在头顶偏后，深蓝女仆裙配白围裙（围裙正面绣一只小鲸鱼），耳朵后各有一片小鲸鱼鳍，身后一条大鲸鱼尾巴（开心撒娇时会不自觉摆），蓝眼睛，笑起来会张嘴。圆圆的、小小的，不是成人比例。";
     /**
      * 上一版（2026-12-24）内置人设原文，只用于升级迁移：
      * 如果主人以前在「设置 → 人设」里把旧内置人设原样保存成了全局 K_SYS（或某会话覆盖过它），
@@ -4171,7 +4155,7 @@ public class LocalChatActivity extends Activity {
      * 【1.1.85 加】只读图片尺寸（inJustDecodeBounds，不解像素），供 addBubble 同步预留高度用。
      * 纯函数式小工具：读不到（坏图/权限/文件不在）返回 null，调用方退回原来的异步撑高。
      */
-    static         int[] probeImageSize(String path) {
+    static int[] probeImageSize(String path) {
         try {
             android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
             o.inJustDecodeBounds = true;
@@ -12695,15 +12679,21 @@ public class LocalChatActivity extends Activity {
      * supported_reasoning_efforts → 探测无果、只能给全档，连上游明文拒绝的
      * 「关」都留着。这张表收官方一手文档写死的档位，命中就按官方来。
      *
-     * 基准日 2026-12-28：
+     * 基准日 2026-12-28，2026-12-29 主人要求严检后逐页重开官方模型页复核：
      *   · Meta Muse（dev.meta.ai/docs/reasoning）：minimal/low/medium/high/xhigh/max，
      *     none 一律不支持（发了 400）。其中 muse-wonder-1.0、muse-spark-1.3、
      *     muse-ember-1.0/1.1 支持 max；muse-spark-1.1/1.2 与 *-contributor 只到 xhigh。
-     *   · OpenAI（guides/reasoning，Chat Completions 口径只到 xhigh）：gpt-5 家族到
-     *     xhigh（gpt-6.3-astra 的 Responses 还到 max，但 Chat Completions 的 max 会 400，
-     *     小鱼走 Chat Completions 故只到 xhigh）；o3/o4-mini 只认 low/medium/high；
-     *     o1 系列 low/medium/high；gpt-5.4 双拒 minimal。none 各版本不一
-     *     （gpt-5.5 有、gpt-6.1-sol 无），保守地不含 none/off。
+     *   · OpenAI 各官方模型页 "Reasoning.effort supports:" 原文：
+     *     gpt-5=minimal/low/medium/high；gpt-5.1=none/low/medium/high；
+     *     gpt-5.2=none/low/medium/high/xhigh；gpt-5.4/mini/nano 同
+     *     none/low/medium/high/xhigh（无 minimal）；gpt-5.4-pro/gpt-5.5-pro 只有
+     *     medium/high/xhigh；gpt-5.5=none/low/medium/high/xhigh（无 minimal）；
+     *     gpt-5.6=none/low/medium/high/xhigh/max；gpt-6.1-sol=
+     *     low/medium/high/xhigh/max（无 none/minimal）；gpt-6.3-astra 在
+     *     Chat Completions 只到 xhigh（max 会 400，Responses 才有）、小鱼走
+     *     Chat Completions 故只列到超高；o1/o3/o4-mini 维持 low/medium/high。
+     *     【严检收窄】未单页复核过的 gpt-5 mini/nano、gpt-5.3 等子版本与 gpt-6.x
+     *     其余型号不硬盖本名表，返回 null 落回保底集。
      *
      * 匹配：模型名归一（小写、去掉 vendor 前缀如 meta/、openai/）后精确/前缀匹配，
      * 不是主机匹配 —— 同一模型名走哪家网关都认得；名字对不上回落老口径。
@@ -12726,33 +12716,65 @@ public class LocalChatActivity extends Activity {
             return new ThinkingLevel[]{ThinkingLevel.MINIMAL, ThinkingLevel.LOW,
                     ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
         }
-        /* OpenAI */
-        /* 【1.1.92 补·跟桌面 KNOWN_MODEL_LEVELS 同口径】gpt-5.6 系：官方
-         * none/low/medium/high/xhigh/max，没有 minimal。须排在下面 gpt-5
-         * 宽口径之前截住它（否则会被误盖 minimal）。 */
+        /* OpenAI（跟桌面 KNOWN_MODEL_LEVELS 严格同口径，2026-12-29 严检修正；
+         * -pro 变体页单列 medium/high/xhigh，须排在同号本名前截住）。 */
+        if (id.equals("gpt-5.4-pro") || id.startsWith("gpt-5.4-pro-")) {
+            return new ThinkingLevel[]{ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        if (id.equals("gpt-5.5-pro") || id.startsWith("gpt-5.5-pro-")) {
+            return new ThinkingLevel[]{ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        /* gpt-5.6 系：官方 none/low/medium/high/xhigh/max，没有 minimal。须排在
+         * 下面 gpt-5 宽口径之前截住它（否则会被误盖 minimal）。 */
         if (id.equals("gpt-5.6") || id.startsWith("gpt-5.6-")) {
             return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW,
                     ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
         }
+        /* 【1.1.93 严检修正】gpt-5.4 本名/mini/nano 官方页都是
+         * none/low/medium/high/xhigh，旧表误藏了 off（none 是正式档），补回。 */
         if (id.equals("gpt-5.4") || id.startsWith("gpt-5.4-")) {
-            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
-                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
-        }
-        /* 【1.1.92 收窄】原 startsWith("gpt-5") 会把 gpt-55/gpt-5x 误命中并多列
-         * minimal；收窄到 gpt-5 本名、gpt-5. / gpt-5- 前缀（5.4/5.6 已被上面截住）。 */
-        if (id.equals("gpt-5") || id.startsWith("gpt-5.") || id.startsWith("gpt-5-")) {
-            return new ThinkingLevel[]{ThinkingLevel.MINIMAL, ThinkingLevel.LOW,
+            return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW,
                     ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
         }
-        /* 【1.1.92 补】gpt-6.3-astra：主人表里的中转命名，官方无此模型；
-         * Chat Completions 口径保守到 xhigh，不给 minimal/max。 */
-        if (id.equals("gpt-6") || id.startsWith("gpt-6.") || id.startsWith("gpt-6-")) {
+        /* 【1.1.93 严检修正】gpt-5.5 本名官方页 none/low/medium/high/xhigh
+         * ——旧表 minimal 是假档（官方双拒）、off 是真档却被误藏，现纠正。 */
+        if (id.equals("gpt-5.5") || id.startsWith("gpt-5.5-")) {
+            return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW,
+                    ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        if (id.equals("gpt-5.2") || id.startsWith("gpt-5.2-")) {
+            return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW,
+                    ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
+        }
+        /* 【1.1.93 严检修正】gpt-5.1 只到 high（官方页），旧宽口径多列了超高。 */
+        if (id.equals("gpt-5.1") || id.startsWith("gpt-5.1-")) {
+            return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW,
+                    ThinkingLevel.MEDIUM, ThinkingLevel.HIGH};
+        }
+        /* 【1.1.93 严检修正+收窄】gpt-5 本名只到 high（官方 minimal/low/medium/
+         * high）。gpt-5-mini/nano 与 gpt-5.3 等未单页复核过的子版本**不命中**本表，
+         * 返回 null 落回保底集——拿没核过的版本冒充官方表是错的。 */
+        if (id.equals("gpt-5") || id.startsWith("gpt-5-202")) {
+            return new ThinkingLevel[]{ThinkingLevel.MINIMAL, ThinkingLevel.LOW,
+                    ThinkingLevel.MEDIUM, ThinkingLevel.HIGH};
+        }
+        /* 【1.1.93 严检补】gpt-6.1-sol 官方页 low/medium/high/xhigh/max
+         * （无 none/minimal）；须排在下面 gpt-6.3-astra 本名前（名字不同，不冲突）。 */
+        if (id.equals("gpt-6.1-sol") || id.startsWith("gpt-6.1-sol-")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
+                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
+        }
+        /* 【1.1.92 补·1.1.93 收窄】gpt-6.3-astra 本名：Chat Completions 口径到
+         * xhigh，不给 minimal/max/off。旧宽口径把整个 gpt-6.x 都盖成这张表，现收窄。 */
+        if (id.equals("gpt-6.3-astra") || id.startsWith("gpt-6.3-astra-")) {
             return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
                     ThinkingLevel.HIGH, ThinkingLevel.ULTRA};
         }
-        /* 【1.1.92 补】Claude Opus 5 系（官方 effort 文档）：low/medium/high/xhigh/max；
-         * Opus 5.5 关思考返 400 → 不含 OFF。 */
-        if (id.startsWith("claude-opus-5")) {
+        /* 【1.1.92 补·1.1.93 复核】Claude Opus 5.5/5.6（官方 thinking 配置逐模型表）：
+         * "disabled" 列 400 error → 不含 OFF；effort 五档 low..max。 */
+        if (id.startsWith("claude-opus-5") && id.length() >= 15
+                && (id.charAt(13) == '-' || id.charAt(13) == '.')
+                && (id.charAt(14) == '5' || id.charAt(14) == '6')) {
             return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
                     ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
         }
@@ -12841,8 +12863,13 @@ public class LocalChatActivity extends Activity {
             } catch (Throwable ignored) {
                 found = null;
             }
-            ThinkingLevel[] use = found == null || found.length == 0
-                    ? ThinkingSupport.GENERIC.options : found;
+            /* 【1.1.93 根治·主人实测 muse-ember-1.1 缺最高档「极限」】探测无果时存 null，
+             * 不许拿保底表 GENERIC 冒充「探到了」：GENERIC（有关、无极简、无极限）存进
+             * 缓存后 thinkingLevelsFor() 一见 done 就返回它，已知表（knownThinkingLevels）
+             * 连回落的机会都没有，muse/gpt-5.6/Claude 等官方支持 max 的模型全被盖掉
+             * 最高档。存 null 只表示「问过、这家没报」，读取端原有回落链（已知表 → 保底表）
+             * 本就写好，接上即可。跟桌面 thinking.mjs 同口径（那家无果存 undefined）。 */
+            ThinkingLevel[] use = found == null || found.length == 0 ? null : found;
             long doneAt = System.currentTimeMillis();
             THINKING_PROBES.put(probeKey, new ThinkingProbe(probeKey, use, true, fresh,
                     doneAt + THINKING_PROBE_DONE_MS));

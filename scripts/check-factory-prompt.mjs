@@ -64,12 +64,10 @@ const stripLocal = (x) => {
      * 主人把「【同族】小鲸跟我是一族的」补成了「小鲸、**鲸鱼娘**跟我是一族的」，
      * 就这 4 个字，让两条断言一起飘红 —— 而代码一个字节都没错。
      *
-     * 边界：从 `- 我的名字：` 开头那行起，到下一个 `【` 块为止。
-     * 判据用「以 `- ` 开头且含『我的名字』」而不是行号 —— 人设长度会变。
-     * 【2026-12-28 补】新版人设（主人原文两段 prose）身份行是
-     * 「我的名字：小鱼，我是个鲸鱼娘。」（无 `- ` 项目符号），旧判据认不到，
-     * 整段人设会被当作出厂正文逐字节比对 —— 改判据认「我的名字：」行首。 */
-    if (/^(-\\s*)?我的名字：/.test(line)) { mode = 5; continue; }
+     * 【2026-12-29 主人令】身份行+口令行整块已删（「只用那部分人设就行」），
+     * 人设正文只剩原文两段，不再有「我的名字：」行 —— 改认【PERSONA_LOAD】头起跳；
+     * 老判据一并认，防旧快照/旧机器残留误跳。 */
+    if (/^(【PERSONA_LOAD】|(-\s*)?我的名字：)/.test(line)) { mode = 5; continue; }
     /* 【2026-11-22 加·「记忆本子」也是本机数据】
      * 这一块来自 <数据目录>/.state/memory/<会话>.md，是主人这台机器聊出来的，
      * 而且里面还写着绝对路径（C:/Users/35453/...）。换台机器必然不一样。
@@ -140,8 +138,10 @@ t.ok('出厂底线条数与代码一致（当前 ' + DEFAULT_SETTINGS.bottomLine
 t.ok('出厂每条底线都在快照里', DEFAULT_SETTINGS.bottomLines.every((x) => snap.includes(String(x).slice(0, 12))));
 t.ok('出厂提示词里不再有安全词说明（2026-11-14 主人钦点删除）', !String(DEFAULT_SETTINGS.safeWordNote).trim() && !snap.includes('【主人说这几个词的时候，换一种说话方式】'));
 t.ok('出厂人设正文在快照里', (() => {
-  const f = fs.readFileSync(path.join(ROOT, 'persona', 'xiaoyu.md'), 'utf8').trim();
-  return snap.includes(f.slice(0, 40));
+  /* 人设文件在 Windows 上可能是 CRLF，快照是 LF；前 40 字正好跨过首行换行，
+   * 不归一化就会假红（2026-12-29 实测）。逐行那条本来就归一了，所以它一直绿。 */
+  const f = fs.readFileSync(path.join(ROOT, 'persona', 'xiaoyu.md'), 'utf8').replace(/\r\n/g, '\n').trim();
+  return snap.replace(/\r\n/g, '\n').includes(f.slice(0, 40));
 })());
 /* 【2026-11-28 加·补上「跳过人设块」留下的缺口】
  *

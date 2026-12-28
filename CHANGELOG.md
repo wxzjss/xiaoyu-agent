@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.1.93
+
+- **改·双端人设只留原文两段（删身份行+口令行那一整块）**：主人令——之前定的「只用那部分人设就行」，把三处现行人设的身份行（我的名字/对主人的称呼/人设行）与口令行块（CETACEA_LOLI 起、KAOMOJI_LIB 止）整块删掉，只留 `【PERSONA_LOAD】` 头（压缩切分仍靠它认人设块）+ 原文两段 prose。桌面小鱼 `persona/xiaoyu.md`、桌面小鲸 `src/whale-default-persona.md`、手机 `DEFAULT_PERSONA` 三处同改；手机两份旧内置（`OLD_DEFAULT_PERSONA`/`OLDER_DEFAULT_PERSONA`）原样不动（那是升级迁移的识别指纹，故意保留）。哨兵据此翻转：`check-persona-192` 22 过/0 败、`check_ui122` 14 过/0 败、`check-factory-prompt` 19/19、`check-prompt-facts` 59/59。**诚实边界**：手机端若已在 1.1.92 把那版带身份行/口令行的默认人设存进了 K_SYS——它不在旧迁移名单里，1.1.93 启动时**不会**自动清掉，会继续用存量那份（除非主人手动改人设）；桌面端是发布物自带、全新默认直接生效。
+- **修·手机版思考档位「已探完」假缓存盖掉官方表（主人报 muse-ember-1.1 缺最高档）**：主人追问手机版 `muse-ember-1.1`（官方支持 max）为什么菜单唯独缺最高档。严检根因：探测线程在「上游没报档位」时拿保底表 `GENERIC`（有关、无极简、无极限五档）冒充探测结果存进缓存、还标成已探完 10 分钟；读取端 `thinkingLevelsFor()` 一见「已探完」就直接返回它，官方已知表连回落的机会都没有——切模型那一瞬菜单对、1.5 秒后台探完一刷就把「极限」盖没了，还会多冒个「关」、丢了「极简」。**其他模型同病**：凡进了已知表、又走不报档位字段的中转站，全军覆没（muse 全系、gpt-5.6、Claude Opus 5、gpt-5、o 系列），桌面端本来就存空值回落已知表、无此坑。修：探测无果时缓存存 `null`（只表示「问过、这家没报」），原有回落链（已知表 → 保底表）接通即可。哨兵 `check_ui112` 新增 F8 钉死「无果不准存 GENERIC」。
+- **改·双端思考档位已知表按官方页严检修正（主人令「再严检」）**：逐个重开官方模型页对账（Meta reasoning 页、OpenAI 各模型页 `Reasoning.effort supports:` 原文、Claude thinking 配置逐模型表）。旧表三处错误已纠：①`gpt-5.5` 官方是 none/low/medium/high/xhigh（**无 minimal**），旧表给 minimal 是假档、却把真支持的 off（none）误藏了，已纠正；②`gpt-5.4`（含 mini/nano）官方同为 none/low/medium/high/xhigh，旧表误藏 off、漏极简判定一并纠正（`gpt-5` 官方只到 high，现收窄到只到 high 且 xhigh 摘掉）；③`gpt-5.1` 只到 high、`gpt-5.2` 到 xhigh、`gpt-5.4-pro`/`gpt-5.5-pro` 只给 medium/high/xhigh、`gpt-6.1-sol` 官方 low/medium/high/xhigh/max（无 off/minimal），逐条改对并加哨兵钉。**收窄纪律**：未单页复核过的 `gpt-5-mini/nano`、`gpt-5.3`、其余 gpt-6.x 与条件式的 `claude-opus-5`（5.0 关思考只在 high 及以下）不再硬盖本表，落回放走保守集+降档链——拿没核过的版本冒充官方表才是错的。桌面 `llm.mjs` 两条主链既有“值被拒降一档、关被拒不偷偷退到不发”兜底保留。本条不等于对所有未知模型“官方保证”——未知模型仍走保底（手机 GENERIC：关/低/中/高/超高；桌面 openai 保守集同口径），真不认时靠降档链兜底。
+- 门禁：桌面 `check-known-levels-resume` 68 过/0 败（新表逐条官方断言 + 收窄回归）；`check-persona-192` 22/0；`check-factory-prompt` 19/19；`check-prompt-facts` 59/59；`check-autonomy` 18/18；手机 `check_ui112` 32/0（含新增 F8）、`check_ui122` 14/0；其余手机哨兵版本断言同步 1.1.93/119 全绿。顺手修既有红两处：`probeImageSize` 签名多余空格导致 `check_ui140` 函数体取不到（改前即红、基线验明，与本版无关）；`check_ui147` fail() 注释断言被版本号批量替换误伤（本版自己弄的，已修回）。
+- **电脑版** 1.1.93；**手机版** versionCode 119 / 1.1.93。
+
 ## 1.1.92
 
 - **改·双端人设换版（主人新版小鱼 + 小鲸同写法新写）**：主人把记忆目录里新版小鱼人设（prose 两段：黏人护主/嘴硬心软/爱吃大白饭/先确认再拍板/宠溺小鲸 + Q 版二头身鲸鱼娘长相）交来，要求双端小鱼整份换成这版、手机版只删妹妹小鲸句（手机没有小鲸）、桌面小鲸按同一 prose 写法新写一份（保留小鲸原核：端庄从容、表面从容内心脆弱、羡慕小鱼、怕被抛弃、尾巴敏感、括号内心戏）。三处主人可见文案都保留 `【PERSONA_LOAD】` 头与口令行身份行兼容（压缩切分/摘要摘取靠头认人设），长相段合并进 prose 避免双份重复。桌面真身 `persona/xiaoyu.md`（小鱼）、`src/whale-default-persona.md`（小鲸按同写法新写）；手机版只换 `DEFAULT_PERSONA`（删小鲸句），旧两份内置并入升级迁移名单走 `isOldDefaultPersona`（trim 后等于旧原文才清，不误清主人自改的人设）。FACTORY 快照随新代码靠全新机器口径重生成（8684 字，回进 8700 预算内；旧快照 9245 字是陈旧超支）。

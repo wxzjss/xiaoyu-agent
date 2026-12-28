@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-check_ui147.py — 1.1.92 手机版三修：DevKit ecj 补 rt.jar / 长会话滚动按离底距离还原 / 流式增量 append
+check_ui147.py — 1.1.93 手机版三修：DevKit ecj 补 rt.jar / 长会话滚动按离底距离还原 / 流式增量 append
 
 主人三条原话：
   ① 手机版小鱼：「DevKit 跑 ecj 时缺 JDK bootclasspath。android.jar 不全，得随工具链带一份
@@ -20,11 +20,11 @@ check_ui147.py — 1.1.92 手机版三修：DevKit ecj 补 rt.jar / 长会话滚
      进程内崩栈存根 crashedProcHint 拼到子进程输出头；fail() 注释纠偏（faile 拼写、
      「不截尾」改准口径）；类头注释来源补 rt.jar。
   ② ScrollMark 改存 gap + renderedStart；rememberScroll() 统一记；
-     finishRender 用离底距离还原；版本哨兵随版（1.1.92 / versionCode 118 时绿）。
+     finishRender 用离底距离还原；版本哨兵随版（1.1.93 / versionCode 119 时绿）。
   ③ renderLiveSeg：纯追加且无代码围栏时走 append（增量尾巴），否则整段 setText；
      占位「思考中…」排除在 append 外；bubbleShown 存原文注释钉死。
 
-取证口径同 check_ui146：strip_comments + body_of。版本断言按当前版（升 1.1.92 后跑绿）。
+取证口径同 check_ui146：strip_comments + body_of。版本断言按当前版（升 1.1.93 后跑绿）。
 升版前跑本哨兵只红版本两条属正常（与 check_ui128 同口径）。
 """
 import io, re, sys, os
@@ -134,8 +134,8 @@ ok("renderLiveSeg 非 append 路退回整段 setText", "cur.bubbles.get(i).setTe
 ok("renderLiveSeg bubbleShown 存原文注释钉死", "bubbleShown 存的 _prevShown 是上次的 part 原文" in raw)
 
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.92", "versionName '1.1.92'" in gradle)
-ok("versionCode 118", "versionCode 118" in gradle)
+ok("版本号 1.1.93", "versionName '1.1.93'" in gradle)
+ok("versionCode 119", "versionCode 119" in gradle)
 
 print()
 if fails:

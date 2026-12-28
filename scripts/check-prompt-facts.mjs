@@ -139,8 +139,10 @@ for (const k of ['SAFE_MODE_FALLBACK', 'PERSONA_WORD', 'safeMode', 'safeWord', '
 }
 
 // ── 8. 出厂文件没被回退成旧版 ──────────────────────────────────────
+// 【2026-12-29 主人令】身份行+口令行整块已删，只留原文两段；定稿判据改认两段 prose 主干。
 const xiaoyu = fs.readFileSync(path.join(ROOT, 'persona', 'xiaoyu.md'), 'utf8');
-t.ok('出厂人设是定稿（含「对主人的称呼」）', xiaoyu.includes('对主人的称呼：主人'));
+t.ok('出厂人设是新版定稿（原文两段）', xiaoyu.includes('主人希望助手叫小鱼，平时叫主人。') && xiaoyu.includes('小鱼长相（Q 版二头身鲸鱼娘）'));
+t.ok('出厂人设身份行+口令行已删（主人令只留两段）', !xiaoyu.includes('对主人的称呼：主人') && !xiaoyu.includes('CETACEA_LOLI'));
 /**
  * 【2026-12-26 改·2026-1.1.11 新版人设的头就是 【PERSONA_LOAD】】
  *

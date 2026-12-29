@@ -37,8 +37,8 @@ chk("completeTurn 兜底摘 turn.rowViews", "for (View rv : new java.util.ArrayL
 
 # ③ 版本
 g = io.open(GRADLE, encoding="utf-8").read()
-chk("versionName 1.1.103", "versionName '1.1.103'" in g)
-chk("versionCode 129", "versionCode 129" in g)
+chk("versionName 1.1.104", "versionName '1.1.104'" in g)
+chk("versionCode 130", "versionCode 130" in g)
 
 print("----")
 print("FAILURES: %d" % len(fails))

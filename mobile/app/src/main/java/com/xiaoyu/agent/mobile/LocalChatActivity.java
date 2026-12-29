@@ -13708,6 +13708,10 @@ public class LocalChatActivity extends Activity {
                 return t;
             });
     private boolean draftRecovered;
+    /* 【1.1.104】草稿代次：收尾清草稿时自增；晚到的节流写（动画吐字期间）
+     * 捕获的代次若不是当前代次就不再写文件，杜绝「清掉之后同轮全文又被回写成新草稿」——
+     * 那是切后台过久、进程被回收后整轮重播一遍的根。 */
+    private volatile long draftGen = 0L;
 
     private java.io.File draftFile() {
         return new java.io.File(getFilesDir(), "chat-draft.json");
@@ -13715,7 +13719,10 @@ public class LocalChatActivity extends Activity {
 
     /** 把当前回合已产生的部分内容写进草稿（异步、顺序、原子替换）；空回合不写。 */
     private void writeTurnDraft(final Turn turn) {
-        if (turn == null || turn.session == null || turn.cancelled) return;
+        /* 【1.1.104】终态守卫：回复已落盘（replyAppended）或已被停止/失败收尾的轮，
+         * 动画期间的节流写不得再把同轮全文写回草稿文件。 */
+        if (turn == null || turn.session == null || turn.cancelled || turn.replyAppended) return;
+        final long gen = draftGen;
         try {
             final String text = turn.assembledText().isEmpty()
                     ? (turn.replyTarget == null ? "" : turn.replyTarget) : turn.assembledText();
@@ -13737,9 +13744,20 @@ public class LocalChatActivity extends Activity {
             JSONArray draftParts = turn.partsJson();
             if (draftParts != null && draftParts.length() > 0) data.put("parts", draftParts);
             data.put("ts", System.currentTimeMillis());
+            /* 【1.1.104】内容指纹：归一化正文哈希 + 已产图片名集合。
+             * 在这里顺手把「本草稿此刻代表哪段内容」钉死，恢复时能跟已落盘消息对账。 */
+            {
+                String _norm = text == null ? "" : text.replace("[[气泡]]", "").trim();
+                int _h = _norm.hashCode();
+                for (int k = 0; k < imgs.length(); k++) _h = 31 * _h + imgs.optString(k).hashCode();
+                data.put("fp", _h);
+                data.put("len", _norm.length());
+            }
             final String json = data.toString();
             final java.io.File f = draftFile();
             DRAFT_WRITER.execute(() -> {
+                /* 【1.1.104】入队后收尾可能先到：代次已推进就整条丢弃，不落盘 */
+                if (gen != draftGen) return;
                 java.io.File tmp = new java.io.File(f.getParentFile(), f.getName() + ".tmp");
                 try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
                     fos.write(json.getBytes(StandardCharsets.UTF_8));
@@ -13764,6 +13782,9 @@ public class LocalChatActivity extends Activity {
 
     /** 回复已经落进历史（完成/失败/取消/停止）后把草稿清掉。 */
     private void clearDraft() {
+        /* 【1.1.104】终态提交：先自增代次，在途/晚到的节流写全部作废，
+         * 然后才排删文件。单线程队列里顺序写作保证：本代以后再无写任务能抢在删之前落盘。 */
+        draftGen++;
         final java.io.File f = draftFile();
         DRAFT_WRITER.execute(() -> {
             try {
@@ -13802,7 +13823,42 @@ public class LocalChatActivity extends Activity {
                 }
                 if (target != null && target.messages.length() > 0) {
                     JSONObject last = target.messages.optJSONObject(target.messages.length() - 1);
-                    if (last != null && "user".equals(last.optString("role"))) {
+                    /* 【1.1.104】已落盘同内容防重：倒序扫已存 assistant，若内容
+                     * （去气泡标记、trim 后）相同、或正文互为前缀且长正文侧长度
+                     * 不小于草稿指纹长度、图名集合相交，则说明这一轮已正常落盘过，
+                     * 草稿只是动画期回写的残影——直接丢弃，不 append。 */
+                    boolean _dup = false;
+                    {
+                        String _dt = text == null ? "" : text.replace("[[气泡]]", "").trim();
+                        int _dlen = d.optInt("len", -1);
+                        for (int i = target.messages.length() - 1; i >= 0 && !_dup; i--) {
+                            JSONObject m = target.messages.optJSONObject(i);
+                            if (m == null || !"assistant".equals(m.optString("role"))) continue;
+                            String _ct = flatText(m.opt("content"));
+                            _ct = _ct == null ? "" : _ct.replace("[[气泡]]", "").trim();
+                            if (!_dt.isEmpty() && _ct.equals(_dt)) { _dup = true; break; }
+                            if (!_dt.isEmpty() && !_ct.isEmpty() && _dlen >= 0
+                                    && (_ct.startsWith(_dt) || _dt.startsWith(_ct))
+                                    && Math.max(_ct.length(), _dt.length()) >= _dlen) {
+                                _dup = true; break;
+                            }
+                            if (imgs != null && imgs.length() > 0) {
+                                JSONArray _ia = m.optJSONArray("images");
+                                if (_ia != null) {
+                                    for (int k = 0; k < imgs.length() && !_dup; k++) {
+                                        for (int j = 0; j < _ia.length(); j++) {
+                                            if (imgs.optString(k).equals(_ia.optString(j))) { _dup = true; break; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    /* 【1.1.104】末条是本轮插话（_steer）时：正常收尾顺序是
+                     * assistant 在前、插话 user 在后，末条 user 不再是「未答」信号，
+                     * 判据失效——不恢复（内容多半已随正常回复落盘，见上）。 */
+                    boolean _lastIsSteer = last != null && last.optBoolean("_steer", false);
+                    if (!_dup && !_lastIsSteer && last != null && "user".equals(last.optString("role"))) {
                         JSONObject keep = new JSONObject().put("role", "assistant")
                                 .put("content", TextUtils.isEmpty(text) ? "（上一条回复被中断了，没来得及说完）" : text);
                         if (!TextUtils.isEmpty(think)) keep.put("reasoning", think);

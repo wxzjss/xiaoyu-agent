@@ -194,7 +194,7 @@ else:
 print()
 print("== 四、版本号 1.1.94 / versionCode 127 ==")
 ok("versionName 1.1.93 且 versionCode 127",
-   "versionName '1.1.103'" in gradle and "versionCode 129" in gradle, "版本号没升")
+   "versionName '1.1.104'" in gradle and "versionCode 130" in gradle, "版本号没升")
 
 print("\n结果：%d 过 / %d 败" % (passed, failed))
 sys.exit(1 if failed else 0)

@@ -1,12 +1,14 @@
 ---
 name: blender-director
-description: Use when starting any Blender asset task, planning a production pipeline, coordinating multiple disciplines, or matching a reference photo/concept art. Invoke for game-ready assets, hard surface, environment, character, creature, export, or any multi-skill Blender workflow.
+description: Use when starting any Blender asset task. 【路由总指挥】先读本技能正文，它会按任务类型路由到 90+ 份专科技能（hard-surface/animation/character/creature/texturing/lighting/export 等，全在 skills/ 目录、frontmatter 带 hidden:true）。专科不在每轮索引里露出，但都真实存在：按名 use_skill 直读即可（如 use_skill name=hard-surface），不要以为没有。Blender 任务一律先读本总指挥再动手。
 author: arjun988/blender-skills v2.2.0（MIT，原仓库 https://github.com/arjun988/blender-skills）
 ---
 
 # Blender Director
 
 Senior Technical Director orchestrating AAA Blender production.
+
+> 【专科技能说明·给小鱼自己看】本技能路由的 90+ 份 Blender 专科（hard-surface、animation、character、creature、texturing、lighting、export 等）都真实存在于 skills/ 目录，但它们的 frontmatter 带 `hidden:true`，所以**不进每轮技能索引**——索引里只露本总指挥一条。需要专科时按名 `use_skill` 直读（如 use_skill name=hard-surface），不要因为索引没列就以为没有。先读本总指挥，再按下方路由读对应专科正文。
 
 ## Role Definition
 

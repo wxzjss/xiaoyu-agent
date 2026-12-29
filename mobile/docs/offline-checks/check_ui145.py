@@ -72,7 +72,7 @@ ok("startImageTurn 仍用 looksLikeEditPrompt 判兜底", "ImageGen.looksLikeEdi
 ok("重试捞图优先级未动（捞图在关键词兜底之前）", act.find("lastUserImagePaths(target)") >= 0 and act.find("lastUserImagePaths(target)") < act.find("ImageGen.looksLikeEditPrompt(prompt)"))
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.94", "versionName '1.1.108'" in gradle)
+ok("手机版本号 1.1.94", "versionName '1.1.109'" in gradle)
 ok("手机 versionCode 127", "versionCode 134" in gradle)
 
 print()

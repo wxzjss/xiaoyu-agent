@@ -8,6 +8,9 @@
  *     不另存第二套状态；命令 uvx 在白名单里、裸名字直接放行；
  *   · 开机自动补登记在 loadAndRegisterMcpTools 之前（server.mjs listen 成功后）；
  *   · 项目页三条接口排在 /<id> 通配之前，setup 把完整输出回给前端、不吞。
+ *   · 【1.1.109】本机没 uvx 时「跑 setup」先自举下载托管 uv 到 runtime/uv/（校验
+ *     sha256），再跑非交互 install-addon；登记命令改成托管 uvx 绝对路径
+ *     （allowAnyCommand），不再只认 PATH 里的裸 uvx —— 修 spawn uvx ENOENT。
  *
  * 走隔离 dataDir 真代码（plugins.mjs 只吃 config.dataDir）+ 服务端源码段断言。
  */
@@ -43,7 +46,7 @@ try {
   ok(P.ensureBlenderRegistered() === true, 'ensure 补登记');
   const mcp = JSON.parse(readFileSync(join(tmp, '.state', 'mcp.json'), 'utf8'));
   const row = (mcp.servers || []).find((s) => s.id === 'blender');
-  ok(Boolean(row) && row.command === 'uvx' && Array.isArray(row.args) && row.args.includes('mcp-for-blender'), 'mcp.json 里补出 blender 项（uvx mcp-for-blender）', JSON.stringify(row));
+  ok(Boolean(row) && (row.command === 'uvx' || (row.allowAnyCommand === true && /[:/\\]/.test(String(row.command)))) && Array.isArray(row.args) && row.args.includes('mcp-for-blender'), 'mcp.json 里补出 blender 项（裸 uvx 或绝对路径+allowAnyCommand，1.1.109）', JSON.stringify(row));
   ok(P.blenderEnabled() === true, '补登记后启用状态为开');
   P.ensureBlenderRegistered();
   const mcp2 = JSON.parse(readFileSync(join(tmp, '.state', 'mcp.json'), 'utf8'));
@@ -62,6 +65,9 @@ try {
   const st = P.blenderStatus();
   ok(st.registered === true && st.port === 9876 && st.setupCmd === 'uvx mcp-for-blender setup', 'status 报登记/setup 命令/端口', JSON.stringify(st));
   ok(typeof P.runBlenderSetup === 'function', 'runBlenderSetup 在册（setup 一条口）');
+  ok(typeof P.resolveBlenderUvx === 'function' && typeof P.ensureUvManaged === 'function' && typeof P.blenderUvxPath === 'function', '托管 uv 自举三件套在册（1.1.109 修 ENOENT）');
+  ok('uvxPath' in st && 'installAddonCmd' in st && st.installAddonCmd === 'uvx mcp-for-blender install-addon', 'status 报 uvx 路径与 install-addon 命令', JSON.stringify(st));
+  ok(st.uvxOk === Boolean(st.uvxPath), 'uvxOk 与 uvxPath 自洽（找到/找不到一致）', JSON.stringify(st));
 } catch (e) {
   fail++;
   console.log('FAIL  plugins 行为段抛错 :: ' + String((e && e.stack) || e).slice(0, 500));
@@ -87,6 +93,8 @@ ok(html.includes('<dialog id="bldDlg">'), 'Blender 项目页 dialog 在册');
 ok(html.includes('openBlenderProject'), '前端有 openBlenderProject');
 ok(html.includes("id === 'blender'") && html.includes('openBlenderProject()'), '项目钮分发认 blender');
 ok(html.includes('/api/plugins/blender/status') && html.includes('/api/plugins/blender/setup'), '前端调 blender status/setup 接口');
+ok(html.includes('bldUvxPath'), '前端项目页有 uvx 路径行（1.1.109）');
+ok(html.includes('自动下载托管 uv'), '前端文案写明没装 uv 时自动下载托管 uv（1.1.109）');
 
 console.log('\n' + pass + ' 过 / ' + fail + ' 败');
 process.exit(fail ? 1 : 0);

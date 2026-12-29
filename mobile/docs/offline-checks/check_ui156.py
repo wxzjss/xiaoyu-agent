@@ -50,7 +50,7 @@ chk("clearWaitingPlaceholder 记账路判据", 'WAIT_TEXT.equals(shown)' in src 
 
 # ⑥ 版本
 g = io.open(GRADLE, encoding="utf-8").read()
-chk("versionName 1.1.108", "versionName '1.1.108'" in g)
+chk("versionName 1.1.109", "versionName '1.1.109'" in g)
 chk("versionCode 134", "versionCode 134" in g)
 
 print("----")

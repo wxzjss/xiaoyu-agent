@@ -299,6 +299,7 @@ export function skillIndexBlock() {
   return [
     '【你还会这些（按需翻）】',
     '下面是「怎么做某件事」的手艺，不是工具。要用先 use_skill 把正文读进来，别凭名字猜。',
+    '【Blender 专科带路】索引里只露 blender-director 总指挥一条；它路由的 90+ 份 Blender 专科（hard-surface/animation/character/creature/texturing/lighting/export 等，frontmatter 带 hidden:true，不进本索引）是真实存在的——按名 use_skill 直读即可（例：use_skill name=hard-surface），不要因为索引没列就说没有。Blender 任务先读 blender-director 再按它路由。',
     ...rows,
   ].join('\n');
 }

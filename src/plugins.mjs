@@ -20,8 +20,9 @@
 // 【内置主题不走这套】内置主题直接在前端用 CSS 变量定义（见 public/ui/appearance.js），
 // 免得「出厂状态还要先拷文件」；磁盘插件只放增量。
 
-import { readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, rmSync, cpSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, rmSync, cpSync, chmodSync } from 'node:fs';
 import { spawnSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { join, resolve, extname, basename, normalize } from 'node:path';
 import { config } from './config.mjs';
 
@@ -220,7 +221,109 @@ export function saveStudioTwinKey(key) {
 export const BLENDER_ID = 'blender';
 export const BLENDER_REPO_URL = 'https://github.com/ahujasid/mcp-for-blender';
 export const BLENDER_SETUP_CMD = 'uvx mcp-for-blender setup';
+export const BLENDER_INSTALL_ADDON_CMD = 'uvx mcp-for-blender install-addon';
 export const BLENDER_SERVE_CMD = ['mcp-for-blender'];
+
+/* 【1.1.109 补·主人截图报 uvx ENOENT】「跑 setup」以前只会裸 spawn uvx——本机没装
+ * uv 的主人点下去只会看到 spawn uvx ENOENT，文案说「缺 uv 装 uv」但代码并不会装。
+ * 现在 PATH 里找不到 uvx 时，自动下载官方 uv 到数据目录托管目录（runtime/uv/），
+ * 解压即用、不改系统 PATH；登记也改成这个绝对路径（桌面跑服务时直接能找到，
+ * 不靠 PATH）。setup 仍是交互挑客户端的，托管 uv 装好后自动改跑非交互的
+ * install-addon（装好 Blender 插件），并在返回文案里明说小鱼这条登记已对齐。 */
+const UV_DIR = join(config.dataDir, 'runtime', 'uv');
+const UV_EXE_NAME = process.platform === 'win32' ? 'uvx.exe' : 'uvx';
+const uvManagedExe = () => join(UV_DIR, UV_EXE_NAME);
+let uvEnsurePromise = null;
+
+function uvAssetName() {
+  const a = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+  if (process.platform === 'win32') return `uv-${a}-pc-windows-msvc.zip`;
+  if (process.platform === 'darwin') return `uv-${a}-apple-darwin.tar.gz`;
+  return `uv-${a}-unknown-linux-gnu.tar.gz`;
+}
+function findUvExe(root, name, depth) {
+  if (depth > 3) return '';
+  let entries = [];
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return ''; }
+  for (const e of entries) {
+    const p = join(root, e.name);
+    if (e.isFile() && e.name.toLowerCase() === name.toLowerCase()) {
+      try { if (statSync(p).size > 1024 * 1024) return p; } catch {}
+    }
+  }
+  for (const e of entries) {
+    if (e.isDirectory()) {
+      const hit = findUvExe(join(root, e.name), name, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return '';
+}
+function uvxOnPath() {
+  try {
+    const r = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', ['uvx'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    if (r && r.status === 0) {
+      const first = String(r.stdout || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean)[0] || '';
+      return { ok: true, path: first };
+    }
+  } catch {}
+  return { ok: false, path: '' };
+}
+/** 托管 uv 的绝对路径（已下载才有）；没下载就先查 PATH，两边都没有返回空串。 */
+export function blenderUvxPath() {
+  const m = uvManagedExe();
+  try { if (existsSync(m) && statSync(m).size > 1024 * 1024) return m; } catch {}
+  const p = uvxOnPath();
+  return p.ok ? p.path : '';
+}
+/** PATH 与托管目录都没有 uvx 时，下载官方包解压到 runtime/uv/。并发调用共用一个 Promise。
+ * 校验：下载后查 .sha256 旁文件比对，拿不到校验值不放行；解压只认 zip/tar.gz 官方包。 */
+export function ensureUvManaged() {
+  const cur = blenderUvxPath();
+  if (cur) return Promise.resolve(cur);
+  if (uvEnsurePromise) return uvEnsurePromise;
+  uvEnsurePromise = (async () => {
+    const asset = uvAssetName();
+    const base = `https://github.com/astral-sh/uv/releases/latest/download/${asset}`;
+    const zipPath = join(UV_DIR, '_dl', asset);
+    mkdirSync(join(UV_DIR, '_dl'), { recursive: true });
+    const res = await fetch(base, { redirect: 'follow' });
+    if (!res || !res.ok) throw new Error(`下载 uv 失败（HTTP ${res && res.status}）：${base}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length) throw new Error('下载到的 uv 包是空的');
+    let wantSha = '';
+    try {
+      const sr = await fetch(base + '.sha256', { redirect: 'follow' });
+      if (sr && sr.ok) {
+        const m = Buffer.from(await sr.arrayBuffer()).toString('utf8').match(/[0-9a-f]{64}/i);
+        if (m) wantSha = m[0].toLowerCase();
+      }
+    } catch {}
+    if (!wantSha) throw new Error('拿不到 uv 包的 sha256 校验值，不敢装（官方 .sha256 文件取不到）');
+    const gotSha = createHash('sha256').update(buf).digest('hex');
+    if (gotSha !== wantSha) throw new Error(`uv 包校验对不上（期望 ${wantSha.slice(0, 12)}…，实际 ${gotSha.slice(0, 12)}…），已拒绝安装`);
+    writeFileSync(zipPath, buf);
+    const t = spawnSync('tar', ['-xf', zipPath, '-C', UV_DIR], { encoding: 'utf8', timeout: 120000, windowsHide: true });
+    if (!t || t.status !== 0) throw new Error('解压 uv 包失败：' + String((t && (t.stderr || t.stdout)) || 'tar 不可用').trim().slice(0, 300));
+    const found = findUvExe(UV_DIR, UV_EXE_NAME, 0);
+    if (!found) throw new Error('uv 包解压完没找到 uvx 可执行文件');
+    if (found !== uvManagedExe()) {
+      let flat = uvManagedExe();
+      try { mkdirSync(UV_DIR, { recursive: true }); cpSync(found, flat); } catch { flat = found; }
+    }
+    try { if (process.platform !== 'win32') chmodSync(uvManagedExe(), 0o755); } catch {}
+    try { rmSync(join(UV_DIR, '_dl'), { recursive: true, force: true }); } catch {}
+    return uvManagedExe();
+  })().finally(() => { uvEnsurePromise = null; });
+  return uvEnsurePromise;
+}
+/** 有托管 PATH 里的 uvx 就返回可执行路径（PATH 的返回 'uvx' 裸名）；都没有返回空串。
+ *  跑 setup/install-addon 前调用：先查现成、再自举下载。 */
+export async function resolveBlenderUvx() {
+  const cur = blenderUvxPath();
+  if (cur) return cur;
+  return ensureUvManaged();
+}
 
 function blenderRow() {
   const raw = readMcpRaw();
@@ -236,32 +339,49 @@ export function blenderEnabled() {
  * 不真起服务——起服务要连本机 Blender，查不到就老实报摸不到）。 */
 export function blenderStatus() {
   const row = blenderRow();
-  let uvxOk = false;
-  try {
-    const r = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', ['uvx'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
-    uvxOk = r && r.status === 0;
-  } catch { uvxOk = false; }
+  const uvxPath = blenderUvxPath();
+  const uvxOk = Boolean(uvxPath);
   return {
     id: BLENDER_ID,
     name: 'Blender MCP',
     registered: Boolean(row),
     enabled: blenderEnabled(),
     uvxOk,
+    uvxPath,
+    installAddonCmd: BLENDER_INSTALL_ADDON_CMD,
     repoUrl: BLENDER_REPO_URL,
     serveCmd: BLENDER_SETUP_CMD.replace(' setup', ''),
     setupCmd: BLENDER_SETUP_CMD,
     port: 9876,
   };
 }
-/** mcp.json 里没有 blender 项时补登记（uvx 在命令白名单里、裸名字直接放行）。已有项不动。 */
+/** mcp.json 里没有 blender 项时补登记。已有项里 command 还是裸 'uvx' 且本机已定位到
+ *  托管 uvx 时，顺手升级成绝对路径（allowAnyCommand: true）——这是 1.1.109 修 ENOENT
+ *  的关键：桌面进程 PATH 里找不到裸 uvx 时，绝对路径直接能起服务。主人已改过的
+ *  绝对路径原样保留不覆盖。 */
 export function ensureBlenderRegistered() {
   const raw = readMcpRaw();
   if (!Array.isArray(raw.servers)) raw.servers = [];
   if (raw.enabled !== true) raw.enabled = true;
-  if (raw.servers.some((s) => s && s.id === BLENDER_ID)) return true;
+  const existing = raw.servers.find((s) => s && s.id === BLENDER_ID);
+  if (existing) {
+    const isBare = !/[:/\\]/.test(String(existing.command || ''));
+    if (isBare) {
+      const p = blenderUvxPath();
+      if (p && /[:/\\]/.test(p)) {
+        existing.command = p;
+        existing.allowAnyCommand = true;
+        try { writeMcpRaw(raw); } catch {}
+      }
+    }
+    return true;
+  }
+  const p = blenderUvxPath();
+  const useAbs = p && /[:/\\]/.test(p);
   raw.servers.push({
     id: BLENDER_ID,
-    command: 'uvx',
+    command: useAbs ? p : 'uvx',
+    ...(useAbs ? { allowAnyCommand: true } : {}),
     args: BLENDER_SERVE_CMD,
     timeoutMs: 120000,
     description: 'Blender MCP（ahujasid/mcp-for-blender，uvx mcp-for-blender 起服务，连本机开着的 Blender 图形窗口 localhost:9876）',
@@ -279,20 +399,46 @@ export function setBlenderEnabled(on) {
   try { writeMcpRaw(raw); } catch (e) { return { ok: false, error: '写不进 MCP 配置：' + String((e && e.message) || e) }; }
   return { ok: true, enabled: blenderEnabled() };
 }
-/** 跑官方一键安装 `uvx mcp-for-blender setup`：装 uv（缺时）、找本机 MCP 客户端、
- * 装并启用 Blender addon。setup 是交互式的（让主人挑客户端），在服务端无终端环境里
- * 跑不起来挑窗那步——这里只做登记补齐 + 探 uvx 在不在，setup 那步在项目页明说要在
- * 终端里跑；主人真点了「跑 setup」，把完整输出回给前端，失败原样报不吞。 */
+/** 跑官方 setup（1.1.109 改口）：
+ *  · 本机没 uvx 时先自举下载托管 uv（require 网络，最多等下载完成）；
+ *  · setup 是交互挑客户端的，服务端无终端跑不起来挑窗那步——自举后改跑非交互的
+ *    `install-addon`（装好 Blender addon），已在 PATH 的 uvx 则照常尝试 setup；
+ *  · 跑完把本条登记的 command 对齐成实际用到的 uvx 绝对路径（下次起服务不靠 PATH）；
+ *  · 完整输出回给前端，失败原样报不吞、不假装成功。 */
 export async function runBlenderSetup() {
+  ensureBlenderRegistered();
+  let exe = '';
+  let bootstrapped = false;
+  try {
+    exe = await resolveBlenderUvx();
+  } catch (e) {
+    return { ok: false, error: '没找到 uvx，自动下载托管 uv 也失败：' + String((e && e.message) || e) + '（可联网后重试，或自己装 uv：https://docs.astral.sh/uv/getting-started/installation/ ，再在终端跑：' + BLENDER_SETUP_CMD + '）', output: '' };
+  }
+  bootstrapped = Boolean(exe) && /[:/\\]/.test(exe) && !uvxOnPath().ok;
+  const useArgs = bootstrapped ? ['mcp-for-blender', 'install-addon'] : ['mcp-for-blender', 'setup'];
+  const hit = await runUvxCapture(exe, useArgs, 120000);
+  if (hit.ok && /[:/\\]/.test(exe)) {
+    try {
+      const raw = readMcpRaw();
+      const row = (Array.isArray(raw.servers) ? raw.servers : []).find((x) => x && x.id === BLENDER_ID);
+      if (row) { row.command = exe; row.allowAnyCommand = true; writeMcpRaw(raw); }
+    } catch {}
+  }
+  const note = bootstrapped
+    ? '已自动下载托管 uv 到本机并跑完非交互安装（install-addon）——Blender 插件装好了；小鱼的 Blender 登记已改成这个 uvx 的绝对路径。桌面/其他 MCP 客户端要挑客户端配置的话，在终端跑：' + BLENDER_SETUP_CMD
+    : '';
+  return { ...hit, ...(note ? { note } : {}) };
+}
+function runUvxCapture(exe, args, timeoutMs) {
   return new Promise((res) => {
     let out = '';
     let done = false;
     const finish = (payload) => { if (!done) { done = true; res(payload); } };
     let child = null;
     try {
-      child = spawn(process.platform === 'win32' ? 'uvx' : 'uvx', ['mcp-for-blender', 'setup'], { windowsHide: true, timeout: 0 });
+      child = spawn(exe, args, { windowsHide: true, timeout: 0, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
-      finish({ ok: false, error: '起不了 uvx：' + String((e && e.message) || e) + '（先装 uv：https://docs.astral.sh/uv/getting-started/installation/）', output: out });
+      finish({ ok: false, error: '起不了 uvx：' + String((e && e.message) || e) + '（手动装 uv：https://docs.astral.sh/uv/getting-started/installation/ ）', output: out });
       return;
     }
     const cap = (d) => { out = (out + String(d || '')).slice(-8000); };
@@ -300,8 +446,8 @@ export async function runBlenderSetup() {
     try { child.stderr.on('data', cap); } catch {}
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
-      finish({ ok: false, error: 'setup 超时（120 秒还没完——它要在终端里让主人挑客户端，这里跑不起来挑窗那步，请在本机终端里跑：' + BLENDER_SETUP_CMD + '）', output: out });
-    }, 120000);
+      finish({ ok: false, error: 'setup 超时（120 秒还没完——它可能在等终端里挑客户端，请在本机终端里跑：' + BLENDER_SETUP_CMD + '）', output: out });
+    }, timeoutMs);
     child.on('error', (e) => {
       clearTimeout(timer);
       finish({ ok: false, error: 'uvx 起不来：' + String((e && e.message) || e) + '（先装 uv，或在终端里跑：' + BLENDER_SETUP_CMD + '）', output: out });

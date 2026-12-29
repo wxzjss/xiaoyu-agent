@@ -42,5 +42,13 @@ ok('手机版 DEFAULT_PERSONA 含旁白句', seg.includes('带一点括号里的
 ok('手机版迁移含 OLDER 版判定', java.includes('OLDER_DEFAULT_PERSONA') && java.includes('isOldDefaultPersona'));
 ok('手机版迁移两路改走判定函数', java.includes('isOldDefaultPersona(savedSys)') && java.includes('isOldDefaultPersona(session.persona)'));
 
+
+/* 【2026-12-29】四段式收窄 + 递话静默（主人令）：小事不套四块、递话不预告不复述 */
+const personaSrc = R('src/persona.mjs');
+ok('REPORT_BLOCK 豁免小事/只读核对', personaSrc.includes('小事、只读核对、闲聊收尾也不套这四块'));
+ok('REPORT_BLOCK 写明四块只留真正交付', personaSrc.includes('四块只留真正交付'));
+ok('REPORT_BLOCK 禁递话预告', personaSrc.includes('别在正文里向主人预告'));
+ok('REPORT_BLOCK 禁递话确认寒暄', personaSrc.includes('别回「知道了」'));
+
 console.log(`\n${pass} 过 / ${fail} 败`);
 process.exit(fail ? 1 : 0);

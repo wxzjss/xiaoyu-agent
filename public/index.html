@@ -5530,16 +5530,17 @@
         <div class="stwinSec">
           <div class="stwinT">这是什么</div>
           <p class="stwinP">Blender MCP 让小鱼在正在开着的 Blender 图形窗口里干活：跑一段 Python 建物体、拼场景、查场景信息、看当前画面。前置条件：Blender ≥ 3.0、Python ≥ 3.10。装好后在 Blender 的 3D 视图侧栏 → MCP for Blender → Connect to MCP server 点连接，socket 只绑本机、不鉴权，别暴露到公网。</p>
-          <p class="stwinP">「跑 setup」会拉官方一键安装（缺 uv 装 uv、找本机 MCP 客户端、装并启用 Blender addon）。setup 要在终端里挑客户端，这边没有终端时只能把输出带回来——挑窗那步请在本机终端里跑 <code>uvx mcp-for-blender setup</code>。</p>
+          <p class="stwinP">「跑 setup」：本机没装 uv 时会自动下载官方 uv 到小鱼的托管目录（不改系统 PATH），再跑非交互的 <code>install-addon</code> 把 Blender 插件装好；已经有 uv 的照常尝试官方 setup（要在终端里挑客户端，这边没有终端时只能把输出带回来——挑窗那步请在本机终端里跑 <code>uvx mcp-for-blender setup</code>）。装好后在 Blender 的 3D 视图侧栏 → MCP for Blender → Connect to MCP server 点连接。</p>
         </div>
         <div class="stwinSec">
           <div class="stwinT">状态</div>
           <div class="stwinRow"><span class="stwinK">MCP 登记</span><span id="bldRegSt">查中…</span></div>
           <div class="stwinRow"><span class="stwinK">uvx 命令</span><span id="bldUvxSt">查中…</span></div>
+          <div class="stwinRow"><span class="stwinK">uvx 路径</span><code id="bldUvxPath">—</code></div>
           <div class="stwinBtns">
             <button type="button" class="ghost3" id="bldEnsure">补登记</button>
             <button type="button" class="ghost3" id="bldSetup">跑 setup</button>
-            <span class="hint">登记缺失时点「补登记」补上（只补缺，不覆盖已改的）</span>
+            <span class="hint">没装 uv 点「跑 setup」会自动下载托管 uv 并装好插件；登记缺失时点「补登记」补上（只补缺，不覆盖已改的）</span>
           </div>
           <div class="stwinOut" id="bldOut" hidden></div>
         </div>
@@ -15679,6 +15680,15 @@ async function adminPaintInto(list) {
     }
   };
   card.append(main, sw);
+  /* 【1.1.109 主人令】管理员权限是系统自带能力，归进「系统自带」组：
+   * 列表里还没有组标题时，先插一个系统自带标题再放卡（幂等：页面重画时
+   * 旧卡先被摘掉、标题也跟着旧列表一起重建，不会叠两张）。 */
+  if (!list.querySelector('.featGroupHead') && list.children.length) {
+    const h = document.createElement('div');
+    h.className = 'featGroupHead';
+    h.textContent = '系统自带';
+    list.appendChild(h);
+  }
   list.appendChild(card);
 }
 
@@ -18326,7 +18336,8 @@ function bldPaintStatus(s) {
   const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
   if (!s) return;
   set('bldRegSt', s.registered ? (s.enabled ? '已登记并启用' : '已登记（已停用，去插件列表开开关）') : '还没登记——点下面「补登记」');
-  set('bldUvxSt', s.uvxOk ? '已就位（uvx 在 PATH 里）' : '找不到 uvx——先装 uv（官方安装器）');
+  set('bldUvxSt', s.uvxOk ? '已就位' : '还没找到 uvx——点下面「跑 setup」会自动下载托管 uv');
+  set('bldUvxPath', s.uvxPath || '（未定位到）');
   if (s.repoUrl) set('bldUrl', s.repoUrl);
 }
 async function bldRefreshStatus() {
@@ -18359,7 +18370,7 @@ const bldSetupBtn = document.getElementById('bldSetup');
 if (bldSetupBtn) bldSetupBtn.addEventListener('click', async () => {
   bldSetupBtn.disabled = true;
   const outEl = document.getElementById('bldOut');
-  if (outEl) { outEl.hidden = false; outEl.textContent = '正在跑 uvx mcp-for-blender setup（最长 120 秒）…'; }
+  if (outEl) { outEl.hidden = false; outEl.textContent = '正在准备 uv（没装会自动下载托管 uv，可能要等一会儿）并跑安装，最长 120 秒…'; }
   let ok = false;
   let bad = '';
   let outTxt = '';
@@ -18369,6 +18380,7 @@ if (bldSetupBtn) bldSetupBtn.addEventListener('click', async () => {
     ok = r.ok && !!(j && j.ok);
     if (!ok) bad = (j && j.error) || ('HTTP ' + r.status);
     outTxt = (j && j.output) || '';
+    if (j && j.note) outTxt = (j.note + '\n\n' + outTxt).trim();
     if (j && j.registered !== undefined) bldPaintStatus(j);
   } catch (err) { bad = String(err?.message ?? err); }
   bldSetupBtn.disabled = false;
@@ -18756,11 +18768,12 @@ paintFeatNow();
      * 所以分母一律取 `featRows()`（全量），分子才用过滤后的 rows / apAll。 */
     const allRows = featRows();
     const allOwn = allRows.filter((f) => f.custom).length;
-    const sysCount = allRows.length - allOwn;              // 系统自带的功能
-    const dirCount = featApPlugins.length;                 // 插件目录里一共几个（不受搜索影响）
-    /* 管理员权限卡：adminPaintInto() 拿到 /api/admin-mode 后往列表里 fixed 插一张
-     * （card.dataset.adminCard='1'），不在 featRows / featApPlugins 任何一边 —— 必须单算。 */
+    /* 【1.1.109 主人令】管理员权限卡归入「系统自带」组：计数上系统数 = 功能表的
+     * 系统项 + 管理员卡 1 张，不再单列「管理员 N」。总数口径不变（总数 = 列表上
+     * 能数到的卡数）。 */
     const adminCount = 1;
+    const sysCount = allRows.length - allOwn + adminCount; // 系统自带（功能表系统项 + 管理员卡）
+    const dirCount = featApPlugins.length;                 // 插件目录里一共几个（不受搜索影响）
     const total = allRows.length + dirCount + adminCount;
     const offAll = allRows.filter((f) => !f.enabled).length
       + featApPlugins.filter((p) => !p.enabled).length;
@@ -18771,9 +18784,9 @@ paintFeatNow();
     } else if (allOwn || dirCount) {
       /* 有自己加的就拆开写，让主人对得上账 */
       const mine = allOwn + dirCount;
-      head = `${total} 个插件（系统 ${sysCount} · 管理员 ${adminCount} · 自己加 ${mine}）`;
+      head = `${total} 个插件（系统 ${sysCount} · 自己加 ${mine}）`;
     } else {
-      head = `${total} 个插件（系统 ${sysCount} · 管理员 ${adminCount}）`;
+      head = `${total} 个插件（系统 ${sysCount}）`;
     }
     featHint.textContent = offAll ? `${head} · ${offAll} 个关着` : `${head} · 全开`;
   }

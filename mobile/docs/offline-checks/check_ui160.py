@@ -62,7 +62,7 @@ chk("④ 错误人话化", "private static String humanFetchError(" in src
 chk("⑤ 点选填入模型名", "modelField.setText(id);" in src and '"已填入："' in src)
 chk("⑤ 列表上限 200 明示", "Math.min(ids.size(), 200)" in src)
 chk("⑤ 切分页清旧列表", "chatModelList.removeAllViews();" in src and "pullSeq++;" in src)
-chk("版本 1.1.108", "versionName '1.1.108'" in gradle)
+chk("版本 1.1.109", "versionName '1.1.109'" in gradle)
 chk("版本码 133", "versionCode 134" in gradle)
 
 print("")

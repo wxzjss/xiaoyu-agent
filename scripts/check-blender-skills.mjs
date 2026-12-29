@@ -39,7 +39,9 @@ try {
 
   const block = skillIndexBlock();
   ok(block.includes('blender-director'), 'skillIndexBlock 含 blender-director');
-  ok(!block.includes('hard-surface'), 'skillIndexBlock 不含 hard-surface 名字');
+  /* 【2026-12-29】索引必须带路：专科按名直读、不要以为没有（治「她说没有」） */
+  ok(/按名 use_skill 直读/.test(block) || /按名.*直读/.test(block), 'skillIndexBlock 带路：专科按名直读');
+  ok(!block.includes('- hard-surface：'), 'skillIndexBlock 不把 hard-surface 列为索引行（带路句里点名举例不算）');
 
   const hd = readSkill('hard-surface');
   ok(hd.ok === true, 'hidden 的 hard-surface 能按名直读');
@@ -48,6 +50,8 @@ try {
   const dir = readSkill('blender-director');
   ok(dir.ok === true, 'blender-director 能读');
   ok(dir.ok && dir.text.length >= 10000, 'blender-director 正文读到主体（实际 ' + (dir.text ? dir.text.length : 0) + ' 字，total=' + (dir.total || '?') + '；截断与否见 readSkill.truncated=' + dir.truncated + '）');
+  /* 【2026-12-29】总指挥正文必须写明专科按名直读（hidden 专科真实存在） */
+  ok(dir.ok && dir.text.includes('hidden'), 'blender-director 正文写了 hidden 专科说明');
 
   // ⑤ 盘上检查：94 份 hidden 头齐全
   const skillsRoot = join(process.cwd(), 'skills');

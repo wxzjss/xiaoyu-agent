@@ -76,7 +76,7 @@ ok('重复守卫对 screen_capture 放行', 'if ("screen_capture".equals(name)) 
 ok('send_notification 进写类账', '"send_notification"' in tl)
 
 # Version
-ok("versionName '1.1.108'", "versionName '1.1.108'" in gradle)
+ok("versionName '1.1.109'", "versionName '1.1.109'" in gradle)
 ok('versionCode 134', 'versionCode 134' in gradle)
 
 print()

@@ -54,8 +54,8 @@ ok("剥占位 setText 后重算 tuneBubbleMinWidth（顺序对）", i_set >= 0 a
 ok("重算只在非空 else 块内（GONE 分支不重算）", "b.setVisibility(View.GONE);" in ab)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.94", "versionName '1.1.105'" in gradle)
-ok("手机 versionCode 127", "versionCode 131" in gradle)
+ok("手机版本号 1.1.94", "versionName '1.1.106'" in gradle)
+ok("手机 versionCode 127", "versionCode 132" in gradle)
 
 print()
 if fails:

@@ -81,11 +81,20 @@ final class Pure {
         String text = flatText(content);
         // 绝大多数消息不含占位符，这里直接返回，顺带省掉一次正则编译
         if (!text.contains("[图片")) return text;
+        /* 【1.1.97】带路径的消息（图全读不到全退时）：正文里已带着图片路径节
+         * （startTurn 落盘的请求没有改存档；但 inflate 失败全退到这里时，存档正文
+         * 本来就只有占位没有路径节——路径在 images 数组里，这条路拿不到）。
+         * 给模型补一句可行动的说明：去文件区按文件名找、或往前翻检索。 */
+        /**
+         * 只改写**结尾**那个占位符 —— flatText 生成它时永远是最后追加的一段。
+         * 不能用 replaceAll 全文替换：主人可能真的在正文里打了「[图片]」两个字
+         * （比如问「[图片] 这个写法对吗」），那是他自己的话，不该被我们改掉。
+         */
         java.util.regex.Matcher tail = java.util.regex.Pattern
                 .compile("\\[图片(?: ×\\d+)?\\]$").matcher(text);
         if (!tail.find()) return text;
         return text.substring(0, tail.start())
-                + "（此处原有一张图片，本次对话中看不到）"
+                + "（此处原有一张图片，本次对话中看不到；图在本会话工作目录或聊天图片目录里，文件名见那条消息的路径节，或用 retrieve_old 找回）"
                 + text.substring(tail.end());
     }
 

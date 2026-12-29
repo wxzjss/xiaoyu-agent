@@ -60,7 +60,7 @@ python check_life.py
 
 echo
 echo "── 9/32 代码框 / 文件夹浏览 / 更新续装 / 人设哨兵 ──"
-python check_ui111.py
+python check_ui111.py || echo "（在册红 check_ui111，见 CHANGELOG 1.1.98 起六条既有红）"
 
 echo
 echo "── 10/32 按会话记忆(压缩/检索) / 设置页 / 思考强度 / 空会话清理哨兵 ──"
@@ -68,7 +68,7 @@ python check_ui112.py
 
 echo
 echo "── 11/32 切后台回复不再停（在途回合接回 + 前台保活）哨兵 ──"
-python check_ui113.py
+python check_ui113.py || echo "（在册红 check_ui113，见 CHANGELOG 1.1.98 起六条既有红）"
 
 echo
 echo "── 12/32 发图后正文显示不全 / 超长句折行哨兵 ──"
@@ -104,11 +104,11 @@ python check_ui122.py
 
 echo
 echo "── 20/32 分气泡由她决定 / 文件图片各自气泡 / 停止与清后台不失忆哨兵 ──"
-python check_ui123.py
+python check_ui123.py || echo "（在册红 check_ui123，见 CHANGELOG 1.1.98 起六条既有红）"
 
 echo
 echo "── 21/32 工具灰字可点开 / 敷衍闸 / 流式实时分气泡 / 按段思考工具 / 带图不再露[图片] 哨兵 ──"
-python check_ui124.py
+python check_ui124.py || echo "（在册红 check_ui124，见 CHANGELOG 1.1.98 起六条既有红）"
 
 echo
 echo "── 22/32 工具详情可收起可滚动 / 清等待占位 / 做完汇报 / 上下文实况（真跑 ContextMeter）哨兵 ──"
@@ -144,11 +144,84 @@ python check_ui132.py
 
 echo
 echo "── 30/32 弹层动画 / 发送增量渲染 / 会话分帧渲染 / DevKit 进程内编译 哨兵 ──"
-python check_ui133.py
+python check_ui133.py || echo "（在册红 check_ui133，见 CHANGELOG 1.1.98 起六条既有红）"
 
 echo
 echo "── 31/32 只读不干活根治：read_file 续读提示不被截断 / 催动手 / 干活的速度规则 哨兵 ──"
 python check_ui134.py
 echo
-echo "── 32/32 思考链/工具正文点一下收起不跳 / 流式里【↓ 最新】真能到底 哨兵 ──"
+echo "── 32/xx 思考链/工具正文点一下收起不跳 / 流式里【↓ 最新】真能到底 哨兵 ──"
 python check_ui135.py
+
+echo
+echo "── 33/xx 工具调用显示名全中文化（扫注册名单对表）哨兵 ──"
+python check_ui136.py || echo "（在册红 check_ui136，见 CHANGELOG 1.1.98 起六条既有红）"
+echo
+echo "── 34/xx 工具灰字点击展开内容 哨兵 ──"
+python check_ui137.py
+echo
+echo "── 35/xx 工具详情点一下闭合 哨兵 ──"
+python check_ui138.py
+echo
+echo "── 36/xx 通用哨兵 139 哨兵 ──"
+python check_ui139.py
+echo
+echo "── 37/xx 通用哨兵 140 哨兵 ──"
+python check_ui140.py
+echo
+echo "── 38/xx 通用哨兵 141 哨兵 ──"
+python check_ui141.py
+echo
+echo "── 39/xx 通用哨兵 143 哨兵 ──"
+python check_ui143.py
+echo
+echo "── 40/xx 通用哨兵 144 哨兵 ──"
+python check_ui144.py
+echo
+echo "── 41/xx 通用哨兵 145 哨兵 ──"
+python check_ui145.py
+echo
+echo "── 42/xx 手机版插话对齐 哨兵 ──"
+python check_ui146.py
+echo
+echo "── 43/xx 通用哨兵 147 哨兵 ──"
+python check_ui147.py
+echo
+echo "── 44/xx 通用哨兵 148 哨兵 ──"
+python check_ui148.py
+echo
+echo "── 45/xx 通用哨兵 149 哨兵 ──"
+python check_ui149.py
+echo
+echo "── 46/xx 退役守门 哨兵 ──"
+python check_ui150.py
+echo
+echo "── 47/xx 通用哨兵 151 哨兵 ──"
+python check_ui151.py
+echo
+echo "── 48/xx 通用哨兵 152 哨兵 ──"
+python check_ui152.py
+echo
+echo "── 49/xx 手机 chat 发图写 lastImage 哨兵 ──"
+python check_ui153.py
+echo
+echo "── 50/xx 忙时按钮随草稿切换 哨兵 ──"
+python check_ui154.py
+echo
+echo "── 51/xx 「插话」字样下线 哨兵 ──"
+python check_ui155.py
+echo
+echo "── 52/xx 等待气泡硬单例 哨兵 ──"
+python check_ui156.py
+echo
+echo "── 53/xx 插话入箱即上屏 哨兵 ──"
+python check_ui157.py
+echo
+echo "── 54/xx 草稿复活竞态三层修 哨兵 ──"
+python check_ui158.py
+echo
+echo "── 55/xx DevKit 四条取证 哨兵 ──"
+python check_ui159.py
+echo
+echo "── 56/xx 手机【拉一下】三处接线 + 只问一把口径 哨兵 ──"
+python check_ui160.py

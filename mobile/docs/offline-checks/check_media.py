@@ -156,8 +156,13 @@ check("F2", "b.setText(me || err ? stripped : ChatMd.render(stripped));" in raw,
 # 【1.1.28 改】零宽字符：流式/恢复/收尾都先 ChatMd.stripInvisible 再 render；语义断言不锁字面
 # 【1.1.76 改】收尾预渲染只放拆好的第一段（_firstSeg），不再把含 [[气泡]] 的全文 setText
 # ↑ 进单个气泡——旧字面 ChatMd.render(_visReply) 会让含标记全文冻在屏上（流式大气泡）。
+# 【1.1.106 修哨兵】tickTurn 差分渲染后 stripForStream 先落到 _plainPart/_plainPrev 变量再 render，
+# 字面嵌套调用 ChatMd.render(BubbleSplit.stripForStream( 已不存在——断言改认「归一化后 render」
+# 的等价语义：stripForStream(...) 赋值给变量、且该变量被 ChatMd.render( 消费。
 check("F3", raw.count("ChatMd.render(") >= 4
-      and "ChatMd.render(BubbleSplit.stripForStream(" in raw
+      and (("ChatMd.render(BubbleSplit.stripForStream(" in raw)
+           or ("BubbleSplit.stripForStream(part)" in raw and "ChatMd.render(_plainPart)" in raw
+               and "BubbleSplit.stripForStream(_prevShown)" in raw and "ChatMd.render(_add)" in raw))
       and re.search(r"turn\.replyTarget\.substring\(0,\s*turn\.shownReply\)", raw) is not None
       and "ChatMd.render(turn.finalReply)" not in raw
       and "ChatMd.render(_visReply)" not in raw

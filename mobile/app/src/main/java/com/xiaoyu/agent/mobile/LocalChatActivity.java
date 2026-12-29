@@ -5440,6 +5440,277 @@ public class LocalChatActivity extends Activity {
             + "做完只汇报结果：做了什么、成了没有、东西在哪；失败就一句说清卡在哪。不列清单、不展开过程。\n"
             + "问答也短：先给结论，要解释再补一两句。不确定的地方直说「不确定」，别绕。";
 
+    /**
+     * 【1.1.106 加·手机【拉一下】】用当前表单这一把 Key 问服务商要真实模型列表，
+     * 拉到就地展开成可点选行，点一个把模型名填进表单。跟电脑版 discover 同一条口径：
+     *   · 表单填了 Key → 只问这一把，别自作主张去试别的；
+     *   · 留空才回落已存 Key，且**只认地址对得上的第一把**（归一化去尾斜杠/大小写），
+     *     一把一份列表，绝不合并多把（合并就是电脑版 11-18「拉出不属于这个 Key 的模型」老坑）；
+     *   · 一把都没有就直说「先填 API Key 再拉」，不拿空 Key 去撞；
+     *   · 10 秒超时认输，错误翻成人话；结果回来先对序列号，旧结果不许盖掉新输入。
+     * 结果只画在表单里（不另开面板），未保存的表单不会丢。
+     */
+    private volatile long pullSeq = 0L;
+
+    private static final class PullResult {
+        java.util.List<String> ids;
+        String error;
+        String url;
+    }
+
+    /** 地址归一化：只用来比对「是不是同一家」，不参与拼 URL（URL 保原样大小写）。 */
+    private static String normBase(String b) {
+        String s = stripSlash(b);
+        return s.toLowerCase(Locale.ROOT);
+    }
+
+    private static String stripSlash(String b) {
+        String s = b == null ? "" : b.trim();
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private void pullModelList(String formBase, String formKey,
+                               Button btn, TextView status, LinearLayout list, EditText modelField,
+                               java.util.function.Supplier<String> emptyBaseValue,
+                               String[] fallbackKeys, String[] fallbackBases, String[] fallbackLabels) {
+        String base = formBase == null ? "" : formBase.trim();
+        if (base.isEmpty() && emptyBaseValue != null) {
+            String fb = emptyBaseValue.get();
+            base = fb == null ? "" : fb.trim();
+        }
+        String key = formKey == null ? "" : formKey.trim();
+        String why = "";
+        if (key.isEmpty() && fallbackKeys != null) {
+            String nb = normBase(base);
+            for (int i = 0; i < fallbackKeys.length; i++) {
+                String cand = fallbackKeys[i] == null ? "" : fallbackKeys[i].trim();
+                if (cand.isEmpty()) continue;
+                String fb = fallbackBases != null && i < fallbackBases.length && fallbackBases[i] != null
+                        ? fallbackBases[i] : "";
+                if (!normBase(fb).equals(nb)) continue;
+                key = cand;
+                String lab = fallbackLabels != null && i < fallbackLabels.length && fallbackLabels[i] != null
+                        ? fallbackLabels[i] : "已保存的密钥";
+                why = lab + "（尾 " + cand.substring(Math.max(0, cand.length() - 4)) + "）";
+                break;
+            }
+        }
+        if (base.isEmpty()) {
+            Toast.makeText(this, "先填接口地址", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!base.regionMatches(true, 0, "http://", 0, 7)
+                && !base.regionMatches(true, 0, "https://", 0, 8)) {
+            Toast.makeText(this, "接口地址要以 http:// 或 https:// 开头", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (key.isEmpty()) {
+            Toast.makeText(this, "先填 API Key 再拉 —— 不知道这批模型属于哪个账号", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final String useBase = stripSlash(base);
+        final String useKey = key;
+        final String useWhy = why;
+        final long seq = ++pullSeq;
+        btn.setEnabled(false);
+        btn.setText("拉取中…");
+        status.setText("正在问这把 Key 能用哪些模型…");
+        list.removeAllViews();
+        View par = (View) list.getParent();
+        if (par instanceof ScrollView) par.setVisibility(View.GONE);
+        new Thread(() -> {
+            PullResult r;
+            try {
+                r = fetchModelIds(useBase, useKey);
+            } catch (Throwable t) {
+                r = new PullResult();
+                r.error = humanFetchError(t);
+            }
+            final PullResult fr = r;
+            runOnUiThread(() -> {
+                if (seq != pullSeq) return;
+                try {
+                    btn.setEnabled(true);
+                    btn.setText("拉一下");
+                    if (fr.ids != null && !fr.ids.isEmpty()) {
+                        status.setText("拉到 " + fr.ids.size() + " 个模型"
+                                + (useWhy.isEmpty() ? "" : "（用" + useWhy + "）") + "，点一个填入模型名");
+                        paintPulledModels(list, modelField, fr.ids);
+                        View p2 = (View) list.getParent();
+                        if (p2 instanceof ScrollView) p2.setVisibility(View.VISIBLE);
+                    } else {
+                        status.setText("没拉到：" + (fr.error == null || fr.error.isEmpty()
+                                ? "这个地址没有返回模型列表" : fr.error));
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+        }, "xiaoyu-pull-models").start();
+    }
+
+    /** 把拉到的模型名画成可点选行（最多列 200 个，再多在末尾明说），点一个填进模型名框。 */
+    private void paintPulledModels(LinearLayout list, EditText modelField, java.util.List<String> ids) {
+        list.removeAllViews();
+        int shown = Math.min(ids.size(), 200);
+        for (int i = 0; i < shown; i++) {
+            final String id = ids.get(i);
+            TextView row = Ui.text(this, id, 13.5f, Ui.TEXT, false);
+            row.setTypeface(android.graphics.Typeface.MONOSPACE);
+            row.setPadding(Ui.dp(this, 10), Ui.dp(this, 9), Ui.dp(this, 10), Ui.dp(this, 9));
+            row.setBackground(Ui.roundStroke(Ui.PANEL, Ui.LINE, 8, this));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = Ui.dp(this, 6);
+            row.setLayoutParams(lp);
+            row.setOnClickListener(v -> {
+                modelField.setText(id);
+                modelField.setSelection(id.length());
+                Toast.makeText(this, "已填入：" + id, Toast.LENGTH_SHORT).show();
+            });
+            list.addView(row);
+        }
+        if (ids.size() > shown) {
+            TextView more = Ui.text(this, "还有 " + (ids.size() - shown) + " 个没列出（列表太长）",
+                    11.5f, Ui.DIM, false);
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mlp.topMargin = Ui.dp(this, 6);
+            more.setLayoutParams(mlp);
+            list.addView(more);
+        }
+    }
+
+    /**
+     * 【1.1.106 加】真去问上游的那一趟：GET /models，抠 data[].id（兼容顶层数组与 models[]）。
+     * 候选 URL 跟电脑版一致：带 /v1 就只拼 /models，否则 /v1/models 先、/models 后。
+     * 10 秒超时。**只在后台线程调**（pullModelList 的子线程）。
+     */
+    private static PullResult fetchModelIds(String base, String key) {
+        PullResult out = new PullResult();
+        String root = stripSlash(base);
+        if (root.isEmpty()) { out.error = "先填接口地址"; return out; }
+        java.util.LinkedHashSet<String> cands = new java.util.LinkedHashSet<>();
+        if (root.toLowerCase(Locale.ROOT).endsWith("/v1")) {
+            cands.add(root + "/models");
+        } else {
+            cands.add(root + "/v1/models");
+            cands.add(root + "/models");
+        }
+        String lastErr = "";
+        for (String url : cands) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(url).openConnection();
+                c.setRequestMethod("GET");
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(10000);
+                c.setInstanceFollowRedirects(false);
+                c.setRequestProperty("Accept", "application/json");
+                if (key != null && !key.trim().isEmpty()) {
+                    c.setRequestProperty("Authorization", "Bearer " + key.trim());
+                }
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    String body = readErrBody(c);
+                    lastErr = "HTTP " + code + (body.isEmpty() ? "" : "：" + body);
+                    continue;
+                }
+                InputStream in = c.getInputStream();
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                int total = 0;
+                while ((n = in.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                    total += n;
+                    if (total > 512 * 1024) break;
+                }
+                String txt = new String(bos.toByteArray(), StandardCharsets.UTF_8).trim();
+                JSONArray arr = null;
+                if (txt.startsWith("[")) {
+                    try { arr = new JSONArray(txt); } catch (Throwable ignored) { arr = null; }
+                } else {
+                    JSONObject data = new JSONObject(txt);
+                    if (data.opt("data") instanceof JSONArray) arr = data.optJSONArray("data");
+                    else if (data.opt("models") instanceof JSONArray) arr = data.optJSONArray("models");
+                }
+                if (arr != null) {
+                    java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>();
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item == null) continue;
+                        String id = item.optString("id", "");
+                        if (id.isEmpty()) id = item.optString("name", "");
+                        if (id.isEmpty()) id = item.optString("model", "");
+                        id = id.trim();
+                        if (!id.isEmpty()) ids.add(id);
+                    }
+                    if (!ids.isEmpty()) {
+                        out.ids = new ArrayList<>(ids);
+                        Collections.sort(out.ids);
+                        out.url = url;
+                        return out;
+                    }
+                }
+                lastErr = "返回里没有模型列表（不是 OpenAI 兼容格式）";
+            } catch (Throwable t) {
+                lastErr = humanFetchError(t);
+            } finally {
+                try { if (c != null) c.disconnect(); } catch (Throwable ignored) {}
+            }
+        }
+        out.error = lastErr.isEmpty() ? "拉不到模型列表" : lastErr;
+        return out;
+    }
+
+    /** HTTP 错误时读一小截响应体给人看（最多 160 字），读不到就空串。 */
+    private static String readErrBody(HttpURLConnection c) {
+        try {
+            java.io.InputStream es = c.getErrorStream();
+            if (es == null) return "";
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int n;
+            int total = 0;
+            while ((n = es.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+                total += n;
+                if (total > 4096) break;
+            }
+            String s = new String(bos.toByteArray(), StandardCharsets.UTF_8)
+                    .replaceAll("\\s+", " ").trim();
+            return s.length() > 160 ? s.substring(0, 160) : s;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 网络层错误翻成人话（跟电脑版 discover 同口径）。 */
+    private static String humanFetchError(Throwable t) {
+        String cn = t.getClass().getSimpleName();
+        String m = t.getMessage() == null ? "" : t.getMessage();
+        String low = (cn + " " + m).toLowerCase(Locale.ROOT);
+        if (low.contains("timeout") || low.contains("timed out")
+                || cn.equals("SocketTimeoutException")) {
+            return "等太久了（10 秒没回话），地址或网络可能不对";
+        }
+        if (low.contains("unknownhost") || low.contains("unable to resolve")
+                || low.contains("no address associated")) {
+            return "找不到这个域名，地址可能写错了";
+        }
+        if (low.contains("cleartext")) {
+            return "这个地址不允许明文 http（安卓默认拦），换 https:// 试试";
+        }
+        if (low.contains("ssl") || low.contains("certificate") || low.contains("trust anchor")) {
+            return "证书有问题，试试 http:// 而不是 https://";
+        }
+        if (low.contains("connect") && (low.contains("refused") || low.contains("failed"))) {
+            return "连不上这个地址（服务没开 / 端口不对）";
+        }
+        return "连不上：地址不对，或者这个服务不接 /models";
+    }
+
     private void showSessionModel() {
         if (activeTurn != null) {
             Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
@@ -5519,9 +5790,55 @@ public class LocalChatActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         kp2.topMargin = Ui.dp(this, 8);
         card.addView(keyField, kp2);
+        /* 【1.1.106 加·拉一下（会话面板）】跟设置页同一套：表单填了只问这一把；
+         * 留空回落本会话解析出的地址对应的第一把已存 Key（本组优先、语言组其次），不合并。
+         * 这张卡不在滚动区里，列表套一段固定高滚动区，拉到才显形。 */
+        final TextView pullStatus = Ui.text(this, "", 12.5f, Ui.DIM, false);
+        pullStatus.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams psp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        psp.topMargin = Ui.dp(this, 8);
+        pullStatus.setLayoutParams(psp);
+        final LinearLayout pullList = new LinearLayout(this);
+        pullList.setOrientation(LinearLayout.VERTICAL);
+        ScrollView pullScroll = new ScrollView(this);
+        LinearLayout.LayoutParams pscp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 190));
+        pscp.topMargin = Ui.dp(this, 4);
+        pullScroll.setLayoutParams(pscp);
+        pullScroll.setVisibility(View.GONE);
+        pullScroll.addView(pullList);
+        final Button pullBtn = Ui.button(this, "拉一下", false);
+        LinearLayout.LayoutParams pbp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pbp.topMargin = Ui.dp(this, 10);
+        pullBtn.setLayoutParams(pbp);
+        pullBtn.setOnClickListener(v -> {
+            boolean img = kindImage[0];
+            String effBase = img ? imageBaseFor(target) : baseFor(target);
+            String ownKey = img ? sp.getString(K_IMG_KEY, "").trim() : sp.getString(K_KEY, "").trim();
+            String grpKey = sp.getString(K_KEY, "").trim();
+            String grpBase = sp.getString(K_BASE, DEFAULT_BASE);
+            String ownLabel = img ? "已保存的生图密钥" : "已保存的密钥";
+            pullModelList(baseField.getText().toString().trim(), keyField.getText().toString().trim(),
+                    pullBtn, pullStatus, pullList, field,
+                    () -> effBase,
+                    new String[]{ownKey, grpKey}, new String[]{effBase, grpBase},
+                    new String[]{ownLabel, "已保存的语言密钥（生图留空回落）"});
+        });
+        card.addView(pullBtn);
+        card.addView(pullStatus);
+        card.addView(pullScroll);
 
         final Runnable refresh = () -> {
             boolean img = kindImage[0];
+            pullSeq++;
+            pullList.removeAllViews();
+            pullStatus.setText("");
+            pullBtn.setText("拉一下");
+            pullBtn.setEnabled(true);
+            View psc = (View) pullList.getParent();
+            if (psc instanceof ScrollView) psc.setVisibility(View.GONE);
             field.setText(img ? imgOverride[0] : chatOverride[0]);
             field.setHint(img
                     ? (imageModel().isEmpty() ? "生图模型 ID，如 gpt-image-1" : "留空用默认生图模型：" + imageModel())
@@ -6759,6 +7076,37 @@ public class LocalChatActivity extends Activity {
         chatPanel.addView(eBase);
         chatPanel.addView(label("密钥"));
         chatPanel.addView(eKey);
+        /* 【1.1.106 加·拉一下】用当前表单这一把 Key 问服务商要真实模型列表，点选填入模型名。
+         * 表单 key 留空时才回落到已保存的语言 Key，且只认地址对得上的那一把（见 pullModelList）。 */
+        final TextView chatPullStatus = Ui.text(this, "", 12.5f, Ui.DIM, false);
+        chatPullStatus.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams cpsp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cpsp.topMargin = Ui.dp(this, 8);
+        chatPullStatus.setLayoutParams(cpsp);
+        final LinearLayout chatModelList = new LinearLayout(this);
+        chatModelList.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams cmlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cmlp.topMargin = Ui.dp(this, 4);
+        chatModelList.setLayoutParams(cmlp);
+        final Button chatPull = Ui.button(this, "拉一下", false);
+        LinearLayout.LayoutParams cpp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cpp.topMargin = Ui.dp(this, 10);
+        chatPull.setLayoutParams(cpp);
+        chatPull.setOnClickListener(v -> {
+            String fbBase = sp.getString(K_BASE, DEFAULT_BASE);
+            String fbKey = sp.getString(K_KEY, "").trim();
+            pullModelList(eBase.getText().toString().trim(), eKey.getText().toString().trim(),
+                    chatPull, chatPullStatus, chatModelList, eModel,
+                    () -> fbBase,
+                    new String[]{fbKey}, new String[]{fbBase},
+                    new String[]{"已保存的密钥"});
+        });
+        chatPanel.addView(chatPull);
+        chatPanel.addView(chatPullStatus);
+        chatPanel.addView(chatModelList);
         /**
          * 【2026-11-23 加·联开关】
          *
@@ -6801,6 +7149,41 @@ public class LocalChatActivity extends Activity {
         imgPanel.addView(eImgBase);
         imgPanel.addView(label("生图密钥（留空同语言模型的密钥）"));
         imgPanel.addView(eImgKey);
+        /* 【1.1.106 加·拉一下（生图页）】同一套：先生图自己的密钥、再回落语言密钥，
+         * 两把都只认地址对得上的那一把，一次只问一把，绝不合并。 */
+        final TextView imgPullStatus = Ui.text(this, "", 12.5f, Ui.DIM, false);
+        imgPullStatus.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams ipsp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ipsp.topMargin = Ui.dp(this, 8);
+        imgPullStatus.setLayoutParams(ipsp);
+        final LinearLayout imgModelList = new LinearLayout(this);
+        imgModelList.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams imlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        imlp.topMargin = Ui.dp(this, 4);
+        imgModelList.setLayoutParams(imlp);
+        final Button imgPull = Ui.button(this, "拉一下", false);
+        LinearLayout.LayoutParams ipp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ipp.topMargin = Ui.dp(this, 10);
+        imgPull.setLayoutParams(ipp);
+        imgPull.setOnClickListener(v -> {
+            String gBase = sp.getString(K_BASE, DEFAULT_BASE);
+            String storedImgBase = sp.getString(K_IMG_BASE, "").trim();
+            String effImgBase = storedImgBase.isEmpty() ? gBase : storedImgBase;
+            String storedImgKey = sp.getString(K_IMG_KEY, "").trim();
+            String storedGrpKey = sp.getString(K_KEY, "").trim();
+            pullModelList(eImgBase.getText().toString().trim(), eImgKey.getText().toString().trim(),
+                    imgPull, imgPullStatus, imgModelList, eImgModel,
+                    () -> effImgBase,
+                    new String[]{storedImgKey, storedGrpKey},
+                    new String[]{effImgBase, gBase},
+                    new String[]{"已保存的生图密钥", "已保存的语言密钥（生图留空回落）"});
+        });
+        imgPanel.addView(imgPull);
+        imgPanel.addView(imgPullStatus);
+        imgPanel.addView(imgModelList);
         TextView imgHint = Ui.text(this,
                 "生图会话里发一句话直接画图（/images/generations），带图或说改图走 /images/edits。\n"
                         + "模型名如 gpt-image-1 / doubao-seedream-3-0-t2i-250415；地址留空会自动沿用语言模型的地址和密钥。",
@@ -6820,6 +7203,15 @@ public class LocalChatActivity extends Activity {
         final boolean[] showImg = {false};
         final Runnable refreshTabs = () -> {
             boolean img = showImg[0];
+            pullSeq++;
+            chatModelList.removeAllViews();
+            imgModelList.removeAllViews();
+            chatPullStatus.setText("");
+            imgPullStatus.setText("");
+            chatPull.setText("拉一下");
+            chatPull.setEnabled(true);
+            imgPull.setText("拉一下");
+            imgPull.setEnabled(true);
             chatPanel.setVisibility(img ? View.GONE : View.VISIBLE);
             imgPanel.setVisibility(img ? View.VISIBLE : View.GONE);
             chipChat.setTextColor(img ? Ui.DIM : Ui.ACCENT);

@@ -1180,6 +1180,12 @@ public final class ToolLoop {
             if ("search_files".equals(name)) return "找文件：" + args.optString("query", "");
             if ("read_file".equals(name)) return "读：" + args.optString("path", "");
             if ("look_at_image".equals(name)) return "看图：" + args.optString("path", args.optString("name", "（没给路径）"));
+            /* 【1.1.106 顺手修】retrieve_old 以前没进这张表，界面露英文原名；
+             * check_ui136 哨兵扫注册名单对表正是为堵这个漏口补上。 */
+            if ("retrieve_old".equals(name)) {
+                String q = args.optString("query", args.optString("q", "")).trim();
+                return "翻旧记录" + (q.isEmpty() ? "" : "：" + q);
+            }
             if ("write_file".equals(name)) return "写：" + args.optString("path", "");
             if ("delete_file".equals(name)) return "删：" + args.optString("path", "");
             if ("move_file".equals(name)) return "移动：" + args.optString("src", "");

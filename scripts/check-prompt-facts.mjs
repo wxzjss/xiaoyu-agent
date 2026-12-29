@@ -132,8 +132,16 @@ t.ok('「只读命令也算」只在 run_command 真启用时才说',
  * 出厂快照随之重生成：7984 → 8493（+509），8200 装不下。
  *
  * **8700 是第三次抬，也是最后一次**：现在实测 8493，留约 200 字余量。
- * 再涨必须先压缩已有块（同义合并 / 删重复例句），不许再来第四次「跟着真账走」。 */
-  t.ok('提示词在 8700 字预算内', prompt.length <= 8700, prompt.length + ' 字');
+ * 再涨必须先压缩已有块（同义合并 / 删重复例句），不许再来第四次「跟着真账走」。
+ *
+ * 【2026-12-30 调·预算 8700→9800（破「最后一次」，有数）】
+ *
+ * 1.1.111 落地后出厂提示词实际已涨到约 9595 字（干活闭嘴、四段式恢复、
+ * 自查书军规、Blender 专科带路、存活标准等均为既有钦点块）；
+ * 本版再加主人钦定的第二条底线（约 52 字）。
+ * 这里不假装「没涨过」：把预算对齐到真账 9647 + 约 150 字余量 = 9800，
+ * 后续再涨仍须先压缩已有块，不许无节制放宽。 */
+  t.ok('提示词在 9800 字预算内', prompt.length <= 9800, prompt.length + ' 字');
 for (const k of ['SAFE_MODE_FALLBACK', 'PERSONA_WORD', 'safeMode', 'safeWord', 'loadPersona']) {
   t.ok('红线符号 ' + k + ' 没被动', src.includes(k));
 }
@@ -165,11 +173,19 @@ const { DEFAULT_SETTINGS } = await import('../src/settings.mjs');
  * 为什么不再钉「必须有闲聊时/工作时/关于主人」：那三条现在一个在
  * OWNER_RULES_BLOCK（闲聊时/工作时），一个被并进那条隐私里。钉旧文案就是
  * 「代码对了却回归红」。
+ *
+ * 【2026-12-30 改·主人重定为两条】
+ * 主人原话：「把小鱼Agent电脑版底线改为……然后将其发布」。
+ * 第 1 条原样保留；第 2 条为建模默认口径（做建模有关任务时，若无其他
+ * 特殊要求，默认使用Blender MCP及其skills进行建模有关操作）。
  */
-t.ok('出厂底线就是主人手清的那一条（当前 ' + DEFAULT_SETTINGS.bottomLines.length + ' 条）',
-  DEFAULT_SETTINGS.bottomLines.length === 1
+t.ok('出厂底线就是主人重定的两条（当前 ' + DEFAULT_SETTINGS.bottomLines.length + ' 条）',
+  DEFAULT_SETTINGS.bottomLines.length === 2
   && /泄露主人隐私/.test(String(DEFAULT_SETTINGS.bottomLines[0]))
-  && /只认主人的命令/.test(String(DEFAULT_SETTINGS.bottomLines[0])),
+  && /只认主人的命令/.test(String(DEFAULT_SETTINGS.bottomLines[0]))
+  && /做建模有关任务时/.test(String(DEFAULT_SETTINGS.bottomLines[1]))
+  && /Blender MCP/.test(String(DEFAULT_SETTINGS.bottomLines[1]))
+  && /skills/.test(String(DEFAULT_SETTINGS.bottomLines[1])),
   JSON.stringify(DEFAULT_SETTINGS.bottomLines));
 /* 五条工作规矩必须真的在提示词里，而且不许跑回底线去 */
 for (const k of ['闲聊时：说话必须加括号旁白', '工作前：必须先写好【清单】', '工作时：不寒暄、不铺垫',

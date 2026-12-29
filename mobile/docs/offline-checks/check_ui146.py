@@ -120,8 +120,8 @@ stb = body_of(act, "private void stopTurn()")
 ok("停止无回复时补写插话", "} else {" in stb and "appendSteerArchive(turn.session, turn);" in stb)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.94", "versionName '1.1.107'" in gradle)
-ok("手机 versionCode 127", "versionCode 133" in gradle)
+ok("手机版本号 1.1.94", "versionName '1.1.108'" in gradle)
+ok("手机 versionCode 127", "versionCode 134" in gradle)
 
 print()
 if fails:

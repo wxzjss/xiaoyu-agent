@@ -108,7 +108,8 @@ public final class ToolLoop {
             "make_pdf", "make_docx", "make_pptx", "make_xlsx",
             "run_command", "generate_image", "save_skill",
             "forge_tool", "drop_forged_tool",
-            "devkit_new_project", "devkit_build_apk", "devkit_install_apk", "devkit_export_project"));
+            "devkit_new_project", "devkit_build_apk", "devkit_install_apk", "devkit_export_project",
+            "send_notification"));
 
     /** 一本账的一行：工具名 + 参数 key + 结果指纹 + 成败 + 状态水位。 */
     private static final class RgCall {
@@ -214,6 +215,8 @@ public final class ToolLoop {
      * @return 命中时的拦截理由（blockReason）；不命中返回 null。
      */
     private String rgCheckBefore(String name, String rawArgs) {
+        /* 【1.1.108】截屏等授权/定帧序列：同参可能是新画面，不按死循环拦（见类头注释） */
+        if ("screen_capture".equals(name)) return null;
         try {
             if (name == null || name.isEmpty() || rgCalls.isEmpty()) return null;
             String key = rgKey(name, rawArgs);
@@ -1182,6 +1185,16 @@ public final class ToolLoop {
             if ("look_at_image".equals(name)) return "看图：" + args.optString("path", args.optString("name", "（没给路径）"));
             /* 【1.1.106 顺手修】retrieve_old 以前没进这张表，界面露英文原名；
              * check_ui136 哨兵扫注册名单对表正是为堵这个漏口补上。 */
+            if ("send_notification".equals(name)) {
+                String ti = args.optString("title", "").trim();
+                return "给主人发通知" + (ti.isEmpty() ? "" : "：" + ti);
+            }
+            if ("screen_capture".equals(name)) {
+                String md = args.optString("mode", "auto").trim();
+                if ("semi".equals(md)) return "截屏（半自动）";
+                if ("live".equals(md)) return "实时看着屏幕（定帧）";
+                return "截屏（全自动）";
+            }
             if ("retrieve_old".equals(name)) {
                 String q = args.optString("query", args.optString("q", "")).trim();
                 return "翻旧记录" + (q.isEmpty() ? "" : "：" + q);

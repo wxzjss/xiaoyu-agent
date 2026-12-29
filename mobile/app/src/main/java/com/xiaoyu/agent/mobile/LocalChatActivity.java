@@ -118,6 +118,18 @@ public class LocalChatActivity extends Activity {
      */
     private static final String K_TOOLS = "tools_on";
     /**
+     * 【1.1.108】通知两件总开关（默认开）：回复完成提醒 + 小鱼自定义通知走同一把闸。
+     * 关了：完成提醒不发、send_notification 工具直接回「开关关了」拒绝。
+     * 系统通知权限（POST_NOTIFICATIONS）是另一道：没给权同样发不出去，两道都过才发。
+     */
+    private static final String K_NOTIFY = "notify_on";
+    /**
+     * 【1.1.108】三档截屏总开关（默认开）：screen_capture 工具的总闸。
+     * 就算开着，每档每次仍要过系统 MediaProjection 授权框——开关只决定「给不给她这个工具」，
+     * 不决定「能不能绕过系统授权偷看」（那条路安卓根本不给）。
+     */
+    private static final String K_SCREENCAP = "screencap_on";
+    /**
      * 【0.9.55 加】内置人设（主人 2026-11-22 给的「小鲸姐姐版」）。
      *
      * 以前这个字段默认空，新装的人打开就是「一个没有性格的助手」——
@@ -2809,6 +2821,14 @@ public class LocalChatActivity extends Activity {
             Toast.makeText(this, ok ? "好了，按住「说话」就行" : "没给麦克风权限，发不了语音", Toast.LENGTH_LONG).show();
             return;
         }
+        if (req == REQ_NOTIFY_PERM) {
+            boolean ok = granted.length > 0
+                    && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            Toast.makeText(this, ok ? "好了，小鱼现在能给你发通知了" : "没给通知权限，回复完也不会再弹提醒；想在系统设置里随时补开",
+                    Toast.LENGTH_LONG).show();
+            releasePendingPerm("notify");
+            return;
+        }
         if (req == REQ_STORAGE_PERM) {
             boolean ok = granted.length > 0
                     && granted[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -4175,6 +4195,100 @@ public class LocalChatActivity extends Activity {
      * 只在第一次启动时弹一次（sp 记账 batAskDone），且当前确实没被豁免时才弹；
      * 主人已在系统里改过（isIgnoringBatteryOptimizations=true）就不再烦。
      */
+    /**
+     * 【1.1.108】回复完成提醒：界面不在前台、开关开着、系统通知权到手，三道都过才发一条。
+     * 标题带会话名（取正在聊的那个会话的显示名，取不到回退「小鱼」），正文是回复开头节选。
+     */
+    private void maybeNotifyReplyDone(Turn turn, String reply) {
+        try {
+            if (turn == null || turn.session == null) return;
+            if (!sp.getBoolean(K_NOTIFY, true)) return;
+            if (com.xiaoyu.agent.mobile.net.TurnService.isForeground()) return;
+            String name = "";
+            try {
+                int idx = sessions.indexOf(turn.session);
+                name = sessionLabel(turn.session, idx < 0 ? 0 : idx);
+            } catch (Throwable ignored) {}
+            String prev = reply == null ? "" : reply.replaceAll("\\s+", " ").trim();
+            if (prev.length() > 120) prev = prev.substring(0, 120) + "…";
+            com.xiaoyu.agent.mobile.net.TurnService.notifyDone(this, name, prev);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 通知总开关（设置页勾选 + 工具路共用）。 */
+    private boolean notifyEnabled() { return sp.getBoolean(K_NOTIFY, true); }
+
+    /** 三档截屏总开关（设置页勾选 + 工具路共用）。 */
+    private boolean screencapEnabled() { return sp.getBoolean(K_SCREENCAP, true); }
+
+    /**
+     * 【1.1.108】工具路拿通知权：Android 13+ 没权就弹系统授权框，工具线程等主人點完（120 秒硬超时）。
+     * 13 以下无运行时授权、直接算有（清单声明即够）。返回现在到底有没有权。
+     * 复用 pending latch 的 notify kind；结果回路在 onRequestPermissionsResult 的 REQ_NOTIFY_PERM 分支放。
+     */
+    private boolean ensureNotifyPermAndWait() {
+        if (Build.VERSION.SDK_INT < 33) return true;
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED) return true;
+        java.util.concurrent.CountDownLatch latch;
+        synchronized (this) {
+            if (pendingPermLatch != null && pendingPermLatch.getCount() > 0) return false;
+            latch = new java.util.concurrent.CountDownLatch(1);
+            pendingPermLatch = latch;
+            pendingPermKind = "notify";
+        }
+        ui.post(() -> {
+            if (isFinishing() || isDestroyed()) { latch.countDown(); return; }
+            new AlertDialog.Builder(this)
+                    .setTitle("让小鱼能给你发通知")
+                    .setMessage("开「允许通知」后，小鱼回复完了会提醒你一声，她也能自己给你写条通知。\n\n"
+                            + "不给也照样能聊——只是切后台后看不到她说完没。")
+                    .setNegativeButton("先不用", (d, w) -> releasePendingPerm("notify"))
+                    .setPositiveButton("允许", (d, w) -> {
+                        try {
+                            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                                    REQ_NOTIFY_PERM);
+                        } catch (Exception e) {
+                            releasePendingPerm("notify");
+                        }
+                    })
+                    .setOnCancelListener(d -> releasePendingPerm("notify"))
+                    .show();
+        });
+        boolean finished;
+        try {
+            finished = latch.await(120, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (!finished) {
+            synchronized (this) {
+                if (pendingPermLatch == latch) { pendingPermLatch = null; pendingPermKind = null; }
+            }
+            return false;
+        }
+        return checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * 【1.1.108】设置页「通知」开关点开当场：Android 13+ 没给通知权就地弹窗申请（一次）。
+     * 已经给过/13 以下什么都不做；点拒绝不回滚勾选语义——勾选只是「想让小鱼发」，真发时还要查系统权。
+     */
+    private void maybeAskNotifyPermFromSettings() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        final boolean granted;
+        try {
+            granted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable e) { return; }
+        if (granted) return;
+        try {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY_PERM);
+        } catch (Throwable ignored) {}
+    }
+
     private static final String K_BAT_ASK = "batAskDone";
 
     private void maybeAskBatteryUnrestricted() {
@@ -7197,6 +7311,47 @@ public class LocalChatActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         thp.topMargin = Ui.dp(this, 4);
         chatPanel.addView(toolHint, thp);
+        /**
+         * 【1.1.108 加·通知与截屏两把总闸】
+         *
+         * 通知：管「回复完成提醒 + 小鱼自己写的自定义通知（send_notification）」。
+         * 截屏：管 screen_capture 三档工具（半自动/全自动/实时定帧）。
+         * 两把都默认开、都由主人随时关。注意：截屏开关开着不等于能绕过它——每档每次
+         * 仍要过系统授权框（安卓硬规矩），这里只决定「给不给她这件工具」。
+         */
+        final CheckBox cbNotify = Ui.checkbox(this, "通知（回复完成提醒 + 小鱼自定义通知）");
+        cbNotify.setChecked(sp.getBoolean(K_NOTIFY, true));
+        LinearLayout.LayoutParams cbn = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cbn.topMargin = Ui.dp(this, 10);
+        chatPanel.addView(cbNotify, cbn);
+        cbNotify.setOnCheckedChangeListener((b, on) -> {
+            if (on) maybeAskNotifyPermFromSettings();
+        });
+        TextView notifyHint = Ui.text(this,
+                "开着时：她这一轮说完、你切在别的应用或锁屏，她会给你弹一条「回复完成」；"
+                        + "她也能用 send_notification 自己写通知。Android 13+ 还要在系统弹窗里允许「通知」才真发得出去。",
+                11.5f, Ui.DIM, false);
+        notifyHint.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams nhp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nhp.topMargin = Ui.dp(this, 4);
+        chatPanel.addView(notifyHint, nhp);
+        final CheckBox cbScreencap = Ui.checkbox(this, "截屏看屏幕（半自动 / 全自动 / 实时定帧三档）");
+        cbScreencap.setChecked(sp.getBoolean(K_SCREENCAP, true));
+        LinearLayout.LayoutParams cbs = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cbs.topMargin = Ui.dp(this, 6);
+        chatPanel.addView(cbScreencap, cbs);
+        TextView capHint = Ui.text(this,
+                "开着时她能调 screen_capture 看你屏幕截图（每次都要你在系统框里点过允许，"
+                        + "录屏图标会一直亮着提醒你）。关掉她就看不了屏幕，只能看你发来的图。",
+                11.5f, Ui.DIM, false);
+        capHint.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams chp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chp.topMargin = Ui.dp(this, 4);
+        chatPanel.addView(capHint, chp);
         TextView hint = Ui.text(this,
                 "地址填到 /v1 就行，程序自己补 /chat/completions。\n"
                         + "DeepSeek：https://api.deepseek.com/v1\ndeepseek-flash\n"
@@ -7391,6 +7546,8 @@ public class LocalChatActivity extends Activity {
                     .putString(K_IMG_KEY, eImgKey.getText().toString().trim())
                     .putString(K_IMG_MODEL, eImgModel.getText().toString().trim())
                     .putBoolean(K_TOOLS, cbTools.isChecked())
+                    .putBoolean(K_NOTIFY, cbNotify.isChecked())
+                    .putBoolean(K_SCREENCAP, cbScreencap.isChecked())
                     .apply();
             closeSheet();
             if (activeSession.messages.length() == 0) render();
@@ -8993,6 +9150,10 @@ public class LocalChatActivity extends Activity {
     private static final int REQ_STORAGE_PERM = 4314;
     /** 【1.1.10 加】get_location 申请精确位置（ACCESS_FINE/COARSE_LOCATION 运行时权限） */
     private static final int REQ_LOCATION_PERM = 4315;
+    /** 【1.1.108 加】POST_NOTIFICATIONS 运行时授权（Android 13+） */
+    private static final int REQ_NOTIFY_PERM = 4316;
+    /** 【1.1.108 加】MediaProjection 系统授权框（三档截屏共用，mode 在 pendingCapMode） */
+    private static final int REQ_PROJECTION = 4317;
     /** 【0.9.52】相册选图 */
     private static final int REQ_GALLERY = 4304;
     /** 【0.9.52】拍照（结果落在 LocalFileProvider 给的 content:// 上） */
@@ -9318,6 +9479,18 @@ public class LocalChatActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        /* 【1.1.108】MediaProjection 授权框回来（semi/auto/live 三档共用）：
+         *   · 点了取消/没给 data → 作废待截那次并放开工具 latch，告诉主人没给；
+         *   · 给了 → 把授权码交投屏会话：auto/live 留窗复用，semi 截完这一张立刻关窗（用完即弃）。
+         * 授权码只在这里用一次拼会话，绝不落盘（落盘等于把「偷看钥匙」存下来，安卓也不允许）。 */
+        if (req == REQ_PROJECTION) {
+            if (res != RESULT_OK || data == null) {
+                failPendingCapture("主人没点「立即开始」，这次没截成。");
+            } else {
+                onProjectionGranted(data);
+            }
+            return;
+        }
         if (req == REQ_TEXT) {
             textPickerOpen = false;
             /**
@@ -9530,6 +9703,9 @@ public class LocalChatActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        /* 【1.1.108】界面回前台：完成提醒此时不发（主人正看着）；从权限页回来补放 notify latch */
+        com.xiaoyu.agent.mobile.net.TurnService.setForeground(true);
+        if ("notify".equals(pendingPermKind)) releasePendingPerm("notify");
         boolean allAccessNow = com.xiaoyu.agent.mobile.files.MobileFiles.hasAllFilesAccess(this);
         if (lastAllFilesAccess != null && !lastAllFilesAccess && allAccessNow) {
             Toast.makeText(this, "权限到手了，小鱼现在能自由看手机里的文件了", Toast.LENGTH_SHORT).show();
@@ -9579,6 +9755,8 @@ public class LocalChatActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        /* 【1.1.108】切后台：之后这一轮的完成提醒才发；半自动单张授权早已在 onActivityResult 里用完 */
+        com.xiaoyu.agent.mobile.net.TurnService.setForeground(false);
         // 切出去就停，别在后台一直响
         stopMusic();
         // 视频也收：MediaPlayer 在后台解 7MB 的 H.264 是纯耗电
@@ -9647,6 +9825,9 @@ public class LocalChatActivity extends Activity {
         if (isFinishing() || sLiveTurn == null) {
             com.xiaoyu.agent.mobile.net.TurnService.stop(this);
         }
+        /* 【1.1.108】界面真退出时把截屏授权窗一并收掉（录屏图标不能留给已退出的界面）；
+         * 只是被系统回收重建（isFinishing=false）时不清——授权窗还活着，新界面接上继续用。 */
+        if (isFinishing()) closeCaptureWindow();
         ui.removeCallbacksAndMessages(null);
         stopMusic();
         stopVideoBackdrop();
@@ -12102,6 +12283,72 @@ public class LocalChatActivity extends Activity {
         reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccessAndWait));
         /* 【1.1.10 加】时间 / 天气 / 精确位置（get_location 授权走 askLocationAccess 弹窗） */
         reg.addAll(com.xiaoyu.agent.mobile.life.LifeTools.tools(this, this::askLocationAccessAndWait));
+        /**
+         * 【1.1.108 加·自定义通知工具】小鱼自己写标题+正文，通知栏立刻弹出来。
+         * 三道闸：设置总开关（K_NOTIFY）→ 系统通知权限（13+ 当场问一次）→ TurnService.notifyCustom 真发。
+         * 任何一道不过都回人话拒绝文案，不抛、不假装发过。
+         */
+        reg.add(new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
+            @Override public String name() { return "send_notification"; }
+            @Override public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("send_notification",
+                        "给你发一条手机通知：标题 + 正文，立刻会弹在主人的通知栏里（切后台/锁屏时也能看见）。"
+                        + "适合「干完了」「到点了」「有个东西要你看」这类不需要你正在看聊天界面就能收到的话。"
+                        + "需要先在设置里开着通知、并且系统允许通知；发不出去会回明确原因，别假装发过。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(
+                                "title", com.xiaoyu.agent.mobile.net.ToolRegistry.str("通知标题，如「小鱼」「到点了」"),
+                                "body", com.xiaoyu.agent.mobile.net.ToolRegistry.str("通知正文，如「那件事做完了，来开一下」")),
+                        "title", "body");
+            }
+            @Override public String run(org.json.JSONObject args) {
+                String title = args == null ? "" : args.optString("title", "").trim();
+                String body = args == null ? "" : args.optString("body", "").trim();
+                if (title.isEmpty()) return "失败：send_notification 没写标题——补上标题再调一次。";
+                if (!LocalChatActivity.this.notifyEnabled()) {
+                    return "失败：通知总开关关着（设置里的「通知」没开）。先别假装发过——"
+                            + "在正文里告诉主人去开，然后等他开好再发。";
+                }
+                if (!LocalChatActivity.this.ensureNotifyPermAndWait()) {
+                    return "失败：系统通知权限没给（Android 13+ 的「允许通知」），通知发不出去。"
+                            + "别假装发过——在正文里告诉主人去开，或者这轮就用普通回复代替。";
+                }
+                boolean ok = com.xiaoyu.agent.mobile.net.TurnService.notifyCustom(
+                        LocalChatActivity.this, title, body);
+                if (!ok) return "失败：这条通知没发出去（系统栏那一关没过）——别假装发过，本轮改用普通回复说完。";
+                return "已发出通知：「" + title + "」" + (body.isEmpty() ? "" : "——" + body);
+            }
+        });
+        /**
+         * 【1.1.108 加·三档截屏工具】mode 三档：
+         *   semi   半自动：每次调都要主人在系统框里点「立即开始」，截完一张立刻交还，授权用完即弃；
+         *   auto   全自动：主人在系统框里授权一次，这个会话窗口内随时调 screen_capture 就截（仍带录屏图标明示）；
+         *   live   实时看着：授权窗口内按 interval_ms（默认 1500ms、上限 5000ms）连截 frames 张（默认 6、上限 12）定帧序列回填。
+         * 安卓硬限制写进工具说明：系统框、录屏图标、授权码一次有效，都绕不过——见 captureScreenOnce 与投屏会话注释。
+         */
+        reg.add(new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
+            @Override public String name() { return "screen_capture"; }
+            @Override public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("screen_capture",
+                        "截主人手机屏幕的一张/一组截图，截图会直接附成图片给你看。"
+                        + "mode 三档：semi=半自动，每次都要主人在系统框里点「立即开始」，截一张就结束；"
+                        + "auto=全自动，授权一次后这个会话里随时调随时截（录屏图标一直亮着提醒主人）；"
+                        + "live=必须实时看着，授权窗口内按间隔连截几帧（定帧序列，不是真视频流）。"
+                        + "每次都必须先过系统授权框，系统录屏图标会常驻——这就是安卓防偷看的设计，绕不过去，别指望静默看。"
+                        + "想看屏幕现状用 auto；想确认某种状态持续变没变用 live（间隔/帧数可调，有上限）；"
+                        + "只想截一张留底或不确定要不要打扰主人用 semi。截不到别瞎猜图里内容，直说看不到。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(
+                                "mode", com.xiaoyu.agent.mobile.net.ToolRegistry.str("semi / auto / live（不填默认 auto）"),
+                                "frames", com.xiaoyu.agent.mobile.net.ToolRegistry.num("live 档连截几帧（可选，默认 6、上限 12）"),
+                                "interval_ms", com.xiaoyu.agent.mobile.net.ToolRegistry.num("live 档每帧间隔毫秒（可选，默认 1500、上限 5000）")),
+                        (String[]) null);
+            }
+            @Override public String run(org.json.JSONObject args) {
+                String mode = args == null ? "auto" : args.optString("mode", "auto").trim();
+                int frames = args == null ? 6 : args.optInt("frames", 6);
+                int intervalMs = args == null ? 1500 : args.optInt("interval_ms", 1500);
+                return LocalChatActivity.this.captureScreenForTool(mode, frames, intervalMs);
+            }
+        });
         /* 【1.1.78 加·手动检索工具】翻已压缩旧对话的原文：模型自己决定查什么词、查错可换词再查。
          * 替代原「每轮按本轮输入自动塞旧片段进 system」（自动塞的片段容易被当新指令/强化重探）。 */
         reg.add(new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
@@ -13382,6 +13629,9 @@ public class LocalChatActivity extends Activity {
             try {
                 appendAssistantReply(turn.session, turn, reply);
                 save();
+                /* 【1.1.108】回复落盘立刻发完成提醒——但只在界面不在前台时发（前台主人正看着，不重复弹）。
+                 * appendAssistantReply 有 replyAppended 幂等，这里的发送也只会进一次：三路补记都落不下第二次。 */
+                maybeNotifyReplyDone(turn, reply);
                 /* 【1.1.23 加】回复已落进历史，在途草稿没用了 */
                 clearDraft();
             } catch (JSONException e) {
@@ -14603,5 +14853,344 @@ public class LocalChatActivity extends Activity {
             }
         }
         return messages;
+    }
+
+    /* ═══════════════════ 【1.1.108】三档截屏（半自动 / 全自动 / 实时定帧） ═══════════════════
+     *
+     * 主人原话：要「半自动与完全授权的全自动以及必须实时看着的三档」。
+     * 安卓硬限制（写死、绕不过，工具说明和这里都明说）：
+     *   ① 每次新授权窗都要主人亲自在系统框里点「立即开始」——没有「静默截屏」这回事；
+     *   ② 录屏图标常驻（系统明示）+ ScreenCaptureService 的「小鱼正在看屏幕…」常驻通知；
+     *   ③ 授权码一次有效：semi 截完一张就作废重问；auto/live 在窗口内复用，旋转/变更让它失效就重问；
+     *   ④ 「实时看着」只能做成授权窗口内的定帧序列（定时截图连拍回填模型），不是真视频流——
+     *      这就是上限，不冒充。
+     *
+     * 三档语义：
+     *   · semi 半自动：每次调都重新弹系统框，截一张立刻关窗。最稳妥，适合「先截一张留底」。
+     *   · auto 全自动：授权一次、窗口内（默认 30 分钟）随时截；窗口过期/作废会自动重弹框要新授权。
+     *   · live 实时：复用 auto 的授权窗，在窗内按间隔连截 frames 张定帧（帧数/间隔有硬上限），一次回填整串。
+     *
+     * 抓帧链：MediaProjectionManager.getMediaProjection → VirtualDisplay(→ImageReader surface)
+     *   → ImageReader.acquireLatestImage → Bitmap → 缩到长边 ≤1280 → 落 chat-images + IMG_RESULT_PREFIX 回填。
+     * 截图期间本 App 的聊天页若在前台，画面里就是聊天页本身——这是预期（主人点允许时在小鱼页里）；
+     * 想截别的 App：授权后切到那个 App 再等（live 档就是为「切过去后接着看」准备的）。
+     */
+
+    /** 投屏会话（进程内单例）：auto/live 复用同一套 VirtualDisplay，semi 用完即关。 */
+    private static final class ScreenCap {
+        android.media.projection.MediaProjection projection;
+        android.hardware.display.VirtualDisplay display;
+        android.media.ImageReader reader;
+        int width, height, dpi;
+        /** auto/live 窗口过期时间（毫秒）：过期后下一次调用重新弹框要新授权，不偷偷沿用旧码。 */
+        long windowUntil;
+        /** 当前授权档（semi/auto/live），semi 截完即关。 */
+        String mode = "";
+        boolean callbackSet;
+    }
+
+    private volatile ScreenCap cap;
+    /** 等授权框结果的工具线程 latch（跟权限那套 pendingPerm 分开，kind 不同别串）。 */
+    private volatile java.util.concurrent.CountDownLatch pendingCapLatch;
+    /** 等到的是哪一档（工具路等授权时记下，onProjectionGranted 按它收尾）。 */
+    private volatile String pendingCapMode = "";
+    /** 等到的那次截图结果（工具线程醒后读）：成功是落盘绝对路径，失败是人话错因。 */
+    private volatile String pendingCapResult = "";
+    /** live 档待连截的帧数/间隔（授权回来后会话里连拍用）。 */
+    private volatile int pendingCapFrames = 6;
+    private volatile int pendingCapIntervalMs = 1500;
+
+    /** auto/live 授权窗口默认时长：30 分钟。过了就重问，不无限期沿用一次授权。 */
+    private static final long CAP_WINDOW_MS = 30L * 60L * 1000L;
+    /** live 定帧硬上限：帧数 ≤12、间隔 ∈ [500, 5000]ms（再密就是烧电烧上下文）。 */
+    private static final int LIVE_MAX_FRAMES = 12;
+    private static final int LIVE_MIN_INTERVAL_MS = 500;
+    private static final int LIVE_MAX_INTERVAL_MS = 5000;
+
+    /**
+     * 【1.1.108】screen_capture 工具入口（工具线程调用：模型在对话里调它时走这里）。
+     * 返回值直接回填模型：截图走 IMG_RESULT_PREFIX 多模态；失败回「失败：…」人话。
+     * 三道前闸：截屏总开关关 → 直接拒；无授权窗 → 弹系统框等主人点（semi 每次弹，auto/live 窗口活着就复用）；
+     * live 帧数/间隔先夹到硬上限再跑。
+     */
+    private String captureScreenForTool(String modeRaw, int framesRaw, int intervalRaw) {
+        if (!screencapEnabled()) {
+            return "失败：截屏总开关关着（设置里的「截屏看屏幕」没开）。"
+                    + "她现在看不到屏幕——想让她看就去开开关；只发图给她看也行。";
+        }
+        String mode = modeRaw == null ? "auto" : modeRaw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"semi".equals(mode) && !"live".equals(mode)) mode = "auto";
+        int frames = Math.max(1, Math.min(LIVE_MAX_FRAMES, framesRaw <= 0 ? 6 : framesRaw));
+        int intervalMs = Math.max(LIVE_MIN_INTERVAL_MS,
+                Math.min(LIVE_MAX_INTERVAL_MS, intervalRaw <= 0 ? 1500 : intervalRaw));
+
+        boolean needAuth = "semi".equals(mode) || !capWindowAlive(mode);
+        if (needAuth) {
+            String authErr = requestProjectionAndWait(mode, frames, intervalMs);
+            if (authErr != null) return authErr;
+            /* semi：授权已用（onProjectionGranted 里截完关窗）——结果就是 pendingCapResult。
+             * auto/live：授权刚建好窗，会话已就绪，下面同一路抓。 */
+            if ("semi".equals(mode)) return pendingCapResult == null || pendingCapResult.isEmpty()
+                    ? "失败：这次半自动截屏没有拿到画面（授权刚过却没截到，建议换 auto 档再试）。"
+                    : pendingCapResult;
+        }
+        /* auto/live：窗口活着（含刚建的），直接抓 */
+        return grabFrames(mode, frames, intervalMs);
+    }
+
+    /** auto/live 的授权窗还活着吗（会话在、没过期、服务壳还亮着）。semi 永远重问所以不看这个。 */
+    private boolean capWindowAlive(String mode) {
+        ScreenCap c = cap;
+        if (c == null || c.projection == null) return false;
+        if (System.currentTimeMillis() > c.windowUntil) {
+            closeCaptureWindow();
+            return false;
+        }
+        return com.xiaoyu.agent.mobile.net.ScreenCaptureService.isWindowOpen();
+    }
+
+    /** 关投屏窗：停 VirtualDisplay/Reader/Projection + 收服务壳。调了就得重新授权。 */
+    private void closeCaptureWindow() {
+        ScreenCap c = cap;
+        cap = null;
+        com.xiaoyu.agent.mobile.net.ScreenCaptureService.end(this);
+        if (c == null) return;
+        try { if (c.display != null) c.display.release(); } catch (Throwable ignored) {}
+        try { if (c.reader != null) c.reader.close(); } catch (Throwable ignored) {}
+        try { if (c.projection != null) c.projection.stop(); } catch (Throwable ignored) {}
+    }
+
+    /** 授权没给成（主人取消/系统没回 data）：作废待截 + 放开正在等的工具线程。 */
+    private void failPendingCapture(String why) {
+        pendingCapResult = "失败：截屏没成——" + why;
+        java.util.concurrent.CountDownLatch l = pendingCapLatch;
+        pendingCapLatch = null;
+        pendingCapMode = "";
+        if (l != null) l.countDown();
+        try { ui.post(() -> Toast.makeText(this, "没给截屏授权，这次没截成", Toast.LENGTH_SHORT).show()); }
+        catch (Throwable ignored) {}
+    }
+
+    /**
+     * 弹系统截屏授权框并等主人点（工具线程调用，最多等 120 秒）。
+     * 主人点「立即开始」→ onProjectionGranted 建窗（semi 当场截一张）→ latch 放开。
+     * 半自动每次进这里都重弹；auto/live 只在无窗/过期时进。
+     */
+    private String requestProjectionAndWait(String mode, int frames, int intervalMs) {
+        if (isFinishing() || isDestroyed()) {
+            return "失败：现在截不了屏（聊天界面不在）——回聊天页再让她截。";
+        }
+        java.util.concurrent.CountDownLatch latch;
+        synchronized (this) {
+            if (pendingCapLatch != null && pendingCapLatch.getCount() > 0) {
+                return "失败：已经有一个截屏请求在等主人点授权了，等那次点完再调。";
+            }
+            latch = new java.util.concurrent.CountDownLatch(1);
+            pendingCapLatch = latch;
+            pendingCapMode = mode;
+            pendingCapFrames = frames;
+            pendingCapIntervalMs = intervalMs;
+            pendingCapResult = "";
+        }
+        ui.post(() -> {
+            if (isFinishing() || isDestroyed()) { failPendingCapture("聊天界面不在了"); return; }
+            try {
+                android.media.projection.MediaProjectionManager mpm =
+                        (android.media.projection.MediaProjectionManager)
+                                getSystemService(MEDIA_PROJECTION_SERVICE);
+                if (mpm == null) { failPendingCapture("这台手机没有截屏授权界面"); return; }
+                Intent consent = mpm.createScreenCaptureIntent();
+                startActivityForResult(consent, REQ_PROJECTION);
+            } catch (Throwable e) {
+                failPendingCapture("系统截屏框拉不起来：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+        });
+        boolean finished;
+        try {
+            finished = latch.await(120, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "失败：截屏被打断了（这次停了）。";
+        }
+        if (!finished) {
+            synchronized (this) {
+                if (pendingCapLatch == latch) { pendingCapLatch = null; pendingCapMode = ""; }
+            }
+            return "失败：等主人点截屏授权超时了（120 秒没点）——这次没截成，等主人准备好再调。";
+        }
+        String r = pendingCapResult;
+        return (r == null || r.isEmpty()) ? "失败：截屏没拿到画面。" : r;
+        /* 注：semi 档授权成功后 onProjectionGranted 已当场截完并把结果写进 pendingCapResult
+         * （失败也写「失败：…」），这里读出来就是最终答案；auto/live 授权成功时 pendingCapResult
+         * 是空串、captureScreenForTool 接着走 grabFrames——所以 auto/live 不能用本方法的返回值判成败，
+         * 正确口径由 captureScreenForTool 自己分档处理（上面已写明）。 */
+    }
+
+    /**
+     * 主人点了「立即开始」：建投屏会话。auto/live 留窗；semi 截一张立刻关窗（授权码用完即弃）。
+     * 必须立刻把 ScreenCaptureService 挂前台（安卓 14 硬规矩），然后才建 VirtualDisplay。
+     */
+    private void onProjectionGranted(Intent data) {
+        String mode = pendingCapMode == null || pendingCapMode.isEmpty() ? "auto" : pendingCapMode;
+        try {
+            android.media.projection.MediaProjectionManager mpm =
+                    (android.media.projection.MediaProjectionManager)
+                            getSystemService(MEDIA_PROJECTION_SERVICE);
+            if (mpm == null) { failPendingCapture("这台手机没有截屏服务"); return; }
+            android.media.projection.MediaProjection proj = mpm.getMediaProjection(RESULT_OK, data);
+            if (proj == null) { failPendingCapture("系统没给出截屏授权"); return; }
+
+            /* 先挂服务壳再建显示面（顺序不能反，14 上反了会被回收） */
+            com.xiaoyu.agent.mobile.net.ScreenCaptureService.begin(this);
+
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int w = dm.widthPixels, h = dm.heightPixels, dpi = dm.densityDpi;
+            if (w <= 0 || h <= 0) { w = 1080; h = 1920; dpi = 320; }
+            android.media.ImageReader reader = android.media.ImageReader.newInstance(
+                    w, h, android.graphics.PixelFormat.RGBA_8888, 2);
+            android.hardware.display.VirtualDisplay vd = proj.createVirtualDisplay(
+                    "xiaoyu-screen", w, h, dpi, android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.getSurface(), null, null);
+            if (vd == null) {
+                try { reader.close(); } catch (Throwable ignored) {}
+                try { proj.stop(); } catch (Throwable ignored) {}
+                com.xiaoyu.agent.mobile.net.ScreenCaptureService.end(this);
+                failPendingCapture("投屏显示面建不起来（系统拒绝了）");
+                return;
+            }
+
+            /* 旧窗先收（正常不会有：每次要新授权都是无窗或过期时；防御性收干净） */
+            if (cap != null) closeCaptureWindow();
+
+            ScreenCap c = new ScreenCap();
+            c.projection = proj;
+            c.display = vd;
+            c.reader = reader;
+            c.width = w; c.height = h; c.dpi = dpi;
+            c.mode = mode;
+            c.windowUntil = System.currentTimeMillis() + CAP_WINDOW_MS;
+            cap = c;
+            /* 系统中途作废授权（旋转/切模式）时回调：关窗，下次自动重问 */
+            if (!c.callbackSet) {
+                c.callbackSet = true;
+                proj.registerCallback(new android.media.projection.MediaProjection.Callback() {
+                    @Override public void onStop() {
+                        if (cap == c) closeCaptureWindow();
+                        com.xiaoyu.agent.mobile.net.ScreenCaptureService.invalidate();
+                    }
+                }, ui);
+            }
+
+            if ("semi".equals(mode)) {
+                /* 半自动：当场截一张 → 落盘回填 → 立刻关窗（授权用完即弃） */
+                String one = grabOneFrame("半自动截屏");
+                pendingCapResult = one;
+                closeCaptureWindow();
+            } else {
+                pendingCapResult = "";
+            }
+        } catch (Throwable e) {
+            failPendingCapture("截屏建会话失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            return;
+        }
+        java.util.concurrent.CountDownLatch l = pendingCapLatch;
+        if (l != null) { pendingCapLatch = null; l.countDown(); }
+    }
+
+    /** 在活着的授权窗里抓帧：auto 一张；live 按间隔连拍 frames 张定帧（上限已夹在入口）。 */
+    private String grabFrames(String mode, int frames, int intervalMs) {
+        if ("live".equals(mode)) {
+            StringBuilder head = new StringBuilder();
+            head.append("这是授权窗口内连着截的 ").append(frames).append(" 帧定帧截图（间隔约 ")
+                    .append(intervalMs).append("ms，不是真视频流）。按顺序看画面怎么变，别当成连续视频推断中间过程。");
+            String acc = null;
+            int ok = 0;
+            String lastErr = "";
+            for (int i = 0; i < frames; i++) {
+                String one = grabOneFrame("实时定帧 " + (i + 1) + "/" + frames);
+                if (one.startsWith(ToolLoop.IMG_RESULT_PREFIX)) {
+                    /* 多帧拼接：ToolLoop 的 imageToolContent 只认单图前缀——第一帧带前缀出图，
+                     * 其余帧的图数据拼在后面同一个结果里会被当成 base64 尾巴污染。
+                     * 所以多帧不拼在一个结果里：只回第一帧图 + 文字帧清单，其余帧文件路径写明让模型需要时再 look_at_image。 */
+                    if (acc == null) {
+                        acc = one;
+                        ok = 1;
+                    } else {
+                        ok++;
+                        lastErr = one;
+                    }
+                } else {
+                    lastErr = one;
+                }
+                if (i + 1 < frames) {
+                    try { Thread.sleep(intervalMs); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+                }
+            }
+            if (acc == null) return lastErr.isEmpty()
+                    ? "失败：实时定帧一张都没截到（授权窗可能刚失效，换 auto 档重授权再试）。"
+                    : lastErr;
+            return acc + "\n\n（" + head.toString() + "本轮实际截到 " + ok + " 帧，文件都在 chat-images 里，需要细看第几帧用 look_at_image 传文件名再看。）";
+        }
+        String one = grabOneFrame("全自动截屏");
+        if (one.startsWith(ToolLoop.IMG_RESULT_PREFIX)) return one;
+        return one.isEmpty() ? "失败：这次没截到画面（授权窗可能刚失效，重新调一次会再问授权）。" : one;
+    }
+
+    /**
+     * 抓一帧：等 ImageReader 出帧（最新一帧）→ Bitmap 缩到长边 1280 → 落 chat-images → IMG_RESULT_PREFIX 回填。
+     * 拿不到帧（黑屏/刚切走）回人话失败，不抛。
+     */
+    private String grabOneFrame(String tag) {
+        ScreenCap c = cap;
+        if (c == null || c.reader == null || c.projection == null) {
+            return "失败：现在没有活着的截屏授权窗口（" + tag + "）——重新调一次，系统会再问主人授权。";
+        }
+        android.media.Image img = null;
+        try {
+            /* ImageReader 是异步出帧：轮询等最新帧（最多约 1.2 秒），拿到就用 */
+            long deadline = System.currentTimeMillis() + 1200L;
+            while (img == null && System.currentTimeMillis() < deadline) {
+                try { img = c.reader.acquireLatestImage(); } catch (Throwable ignored) {}
+                if (img == null) {
+                    try { Thread.sleep(60L); } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            if (img == null) return "失败：这次没等到屏幕画面（可能正黑屏/刚切换完）——等一秒再调一次。";
+            android.media.Image.Plane[] planes = img.getPlanes();
+            if (planes == null || planes.length == 0) return "失败：这帧图读不出来（格式不对）。";
+            android.media.Image.Plane plane = planes[0];
+            java.nio.ByteBuffer buf = plane.getBuffer();
+            int pw = plane.getRowStride() / 4;
+            int ph = img.getHeight();
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(pw, ph, android.graphics.Bitmap.Config.ARGB_8888);
+            buf.rewind();
+            bmp.copyPixelsFromBuffer(buf);
+            if (pw != c.width) bmp = android.graphics.Bitmap.createBitmap(bmp, 0, 0, c.width, ph);
+            /* 缩到长边 1280（复用 scaleDown）：全分辨率截图 base64 太大、也费上下文 */
+            Bitmap scaled = scaleDown(bmp, 1280);
+            String name = "cap-" + System.currentTimeMillis() + "-" + (int) (Math.random() * 100000) + ".jpg";
+            File out = new File(imagesDir(), name);
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                scaled.compress(Bitmap.CompressFormat.JPEG, 86, fos);
+            }
+            if (scaled != bmp) scaled.recycle();
+            bmp.recycle();
+            byte[] raw = readAllBytes(out);
+            if (raw == null || raw.length == 0) return "失败：截图落盘读不回来（" + name + "）。";
+            if (raw.length > 8 * 1024 * 1024) {
+                return "失败：这张截图太大（" + (raw.length / 1024 / 1024) + "MB），直接附图会超上下文；"
+                        + "文件在 chat-images/" + name + "，用 look_at_image 传文件名看。";
+            }
+            String b64 = Base64.encodeToString(raw, Base64.NO_WRAP);
+            return ToolLoop.IMG_RESULT_PREFIX + "image/jpeg\t" + out.getAbsolutePath() + "\n" + b64;
+        } catch (Throwable e) {
+            return "失败：截图没成（" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()) + "）。";
+        } finally {
+            try { if (img != null) img.close(); } catch (Throwable ignored) {}
+        }
     }
 }

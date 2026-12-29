@@ -229,3 +229,7 @@ python check_ui160.py
 echo
 echo "-- 57/xx 启动静默查更新三修 哨兵 --"
 python check_ui161.py
+
+echo
+echo "-- 58/xx 通知两件+三档截屏 哨兵 --"
+python check_ui162.py

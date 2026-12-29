@@ -46,6 +46,13 @@
     -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!--
+        【1.1.108 加·通知】回复完成提醒与小鱼自写的自定义通知都要靠它。
+        Android 13+ 必须在 Manifest 声明 + 运行时弹窗申请，没这条连申请框都弹不出来。
+    -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 【1.1.108 加·三档截屏】MediaProjection 前台服务类型（Android 10+ 必须单独声明） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!--
         【2026-11-23 加·语音转文字】想让小鱼「听懂」主人发的语音，就得调系统识别服务。
         少数机型上没有这个服务（会走降级），声明它对没有的机器无影响。
         【2026-12-06 修】这里原来还跟了一条 `INTERNET` 权限 —— 是从上面复制粘贴
@@ -87,6 +94,12 @@
             android:name=".net.TurnService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- 【1.1.108 加·三档截屏】半自动/全自动/实时三档都靠这条前台服务承载 MediaProjection：
+             系统录屏图标会常驻在通知栏，这正是安卓防偷看的设计，不能、也不绕。 -->
+        <service
+            android:name=".net.ScreenCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
 
         <provider
             android:name=".LocalFileProvider"

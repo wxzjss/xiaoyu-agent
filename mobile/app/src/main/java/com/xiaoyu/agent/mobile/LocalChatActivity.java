@@ -9373,6 +9373,24 @@ public class LocalChatActivity extends Activity {
         if (seg != null && seg.text != null) atChars = seg.text.length();
         long at = System.currentTimeMillis();
         turn.steerInbox.add(new com.xiaoyu.agent.mobile.net.ToolLoop.SteerItem(text, at, atChars));
+        /* 【1.1.103】入箱即上屏：以前只入信箱、零绘制，主人插的话要等整轮收尾
+         * 落盘整列重画才冒出来，中间她答的又像是没听见（主人 11:24 报）。
+         * 现在立刻在段末画右侧用户气泡；收尾 completeTurn 走 renderForceFull
+         * 整列重画，存档里已有这条 _steer 消息，按段重画时自然接管——流式这行
+         * 登记进 turn.rowViews（completeTurn 兜底自检会摘），不会重复也不会丢。 */
+        try {
+            if (list != null) {
+                /* 段末等待行先摘（1.1.102 硬单例：插话气泡先占位，等待字别再叠） */
+                hideSegWaitBubble(seg);
+                TextView sb = addBubble("user", text, -1);
+                if (sb != null) {
+                    View row = (View) sb.getParent().getParent();
+                    turn.rowViews.add(row);
+                    if (stickBottom || isNearBottom()) scrollToBottomReliably();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         input.setText("");
         Toast.makeText(this, "已插话，她忙完当前一步就会看到", Toast.LENGTH_SHORT).show();
         return true;

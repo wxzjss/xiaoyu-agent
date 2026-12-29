@@ -148,8 +148,8 @@ ok("生图重试文本 lastUserPlainText 先剥路径节再当 prompt",
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.101", "versionName '1.1.102'" in gradle)
-ok("versionCode 128", "versionCode 128" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.103'" in gradle)
+ok("versionCode 129", "versionCode 129" in gradle)
 
 print()
 if fails:

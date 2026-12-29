@@ -9865,6 +9865,8 @@ public class LocalChatActivity extends Activity {
         String _shownVis = ChatMd.stripInvisible(shown);
         /* 【1.1.98】恢复在途一轮：还没正文时气泡初值画等待字（和 startTurn 同口径），
          * 已有正文的直接画回来 */
+        /* 【1.1.102】恢复接回建占位前先清全轮残存等待字，防切后台回来叠两个 */
+        hideWaitRow(turn);
         turn.bubble = addBubble("assistant", _shownVis.isEmpty() ? WAIT_TEXT : _shownVis);
         try {
             LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
@@ -10295,6 +10297,8 @@ public class LocalChatActivity extends Activity {
         turn.buildingSeg = firstSeg;
         /* 【1.1.98 改】占位气泡初值画「正在等待回复…」：还没字时这几个字就占着气泡，
          * 首字一出现由 renderLiveSeg 整段替换掉（见 segWaitBubbleText 同步记账）。 */
+        /* 【1.1.102】建首段占位前先把全轮残存等待字清掉（新轮一般没有，防御性收口） */
+        hideWaitRow(turn);
         turn.bubble = addBubble("assistant", WAIT_TEXT);
         try {
             LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
@@ -11972,7 +11976,11 @@ public class LocalChatActivity extends Activity {
             TextView b = seg.bubbles.get(i);
             if (b == null) continue;
             String t = b.getText() == null ? "" : b.getText().toString();
-            if (WAIT_TEXT.equals(t) || "\u601d\u8003\u4e2d\u2026".equals(t)) {
+            /* 【1.1.102】记账命中也算等待字：气泡被 ChatMd.render 染过后显示文本
+             * 不再逐字等于 WAIT_TEXT（漏清的根源之一），bubbleShown 里还是原文 */
+            String shown = i < seg.bubbleShown.size() ? seg.bubbleShown.get(i) : null;
+            if (WAIT_TEXT.equals(t) || "\u601d\u8003\u4e2d\u2026".equals(t)
+                    || WAIT_TEXT.equals(shown) || "\u601d\u8003\u4e2d\u2026".equals(shown)) {
                 b.setText("");
                 b.setVisibility(View.GONE);
                 if (i < seg.bubbleShown.size()) seg.bubbleShown.set(i, "");
@@ -11996,9 +12004,36 @@ public class LocalChatActivity extends Activity {
      */
     /** 给某一段段末挂一个装「正在等待回复…」的小气泡（幂等：还在就不重建）。
      * @return 这次有没有新挂（挂上了界面多一行，调用方据此跟随滚动） */
+    /**
+     * 【1.1.102 硬单例】全轮此刻是否已有一个可见的「正在等待回复…」/「思考中…」：
+     * 任一段的尾巴等待行还挂在 list 上，或任一占位气泡的显示文本/记账是等待字且还可见。
+     * 有就绝不新建——主人原话「如果有一个了就不显示新的了」。
+     * 背景：1.1.26 前只有一个占位气泡、首字即整段替换，天然单例；1.1.98 加了段末
+     * 尾巴等待气泡后变成双来源，同拍「先切段建新占位、再按旧段引用补尾巴」就会叠两个。
+     */
+    private boolean hasVisibleWait(Turn turn) {
+        if (turn == null) return false;
+        for (Seg s : turn.segs) {
+            if (s == null) continue;
+            if (s.waitBubbleRow != null && s.waitBubbleRow.getParent() == list) return true;
+            for (int i = 0; i < s.bubbles.size(); i++) {
+                TextView b = s.bubbles.get(i);
+                if (b == null || b.getVisibility() != View.VISIBLE) continue;
+                String t = b.getText() == null ? "" : b.getText().toString();
+                String shown = i < s.bubbleShown.size() ? s.bubbleShown.get(i) : null;
+                if (WAIT_TEXT.equals(t) || WAIT_TEXT.equals(shown)
+                        || "\u601d\u8003\u4e2d\u2026".equals(t)
+                        || "\u601d\u8003\u4e2d\u2026".equals(shown)) return true;
+            }
+        }
+        return false;
+    }
+
     private boolean showSegWaitBubble(Turn turn, Seg seg) {
         if (turn == null || seg == null || list == null) return false;
         if (seg.waitBubbleRow != null && seg.waitBubbleRow.getParent() == list) return false;
+        /* 【1.1.102 硬单例】全轮已有可见等待字（新段占位气泡/思考中/别段尾巴行）就不建新的 */
+        if (hasVisibleWait(turn)) return false;
         /* 【1.1.100】单例不变式：同一时刻全轮至多一个段末等待气泡——挂新之前先摘掉别段的旧行 */
         hideAllSegWaitBubbles(turn);
         TextView w = addBubble("assistant", WAIT_TEXT);
@@ -12456,7 +12491,11 @@ public class LocalChatActivity extends Activity {
                 && (turn.thinkBody == null || turn.thinkClosed
                         || turn.shownThink >= cur.reasoning.length());
         if (_curStillLast && _drainedNow && !turn.netDone
-                && !cur.hidden && !cur.bubbles.isEmpty()) {
+                && !cur.hidden && !cur.bubbles.isEmpty()
+                /* 【1.1.102】本拍刚切过段时 cur 已不是 uiSeg 那一段（新段占位气泡已接管
+                 * 等待字）：按旧段引用补尾巴就是叠两个的漏口，段不一致直接不补 */
+                && turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()
+                && turn.segs.get(turn.uiSeg) == cur) {
             if (showSegWaitBubble(turn, cur)) changed = true;
         }
         if (changed && atBottom) followBottom(turn);

@@ -114,8 +114,8 @@ ok("fetchVersionTag 只读终点URL抠/tag/", "/tag/" in ft and "getURL()" in ft
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.101", "versionName '1.1.101'" in gradle)
-ok("versionCode 127", "versionCode 127" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.102'" in gradle)
+ok("versionCode 128", "versionCode 128" in gradle)
 
 print()
 if fails:

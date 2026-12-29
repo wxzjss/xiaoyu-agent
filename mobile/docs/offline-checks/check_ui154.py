@@ -24,7 +24,7 @@ check_ui154.py — 1.1.100 手机三修哨兵
      images/files 写进对应段；renderPartsMessage 按段落位画在本段正文之后、未认领的
      在整条末尾兜底（最新消息位置，不丢、不重复）。
 
-版本哨兵：1.1.100 / versionCode 126。
+版本哨兵：1.1.101 / versionCode 127。
 取证口径同 check_ui152：先剥注释再查代码本体（注释里的历史口径不算数）。
 """
 import io, re, sys, os
@@ -145,16 +145,16 @@ ok("renderMessageBubbles 老消息（无 parts）图独立气泡不变（addImag
 
 # ── ④ 忙时按钮随草稿变「插话」（主人报：输入框打字、停止按钮没变发送） ──
 ok("setBusy 忙时看草稿（有字插话/没字停止，不忙发送）",
-   'busy ? (hasDraftText() ? "插话" : "停止") : "发送"' in act)
+   'busy ? (hasDraftText() ? "发送" : "停止") : "发送"' in act)
 ok("refreshSendBtn 跟着 activeTurn+草稿切文案",
-   "private void refreshSendBtn()" in act and '(hasDraftText() ? "插话" : "停止")' in act)
+   "private void refreshSendBtn()" in act and '(hasDraftText() ? "发送" : "停止")' in act)
 ok("输入框挂 TextWatcher 驱动 refreshSendBtn（afterTextChanged）",
    "input.addTextChangedListener(new TextWatcher()" in act and "refreshSendBtn();" in act)
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.100", "versionName '1.1.100'" in gradle)
-ok("versionCode 126", "versionCode 126" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.101'" in gradle)
+ok("versionCode 127", "versionCode 127" in gradle)
 
 print()
 if fails:

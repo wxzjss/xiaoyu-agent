@@ -137,7 +137,7 @@ check("A1", SEL.is_file() and "class SelTextView extends TextView" in sel
       "SelTextView 继承 TextView 且默认可选中", "缺 SelTextView 或其可选中设置")
 check("A2", "super.onTouchEvent(e)" in sel
       and "ACTION_DOWN" in sel and "ACTION_MOVE" in sel
-      and "requestDisallowInterceptTouchEvent(false)" in sel,
+      and "boolean disallow = false;" in sel and "requestDisallowInterceptTouchEvent(disallow)" in sel and "innerMode" in sel,
       "SelTextView 在 DOWN/MOVE 把拦截权还给父容器（滚动优先，长按选字仍可用）",
       "SelTextView 没把触摸拦截权还给父容器")
 bubble = strip_comments(biggest_body(raw, "addBubble"))

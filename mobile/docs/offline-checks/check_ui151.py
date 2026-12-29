@@ -6,7 +6,7 @@
 #   ③ look_at_image 工具：path/name 双认取图，前缀回填在 ToolLoop 转多模态数组
 #      （imageToolContent）、4000 字截断对图数据放行、界面只给人话预览；
 #   ④ 压缩摘要 + 检索片段走 msgPlainWithPaths（带图留路径）。
-# 版本哨兵随版（1.1.100 / versionCode 126 时绿）。
+# 版本哨兵随版（1.1.101 / versionCode 127 时绿）。
 import os, sys
 
 BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
@@ -67,8 +67,8 @@ ok("④ 检索命中与片段走带路径口径（retrieveOld 内 low/t 两处�
    "String low = msgPlainWithPaths(m).toLowerCase" in act)
 
 # 版本哨兵
-ok("版本号 1.1.100", "versionName '1.1.100'" in gradle)
-ok("versionCode 126", "versionCode 126" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.101'" in gradle)
+ok("versionCode 127", "versionCode 127" in gradle)
 
 print(f"\n== {'全部通过' if fails == 0 else str(fails) + ' 条失败'} ==")
 sys.exit(1 if fails else 0)

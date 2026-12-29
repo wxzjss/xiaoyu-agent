@@ -25,7 +25,7 @@ ScrollView GONE 折叠态仍可能按内容量最小高占位（展开过再收�
 本版：buildToolRow 流式行挂白底描边框（Ui.roundStroke PANEL/LINE/12，和正文气泡同款），
 head 关 includeFontPadding，详情容器折叠态 0 高、展开恢复 WRAP_CONTENT（42% 限高不变）。
 
-版本哨兵：1.1.100 / versionCode 126。
+版本哨兵：1.1.101 / versionCode 127。
 取证口径同 check_ui150：strip_comments + body_of。
 """
 import io, re, sys, os
@@ -148,8 +148,8 @@ ok("生图重试文本 lastUserPlainText 先剥路径节再当 prompt",
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.100", "versionName '1.1.100'" in gradle)
-ok("versionCode 126", "versionCode 126" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.101'" in gradle)
+ok("versionCode 127", "versionCode 127" in gradle)
 
 print()
 if fails:

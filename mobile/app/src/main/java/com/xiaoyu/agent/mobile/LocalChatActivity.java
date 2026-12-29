@@ -1548,7 +1548,7 @@ public class LocalChatActivity extends Activity {
                 stopTurn();
             }
         });
-        /* 【1.1.100】忙时在输入框打字 → 按钮变「插话」（点它入信箱，不打断当前轮）；删空 → 变回「停止」。
+        /* 【1.1.100】忙时在输入框打字 → 按钮变「发送」（点它入信箱插话，不打断当前轮；1.1.101 文案改「发送」）；删空 → 变回「停止」。
          * TextWatcher 与 refreshSendBtn 配合；queueSteerIfDraft 里 input.setText("") 会再触发一次变回「停止」。 */
         input.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
@@ -10784,15 +10784,16 @@ public class LocalChatActivity extends Activity {
         return input != null && input.getText() != null && input.getText().toString().trim().length() > 0;
     }
 
-    /** 【1.1.100】忙时按钮文案跟着草稿走：有草稿「插话」、没草稿「停止」；不忙恒「发送」。
-     * 以前按钮只在 setBusy 时写死「停止」，主人在输入框打字按钮也不变，看不出来能插话。 */
+    /** 【1.1.100】忙时按钮文案跟着草稿走；【1.1.101】忙时有草稿改「发送」、没草稿「停止」；不忙恒「发送」。
+     * 以前按钮只在 setBusy 时写死「停止」，主人在输入框打字按钮也不变，看不出来能插话。
+     * 忙时点「发送」仍走 queueSteerIfDraft 入信箱（不打断当前轮），文案只是主人熟悉的发送口径。 */
     private void refreshSendBtn() {
         if (sendBtn == null) return;
-        sendBtn.setText(activeTurn != null ? (hasDraftText() ? "插话" : "停止") : "发送");
+        sendBtn.setText(activeTurn != null ? (hasDraftText() ? "发送" : "停止") : "发送");
     }
 
     private void setBusy(boolean busy) {
-        sendBtn.setText(busy ? (hasDraftText() ? "插话" : "停止") : "发送");
+        sendBtn.setText(busy ? (hasDraftText() ? "发送" : "停止") : "发送"); /* 【1.1.101】忙时有草稿按钮变「发送」（主人原话口径）：点它照常入信箱插话、不打断当前轮；没草稿才是「停止」 */
         /**
          * 【1.1.16 改·主人问「发消息过程中为什么点不动加号和左上角侧边栏按钮」】
          * 侧边栏不再跟着 busy 禁用：回复在跑时也该能打开看会话列表、搜索。
@@ -12189,6 +12190,7 @@ public class LocalChatActivity extends Activity {
          * 切进这种会话要卡好一会。现在先挂一个空壳，第一次展开才 setText 算一次，
          * 之后收起再展开不重算。 */
         final TextView detail = Ui.selectable(this, "", 12f, Ui.DIM, false);
+        if (detail instanceof SelTextView) ((SelTextView) detail).innerMode = true; /* 【1.1.101】详情小窗内层模式：手指在里面滑先滚小窗，到底再交外层聊天列表 */
         final boolean[] detailFilled = {false};
         detail.setLineSpacing(Ui.dp(this, 2), 1f);
         detail.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));

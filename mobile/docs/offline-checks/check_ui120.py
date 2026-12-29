@@ -150,7 +150,7 @@ def main():
     ok("带图回复重画后贴底窗口加长到 2.5 秒", "pinToBottomFor(2500);" in ct)
     sel = strip_comments(text(SEL))
     ok("SelTextView 在 DOWN/MOVE/UP/CANCEL 都放还拦截权",
-       "ACTION_UP" in sel and "ACTION_CANCEL" in sel and "requestDisallowInterceptTouchEvent(false)" in sel)
+       "ACTION_UP" in sel and "ACTION_CANCEL" in sel and "requestDisallowInterceptTouchEvent(disallow)" in sel)
 
     print("== 五、PPT 真正嵌图（真跑生成 + 包校验） ==")
     wr = strip_comments(text(WRITER))

@@ -98,8 +98,8 @@ ok("splitSegments 切段先剥（纯零宽切不出段）",
 ok("renderLiveSeg 流式切段先剥",
    "BubbleSplit.splitLive(ChatMd.stripInvisible(turn.replyTarget.substring(0, turn.shownReply)))" in src,
    "流式时 U+200B 会把气泡写成看不见的空白")
-ok("恢复路径 shown 剥完为空 → 气泡初值留空、等待文案走独立等待行（1.1.97）",
-   "_shownVis.isEmpty() ? \" \" : _shownVis" in src, "恢复时会显示空白气泡")
+ok("恢复路径 shown 剥完为空 → 气泡初值画等待字（1.1.98，见 check_ui152）",
+   "_shownVis.isEmpty() ? WAIT_TEXT : _shownVis" in src, "恢复时占位不是等待字")
 # 【1.1.78】收尾预渲染只放拆好的第一段（_firstSeg）：旧字面 ChatMd.render(_visReply)
 # 会把含 [[气泡]] 的全文塞进单个气泡，分帧挡住时冻在屏上 —— 改断言锁新口径：
 # _visReply 剥完为空就不 setText；非空只渲染 _firstSeg（拆好的第一段）。
@@ -192,9 +192,9 @@ else:
         shutil.rmtree(tmp, ignore_errors=True)
 
 print()
-print("== 四、版本号 1.1.94 / versionCode 123 ==")
-ok("versionName 1.1.93 且 versionCode 123",
-   "versionName '1.1.97'" in gradle and "versionCode 123" in gradle, "版本号没升")
+print("== 四、版本号 1.1.94 / versionCode 124 ==")
+ok("versionName 1.1.93 且 versionCode 124",
+   "versionName '1.1.98'" in gradle and "versionCode 124" in gradle, "版本号没升")
 
 print("\n结果：%d 过 / %d 败" % (passed, failed))
 sys.exit(1 if failed else 0)

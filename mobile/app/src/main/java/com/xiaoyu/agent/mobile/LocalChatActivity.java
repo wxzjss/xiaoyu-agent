@@ -713,6 +713,9 @@ public class LocalChatActivity extends Activity {
         /** 每个气泡当前已渲染到的原文片段（只更新变化的那一个） */
         final List<String> bubbleShown = new ArrayList<>();
         boolean bubbleHidden;
+        /** 【1.1.98】本段的尾巴等待气泡行（本段文字吐完、本轮还没结束时挂在段末）；
+         * null = 不在。下一段 uiBuilt 时摘掉；正文真出现时清掉。 */
+        View waitBubbleRow;
         /** 本段工具区（灰字行容器）；null = 还没有 */
         LinearLayout toolLine;
         int toolSynced = -1;
@@ -811,10 +814,11 @@ public class LocalChatActivity extends Activity {
         volatile com.xiaoyu.agent.mobile.net.ToolLoop toolLoop;
         /** 当前段（uiSeg 指向的那段）正在长的第一个正文气泡 */
         TextView bubble;
-        /** 【1.1.96 加】「正在等待回复…」的独立一行（挂在 list 最末尾、就是一根带气泡的行）。
-         * 以前等待文案直接画在流式第一条气泡上，回复增量 append 时两者同框叠字；
-         * 现在等待行单独成行，钉在最下面，整轮收尾（成功/失败/停止）时摘掉。 */
-        View waitRow;
+        /** 【1.1.98 换口径】「正在等待回复…」尾巴气泡（本轮最后一个段的独立小气泡行）：
+         * 占位气泡带等待字、首字出现整段替换；一段文字吐完本轮还没完时，
+         * tickTurn 在末尾另起这么一个气泡继续显示等待字（下一段建好时摘掉）。
+         * 【1.1.96 的独立底行 waitRow 已随本版整套删除。】 */
+        View waitBubbleRow;
         /** 【0.9.55 加】思考链的折叠框（DeepSeek 那种「已思考 · 点开看」）。没有思考时为 null。 */
         LinearLayout thinkBox;
         TextView thinkBody;
@@ -1769,6 +1773,10 @@ public class LocalChatActivity extends Activity {
                 if (TextUtils.isEmpty(content) && (imgNames == null || imgNames.isEmpty())
                         && (fileArr == null || fileArr.length() == 0)) return;
                 String plain = content == null ? "" : content;
+                /* 【1.1.98】路径节不参与搜索命中（搜不到它、也顶不进高亮）——只进模型副本 */
+                if (plain.contains("【主人随这条消息一起发来的图片】")) {
+                    plain = plain.substring(0, plain.indexOf("【主人随这条消息一起发来的图片】")).trim();
+                }
                 boolean hit = i == jumpTo
                         || (!hitQuery.isEmpty()
                             && plain.toLowerCase(Locale.CHINA).contains(hitQuery.toLowerCase(Locale.CHINA)));
@@ -4666,12 +4674,27 @@ public class LocalChatActivity extends Activity {
         if (imageNames != null && !imageNames.isEmpty() && shownContent != null) {
             shownContent = shownContent.replaceAll("\\n?\\[图片(?: ×\\d+)?\\]\\s*$", "").trim();
         }
+        /* 【1.1.98 修·主人：路径节不要显示在屏幕上】「【主人随这条消息一起发来的图片】」
+         * 路径节本是只进模型请求副本的东西（存档本体是 flatText 占位）；但老存档
+         * 或误落盘时会原样上屏——渲染口总闸：显示文本先把路径节及其尾注剥干净。
+         * 只动屏幕显示，不动存档本体、不动发给模型的副本。 */
+        if (shownContent != null && shownContent.contains("【主人随这条消息一起发来的图片】")) {
+            int _cut = shownContent.indexOf("【主人随这条消息一起发来的图片】");
+            shownContent = shownContent.substring(0, _cut).trim();
+        }
         List<String> segs = splitSegments(shownContent);
-        if (segs.isEmpty()) segs = new ArrayList<>(java.util.Collections.singletonList(""));
+        /* 【1.1.98 改·主人令：图片与文本不要显示在同一个气泡里】
+         * 图先各自独立成气泡（addImageBubble，同框路径只剩 addBubble 内部兜底、
+         * 桌面/流式共用），文字段一律纯文字气泡；纯发图（只有占位剥完为空）
+         * 就只画图气泡、不留空气泡。顺序：图在前、文字在后（跟发送时预览一致）。 */
+        if (imageNames != null) {
+            for (String name : imageNames) {
+                File f = imageFile(name);
+                if (f != null) addImageBubble(f.getAbsolutePath(), role);
+            }
+        }
         for (int s = 0; s < segs.size(); s++) {
-            /* 第一段带图同框，其余段还是纯文字气泡（跟桌面图进第一条气泡一个口径） */
-            List<String> segImages = (s == 0) ? imageNames : null;
-            TextView b = addBubble(role, segs.get(s), msgIndex, hit, segImages);
+            TextView b = addBubble(role, segs.get(s), msgIndex, hit, null);
             if (first == null) first = b;
             if (assistant && b != null) renderTailBubble = b;
         }
@@ -4691,13 +4714,21 @@ public class LocalChatActivity extends Activity {
      * 每段 = 该段思考折叠框 + 该段可点开的工具灰字行 + 该段正文按 [[气泡]] 拆出的气泡。
      * 图片、文件气泡照旧各占一行。返回第一个气泡（语音条/搜索跳转用）。
      *
-     * 【1.1.83 改】图同样跟进第一段的第一条气泡同框（见 renderMessageBubbles）。
+     * 【1.1.98 改】图与文本分气泡：整条开头的图各自独立成气泡（见函数头）。
      */
     private TextView renderPartsMessage(JSONArray parts, int msgIndex, boolean hit,
                                         List<String> imageNames, JSONArray files) {
         TextView first = null;
         String role = "assistant";
-        boolean imagesPending = imageNames != null && !imageNames.isEmpty();
+        /* 【1.1.98 改·主人令：图片与文本分气泡】整条开头的图各自独立成气泡
+         * （addImageBubble），正文/思考/工具照旧按段画，图不再搭第一段同框。 */
+        if (imageNames != null) {
+            for (String name : imageNames) {
+                File f = imageFile(name);
+                if (f != null) addImageBubble(f.getAbsolutePath(), role);
+            }
+        }
+        boolean imagesPending = false;
         for (int k = 0; k < parts.length(); k++) {
             JSONObject part = parts.optJSONObject(k);
             if (part == null) continue;
@@ -4706,20 +4737,16 @@ public class LocalChatActivity extends Activity {
             TextView firstOfPart = null;
             if (segs.isEmpty()) {
                 /* 这一段只有思考/工具、没正文：挂一个隐形的锚点气泡，让思考框和工具行有地方放。
-                 * 【1.1.83】若图还没找到落点（前几段都没正文），锚点带图只画图框，不藏——
-                 * 否则图会被 GONE 掉，这里单独留行。 */
-                List<String> anchorImages = imagesPending ? imageNames : null;
-                TextView anchor = addBubble(role, " ", msgIndex, hit, anchorImages);
-                if (anchorImages != null) imagesPending = false;
-                if (anchorImages == null) anchor.setVisibility(View.GONE);
+                 * 【1.1.98 改】图不再搭锚点同框：先在整条开头各自独立成气泡（见函数头
+                 * 的 imagesPending 首次落点处理），锚点只管思考/工具挂靠、没有图就藏。 */
+                TextView anchor = addBubble(role, " ", msgIndex, hit, null);
+                anchor.setVisibility(View.GONE);
                 firstOfPart = anchor;
                 if (first == null) first = anchor;
             } else {
                 for (String seg : segs) {
-                    /* 第一段（且整条第一段）的第一条气泡带图同框 */
-                    List<String> segImages = imagesPending ? imageNames : null;
-                    TextView b = addBubble(role, seg, msgIndex, hit, segImages);
-                    if (segImages != null) imagesPending = false;
+                    /* 【1.1.98 改】图独立气泡在本函数头处理，不再跟第一段同框 */
+                    TextView b = addBubble(role, seg, msgIndex, hit, null);
                     if (first == null) first = b;
                     if (firstOfPart == null) firstOfPart = b;
                     if (b != null) renderTailBubble = b;
@@ -9696,9 +9723,8 @@ public class LocalChatActivity extends Activity {
         turn.thinkBody = null;
         turn.thinkHead = null;
         turn.bubble = null;
-        /* 【1.1.96】等待行是新 Activity 的 list 上的独立行，旧引用作废（父容器
-         * 不再是新 list，showWaitRow 的幂等判据会重建一条；不清掉会误判还在） */
-        turn.waitRow = null;
+        /* 【1.1.98】尾巴等待气泡行是旧 list 上的，旧引用作废 */
+        turn.waitBubbleRow = null;
         /* 【1.1.24 加】各段的界面引用全作废（旧视图随旧 Activity 回收），按段重建 */
         for (Seg seg : turn.segs) {
             seg.thinkBox = null;
@@ -9710,6 +9736,7 @@ public class LocalChatActivity extends Activity {
             seg.bubbles.clear();
             seg.bubbleShown.clear();
             seg.rows.clear();
+            seg.waitBubbleRow = null; /* 【1.1.98】段级等待气泡旧行引用作废 */
             seg.toolLine = null;
             seg.toolSynced = -1;
             seg.toolSyncedPending = null;
@@ -9771,9 +9798,9 @@ public class LocalChatActivity extends Activity {
         cur.uiBuilt = false;
         turn.buildingSeg = cur;
         String _shownVis = ChatMd.stripInvisible(shown);
-        /* 【1.1.96】恢复在途一轮：还没正文时气泡初值留空（" "）、等待文案改走独立等待行，
-         * 已有正文的直接画回来（等待行随后由 showWaitRow 挂到末尾，幂等） */
-        turn.bubble = addBubble("assistant", _shownVis.isEmpty() ? " " : _shownVis);
+        /* 【1.1.98】恢复在途一轮：还没正文时气泡初值画等待字（和 startTurn 同口径），
+         * 已有正文的直接画回来 */
+        turn.bubble = addBubble("assistant", _shownVis.isEmpty() ? WAIT_TEXT : _shownVis);
         try {
             LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
             LinearLayout think = buildThinkBox(turn);
@@ -9785,7 +9812,7 @@ public class LocalChatActivity extends Activity {
             cur.bubbles.clear();
             cur.bubbleShown.clear();
             cur.bubbles.add(turn.bubble);
-            cur.bubbleShown.add(shown);
+            cur.bubbleShown.add(_shownVis.isEmpty() ? WAIT_TEXT : shown); /* 【1.1.98】等待字同步记账 */
             cur.rows.clear();
             try {
                 View row = (View) turn.bubble.getParent().getParent();
@@ -9818,9 +9845,12 @@ public class LocalChatActivity extends Activity {
         /* 水位线追平当前已有内容：已经收到的部分立刻显示，后面的继续吐 */
         turn.shownReply = shown.length();
         turn.shownThink = cur.reasoning.length();
-        /* 【1.1.96】在途一轮的等待行随后挂回末尾（幂等；netDone 马上 completeTurn 的
-         * 路径由 completeTurn 的 hideWaitRow 摘掉，不会残留） */
-        showWaitRow(turn);
+        /* 【1.1.98】恢复时还没正文的占位气泡已画等待字；若已在等下一段
+         * （上一段吐完、尾巴气泡在），按当前段状态把它挂回来 */
+        if (_shownVis.isEmpty() && !turn.netDone
+                && !cur.text.isEmpty() && turn.shownReply >= shown.length()) {
+            showSegWaitBubble(turn, cur); /* 恢复路径没 changed 记账，挂上即可 */
+        }
 
         if (turn.netDone) {
             /* 已经收完：直接落定全文 / 生图 / 语音按钮（completeTurn 会补一次全文并重画） */
@@ -10187,13 +10217,14 @@ public class LocalChatActivity extends Activity {
         stickBottom = true;
         render();
         /* 【1.1.24 改·按段挂思考框】首段先立起来：占位气泡 + 该段自己的思考框（默认藏，收到思考再露）
-         * 【1.1.96】首段气泡初值留空（" "），等待文案改走 showWaitRow 单独一行挂在末尾 ——
-         * 以前占位字就写在流式第一条气泡上，第一句话一来增量渲染在它上面 append，
-         * 「正在等待回复…」和第一句同框叠字（主人报）。 */
+         * 【1.1.98 改】首段占位气泡初值画等待字；首字出现整段替换（记账同步 WAIT_TEXT），
+         * 不再走 1.1.96 的独立底行（那套已删）。 */
         Seg firstSeg = turn.beginSeg();
         turn.uiSeg = 0;
         turn.buildingSeg = firstSeg;
-        turn.bubble = addBubble("assistant", " ");
+        /* 【1.1.98 改】占位气泡初值画「正在等待回复…」：还没字时这几个字就占着气泡，
+         * 首字一出现由 renderLiveSeg 整段替换掉（见 segWaitBubbleText 同步记账）。 */
+        turn.bubble = addBubble("assistant", WAIT_TEXT);
         try {
             LinearLayout bubbleBox = (LinearLayout) turn.bubble.getParent();
             LinearLayout think = buildThinkBox(turn);
@@ -10209,7 +10240,7 @@ public class LocalChatActivity extends Activity {
         turn.buildingSeg = null;
         if (firstSeg.bubbles.isEmpty() && turn.bubble != null) {
             firstSeg.bubbles.add(turn.bubble);
-            firstSeg.bubbleShown.add("");
+            firstSeg.bubbleShown.add(WAIT_TEXT); /* 【1.1.98】等待字记账：首字走整段替换不 append */
         }
         if (turn.bubble != null && turn.bubble.getParent() != null
                 && turn.bubble.getParent().getParent() instanceof View) {
@@ -10217,8 +10248,7 @@ public class LocalChatActivity extends Activity {
             turn.rowViews.add((View) turn.bubble.getParent().getParent());
         }
         firstSeg.uiBuilt = true;
-        /* 【1.1.96】等待行单独挂到末尾（在占位气泡之后 addBubble 正好在列尾） */
-        showWaitRow(turn);
+        /* 【1.1.98】等待字画进上面的占位气泡本身，不再另挂独立等待行（showWaitRow 已删） */
         /* 【1.1.21 改·工作目录按会话】runTurnInSession 进入本会话工作目录作用域，跑完在 finally 里清掉 */
         new Thread(() -> runTurnInSession(turn), "local-chat").start();
     }
@@ -10372,6 +10402,11 @@ public class LocalChatActivity extends Activity {
             JSONObject m = session.messages.optJSONObject(i);
             if (m == null || !"user".equals(m.optString("role"))) continue;
             String t = flatText(m.opt("content")).replaceAll("\\[图片(?: ×\\d+)?\\]", "").trim();
+            /* 【1.1.98 主人令】路径节不进生图 prompt：只给语言模型（看图/找回图），
+             * 生图端点只吃本句原文 + 参考图字节——路径会污染画图指令。 */
+            if (t.contains("【主人随这条消息一起发来的图片】")) {
+                t = t.substring(0, t.indexOf("【主人随这条消息一起发来的图片】")).trim();
+            }
             if (!t.isEmpty() && !"看看这张图".equals(t)) return t;
         }
         return "";
@@ -10703,7 +10738,7 @@ public class LocalChatActivity extends Activity {
         Turn turn = cancelActiveTurn();
         if (turn == null) return;
         removeReplyBubble(turn);
-        /* 【1.1.96】停止收尾摘掉末尾独立等待行 */
+        /* 【1.1.98】停止收尾清等待字（占位气泡 + 段末等待气泡） */
         hideWaitRow(turn);
         /**
          * 【1.1.23 改·点停止不再失忆】
@@ -11842,57 +11877,57 @@ public class LocalChatActivity extends Activity {
     }
 
     /**
-     * 【1.1.96 加·等待行单独成行】把「正在等待回复…」挂到消息列 list 的最末尾。
-     * 以前它就是流式第一条气泡本气，第一句话出来时增量渲染直接往它上面
-     * append 追加 → 等待字和第一句叠在同一气泡里（主人报）。
-     * 现在等待行是一条独立的气泡行（走 addBubble 同款行式），只负责「等着」
-     * 这一个状态；正文流式时每拍由 pinWaitRowIfNeeded 把它续钉回最末尾，
-     * 整轮收尾（completeTurn / finalizeFailedTurn / stopTurn）时 hideWaitRow
-     * 把它从 list 里摘掉，收尾重画时不会留残影。
-     * 幂等：行还在且父容器还是当前 list 就不重建（旧 Activity 的行父容器
-     * 不对、或已被整列重画摘掉时才重建一条）。
+     * 【1.1.98 改口径·取代 1.1.96 独立等待行】等待字现在就画在占位气泡本身里：
+     * 还没字时占位气泡显示「正在等待回复…」，首字出现整段替换掉（bubbleShown 记账
+     * 同步为 WAIT_TEXT，走 renderLiveSeg 的整段 setText 分支，不会 append 叠字）；
+     * 一段文字吐完、本轮还没结束（工具循环下一轮），tickTurn 在段末另起一个装等待字
+     * 的小气泡（showSegWaitBubble），下一段占位气泡建好时把它摘掉——以此类推。
+     * 独立底行（showWaitRow / pinWaitRowIfNeeded）整套已删。
      */
-    /** 幂等：等待行还在当前 list 上就复用；不在就新建一条挂到最末尾。 */
-    private void showWaitRow(Turn turn) {
-        if (turn == null || list == null) return;
-        if (turn.waitRow != null && turn.waitRow.getParent() == list) return;
-        TextView w = addBubble("assistant", "正在等待回复…");
-        if (w == null) return;
+    /** 给某一段段末挂一个装「正在等待回复…」的小气泡（幂等：还在就不重建）。
+     * @return 这次有没有新挂（挂上了界面多一行，调用方据此跟随滚动） */
+    private boolean showSegWaitBubble(Turn turn, Seg seg) {
+        if (turn == null || seg == null || list == null) return false;
+        if (seg.waitBubbleRow != null && seg.waitBubbleRow.getParent() == list) return false;
+        TextView w = addBubble("assistant", WAIT_TEXT);
+        if (w == null) return false;
         try {
-            turn.waitRow = (View) w.getParent().getParent();
+            View row = (View) w.getParent().getParent();
+            ((ViewGroup) row.getParent()).removeView(row);
+            list.addView(row);
+            seg.waitBubbleRow = row;
+            seg.rows.add(row);
+            turn.rowViews.add(row);
+            if (turn.waitBubbleRow == row) turn.waitBubbleRow = null;
+            return true;
         } catch (Exception ignored) {
-            turn.waitRow = null;
+            return false;
         }
     }
 
-    /** 把等待行摘下；行不在当前列表（已随收尾重画清掉）时静默放行。 */
+    /** 把某段段末的等待气泡摘下（下一段建好 / 收尾 / 失败 / 停止时用）。 */
+    private void hideSegWaitBubble(Seg seg) {
+        if (seg == null) return;
+        try {
+            View row = seg.waitBubbleRow;
+            if (row != null) {
+                if (row.getParent() == list) list.removeView(row);
+                seg.rows.remove(row);
+            }
+        } catch (Exception ignored) {
+        }
+        seg.waitBubbleRow = null;
+    }
+
+    /** 把本轮尾巴等待气泡摘下（completeTurn 收尾标记用；行不在 list 上时静默）。
+     * 【1.1.98】Turn.waitBubbleRow 只是「当前段尾巴」的一面镜子，真身在段里。 */
     private void hideWaitRow(Turn turn) {
-        if (turn == null || turn.waitRow == null) return;
-        try {
-            if (turn.waitRow.getParent() == list) list.removeView(turn.waitRow);
-        } catch (Exception ignored) {
+        if (turn == null) return;
+        clearWaitingPlaceholders(turn);
+        if (turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()) {
+            hideSegWaitBubble(turn.segs.get(turn.uiSeg));
         }
-        turn.waitRow = null;
-    }
-
-    /**
-     * 【1.1.96】流式期间把等待行续钉在最末尾：正文段在它上面画出来
-     * （新气泡 addView 追加到末尾）之后等待行就被压到中间了，
-     * 每拍 tick 检查它是不是最后一个子项，不是就摘下重挂回末尾。
-     * 没有等待行（已收尾）时整段静默（幂等重挂，失败不抛）。
-     */
-    private void pinWaitRowIfNeeded(Turn turn) {
-        if (turn == null || turn.waitRow == null || list == null) return;
-        if (turn.waitRow.getParent() != list) return;
-        if (list.getChildCount() > 0 && list.getChildAt(list.getChildCount() - 1) == turn.waitRow) {
-            return;
-        }
-        try {
-            list.removeView(turn.waitRow);
-            list.addView(turn.waitRow, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        } catch (Exception ignored) {
-        }
+        turn.waitBubbleRow = null;
     }
 
     private void showToolLine(Turn turn, String text) {
@@ -11978,12 +12013,22 @@ public class LocalChatActivity extends Activity {
     private View buildToolRow(final JSONObject rec, boolean history) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
+        /* 【1.1.98】工具行外框口径（主人报：工作过程中气泡特别鼓、一轮完又正常）：
+         * 流式期这行是裸灰字挤在别的气泡里，收尾重画走 addBubble 白底气泡，两版长相
+         * 不一致显得「鼓」。现在两边同口径：流式行也挂白底描边气泡框（Ui.roundStroke
+         * PANEL/LINE/12），历史行走 addBubble 时折叠态本就是独立行——统一给 wrap
+         * 留 4dp 下间距，两版一致，过程里看到的就是收尾后的样子。 */
+        wrap.setBackground(history ? null : Ui.roundStroke(Ui.PANEL, Ui.LINE, 12, this));
+        wrap.setPadding(Ui.dp(this, 11), Ui.dp(this, 7), Ui.dp(this, 11), Ui.dp(this, 7));
         String name = rec.optString("name", "");
         String summary = rec.optString("summary", "");
         /* 【2026-12-27】summary 为空的老记录（或异常路径）别露英文原名，走 ToolLoop.toolCnName 翻成中文框架 */
         if (summary.isEmpty()) summary = ToolLoop.toolCnName(name);
         final String headText = (history ? "🔧 " : "") + summary;
         final TextView head = Ui.text(this, headText + " ▸", 12.5f, Ui.DIM, false);
+        /* 【1.1.98】摘要行行高钉住：Ui.text 的默认 includeFontPadding 会把上下留白撑高，
+         * 流式期没收尾测量时看着特别鼓。关掉它，折叠态高度只剩字号本身 + wrap 的 7dp 内边距。 */
+        head.setIncludeFontPadding(false);
         head.setClickable(true);
         head.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
         head.setContentDescription("点一下看这个工具的详细内容");
@@ -12025,6 +12070,12 @@ public class LocalChatActivity extends Activity {
                 /* 【1.1.34 修·主人：点正文会「弹一下」才闭合】收起前记下这一行在视口里的位置，
                  * 收完还原 —— 否则列表一矮，scrollY 不变，视野当场往上跳一屏。 */
                 int top = open[0] ? 0 : viewportTopOf(wrap);
+                /* 【1.1.98】切高跟切显隐一起走：折叠 0 高（不占位鼓包）、展开 WRAP_CONTENT */
+                ViewGroup.LayoutParams _lp = sc.getLayoutParams();
+                if (_lp != null) {
+                    _lp.height = open[0] ? ViewGroup.LayoutParams.WRAP_CONTENT : 0;
+                    sc.setLayoutParams(_lp);
+                }
                 sc.setVisibility(open[0] ? View.VISIBLE : View.GONE);
                 head.setText(headText + (open[0] ? " ▾" : " ▸"));
                 if (open[0]) revealExpanded(wrap);
@@ -12045,6 +12096,12 @@ public class LocalChatActivity extends Activity {
             if (open[0]) toggle.run();
         });
         sc.setContentDescription("点一下收起这个工具的详细内容");
+        /* 【1.1.98】详情容器折叠态零高占位：GONE 隐藏时 ScrollView 仍可能按内容
+         * 量出最小高（展开过再收起尤其明显），把折叠行顶高。折叠时给容器 0 高，
+         * 展开后恢复 WRAP_CONTENT 走 42% 限高那套。 */
+        LinearLayout.LayoutParams _scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        sc.setLayoutParams(_scLp);
         wrap.addView(head);
         wrap.addView(sc);
         return wrap;
@@ -12230,11 +12287,23 @@ public class LocalChatActivity extends Activity {
             turn.uiSeg++;
             Seg next = turn.segs.get(turn.uiSeg);
             if (!next.hidden && !next.uiBuilt) beginUiSeg(turn, next);
+            Seg prevSeg = turn.segs.get(turn.uiSeg - 1);
+            hideSegWaitBubble(prevSeg); /* 【1.1.98】新段占位气泡带等待字了，上段尾巴等待气泡摘掉 */
             changed = true;
         }
 
-        /* 【1.1.96】等待行续钉回最末尾（新气泡 addView 到末尾后它会被压到中间） */
-        pinWaitRowIfNeeded(turn);
+        /* 【1.1.98】最后一个字吐完但本轮还没完（等工具结果/下一轮）→ 段末另起等待气泡：
+         * 条件是「当前段 uiSeg 是最后一个段且本段已吐完、turn 还没 netDone」；
+         * 幂等（showSegWaitBubble 还在就不重建）；netDone 后 completeTurn 的
+         * hideWaitRow（清占位+摘尾巴）统一收掉。 */
+        boolean _curStillLast = turn.uiSeg == turn.segs.size() - 1;
+        boolean _drainedNow = turn.shownReply >= cur.text.length()
+                && (turn.thinkBody == null || turn.thinkClosed
+                        || turn.shownThink >= cur.reasoning.length());
+        if (_curStillLast && _drainedNow && !turn.netDone
+                && !cur.hidden && !cur.bubbles.isEmpty()) {
+            if (showSegWaitBubble(turn, cur)) changed = true;
+        }
         if (changed && atBottom) followBottom(turn);
         /* 【1.1.23 加】吐字/思考有变化时节流写草稿（~800ms 一次）：清后台被杀也不丢已说出的字 */
         if (changed) {
@@ -12268,14 +12337,14 @@ public class LocalChatActivity extends Activity {
         seg.uiBuilt = true;
         turn.buildingSeg = seg;
         clearWaitingPlaceholders(turn);
-        /* 【1.1.96】新段占位气泡初值留空（" "），等待文案继续走末尾独立等待行
-         * （整轮共用一行，showWaitRow 幂等；流式期间 pinWaitRowIfNeeded 续钉回末尾）。 */
-        TextView b = addBubble("assistant", " ");
+        /* 【1.1.98 改】新段占位气泡初值画等待字：上一段文字吐完、本轮没结束
+         * （工具循环下一轮/重问）时，等待字就在新段气泡里继续显示，首字出现整段替换。 */
+        TextView b = addBubble("assistant", WAIT_TEXT);
         if (b == null) return;
         seg.bubbles.clear();
         seg.bubbleShown.clear();
         seg.bubbles.add(b);
-        seg.bubbleShown.add("");
+        seg.bubbleShown.add(WAIT_TEXT);
         try {
             View row = (View) b.getParent().getParent();
             seg.rows.add(row);
@@ -12452,8 +12521,8 @@ public class LocalChatActivity extends Activity {
      */
     private void completeTurn(Turn turn) {
         turn.ticking = false;
-        /* 【1.1.96】整轮收尾：末尾独立等待行摘掉（completeTurn 随后整列重画，
-         * 不摘也会被重画清掉；先摘是防分帧重画迟到时等待行残留到收尾后） */
+        /* 【1.1.98】整轮收尾：清掉还挂着等待字的占位气泡 + 摘段末等待气泡
+         * （completeTurn 随后整列重画，先摘是防分帧重画迟到时残留到收尾后） */
         hideWaitRow(turn);
         endLiveTurn(turn);
         if (turn.followCleanup != null) {
@@ -12729,8 +12798,7 @@ public class LocalChatActivity extends Activity {
         }
         boolean atBottom = isNearBottom();
         removeReplyBubble(turn);
-        /* 【1.1.96】失败收尾摘掉末尾独立等待行（removeReplyBubble 只摘正文行，
-         * 等待行不在 turn.rowViews 里，不摘就残在错误气泡上面） */
+        /* 【1.1.98】失败收尾清等待字（removeReplyBubble 已摘正文行，这里补清占位尾巴） */
         hideWaitRow(turn);
         addErrorBubble("回复未完成：" + turn.finalError);
         if (atBottom) scrollToBottomReliably();

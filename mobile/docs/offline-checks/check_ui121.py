@@ -126,8 +126,8 @@ def main():
 
     print("== 三、发送路径未破坏原有顺序约束 ==")
     st = body_of(src, "startTurn")
-    ok("startTurn 仍是「先 render 再挂占位气泡」（1.1.97 起占位初值留空，等待走独立行 showWaitRow）",
-       st.find("render();") >= 0 and st.find("turn.bubble = addBubble(\"assistant\", \" \");") > st.find("render();"))
+    ok("startTurn 仍是「先 render 再挂占位气泡」（1.1.98 起占位初值画等待字，首字整段替换）",
+       st.find("render();") >= 0 and st.find("turn.bubble = addBubble(\"assistant\", WAIT_TEXT);") > st.find("render();"))
     ok("send() 仍先清空输入再 startTurn", "input.setText(\"\");" in body_of(src, "send"))
 
     print()

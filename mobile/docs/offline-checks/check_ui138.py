@@ -62,14 +62,14 @@ ok("回放退回 forModel 口径", "content\", forModel(keptContent)" in act or 
 
 mb = body_of(act, "private TextView renderMessageBubbles(")
 ok("renderMessageBubbles 函数体取到", len(mb) > 300)
-ok("renderMessageBubbles 不再 addImageBubble", "addImageBubble" not in mb)
-ok("renderMessageBubbles 图经 segImages 进 addBubble", "segImages" in mb and "addBubble(role, segs.get(s), msgIndex, hit, segImages)" in mb)
-ok("renderMessageBubbles 纯图兜底空段", 'segs.add' in mb or 'singletonList("")' in mb)
+ok("renderMessageBubbles 图各自独立成气泡（1.1.98 改回分气泡）", "addImageBubble(f.getAbsolutePath(), role)" in mb)
+ok("renderMessageBubbles 文字纯文字气泡（无同框 segImages）", "segImages" not in mb and "addBubble(role, segs.get(s), msgIndex, hit, null)" in mb)
+ok("renderMessageBubbles 纯发图只画图气泡（空段不留空气泡，1.1.98）", "singletonList" not in mb and "addImageBubble(f.getAbsolutePath(), role)" in mb)
 
 pb = body_of(act, "private TextView renderPartsMessage(")
 ok("renderPartsMessage 函数体取到", len(pb) > 500)
-ok("renderPartsMessage 不再 addImageBubble", "addImageBubble" not in pb)
-ok("renderPartsMessage 图只消费一次（imagesPending）", "imagesPending" in pb and "imagesPending = false;" in pb)
+ok("renderPartsMessage 图在函数头独立成气泡（1.1.98 改回分气泡）", "addImageBubble(f.getAbsolutePath(), role)" in pb)
+ok("renderPartsMessage 图不再搭锚点同框（锚点纯 GONE 无图）", "anchorImages" not in pb and 'addBubble(role, " ", msgIndex, hit, null)' in pb)
 
 ok("Turn.replyAppended 字段在", "boolean replyAppended = false;" in act)
 ok("appendAssistantReply 入口拦已落过", "if (turn != null && turn.replyAppended) return;" in act)
@@ -78,8 +78,8 @@ ok("appendAssistantReply 函数体取到", len(ap) > 300)
 ok("appendAssistantReply 落盘后置真", "turn.replyAppended = true;" in ap and "session.messages.put(keep);" in ap)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号随当前版（1.1.84起）", "versionName '1.1.97'" in gradle or "versionName '1.1.94'" in gradle or "versionName '1.1.92'" in gradle or "versionName '1.1.91'" in gradle or "versionName '1.1.90'" in gradle or "versionName '1.1.89'" in gradle or "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle or "versionName '1.1.86'" in gradle or "versionName '1.1.85'" in gradle or "versionName '1.1.84'" in gradle or "versionName '1.1.83'" in gradle)
-ok("手机 versionCode 随当前版", "versionCode 123" in gradle or "versionCode 120" in gradle or "versionCode 118" in gradle or "versionCode 117" in gradle or "versionCode 116" in gradle or "versionCode 115" in gradle or "versionCode 114" in gradle or "versionCode 113" in gradle or "versionCode 112" in gradle or "versionCode 111" in gradle or "versionCode 110" in gradle or "versionCode 109" in gradle)
+ok("手机版本号随当前版（1.1.84起）", "versionName '1.1.98'" in gradle or "versionName '1.1.94'" in gradle or "versionName '1.1.92'" in gradle or "versionName '1.1.91'" in gradle or "versionName '1.1.90'" in gradle or "versionName '1.1.89'" in gradle or "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle or "versionName '1.1.86'" in gradle or "versionName '1.1.85'" in gradle or "versionName '1.1.84'" in gradle or "versionName '1.1.83'" in gradle)
+ok("手机 versionCode 随当前版", "versionCode 124" in gradle or "versionCode 120" in gradle or "versionCode 118" in gradle or "versionCode 117" in gradle or "versionCode 116" in gradle or "versionCode 115" in gradle or "versionCode 114" in gradle or "versionCode 113" in gradle or "versionCode 112" in gradle or "versionCode 111" in gradle or "versionCode 110" in gradle or "versionCode 109" in gradle)
 
 print()
 if fails:

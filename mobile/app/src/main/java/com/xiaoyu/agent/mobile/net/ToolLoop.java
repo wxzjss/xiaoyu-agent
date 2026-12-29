@@ -54,6 +54,16 @@ public final class ToolLoop {
     /** 单个工具结果回填给模型时的字数上限 */
     private static final int TOOL_RESULT_LIMIT = 4000;
     /**
+     * 【1.1.97 加·看图工具的多模态回填口】
+     *
+     * 工具回字符串时只有纯文字能进上下文；`look_at_image` 要把图本身带回去，
+     * 只能让工具结果带一个机器前缀：`@@XYIMG@@<mime>\n<base64>`。组 tool 消息时
+     * （run 里 execute 之后）认到这个前缀就转成 OpenAI 多模态内容数组
+     * （text + image_url/data URL），图不走 4000 字截断；界面行只给人话预览，
+     * 绝不把几十万字的 base64 画到灰字行上。
+     */
+    public static final String IMG_RESULT_PREFIX = "@@XYIMG@@";
+    /**
      * 【1.1.33 加·「一直读文件、不动手」】
      *
      * read_file 默认一次给 200000 字，但 {@link #execute} 统一在 4000 字处截断，
@@ -598,13 +608,18 @@ public final class ToolLoop {
                 String result = execute(name, rawArgs);
                 /* 【1.1.75】真跑完记一笔（唯一记账口）：指纹/成败/状态水位全靠它判下一次。 */
                 rgNoteResult(name, rawArgs, result, !rgIsFailure(result));
-                /* 【1.1.24 改】给界面带原始参数 + 完整结果（灰字点开能看内容） */
-                if (listener != null) listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, result);
+                /* 【1.1.97】看图工具的图数据：进模型上下文要转多模态数组（见 IMG_RESULT_PREFIX），
+                 * 给界面只给人话预览——base64 几十万字画进灰字行会卡死列表。 */
+                Object toolContent = imageToolContent(result);
+                String shownResult = toolContent == null ? result
+                        : "（图已附在下面给模型看，文件：" + imageToolPath(result) + "）";
+                /* 【1.1.24 改】给界面带原始参数 + 结果（灰字点开能看内容；图结果只给预览口径） */
+                if (listener != null) listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, shownResult);
 
                 JSONObject toolMsg = new JSONObject()
                         .put("role", "tool")
                         .put("tool_call_id", id)
-                        .put("content", result);
+                        .put("content", toolContent == null ? result : toolContent);
                 messages.put(toolMsg);
                 lastToolMsg = toolMsg;
             }
@@ -627,7 +642,10 @@ public final class ToolLoop {
              * 后面加一句程序提示催动手。模型常陷在「再看一点就动手」里，一圈读一个文件，
              * 读到最后什么也没改。跟电脑版「别拿调查替代行动」同一口径，只提醒不代劳。
              */
+            /* 【1.1.97】最后一笔是多模态数组（look_at_image）时别往里拼字符串提示——
+             * content 是数组，optString 会把整段图数据 JSON 化塞进上下文。 */
             if (!progressed && executed > 0 && lastToolMsg != null
+                    && lastToolMsg.opt("content") instanceof String
                     && readOnlyRounds >= READ_ONLY_NUDGE_ROUNDS
                     && readOnlyRounds % READ_ONLY_NUDGE_ROUNDS == 0) {
                 String prev = lastToolMsg.optString("content", "");
@@ -965,6 +983,50 @@ public final class ToolLoop {
         return s;
     }
 
+    /**
+     * 【1.1.97】把带 {@link #IMG_RESULT_PREFIX} 的工具结果转成多模态内容数组：
+     * 前缀后首行是 mime（可带 `\t文件名` 尾巴，预览用人话时用），其余是 base64。
+     * 不是图结果、或图数据解不出来 → 返回 null（调用方按原字符串回填）。
+     * 拼法跟内容拼装同口径：[{type:text,text:说明},{type:image_url,image_url:{url:data URL}}]
+     * —— 不少中转站只认这个形状（这正是带图消息 contentOf 的同款形状）。
+     */
+    private static Object imageToolContent(String result) {
+        try {
+            if (result == null || !result.startsWith(IMG_RESULT_PREFIX)) return null;
+            String rest = result.substring(IMG_RESULT_PREFIX.length());
+            int nl = rest.indexOf('\n');
+            if (nl < 0) return null;
+            String mime = rest.substring(0, nl).trim();
+            int tab = mime.indexOf('\t');
+            if (tab >= 0) mime = mime.substring(0, tab).trim();
+            String b64 = rest.substring(nl + 1).replaceAll("\\s+", "");
+            if (mime.isEmpty() || b64.isEmpty()) return null;
+            JSONArray parts = new JSONArray();
+            parts.put(new JSONObject().put("type", "text")
+                    .put("text", "这是你要看的那张图（附在下面）。看完结合它回答，看不到就直说看不到，别瞎猜图里是什么。"));
+            parts.put(new JSONObject().put("type", "image_url")
+                    .put("image_url", new JSONObject().put("url", "data:" + mime + ";base64," + b64)));
+            return parts;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 【1.1.97】图结果里记的文件名（mime 行 `\t` 后的尾巴），界面预览文案用人话时用；没有给空。 */
+    private static String imageToolPath(String result) {
+        try {
+            if (result == null || !result.startsWith(IMG_RESULT_PREFIX)) return "";
+            String rest = result.substring(IMG_RESULT_PREFIX.length());
+            int nl = rest.indexOf('\n');
+            if (nl < 0) return "";
+            String head = rest.substring(0, nl);
+            int tab = head.indexOf('\t');
+            return tab >= 0 ? head.substring(tab + 1).trim() : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     /** 去掉被 JSON null 分片拼到参数开头的字面 "null" 段（只剥头部，不动参数正文里合法的 null 值）。 */
     private static String stripNullPrefix(String s) {
         if (s == null) return "{}";
@@ -1027,6 +1089,9 @@ public final class ToolLoop {
         } else {
             result = "失败：没有这个工具（" + name + "）";
         }
+        /* 【1.1.97】图数据走多模态回填（IMG_RESULT_PREFIX），不进下面的头尾截断——
+         * 一截断 base64 就废了，图看不到、说明文字也跟着残。 */
+        if (result.startsWith(IMG_RESULT_PREFIX)) return result;
         if (result.length() > TOOL_RESULT_LIMIT) {
             /* 【1.1.76 改·头尾各留一半，不再只留头】旧版只留头部 4000 字：
              * 1.1.47 起 DevKit 失败给完整输出（头是流程日志、ecj 报错在尾巴），
@@ -1114,6 +1179,7 @@ public final class ToolLoop {
             if ("list_files".equals(name)) return "看文件：" + args.optString("path", "我的文件区");
             if ("search_files".equals(name)) return "找文件：" + args.optString("query", "");
             if ("read_file".equals(name)) return "读：" + args.optString("path", "");
+            if ("look_at_image".equals(name)) return "看图：" + args.optString("path", args.optString("name", "（没给路径）"));
             if ("write_file".equals(name)) return "写：" + args.optString("path", "");
             if ("delete_file".equals(name)) return "删：" + args.optString("path", "");
             if ("move_file".equals(name)) return "移动：" + args.optString("src", "");

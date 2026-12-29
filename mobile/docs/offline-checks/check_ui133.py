@@ -127,7 +127,7 @@ ok("渲染记账字段齐全（renderedSessionId/renderedCount/renderGen/renderC
    all(x in src for x in ("private String renderedSessionId;", "private int renderedCount = -1;",
                           "private int renderGen = 0;", "private boolean renderChunkPending = false;")),
    "缺渲染记账字段")
-ok("startTurn 仍是先 render() 再挂占位气泡（原顺序约束没破；1.1.96 起初值留空，等待走独立行）",
+ok("startTurn 仍是先 render() 再挂占位气泡（原顺序约束没破；1.1.97 起初值留空，等待走独立行）",
    body_of(src, "private void startTurn(").find("render();") >= 0
    and body_of(src, "private void startTurn(").find('turn.bubble = addBubble("assistant", " ");')
    > body_of(src, "private void startTurn(").find("render();"))

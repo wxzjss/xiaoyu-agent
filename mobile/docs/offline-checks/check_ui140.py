@@ -81,8 +81,8 @@ i_tune = ab.find("tuneBubbleMinWidth(b, bubbleMax);", i_set)
 ok("剥占位 setText 后仍重算 tuneBubbleMinWidth（1.1.84 双保险保留）", i_set >= 0 and i_tune > i_set)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.94", "versionName '1.1.96'" in gradle)
-ok("手机 versionCode 122", "versionCode 122" in gradle)
+ok("手机版本号 1.1.94", "versionName '1.1.97'" in gradle)
+ok("手机 versionCode 123", "versionCode 123" in gradle)
 
 print()
 if fails:

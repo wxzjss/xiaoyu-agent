@@ -52,7 +52,7 @@ ib = body_of(act, "private JSONObject inflateHistoryMessage(JSONObject kept, Obj
 ok("膨胀口函数体取到", len(ib) > 300)
 ok("膨胀口读盘（imageFile+readAllBytes）", "imageFile(name)" in ib and "readAllBytes(f)" in ib)
 ok("膨胀口编 data URL", "Base64.encodeToString(raw, Base64.NO_WRAP)" in ib and '"data:" + mime + ";base64,"' in ib)
-ok("膨胀口拼 contentOf 数组", "contentOf(text, urls)" in ib)
+ok("膨胀口拼 contentOf 数组", "contentOf(withPaths, urls)" in ib or "contentOf(text, urls)" in ib)
 ok("膨胀口读不到退 null（两处）", ib.count("return null;") >= 2)
 ok("膨胀口剥末尾占位符", "\\[图片" in ib and "replaceAll" in ib)
 
@@ -78,8 +78,8 @@ ok("appendAssistantReply 函数体取到", len(ap) > 300)
 ok("appendAssistantReply 落盘后置真", "turn.replyAppended = true;" in ap and "session.messages.put(keep);" in ap)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号随当前版（1.1.84起）", "versionName '1.1.96'" in gradle or "versionName '1.1.94'" in gradle or "versionName '1.1.92'" in gradle or "versionName '1.1.91'" in gradle or "versionName '1.1.90'" in gradle or "versionName '1.1.89'" in gradle or "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle or "versionName '1.1.86'" in gradle or "versionName '1.1.85'" in gradle or "versionName '1.1.84'" in gradle or "versionName '1.1.83'" in gradle)
-ok("手机 versionCode 随当前版", "versionCode 122" in gradle or "versionCode 120" in gradle or "versionCode 118" in gradle or "versionCode 117" in gradle or "versionCode 116" in gradle or "versionCode 115" in gradle or "versionCode 114" in gradle or "versionCode 113" in gradle or "versionCode 112" in gradle or "versionCode 111" in gradle or "versionCode 110" in gradle or "versionCode 109" in gradle)
+ok("手机版本号随当前版（1.1.84起）", "versionName '1.1.97'" in gradle or "versionName '1.1.94'" in gradle or "versionName '1.1.92'" in gradle or "versionName '1.1.91'" in gradle or "versionName '1.1.90'" in gradle or "versionName '1.1.89'" in gradle or "versionName '1.1.88'" in gradle or "versionName '1.1.87'" in gradle or "versionName '1.1.86'" in gradle or "versionName '1.1.85'" in gradle or "versionName '1.1.84'" in gradle or "versionName '1.1.83'" in gradle)
+ok("手机 versionCode 随当前版", "versionCode 123" in gradle or "versionCode 120" in gradle or "versionCode 118" in gradle or "versionCode 117" in gradle or "versionCode 116" in gradle or "versionCode 115" in gradle or "versionCode 114" in gradle or "versionCode 113" in gradle or "versionCode 112" in gradle or "versionCode 111" in gradle or "versionCode 110" in gradle or "versionCode 109" in gradle)
 
 print()
 if fails:

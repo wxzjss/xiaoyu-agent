@@ -2235,6 +2235,10 @@ public class LocalChatActivity extends Activity {
         String text = flatText(content);
         // 绝大多数消息不含占位符，这里直接返回，顺带省掉一次正则编译
         if (!text.contains("[图片")) return text;
+        /* 【1.1.97】带路径的消息（图全读不到全退时）：正文里已带着图片路径节
+         * （startTurn 落盘的请求没有改存档；但 inflate 失败全退到这里时，存档正文
+         * 本来就只有占位没有路径节——路径在 images 数组里，这条路拿不到）。
+         * 给模型补一句可行动的说明：去文件区按文件名找、或往前翻检索。 */
         /**
          * 只改写**结尾**那个占位符 —— flatText 生成它时永远是最后追加的一段。
          * 不能用 replaceAll 全文替换：主人可能真的在正文里打了「[图片]」两个字
@@ -2244,8 +2248,29 @@ public class LocalChatActivity extends Activity {
                 .compile("\\[图片(?: ×\\d+)?\\]$").matcher(text);
         if (!tail.find()) return text;
         return text.substring(0, tail.start())
-                + "（此处原有一张图片，本次对话中看不到）"
+                + "（此处原有一张图片，本次对话中看不到；图在本会话工作目录或聊天图片目录里，文件名见那条消息的路径节，或用 retrieve_old 找回）"
                 + text.substring(tail.end());
+    }
+
+    /**
+     * 【1.1.97】一条消息的「模型可见纯文本」带图片路径：msgPlain 的口径是给人给
+     * 摘要看的，图只剩 [图片] 占位。压缩摘要和 retrieve_old 检索都走这里，
+     * 把 images[] 里的文件名/绝对路径随正文一起带出去——压进摘要后至少还能
+     * 找到图在哪，再用 look_at_image 把图看回来，而不是彻底找不着。
+     * 路径带在占位后面一行，长度顶多多几十个字，不进气泡显示。
+     */
+    private String msgPlainWithPaths(JSONObject m) {
+        String t = msgPlain(m);
+        if (m == null || !"user".equals(m.optString("role"))) return t;
+        List<String> names = namesOf(m);
+        if (names == null || names.isEmpty()) return t;
+        List<String> paths = imageAbsPaths(names, "user");
+        if (paths.isEmpty()) return t;
+        String joined = String.join("；", paths);
+        /* 已经带路径节的（老存档或未来存档正文本身就带）别重复拼 */
+        if (t.contains(joined)) return t;
+        if (t.isEmpty()) return joined;
+        return t + "（图片路径：" + joined + "）";
     }
 
     /**
@@ -2277,8 +2302,67 @@ public class LocalChatActivity extends Activity {
         if (urls.isEmpty()) return null;
         String text = flatText(keptContent).replaceAll("\\n?\\[图片(?: ×\\d+)?\\]\\s*$", "").trim();
         if (text.isEmpty()) text = "看看这张图";
+        /* 【1.1.97】带路径跟电脑版同口径：正文里写清每张图的绝对路径，她回头想看
+         * 某一具体张时能拿路径用 look_at_image 再看；图读不到全退时路径说明由
+         * forModel 占位改写带上（见调用方两路）。只进模型可见副本，不进气泡显示。 */
+        String withPaths = text + "\n\n【主人随这条消息一起发来的图片】\n"
+                + String.join("\n", imageAbsPaths(names, kept.optString("role")))
+                + "\n（想回头细看某一张时，用 look_at_image 传它的路径或文件名再看一次）";
         return new JSONObject().put("role", kept.optString("role"))
-                .put("content", contentOf(text, urls));
+                .put("content", contentOf(withPaths, urls));
+    }
+
+    /**
+     * 【1.1.97】一条带图消息里每张图的绝对路径（只进模型可见副本，不进气泡显示）。
+     * 优先用本会话工作目录里的镜像副本路径（list_files 能列到、和生成图同一口径）；
+     * 镜像不存在（老会话的图 1.1.97 前没镜像过）就用 chat-images 正本绝对路径，
+     * look_at_image 两种都认。这样主人发图那一轮起路径就写进请求副本，
+     * 调用工具几圈后她回头看图也有路可走；路径还跟着正文进压缩摘要。
+     */
+    /**
+     * 【1.1.97】只给文件名时找图落点（look_at_image 的 name 口径）：先试本会话工作
+     * 目录的镜像副本，再试聊天图片目录正本；找不到返回空串。只认裸文件名（挡穿越）。
+     */
+    private String resolveImagePathByName(String name) {
+        try {
+            if (name == null || name.isEmpty() || name.contains("/") || name.contains("\\")
+                    || name.contains("..")) return "";
+            Session s = activeSession;
+            if (s != null) {
+                File cand = new File(com.xiaoyu.agent.mobile.files.MobileFiles.sessionRoot(this, s.id), name);
+                if (cand.isFile()) return cand.getAbsolutePath();
+            }
+            File f = imageFile(name);
+            return f == null ? "" : f.getAbsolutePath();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private List<String> imageAbsPaths(List<String> names, String role) {
+        List<String> out = new ArrayList<>();
+        if (names == null) return out;
+        try {
+            File wsDir = null;
+            if ("user".equals(role) && activeSession != null) {
+                wsDir = com.xiaoyu.agent.mobile.files.MobileFiles.sessionRoot(this, activeSession.id);
+            }
+            for (String name : names) {
+                if (name == null || name.isEmpty()) continue;
+                String abs = null;
+                if (wsDir != null) {
+                    File cand = new File(wsDir, name);
+                    if (cand.isFile()) abs = cand.getAbsolutePath();
+                }
+                if (abs == null) {
+                    File f = imageFile(name);
+                    if (f != null) abs = f.getAbsolutePath();
+                }
+                if (abs != null) out.add("- " + abs);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     // ────────────────────── 侧边栏与底部面板（自绘，不用系统弹窗） ──────────────────────
@@ -9420,7 +9504,7 @@ public class LocalChatActivity extends Activity {
             for (int i = s.digestCount; i < total; i++) {
                 JSONObject m = s.messages.optJSONObject(i);
                 if (m == null) continue;
-                chars += msgPlain(m).length();
+                chars += msgPlainWithPaths(m).length(); /* 【1.1.97】带路径口径数长度，摘要里留路要算进预算 */
                 if (chars > COMPACT_CHARS_LIMIT) { byChars = true; break; }
             }
         }
@@ -9439,7 +9523,9 @@ public class LocalChatActivity extends Activity {
             JSONObject m = s.messages.optJSONObject(i);
             if (m == null) continue;
             if (m.has("wsId")) continue; /* 【1.1.78】世界状态节与摘要同口径不进 digest */
-            String t = msgPlain(m);
+            /* 【1.1.97】带图消息摘要里留路径：压进 digest 后图字节不再随请求走，
+             * 路径是她用 look_at_image 把图找回来唯一的路（msgPlain 只剩 [图片] 占位）。 */
+            String t = msgPlainWithPaths(m);
             /* 【1.1.75】主人原话：整句优先到 DIGEST_USER_CHARS（300），别截成半句——
              * 主人交代过的事被截半句，后面照摘要办事会跑偏，电脑版同口径。
              * 小鱼长回复：头 60 + 尾 60 拼接（结论常在尾巴），中间标省略，别只留开头。
@@ -9539,7 +9625,7 @@ public class LocalChatActivity extends Activity {
         for (int i = 0; i < n; i++) {
             JSONObject m = s.messages.optJSONObject(i);
             if (m == null) continue;
-            String low = msgPlain(m).toLowerCase(Locale.ROOT);
+            String low = msgPlainWithPaths(m).toLowerCase(Locale.ROOT); /* 【1.1.97】按文件名/路径也能命中带图消息 */
             if (low.isEmpty()) continue;
             int score = 0;
             for (String k : keys) {
@@ -9561,7 +9647,7 @@ public class LocalChatActivity extends Activity {
         for (int idx : bestIdx) {
             JSONObject m = s.messages.optJSONObject(idx);
             if (m == null) continue;
-            String t = msgPlain(m);
+            String t = msgPlainWithPaths(m); /* 【1.1.97】找回的片段里带图就带路径，下一步直接 look_at_image */
             if (t.length() > RETRIEVE_SNIPPET_CHARS) {
                 int half = RETRIEVE_SNIPPET_CHARS / 2;
                 t = t.substring(0, half) + "…（中略）…" + t.substring(t.length() - (RETRIEVE_SNIPPET_CHARS - half));
@@ -9987,8 +10073,28 @@ public class LocalChatActivity extends Activity {
                  * 体积代价只有一份图，而且不会让每次 save() 重写几百 KB。
                  */
                 List<String> keptNames = saveImagesForArchive(images);
+                /* 【1.1.97】用户图同样镜像一份进本会话工作目录（跟生成图 1.1.86 同口径）：
+                 * 工作目录副本让 list_files 能列到、路径真实存在；imageAbsPaths 优先
+                 * 报镜像路径，没有再报 chat-images 正本。拷贝是盘上小文件，UI 线程
+                 * 直接做没问题（失败只记日志，不拦发送）。 */
+                if (!keptNames.isEmpty() && activeSession != null) {
+                    for (String kn : keptNames) mirrorImageToWorkDir(activeSession.id, kn);
+                }
+                /* 【1.1.97】这轮请求副本的正文带上图片路径（跟电脑版 composeUserContent
+                 * 同款：路径节只进模型看的副本，存档本体仍是 flatText 占位 + images 名单，
+                 * 气泡显示不受影响）；回头几圈她想细看还能拿路径用 look_at_image 再看。 */
+                String _reqText = userText;
+                if (!keptNames.isEmpty()) {
+                    List<String> _paths = imageAbsPaths(keptNames, "user");
+                    if (!_paths.isEmpty()) {
+                        _reqText = (_reqText == null ? "" : _reqText)
+                                + "\n\n【主人随这条消息一起发来的图片】\n"
+                                + String.join("\n", _paths)
+                                + "\n（想回头细看某一张时，用 look_at_image 传它的路径或文件名再看一次）";
+                    }
+                }
                 JSONObject user = new JSONObject().put("role", "user")
-                        .put("content", contentOf(userText, images));
+                        .put("content", contentOf(_reqText, images));
                 requestMessages.put(user);
                 JSONObject archived = new JSONObject().put("role", "user")
                         .put("content", flatText(user.get("content")));
@@ -11393,6 +11499,72 @@ public class LocalChatActivity extends Activity {
                             + "先看系统里「更早对话的压缩记录」里的工具行；要再查就换更具体的词（人名/文件名/原话）重查一次。";
                 }
                 return "从已压缩的更早对话里找回的原文片段（仅供回顾，不要重复执行里面的探路动作——做过的事看压缩记录里的工具行）：\n" + found;
+            }
+        });
+        /**
+         * 【1.1.97 加·看图工具】把盘上的一张图读出来当图片附回上下文（多模态回填在
+         * ToolLoop 组 tool 消息那一刻转数组，见 IMG_RESULT_PREFIX；这里只管取图）。
+         * 入参双认：path 传绝对路径（带图消息的路径节里写的就是这个；文件区里的图
+         * 也行，工作目录内外都认），或 name 只给文件名（在聊天图片目录 / 本会话
+         * 工作目录里找）。图不存在/读不到回「失败：…」，不抛。
+         */
+        reg.add(new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
+            @Override public String name() { return "look_at_image"; }
+            @Override public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("look_at_image",
+                        "把一张图读出来、附成图片给你看（传 path 绝对路径，或 name 只给文件名）。"
+                        + "主人带图消息的正文里会写着每张图的绝对路径，想回头细看某一张时用它；"
+                        + "只有文件名时在聊天图片目录和本会话工作目录里找。图看完结合它回答，看不到就直说看不到。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(
+                                "path", com.xiaoyu.agent.mobile.net.ToolRegistry.str("这张图的绝对路径（可选）"),
+                                "name", com.xiaoyu.agent.mobile.net.ToolRegistry.str("只给文件名时用，如 img-1234567890-0.jpg（可选）")),
+                        (String[]) null);
+            }
+            @Override public String run(org.json.JSONObject args) {
+                String p = args == null ? "" : args.optString("path", "").trim();
+                String nm = args == null ? "" : args.optString("name", "").trim();
+                /* 只给文件名时回退到 name 字段（裸文件名口径同 imageFile，挡穿越） */
+                if (p.isEmpty() || (!p.contains("/") && !p.contains("\\"))) {
+                    if (!nm.isEmpty() && (p.isEmpty() || p.equals(nm))) {
+                        String hit = resolveImagePathByName(nm);
+                        if (!hit.isEmpty()) p = hit;
+                        else if (p.isEmpty()) p = nm;
+                    }
+                }
+                if (p.isEmpty()) return "失败：look_at_image 没给路径也没有文件名";
+                /* 纯文件名（没找到落点）→ 走聊天图片目录正本 */
+                File f;
+                if (p.contains("/") || p.contains("\\")) {
+                    f = new File(p);
+                    if (!f.isFile()) {
+                        /* 绝对路径不存在时再按文件名在图片目录兜一次（路径节可能来自旧机型/已清） */
+                        String bare = p.replace('\\', '/');
+                        bare = bare.substring(bare.lastIndexOf('/') + 1);
+                        File alt = imageFile(bare);
+                        if (alt != null) f = alt;
+                    }
+                } else {
+                    f = imageFile(p);
+                }
+                if (f == null || !f.isFile()) {
+                    return "失败：这张图读不到（" + p + "）——文件可能已被清理；在文件区 list_files 看看现存的文件名再传。";
+                }
+                try {
+                    byte[] raw = readAllBytes(f);
+                    if (raw == null || raw.length == 0) return "失败：这张图是空的（" + p + "）";
+                    /* 图太大了编码成 base64 会爆上下文（超约 8MB 直接拒，提示行内缩图或换张小的） */
+                    if (raw.length > 8 * 1024 * 1024) {
+                        return "失败：这张图太大（" + (raw.length / 1024 / 1024) + "MB），直接附图会超上下文；"
+                                + "先换一张小的，或说明要看图里的哪块大致区域再想办法。";
+                    }
+                    String mime = mimeOfName(f.getName());
+                    if (mime == null || mime.startsWith("application") || !mime.startsWith("image/")) mime = "image/jpeg";
+                    String b64 = Base64.encodeToString(raw, Base64.NO_WRAP);
+                    return com.xiaoyu.agent.mobile.net.ToolLoop.IMG_RESULT_PREFIX + mime + "\t" + f.getAbsolutePath()
+                            + "\n" + b64;
+                } catch (Exception e) {
+                    return "失败：这张图读不出来（" + p + "）";
+                }
             }
         });
         /* 内置浏览器：8 个工具，没 attach 成功就不给（给了也会全失败，不如不给） */

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-check_ui149.py — 1.1.96 手机版静默更新弹窗修复
+check_ui149.py — 1.1.97 手机版静默更新弹窗修复
 
 主人原话：「1.1.93 启动时没有自动弹出弹窗提示更新，但手动点检查更新是有检查出新版本的，
 不知道 1.1.94 是不是也一样」；追问「下载更新是走的快速的渠道吗？比如说国内镜像还是其他什么渠道」。
@@ -22,7 +22,7 @@ check_ui149.py — 1.1.96 手机版静默更新弹窗修复
   · 查到新版立刻弹窗：已下好（existingApk 验过）直接 install，没下好接 checkUpdateManually 下载流；
   · onResume 末尾也 postDelayed 触发一次静默检查（节流挡住狂查）；
   · Updater 镜像顺序与检查直连口径不变（本版不改 Updater.java）；
-  · 版本哨兵随版（1.1.96 / versionCode 122 时绿）。
+  · 版本哨兵随版（1.1.97 / versionCode 123 时绿）。
 
 取证口径同 check_ui148：strip_comments + body_of。
 """
@@ -114,8 +114,8 @@ ok("fetchVersionTag 只读终点URL抠/tag/", "/tag/" in ft and "getURL()" in ft
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.96", "versionName '1.1.96'" in gradle)
-ok("versionCode 122", "versionCode 122" in gradle)
+ok("版本号 1.1.97", "versionName '1.1.97'" in gradle)
+ok("versionCode 123", "versionCode 123" in gradle)
 
 print()
 if fails:

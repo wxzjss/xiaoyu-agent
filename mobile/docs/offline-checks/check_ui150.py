@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-check_ui150.py — 1.1.96 手机版「正在等待回复…」独立底行
+check_ui150.py — 1.1.97 手机版「正在等待回复…」独立底行
 
 主人报：「给手机版的发消息后，她回复时，第一句回复和【正在等待回复】在同一个气泡里。
 能不能让【正在等待回复】的消息显示气泡始终处在最下面，直到最后一句话出现时消失。」
@@ -15,7 +15,7 @@ check_ui150.py — 1.1.96 手机版「正在等待回复…」独立底行
   · 流式期间 pinWaitRowIfNeeded 每拍续钉回末尾（新气泡到末尾后等待行会被压中间）；
   · 整轮收尾才消失：completeTurn / finalizeFailedTurn / stopTurn 三处 hideWaitRow 摘掉；
   · attachLiveTurn 作废旧 waitRow 引用 + showWaitRow 幂等挂回；
-  · 版本哨兵随版（1.1.96 / versionCode 122 时绿）。
+  · 版本哨兵随版（1.1.97 / versionCode 123 时绿）。
 
 取证口径同 check_ui149：strip_comments + body_of。
 """
@@ -97,8 +97,8 @@ ok("「正在等待回复…」全文只在 showWaitRow 一处画（不再进正
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.96", "versionName '1.1.96'" in gradle)
-ok("versionCode 122", "versionCode 122" in gradle)
+ok("版本号 1.1.97", "versionName '1.1.97'" in gradle)
+ok("versionCode 123", "versionCode 123" in gradle)
 
 print()
 if fails:

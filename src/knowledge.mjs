@@ -38,32 +38,6 @@ const SCHEMA_VERSION = 1;
  */
 const DEFAULT_CARDS = [
   {
-    id: 'kb-seed-001',
-    title: '小鱼Agent 架构速览（新会话先读这张）',
-    author: '小鱼Agent',
-    tags: ['架构', '必读'],
-    content: [
-      '小鱼Agent 是 Electron 桌面应用：electron/main.cjs 是主进程（窗口/托盘/重启），src/server.mjs 是内嵌服务（8788 端口，路由+轮次+直播），src/agent.mjs 是智能体循环（取信箱→调模型→执行工具），src/tools.mjs 是工具注册表，src-ui/ 是 React 前端（构建产物 public/ui/log.bundle.js），旧 DOM 路径在 public/index.html 内联脚本里（两套并存）。',
-      '',
-      '关键目录：会话存 <数据根>/.state/sessions/*.json（一条消息一 at 时间戳）；诊断日志 .state/diag.log（排查问题的第一站）；运行实例的数据根在打包态按平台取（Windows 是 %APPDATA%\\小鱼Agent\\data\\，macOS 是 ~/Library/Application Support/小鱼Agent/data\\），开发态源码在仓库根目录。',
-      '',
-      '改前端要 npm run build:ui 重打 bundle；改 src/ 要 npm run sync 同步到运行实例并重启才生效。改完必须跑 scripts/check-*.mjs 站岗（每个修复都配了站岗，红=回归）。',
-    ].join('\n'),
-  },
-  {
-    id: 'kb-seed-002',
-    title: '排查问题的标准套路（先看 diag.log 时间线）',
-    author: '小鱼Agent',
-    tags: ['排查', '必读'],
-    content: [
-      '查任何「她停了/没回/渲染怪/改不了删不了」的问题，第一步先翻 .state/diag.log 的完整时间线——502、自动接回、重启、插话（interject-steered）、额度（retry-budget-reset / stuck-retry-give-up）这些关键事件全在里面，按时间定位到出事那一刻再去看代码。',
-      '',
-      '第二条铁律：找问题不许猜，必须真看日志/真读文件再下结论。上来就读源码从零挖是最慢的路。',
-      '',
-      '第三条：诊断「前端没渲染」时先分清三套账——会话历史（.state/sessions，服务端真相）、直播缓存（liveLogs 的 events+items，本轮实时）、前端清单（照 items 画）。events 在涨 items 不动=渲染断了；历史有屏幕没有=补拉没触发。',
-    ].join('\n'),
-  },
-  {
     id: 'kb-seed-003',
     title: '直播缓存账规矩（必须走 appendLiveCache 一套）',
     author: '小鱼Agent',
@@ -73,7 +47,7 @@ const DEFAULT_CARDS = [
       '',
       '新增 send/写缓存路径的做法：①只调 appendLiveCache，禁止再手写 live.events.push——只写 events 不写 items 的话，前端照 items 画，接续轮说什么屏幕都看不见；②禁止「每处各写一份」——一处改了别处漏，两边账永远对不齐。',
       '',
-      '乐观气泡（pushPendingUser）的孤儿账有两规矩——同文落盘就收、≥2 条别的 user 未对账也收。谁动这套规矩先跑 check-tool-start-pair 和 check-live-items-parity。',
+      '插话乐观气泡不再走 pushPendingUser（现行 src-ui/items.js 口径）：服务端 steer 成功即往直播清单推 {k:\'user\', steer:true}，前端直出成气泡按真实顺序画；轮末落盘换历史时 key 由 l-N 换 t-N，内容一致、位置不跳。谁动这套规矩先跑 check-tool-start-pair 和 check-live-items-parity。',
     ].join('\n'),
   },
   {
@@ -88,17 +62,6 @@ const DEFAULT_CARDS = [
       '②提交前 git status/diff 逐文件核对归属，只 add 自己的文件；',
       '③发现别人改了同一文件先看时间戳，文件安静（5 次采样无变化）再动手；',
       '④别人 add -A 把你的工作区改动一起提交了，用 git show 逐项核对内容无损即可，不用回滚；核对出损了才要补提交。',
-    ].join('\n'),
-  },
-  {
-    id: 'kb-seed-005',
-    title: '上下文压缩与消息定位（时间戳不会漂）',
-    author: '小鱼Agent',
-    tags: ['架构', '踩坑'],
-    content: [
-      '上下文压缩折叠会把会话 messages 数组折短，**数组下标会漂、时间戳（at/_at）不会**。改/删消息一律按 msgAt 定位（locateByMsgAt：at+_at ±2ms 容差，同毫秒取离提示下标近的），带 msgAt 对不上直接报「收进摘要」，绝不退回旧下标——旧下标指向的早就是别的消息，改了就是改错人。',
-      '',
-      '历史里 _sysNote=true 的消息是程序递的背景（重启提示/团队汇报），不算「主人说的话」：lastUserLine 要跳过它（否则续跑提示套娃），插话额度重置也不认它。',
     ].join('\n'),
   },
   {
@@ -125,23 +88,6 @@ const DEFAULT_CARDS = [
       '会话间递话（ask_peer）：信落 peer.mjs 信箱 + deliverMailNow 即时递送——在跑→steer 带 _sysNote（仅AI可见系统提示，不打主人署名）+直播 notice 条；没在跑→wakePeer 叫醒。_sysNote=true 的消息 agent 落成 context+_sysNote。',
       '',
       '前端分派：回车=直接发（busy 则 interject）；【发送】按钮=sendBuffered 缓冲窗；金框 queueFromInput 待发送机制已死（调用方清零）。',
-    ].join('\n'),
-  },
-  {
-    id: 'kb-seed-008',
-    title: 'Windows 打包/重启的坑（explorer 委托启动）',
-    author: '小鱼Agent',
-    tags: ['运维', '踩坑'],
-    content: [
-      '①直接 Start-Process 启动 小鱼Agent.exe 会闪退（ExitCode=0），要用 explorer.exe 委托启动（模拟双击）。',
-      '',
-      '②杀进程用 taskkill /PID <主进程> /T /F（Electron 进程树，只杀主进程留一堆子进程）。',
-      '',
-      '③mac 打包（npm run pack:mac）在 Windows 上打不出来——electron-builder 硬性限制「Build for macOS is supported only on macOS」，连 zip 都拦。朋友要用 mac 版只能 clone 源码 npm start。',
-      '',
-      '④npm run sync 只同步代码到运行实例；真正发版要 npm run pack:exe 重打 asar。',
-      '',
-      '⑤e2e/隔离实例用 scripts/_test-instance.mjs（自带 BASE 隔离+XY_REQUIRE_ISOLATED 双保险，防测试污染主人真身会话）。重启服务前查会话空闲（90 秒以上才动手），掐了干一半的活就是事故。',
     ].join('\n'),
   },
   /* 【2026-12-29 主人钦点·小鱼自身自查书】查小鱼Agent自身（代码/配置/日志/构建在哪）
@@ -330,6 +276,8 @@ const DEFAULT_CARDS = [
       '打包：项目本地 electron-builder.cmd + electronDist=node_modules/electron/dist（必须同时在）；输出换新目录（dist/installer-<ver>）防旧输出撞删除拦截；临时改 package.json 的 build.directories.output+electronDist（无 BOM UTF-8），打完还原为 dist/installer 且删 electronDist。附件命名固定 XiaoyuAgent-<ver>-Setup-x64.exe / -Portable.exe / -Mobile.apk。',
       '',
       '发版：本地长期只本地交付、不强推远端 main；推 HEAD:refs/heads/release-<ver> 新分支，再 scripts/release.mjs --commit <完整40位SHA> --assets-dir <目录>；发布后按 tag 复核 draft:false 且附件大小一致。',
+      '',
+      '【Windows 打包/重启的坑（2026-12-29 并入，原 kb-seed-008）】①直接 Start-Process 启动 小鱼Agent.exe 会闪退（ExitCode=0），要用 explorer.exe 委托启动（模拟双击）。②杀进程用 taskkill /PID <主进程> /T /F（Electron 进程树，只杀主进程留一堆子进程）。③mac 打包（npm run pack:mac）在 Windows 上打不出来——electron-builder 硬性限制「Build for macOS is supported only on macOS」，连 zip 都拦，朋友要用 mac 版只能 clone 源码 npm start。④npm run sync 只同步代码到运行实例（即 sync-live），真正发版要 npm run pack:exe 重打 asar。⑤e2e/隔离实例用 scripts/_test-instance.mjs（自带 BASE 隔离+XY_REQUIRE_ISOLATED 双保险，防测试污染主人真身会话）。',
     ].join('\n'),
   },
   {

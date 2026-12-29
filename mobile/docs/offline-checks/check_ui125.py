@@ -112,7 +112,7 @@ def main():
        and "seg.bubbleShown.add(WAIT_TEXT);" in bu)
     rl = body_of(src, "renderLiveSeg")
     ok("renderLiveSeg：新气泡（i>0）出现前清上一个的占位",
-       "if (i > 0) clearWaitingPlaceholder(cur);" in rl)
+       "clearWaitingPlaceholder(cur);" in rl and "hideSegWaitBubble(cur);" in rl)
     ok("renderLiveSeg：被隐藏的占位气泡重新写词前恢复 VISIBLE",
        "setVisibility(View.VISIBLE)" in rl and "cur.bubbles.get(i).setText(" in rl)
     sl = body_of(src, "syncToolLines")

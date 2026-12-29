@@ -25,7 +25,7 @@ ScrollView GONE 折叠态仍可能按内容量最小高占位（展开过再收�
 本版：buildToolRow 流式行挂白底描边框（Ui.roundStroke PANEL/LINE/12，和正文气泡同款），
 head 关 includeFontPadding，详情容器折叠态 0 高、展开恢复 WRAP_CONTENT（42% 限高不变）。
 
-版本哨兵：1.1.99 / versionCode 125。
+版本哨兵：1.1.100 / versionCode 126。
 取证口径同 check_ui150：strip_comments + body_of。
 """
 import io, re, sys, os
@@ -90,8 +90,8 @@ ok("hideSegWaitBubble 函数体：只摘本段尾巴行 + 置 null",
 tk = body_of(act, "private void tickTurn(Turn turn)")
 ok("tickTurn 段完未收尾起尾巴等待气泡（_curStillLast + _drainedNow + !netDone → showSegWaitBubble）",
    "showSegWaitBubble(turn, cur)" in tk and "!turn.netDone" in tk)
-ok("tickTurn 切到下一段时摘上一段尾巴（hideSegWaitBubble(prevSeg)）",
-   "hideSegWaitBubble(prevSeg);" in tk)
+ok("tickTurn 切到下一段时摘全轮尾巴（hideAllSegWaitBubbles，1.1.100 单例不变式）",
+   "hideAllSegWaitBubbles(turn);" in tk)
 ok("tickTurn 不再续钉独立底行（pinWaitRowIfNeeded 已删）",
    "pinWaitRowIfNeeded(turn);" not in tk)
 
@@ -106,8 +106,8 @@ ok("completeTurn 收尾走 hideWaitRow（清占位+摘尾巴）", "hideWaitRow(t
 ok("finalizeFailedTurn 失败收尾走 hideWaitRow", "hideWaitRow(turn);" in body_of(act, "private void finalizeFailedTurn("))
 ok("stopTurn 停止收尾走 hideWaitRow", "hideWaitRow(turn);" in body_of(act, "private void stopTurn()"))
 hw = body_of(act, "private void hideWaitRow(Turn turn)")
-ok("hideWaitRow 新口径：clearWaitingPlaceholders + hideSegWaitBubble(curSeg)",
-   "clearWaitingPlaceholders(turn);" in hw and "hideSegWaitBubble(turn.segs.get(turn.uiSeg))" in hw)
+ok("hideWaitRow 新口径：clearWaitingPlaceholders + 摘全轮尾巴（1.1.100）",
+   "clearWaitingPlaceholders(turn);" in hw and "hideAllSegWaitBubbles(turn);" in hw)
 
 # ── 等待字替换链路本体还在 ──────────────────────────────────────────
 ok("renderLiveSeg 的 WAIT_TEXT append 守卫还在（首字不 append 叠字）",
@@ -137,7 +137,7 @@ mb = body_of(act, "private TextView renderMessageBubbles(")
 ok("renderMessageBubbles 图各自独立成气泡（addImageBubble）、文字纯文字气泡",
    "addImageBubble(f.getAbsolutePath(), role)" in mb and "addBubble(role, segs.get(s), msgIndex, hit, null)" in mb)
 pb = body_of(act, "private TextView renderPartsMessage(")
-ok("renderPartsMessage 图在函数头独立成气泡、正文纯文字（无同框 segImages）",
+ok("renderPartsMessage 图独立气泡、正文纯文字（1.1.100 改按段落位，无同框 segImages）",
    "addImageBubble(f.getAbsolutePath(), role)" in pb and "segImages" not in pb)
 img_turn = body_of(act, "private void startImageTurn(")
 ok("生图入口 startImageTurn 不带路径节/look_at_image（只发本句原文+参考图字节）",
@@ -148,8 +148,8 @@ ok("生图重试文本 lastUserPlainText 先剥路径节再当 prompt",
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.99", "versionName '1.1.99'" in gradle)
-ok("versionCode 125", "versionCode 125" in gradle)
+ok("版本号 1.1.100", "versionName '1.1.100'" in gradle)
+ok("versionCode 126", "versionCode 126" in gradle)
 
 print()
 if fails:

@@ -690,6 +690,12 @@ public class LocalChatActivity extends Activity {
         volatile String text = "";
         /** 本次工具调用记录（{name, summary, args, result}），点击小灰字能看到全文 */
         final List<JSONObject> tools = new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** 【1.1.100 加】本段产出的图片/文件（干活中立刻画在当下位置 + 存进 parts 按段落位；线程安全同 tools） */
+        final List<String> images = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final List<JSONObject> files = new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** 【1.1.100】本段已实时画过的图/文件条数（界面线程记账，防每 tick 重画） */
+        int drawImgs = 0;
+        int drawFiles = 0;
         /** 正在跑的工具行文案（网络线程写，界面线程读） */
         volatile String toolPending = "";
         /** 【1.1.24 加】敷衍重问：这一段的「知道了」不算数，界面收掉、存档跳过 */
@@ -784,7 +790,8 @@ public class LocalChatActivity extends Activity {
                 String t = s.text == null ? "" : s.text;
                 String th = s.reasoning.toString();
                 boolean hasTools = !s.tools.isEmpty();
-                if (t.trim().isEmpty() && th.trim().isEmpty() && !hasTools) continue;
+                boolean hasArt = !s.images.isEmpty() || !s.files.isEmpty();
+                if (t.trim().isEmpty() && th.trim().isEmpty() && !hasTools && !hasArt) continue;
                 try {
                     JSONObject p = new JSONObject();
                     p.put("text", t);
@@ -793,6 +800,19 @@ public class LocalChatActivity extends Activity {
                         JSONArray ts = new JSONArray();
                         for (JSONObject rec : s.tools) ts.put(rec);
                         p.put("tools", ts);
+                    }
+                    /* 【1.1.100】本段产出的图/文件跟着段存，重放时画在本段位置（不跑到整条最前面） */
+                    if (hasArt) {
+                        if (!s.images.isEmpty()) {
+                            JSONArray im = new JSONArray();
+                            for (String n : s.images) im.put(n);
+                            p.put("images", im);
+                        }
+                        if (!s.files.isEmpty()) {
+                            JSONArray fa = new JSONArray();
+                            for (JSONObject o : s.files) fa.put(o);
+                            p.put("files", fa);
+                        }
                     }
                     arr.put(p);
                 } catch (JSONException ignored) {
@@ -1527,6 +1547,13 @@ public class LocalChatActivity extends Activity {
             } else {
                 stopTurn();
             }
+        });
+        /* 【1.1.100】忙时在输入框打字 → 按钮变「插话」（点它入信箱，不打断当前轮）；删空 → 变回「停止」。
+         * TextWatcher 与 refreshSendBtn 配合；queueSteerIfDraft 里 input.setText("") 会再触发一次变回「停止」。 */
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable s) { refreshSendBtn(); }
         });
         composer.addView(bar2, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
 
@@ -4682,6 +4709,9 @@ public class LocalChatActivity extends Activity {
             int _cut = shownContent.indexOf("【主人随这条消息一起发来的图片】");
             shownContent = shownContent.substring(0, _cut).trim();
         }
+        /* 【1.1.100】老存档兼容：以前纯发图自动带的「看看这张图」只剩图、没别的话时不上屏 */
+        if (shownContent != null && "看看这张图".equals(shownContent.trim())
+                && imageNames != null && !imageNames.isEmpty()) shownContent = "";
         List<String> segs = splitSegments(shownContent);
         /* 【1.1.98 改·主人令：图片与文本不要显示在同一个气泡里】
          * 图先各自独立成气泡（addImageBubble，同框路径只剩 addBubble 内部兜底、
@@ -4714,21 +4744,21 @@ public class LocalChatActivity extends Activity {
      * 每段 = 该段思考折叠框 + 该段可点开的工具灰字行 + 该段正文按 [[气泡]] 拆出的气泡。
      * 图片、文件气泡照旧各占一行。返回第一个气泡（语音条/搜索跳转用）。
      *
-     * 【1.1.98 改】图与文本分气泡：整条开头的图各自独立成气泡（见函数头）。
+     * 【1.1.98 改】图与文本分气泡。
+     * 【1.1.100 改】图/文件按产出段落位（parts.images/files），整条开头的画法 retired；
+     * 没被任何段认领的在整条末尾兜底（最新消息位置，不丢）。
      */
     private TextView renderPartsMessage(JSONArray parts, int msgIndex, boolean hit,
                                         List<String> imageNames, JSONArray files) {
         TextView first = null;
         String role = "assistant";
-        /* 【1.1.98 改·主人令：图片与文本分气泡】整条开头的图各自独立成气泡
-         * （addImageBubble），正文/思考/工具照旧按段画，图不再搭第一段同框。 */
-        if (imageNames != null) {
-            for (String name : imageNames) {
-                File f = imageFile(name);
-                if (f != null) addImageBubble(f.getAbsolutePath(), role);
-            }
-        }
-        boolean imagesPending = false;
+        /* 【1.1.100 改·按段落位】图/文件跟着产出它的那一段画（parts.images/parts.files）：
+         * 干活中出图就画在当时那段位置，收尾重画不跳位——以前整条图全画在最前面，
+         * 看着像「图跑到以前的消息位置了」。哪个段没记到图（老存档/子 Agent 产出），
+         * 剩余的图在循环后统一画在整条末尾兜底（落到最新消息位置，不丢）。
+         * 【1.1.98】图与文本仍分气泡：各自独立 addImageBubble。 */
+        java.util.Set<String> _placedImgs = new java.util.HashSet<>();
+        java.util.Set<String> _placedFiles = new java.util.HashSet<>();
         for (int k = 0; k < parts.length(); k++) {
             JSONObject part = parts.optJSONObject(k);
             if (part == null) continue;
@@ -4819,11 +4849,41 @@ public class LocalChatActivity extends Activity {
                     parent.addView(box, Math.min(parent.getChildCount(), 1), blp);
                 }
             } catch (Exception e) { /* 某段过程画不出就不画，不影响正文 */ }
+            /* 【1.1.100】本段的图/文件画在本段正文之后（独立气泡，位置跟着产出段走） */
+            JSONArray pImgs = part.optJSONArray("images");
+            if (pImgs != null) {
+                for (int u = 0; u < pImgs.length(); u++) {
+                    String nm = pImgs.optString(u, "");
+                    if (nm.isEmpty()) continue;
+                    _placedImgs.add(nm);
+                    File f = imageFile(nm);
+                    if (f != null) addImageBubble(f.getAbsolutePath(), role);
+                }
+            }
+            JSONArray pFiles = part.optJSONArray("files");
+            if (pFiles != null) {
+                for (int u = 0; u < pFiles.length(); u++) {
+                    JSONObject fo = pFiles.optJSONObject(u);
+                    if (fo == null) continue;
+                    String wh = fo.optString("where", "");
+                    if (!wh.isEmpty()) _placedFiles.add(wh);
+                    addFileBubble(fo, role);
+                }
+            }
+        }
+        /* 【1.1.100】整条兜底：没被任何一段认领的图/文件画在本条末尾（最新消息位置，不丢） */
+        if (imageNames != null) {
+            for (String name : imageNames) {
+                if (_placedImgs.contains(name)) continue;
+                File f = imageFile(name);
+                if (f != null) addImageBubble(f.getAbsolutePath(), role);
+            }
         }
         if (files != null) {
             for (int k = 0; k < files.length(); k++) {
                 JSONObject fo = files.optJSONObject(k);
                 if (fo == null) continue;
+                if (!_placedFiles.isEmpty() && _placedFiles.contains(fo.optString("where", ""))) continue;
                 TextView fb = addFileBubble(fo, role);
                 if (first == null) first = fb;
             }
@@ -9378,9 +9438,12 @@ public class LocalChatActivity extends Activity {
         }
         String text = input.getText().toString().trim();
         if (text.isEmpty()) {
-            // 【0.9.52】只发图不写字也算一条消息，但得给个占位文字，不然模型不知道要干嘛
+            /* 【1.1.100 改】只发图不写字：不再把「看看这张图」当正文——它以前进了请求副本
+             * 也进了存档本体，气泡上多出一行主人没打过的字。改成：给模型的那份（请求副本）
+             * 才补这句引导（见 startTurn 的 _reqText 纯图兜底）；存档正文只留 [图片] 占位、
+             * 气泡只剩图。生图会话纯图改图那边不走这条（它本就没正文要求）。 */
             if (pendingImages.isEmpty()) return;
-            text = "看看这张图";
+            text = "";
         }
         if (!hasKeyFor(activeSession)) return;
         List<String> urls = pendingImageUrls();
@@ -9737,6 +9800,8 @@ public class LocalChatActivity extends Activity {
             seg.bubbleShown.clear();
             seg.rows.clear();
             seg.waitBubbleRow = null; /* 【1.1.98】段级等待气泡旧行引用作废 */
+            seg.drawImgs = 0; /* 【1.1.100】新 界面重画：本段产出重新数（实时图/文件气泡是旧 list 上的） */
+            seg.drawFiles = 0;
             seg.toolLine = null;
             seg.toolSynced = -1;
             seg.toolSyncedPending = null;
@@ -9845,12 +9910,9 @@ public class LocalChatActivity extends Activity {
         /* 水位线追平当前已有内容：已经收到的部分立刻显示，后面的继续吐 */
         turn.shownReply = shown.length();
         turn.shownThink = cur.reasoning.length();
-        /* 【1.1.98】恢复时还没正文的占位气泡已画等待字；若已在等下一段
-         * （上一段吐完、尾巴气泡在），按当前段状态把它挂回来 */
-        if (_shownVis.isEmpty() && !turn.netDone
-                && !cur.text.isEmpty() && turn.shownReply >= shown.length()) {
-            showSegWaitBubble(turn, cur); /* 恢复路径没 changed 记账，挂上即可 */
-        }
+        /* 【1.1.100】恢复时还没正文的占位气泡已画等待字（唯一等待行，不再补挂段末尾巴等待行——
+         * 多段时旧尾巴行 + 当前占位会叠成两个「正在等待回复…」）；本段已产出未画的图/文件补画上。 */
+        drawLiveArtifacts(turn, cur);
 
         if (turn.netDone) {
             /* 已经收完：直接落定全文 / 生图 / 语音按钮（completeTurn 会补一次全文并重画） */
@@ -10114,6 +10176,9 @@ public class LocalChatActivity extends Activity {
                  * 同款：路径节只进模型看的副本，存档本体仍是 flatText 占位 + images 名单，
                  * 气泡显示不受影响）；回头几圈她想细看还能拿路径用 look_at_image 再看。 */
                 String _reqText = userText;
+                if ((_reqText == null || _reqText.isEmpty()) && !keptNames.isEmpty()) {
+                    _reqText = "看看这张图"; /* 【1.1.100】纯图无字：只给模型副本补引导语，存档正文仍只留 [图片] 占位、不上屏 */
+                }
                 if (!keptNames.isEmpty()) {
                     List<String> _paths = imageAbsPaths(keptNames, "user");
                     if (!_paths.isEmpty()) {
@@ -10714,8 +10779,20 @@ public class LocalChatActivity extends Activity {
      * 【1.1.90 改】busy 时输入框里有草稿点发送不再是「停止」：queueSteerIfDraft()
      * 把草稿当插话塞进本轮信箱，空草稿才走停止。
      */
+    /** 【1.1.100】输入框里有没草稿（trim 后非空）。 */
+    private boolean hasDraftText() {
+        return input != null && input.getText() != null && input.getText().toString().trim().length() > 0;
+    }
+
+    /** 【1.1.100】忙时按钮文案跟着草稿走：有草稿「插话」、没草稿「停止」；不忙恒「发送」。
+     * 以前按钮只在 setBusy 时写死「停止」，主人在输入框打字按钮也不变，看不出来能插话。 */
+    private void refreshSendBtn() {
+        if (sendBtn == null) return;
+        sendBtn.setText(activeTurn != null ? (hasDraftText() ? "插话" : "停止") : "发送");
+    }
+
     private void setBusy(boolean busy) {
-        sendBtn.setText(busy ? "停止" : "发送");
+        sendBtn.setText(busy ? (hasDraftText() ? "插话" : "停止") : "发送");
         /**
          * 【1.1.16 改·主人问「发消息过程中为什么点不动加号和左上角侧边栏按钮」】
          * 侧边栏不再跟着 busy 禁用：回复在跑时也该能打开看会话列表、搜索。
@@ -11061,6 +11138,9 @@ public class LocalChatActivity extends Activity {
                 seg.bubbles.clear();
                 seg.bubbleShown.clear();
                 seg.uiBuilt = false;
+                seg.waitBubbleRow = null; /* 【1.1.100】等待行引用一并清零 */
+                seg.drawImgs = 0;
+                seg.drawFiles = 0;
             }
             if (turn.bubble == null) return;
             View bubbleRow = (View) turn.bubble.getParent().getParent();
@@ -11344,7 +11424,7 @@ public class LocalChatActivity extends Activity {
                                 public void onSendFile(String path) {
                                 }
                             }, buildRegistry(turn.url, turn.key, modelFor(turn.session), turn.extraBody,
-                                    turn.producedImages))
+                                    turn.producedImages, turn))
                             .model(modelFor(turn.session))
                             .extra(turn.extraBody)
                             /* 【1.1.90】主对话轮挂插话信箱：她每圈请求模型前先 drain，
@@ -11441,7 +11521,7 @@ public class LocalChatActivity extends Activity {
      * 文件区的 Context 也可能换了（比如 Activity 重建）。重建成本极低（就是几个对象）。
      */
     private com.xiaoyu.agent.mobile.net.ToolRegistry buildRegistry() {
-        return buildRegistry(null, null, null, null, null);
+        return buildRegistry(null, null, null, null, null, null);
     }
 
     /**
@@ -11457,7 +11537,7 @@ public class LocalChatActivity extends Activity {
      */
     private com.xiaoyu.agent.mobile.net.ToolRegistry buildRegistry(
             String url, String key, String model, org.json.JSONObject extraBody,
-            final List<String> producedImages) {
+            final List<String> producedImages, final Turn liveTurn) {
         com.xiaoyu.agent.mobile.net.ToolRegistry reg = new com.xiaoyu.agent.mobile.net.ToolRegistry();
         /**
          * 【2026-12-23 加·生图工具】
@@ -11519,6 +11599,9 @@ public class LocalChatActivity extends Activity {
                 Session s = activeSession;
                 if (s != null) s.lastImage = fileName;
                 if (producedImages != null) producedImages.add(fileName);
+                /* 【1.1.100】记到当前段：干活中立刻画出来 + 存进 parts 按段落位（收尾不再跳位）。
+                 * liveTurn 为空是子 Agent/纯问答路：图只进 turn.producedImages，主轮收尾按段兜底画。 */
+                if (liveTurn != null) liveTurn.curSeg().images.add(fileName);
                 /* 【1.1.86】生成图自动在本会话工作目录留一份（文件区立刻可见，见 mirrorImageToWorkDir） */
                 mirrorImageToWorkDir(s == null ? "" : s.id, fileName);
             }
@@ -11788,6 +11871,7 @@ public class LocalChatActivity extends Activity {
             fo.put("where", where);
             fo.put("size", src.length());
             t.producedFiles.add(fo);
+            t.curSeg().files.add(fo); /* 【1.1.100】记到当前段：立刻画 + parts 按段落位 */
             writeTurnDraft(t);
         } catch (Exception ignored) {
         }
@@ -11914,6 +11998,8 @@ public class LocalChatActivity extends Activity {
     private boolean showSegWaitBubble(Turn turn, Seg seg) {
         if (turn == null || seg == null || list == null) return false;
         if (seg.waitBubbleRow != null && seg.waitBubbleRow.getParent() == list) return false;
+        /* 【1.1.100】单例不变式：同一时刻全轮至多一个段末等待气泡——挂新之前先摘掉别段的旧行 */
+        hideAllSegWaitBubbles(turn);
         TextView w = addBubble("assistant", WAIT_TEXT);
         if (w == null) return false;
         try {
@@ -11949,10 +12035,47 @@ public class LocalChatActivity extends Activity {
     private void hideWaitRow(Turn turn) {
         if (turn == null) return;
         clearWaitingPlaceholders(turn);
-        if (turn.uiSeg >= 0 && turn.uiSeg < turn.segs.size()) {
-            hideSegWaitBubble(turn.segs.get(turn.uiSeg));
-        }
+        hideAllSegWaitBubbles(turn); /* 【1.1.100】全轮尾巴等待行一并摘（以前只摘当前段，前段漏摘会叠成两个） */
         turn.waitBubbleRow = null;
+    }
+
+    /** 【1.1.100】摘掉本轮所有段的尾巴等待气泡行（全轮至多一个等待行不变式）。 */
+    private void hideAllSegWaitBubbles(Turn turn) {
+        if (turn == null) return;
+        for (Seg seg : turn.segs) hideSegWaitBubble(seg);
+    }
+
+    /* 【1.1.100 加·干活中立刻画产出】把某段已经产出但还没画的图/文件补画在段末（等待行之前）：
+     * 生成图/发文件不再等整轮结束才整列重画——她说「发你了」就是真发了、屏幕立刻看得见；
+     * 位置跟着段走，收尾按 parts.images/files 按段重放，不跳位。
+     * @return 有没有新画一行（调用方据此跟随滚动） */
+    private boolean drawLiveArtifacts(Turn turn, Seg seg) {
+        if (turn == null || seg == null || list == null || seg.hidden) return false;
+        boolean drew = false;
+        try {
+            while (seg.drawImgs < seg.images.size()) {
+                String name = seg.images.get(seg.drawImgs);
+                seg.drawImgs++;
+                File f = imageFile(name);
+                if (f == null) continue;
+                hideSegWaitBubble(seg);
+                addImageBubble(f.getAbsolutePath(), "assistant");
+                /* addImageBubble 是 append 到 list 末尾的：把刚画的行登记进本段（清场能摘、位置记账） */
+                View row = list.getChildAt(list.getChildCount() - 1);
+                if (row != null) { seg.rows.add(row); turn.rowViews.add(row); }
+                drew = true;
+            }
+            while (seg.drawFiles < seg.files.size()) {
+                JSONObject fo = seg.files.get(seg.drawFiles);
+                seg.drawFiles++;
+                hideSegWaitBubble(seg);
+                addFileBubble(fo, "assistant");
+                View row = list.getChildAt(list.getChildCount() - 1);
+                if (row != null) { seg.rows.add(row); turn.rowViews.add(row); }
+                drew = true;
+            }
+        } catch (Exception ignored) {}
+        return drew;
     }
 
     private void showToolLine(Turn turn, String text) {
@@ -12230,6 +12353,7 @@ public class LocalChatActivity extends Activity {
             if (!hide.bubbleHidden) {
                 hide.bubbleHidden = true;
                 removeSegViews(turn, hide);
+                hideSegWaitBubble(hide); /* 【1.1.100】被收掉的段连它的尾巴等待行一起摘 */
                 changed = true;
             }
             turn.uiSeg++;
@@ -12304,6 +12428,10 @@ public class LocalChatActivity extends Activity {
         /* 工具行跟着当前段刷新（点了展开/新完成一个都靠它对齐） */
         if (syncToolLines(turn)) changed = true;
 
+        /* 【1.1.100】本段已产出的图/文件立刻画在段末（不等整轮收尾）：
+         * 她在思考链里说「发你了」就真能立刻看见，不用等一轮结束整列重画才冒出来 */
+        if (drawLiveArtifacts(turn, cur)) changed = true;
+
         /* 当前段吐完/想完，后面还有段（工具循环下一轮 / 重问）→ 切到下一段 */
         boolean curDrained = turn.shownReply >= cur.text.length()
                 && (turn.thinkBody == null || turn.thinkClosed || turn.shownThink >= cur.reasoning.length());
@@ -12313,7 +12441,7 @@ public class LocalChatActivity extends Activity {
             Seg next = turn.segs.get(turn.uiSeg);
             if (!next.hidden && !next.uiBuilt) beginUiSeg(turn, next);
             Seg prevSeg = turn.segs.get(turn.uiSeg - 1);
-            hideSegWaitBubble(prevSeg); /* 【1.1.98】新段占位气泡带等待字了，上段尾巴等待气泡摘掉 */
+            hideAllSegWaitBubbles(turn); /* 【1.1.100】切段先摘全轮旧尾巴等待行（新段占位气泡接管等待字），防多段叠两个 */
             changed = true;
         }
 
@@ -12362,6 +12490,7 @@ public class LocalChatActivity extends Activity {
         seg.uiBuilt = true;
         turn.buildingSeg = seg;
         clearWaitingPlaceholders(turn);
+        hideAllSegWaitBubbles(turn); /* 【1.1.100】新段占位气泡带等待字了，别段尾巴等待行先摘干净（全轮只留一个） */
         /* 【1.1.98 改】新段占位气泡初值画等待字：上一段文字吐完、本轮没结束
          * （工具循环下一轮/重问）时，等待字就在新段气泡里继续显示，首字出现整段替换。 */
         TextView b = addBubble("assistant", WAIT_TEXT);
@@ -12429,8 +12558,8 @@ public class LocalChatActivity extends Activity {
             for (int i = 0; i < parts.size(); i++) {
                 String part = parts.get(i);
                 while (cur.bubbles.size() <= i) {
-                    /* 新气泡出现：上一个气泡里若还挂着「正在等待回复…」先清掉 */
-                    if (i > 0) clearWaitingPlaceholder(cur);
+                    /* 新气泡出现：上一个气泡/段末挂着的等待字先清掉（全轮只留一个等待行，1.1.100） */
+                    if (i > 0) { clearWaitingPlaceholder(cur); hideSegWaitBubble(cur); }
                     TextView nb = addBubble("assistant", " ");
                     if (nb == null) break;
                     cur.bubbles.add(nb);
@@ -12500,6 +12629,9 @@ public class LocalChatActivity extends Activity {
             seg.rows.clear();
             seg.bubbles.clear();
             seg.bubbleShown.clear();
+            hideSegWaitBubble(seg); /* 【1.1.100】段行清掉时尾巴等待行引用一并清零 */
+            seg.drawImgs = 0;
+            seg.drawFiles = 0;
             seg.toolLine = null;
             seg.toolSynced = -1;
             seg.toolSyncedPending = null;

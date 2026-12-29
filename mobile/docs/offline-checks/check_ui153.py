@@ -43,7 +43,7 @@ ok("③ lastImagePath 字段空时倒序反查消息存档",
 
 # ④ 版本
 gradle = (ROOT / "app/build.gradle").read_text(encoding="utf-8")
-ok("④ 手机版本 1.1.99", "versionName '1.1.99'" in gradle and "versionCode 125" in gradle)
+ok("④ 手机版本 1.1.100", "versionName '1.1.100'" in gradle and "versionCode 126" in gradle)
 
 print("---")
 if fails:

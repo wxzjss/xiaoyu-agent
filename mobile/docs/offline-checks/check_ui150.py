@@ -24,8 +24,8 @@ ok("旧独立底行已下线：tickTurn 不再调 pin", "pinWaitRowIfNeeded(turn
 ok("新口径：段末等待气泡 showSegWaitBubble 在册", "private boolean showSegWaitBubble(Turn turn, Seg seg)" in act)
 ok("新口径：占位气泡初值 WAIT_TEXT 在册", 'addBubble("assistant", WAIT_TEXT)' in act)
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.104", "versionName '1.1." + "104'" in gradle)
-ok("versionCode 130", "versionCode 130" in gradle)
+ok("版本号 1.1.105", "versionName '1.1." + "105'" in gradle)
+ok("versionCode 131", "versionCode 131" in gradle)
 print()
 if fails:
     print("FAIL %d 条" % len(fails)); sys.exit(1)

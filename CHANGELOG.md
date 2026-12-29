@@ -1,5 +1,11 @@
 # 变更记录
 
+## 1.1.105
+
+- **DevKit 四条报障取证落地（主人转述手机小鱼原话）**：①`devkit_build_apk` 报 `android.jar: open failed: EACCES`、工具链状态仍「未解压」——取证：构建时 `aapt2 -I`/`ecj -bootclasspath`/`d8 --lib` 传的都是 `files/devkit/` 私有目录绝对路径，主进程直读没问题、子进程读不了是 Android 沙盒对子进程读私有目录的策略拦截（权限位 0644 也照样拦，不是文件坏、也不是真没解压）；官方链碰到这种情况无解，本版把口径写进 `devkit_status`（工具链逐文件可见性 + 子进程读文件口径 + 手动兜底先 `cp` 到文件区再用），不再让 `EACCES` 成天书。②直接在手机上跑贴图程序卡在 `ecj.jar` 缺 `javax.lang.model.SourceVersion`——取证：官方链（进程内与子进程兜底）都已拼 `rt.jar:ecj.jar`，她手搓 shell 时没拼必然缺类；本版把现成跑法写进 `devkit_status` 与 DevKit 配方（`dalvikvm -cp $DEVKIT/rt.jar:$DEVKIT/ecj.jar ...`，rt 必须拼在前面）。③`run_command` 只有安卓自带 `sh`、没有 python3/Node/ImageMagick/ffmpeg——系统现实（包内未带、系统也无），本版写进 `run_command` 工具说明与 status，不冒充能调。④AI画图不靠谱、像素级贴图做不到——能力边界：生图模型重画必漂移（腿画细、鞋画挤、对不齐），像素级贴图只能程序直贴（Bitmap/Canvas 裁原图腿部像素粘目标图）；写进 status 与配方，避免再指望生图贴图。
+- **电脑版** 1.1.105（代码不改，仅同步升版）；**手机版** versionCode 131 / 1.1.105。
+- 门禁：新增 `check_ui159`（status 可见性+子进程口径+EACCES+手动配方拼 rt+SourceVersion 说明+文件区命令现实+贴图边界 两处 + ShellTools 说明 + 版本）。诚实边界：无真机自证；EACCES 的 SELinux 策略拦截无官方解，手动 `cp` 到文件区是可行绕法、不是根治；③④是能力边界说明、不冒充已修。
+
 ## 1.1.104
 
 - **修·手机版切后台过久、进程被回收后重进，本轮回复整轮重播一遍（主人报）**：主人原话——「是退出重进后，把小鱼这轮说过的所有话都重新发了一遍」「是不是因为我切后台过久重新进后才这样的？」是的，正是切后台过久触发：短时切回走进程内 `attachLiveTurn` 接回（水位追平、不重播）；进程被系统回收后才走 `chat-draft.json` 草稿恢复。取证：①收尾时 `finishTurn` 已把回复落盘并清草稿，但屏幕吐字动画还在跑，动画每 ~800ms 节流写草稿——这一拍 `sessionId/replyTarget` 还在、正文非空，于是把**已落盘的同轮全文又回写成新草稿**（复活）；清草稿的删除与在途写在单线队列里若写排在删后照样落盘。②恢复防重只有一条「会话最后一条还是 user」：正常收尾顺序是 assistant 落盘在前、本轮插话 `_steer` user 在后，末条恰为 `_steer` 时判据失效，草稿全文被再 append 成一条 `interrupted` assistant——屏上就是整轮重播。没插话时末条是 assistant 能挡住，所以是偶发、且只在进程被回收后显形。修三层：①代次守卫——`draftGen` 自增于 `clearDraft` 终态提交，`writeTurnDraft` 进门判 `replyAppended` 并捕获代次、执行体内二次判代，清草稿后晚到的节流写全部作废；②草稿带内容指纹（归一化正文哈希+图名+正文长度），恢复时倒序比已存 assistant——内容相同、互为前缀且长侧不小于指纹长度、图名集合相交，命中即判定已落盘、丢弃草稿；③恢复判据补「末条 user 若是 `_steer` 插话则不恢复」。

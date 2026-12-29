@@ -589,6 +589,22 @@ public final class DevKit {
             for (File f : projs) if (f.isDirectory()) sb.append(f.getName()).append(' ');
             sb.append('\n');
         }
+        /* 【1.1.105】四条取证诊断：工具链可见性 + 子进程可读 + 手动跑Java配方 + 贴图边界 */
+        sb.append("工具链可见性: ");
+        for (String n : ASSET_FILES) {
+            File f = assetTarget(c, n);
+            sb.append(n).append("=");
+            if (!f.isFile()) sb.append("缺失 ");
+            else sb.append("可读(").append(f.length()).append(") ");
+        }
+        sb.append("\n子进程读文件口径: 构建时 aapt2 -I android.jar / ecj -bootclasspath android.jar / d8 --lib android.jar 都是给子进程传 files/devkit/ 下的绝对路径。主进程可读不等于子进程能读——Android 沙盒对子进程读 App 私有目录有策略拦截，报 open failed: EACCES 就是这种（权限位 644 也照样拦，不是文件坏了）。\n");
+        sb.append("手动兜底：cat 读不了就先 cp 到文件区再用，例如 cp $DEVKIT目录/android.jar ./android.jar 后再传文件区路径。\n");
+        sb.append("手动跑 Java 配方（run_command 里按 status 里的「工具链目录」填 DEVKIT）：\n");
+        sb.append("  DEVKIT=<工具链目录>\n");
+        sb.append("  /system/bin/dalvikvm -cp $DEVKIT/rt.jar:$DEVKIT/ecj.jar org.eclipse.jdt.internal.compiler.batch.Main -bootclasspath $DEVKIT/android.jar ...\n");
+        sb.append("  rt.jar 必须拼在 ecj.jar 前面——不拼就缺 javax.lang.model.SourceVersion 等 JDK 类，报 NoClassDefFoundError。这不是沙盒拦截，是 classpath 没拼齐。\n");
+        sb.append("文件区命令现实: python3 / Node / ImageMagick / ffmpeg 都不存在（包内未带、系统也无）；run_command 只有 /system/bin/sh + 系统命令（ls/cp/chmod/unzip/dalvikvm 等）。\n");
+        sb.append("像素级贴图边界: 让生图模型重画必漂移（腿画细、鞋画挤、间距对不齐）；像素级贴图必须程序直贴（Bitmap/Canvas 把原图腿部像素裁下来粘到目标图），不靠生图重绘。\n");
         sb.append("可用工具: devkit_new_project / devkit_build_apk / devkit_install_apk / devkit_status / devkit_export_project（另有 run_command 可执行 shell 命令）\n");
         sb.append("流程: devkit_new_project 或自己 write_file 写工程 → devkit_build_apk(dir=\"devkit-projects/xxx\") → 自动 aapt2 compile/link → ecj 编译 → d8 出 classes.dex → zipalign → v2 签名 → 输出 devkit-out/xxx.apk；install=true 时直接拉起安装器。");
         return sb.toString();
@@ -1622,6 +1638,9 @@ public final class DevKit {
                     + "  - aapt2：资源 XML 写错、AndroidManifest 里缺 package、`@string/xxx` 找不到；\n"
                     + "  - ecj：Java 编译错误（看行号）、类不存在（得加 import 或用了不在 API 34 里的类）；\n"
                     + "  - d8：类里引用了找不到的类型（通常是编译时没带上某个 jar）。\n"
+                    + "- **EACCES**：aapt2/ecj/d8 子进程报 `open failed: EACCES` 时是 Android 沙盒拦子进程读 App 私有目录（主进程能读、权限位 644 也拦），不是文件坏了。手动用 run_command 时先 `cp` 到文件区再传文件区路径。\n"
+                    + "- **手动跑 ecj**：必须拼 rt.jar：`dalvikvm -cp $DEVKIT/rt.jar:$DEVKIT/ecj.jar org.eclipse.jdt.internal.compiler.batch.Main -bootclasspath $DEVKIT/android.jar ...`，不拼就缺 javax.lang.model.SourceVersion 报 NoClassDefFoundError。\n"
+                    + "- **像素级贴图**：生图模型重画必漂移（腿细、鞋挤、对不齐）；像素级贴图只能程序直贴（Bitmap/Canvas 裁原图腿部像素粘目标图），别指望生图重绘。\n"
                     + "- 工程没有图标就用系统默认；`android:label=\"@string/app_name\"` 要在 strings.xml 里有。\n"
                     + "- 想编「带图标的 App」可以在 `res/mipmap/` 或 `res/drawable/` 放 png，清单里写 `android:icon=\"@drawable/xxx\"`。\n\n"
                     + "## APK 制作规范（【1.1.72】硬规矩，构建前回读校验，不合规不硬编）\n"

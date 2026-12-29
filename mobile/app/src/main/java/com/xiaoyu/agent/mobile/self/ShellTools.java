@@ -147,7 +147,8 @@ public final class ShellTools {
                 }
                 return ToolRegistry.define("run_command",
                         "在手机上执行一条 shell 命令并取回退出码与完整输出（stdout+stderr）。用于自己修工具链、手动跑 aapt2/zipalign/d8/ecj、"
-                                + "查看或整理 App 私有目录与文件区。以 App 自身沙箱 uid 运行，不能提权；工作目录默认在文件区，可读写文件区与 App 私有目录。",
+                                + "查看或整理 App 私有目录与文件区。以 App 自身沙箱 uid 运行，不能提权；工作目录默认在文件区，可读写文件区与 App 私有目录。"
+                                + "现实边界：只有 /system/bin/sh 与系统命令，没有 python3/Node/ImageMagick/ffmpeg（包内未带、系统也无，别假装能调）；手动跑 ecj 要拼 rt.jar（见 devkit_status 配方），不拼缺 javax.lang.model.SourceVersion；子进程读 App 私有目录可能被沙盒拦（EACCES），读不了就先 cp 到文件区再用。",
                         props, "command");
             }
 

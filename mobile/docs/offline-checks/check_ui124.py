@@ -177,7 +177,7 @@ def main():
        and "seg.thinkBox = box;" in body_of(src, "buildThinkBox")
        and "turn.thinkBox = box;" in body_of(src, "buildThinkBox"))
     ok("beginUiSeg：新段独立占行 + 独立思考框 + 重置显示进度",
-       "addBubble(\"assistant\", \"正在等待回复…\")" in body_of(src, "beginUiSeg")
+       "addBubble(\"assistant\", \" \")" in body_of(src, "beginUiSeg")
        and "buildThinkBox(turn)" in body_of(src, "beginUiSeg")
        and "turn.buildingSeg = seg;" in body_of(src, "beginUiSeg")
        and "turn.shownReply = 0;" in body_of(src, "beginUiSeg"))

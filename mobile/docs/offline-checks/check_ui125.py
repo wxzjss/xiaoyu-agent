@@ -105,10 +105,11 @@ def main():
     cws = body_of(src, "clearWaitingPlaceholders")
     ok("clearWaitingPlaceholders 遍历 turn.segs", "for (Seg seg : turn.segs) clearWaitingPlaceholder(seg);" in cws)
     bu = body_of(src, "beginUiSeg")
-    ok("beginUiSeg：建占位气泡前先清（原 addBubble 字面仍在）",
+    ok("beginUiSeg：建占位气泡前先清（1.1.96 起占位初值留空，等待字走独立等待行 showWaitRow）",
        "clearWaitingPlaceholders(turn);" in bu
-       and 'addBubble("assistant", "正在等待回复…")' in bu
-       and bu.index("clearWaitingPlaceholders(turn);") < bu.index('addBubble("assistant", "正在等待回复…")'))
+       and 'addBubble("assistant", " ")' in bu
+       and bu.index("clearWaitingPlaceholders(turn);") < bu.index('addBubble("assistant", " ")')
+       and "showWaitRow" in src)
     rl = body_of(src, "renderLiveSeg")
     ok("renderLiveSeg：新气泡（i>0）出现前清上一个的占位",
        "if (i > 0) clearWaitingPlaceholder(cur);" in rl)

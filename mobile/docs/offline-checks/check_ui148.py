@@ -18,7 +18,7 @@ check_ui148.py — 1.1.94 手机版长会话启动：分帧藏列、定位完再
   · 搜索跳条在藏列时直接 scrollTo 落位（不做无意义平滑滚）；
   · render() 入口先无条件还回 alpha，防旧分帧被新 render 接管时列表永久透明；
   · appendOnly 增量路径也先 reveal，配合入口兜底双保险；
-  · 版本哨兵随版（1.1.94 / versionCode 121 时绿）。
+  · 版本哨兵随版（1.1.94 / versionCode 122 时绿）。
 
 取证口径同 check_ui147：strip_comments + body_of。
 """
@@ -83,8 +83,8 @@ ok("搜索跳条藏列时直接 scrollTo 落位", "if (listHiddenForChunk) scrol
 
 # ── 版本哨兵 ────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.94", "versionName '1.1.95'" in gradle)
-ok("versionCode 121", "versionCode 121" in gradle)
+ok("版本号 1.1.94", "versionName '1.1.96'" in gradle)
+ok("versionCode 122", "versionCode 122" in gradle)
 
 print()
 if fails:

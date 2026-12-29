@@ -1861,6 +1861,18 @@
       text-decoration: line-through;
       border-style: dashed;
     }
+    /* 【2026-12-29】借身份锁定牌：现在正用她的身份说话 → 牌子锁住、不许在屋里启用她。
+       点了不切、只提示原因（服务端 toggle 也拒，这里只是提前说人话）。 */
+    #whoRail .whoBtn.lockedByIdentity {
+      cursor: not-allowed;
+      border-style: dotted;
+    }
+    #whoRail .whoBtn.lockedByIdentity::after {
+      content: '🔒';
+      font-size: 9px;
+      margin-left: 4px;
+      text-decoration: none;
+    }
     /* 拖动中的那枚：抬起来一点点，别挡住别人的位置反而看不清拖到哪了 */
     #whoRail .whoBtn.dragging { opacity: .5; transform: scale(.97); }
     /* 拖到谁头上：被占位的那个往里让 */
@@ -15846,11 +15858,23 @@ async function refreshWhoRail() {
   const sid = (typeof sessionId === 'string' && sessionId) ? sessionId : '';
   if (!sid) { box.hidden = true; box.innerHTML = ''; return; }
   let members = [];
+  let curIdentityName = '';
+  let curIdentityId = '';
   try {
-    const r = await fetch('/api/agents/group?sessionId=' + encodeURIComponent(sid))
-      .then((x) => x.json()).catch(() => null);
+    const [r, ir] = await Promise.all([
+      fetch('/api/agents/group?sessionId=' + encodeURIComponent(sid))
+        .then((x) => x.json()).catch(() => null),
+      /* 【2026-12-29】顺手取当前身份：正借某智能体身份说话时，她那颗牌要锁住（借用期不许在屋里启用她） */
+      fetch('/api/identity?sessionId=' + encodeURIComponent(sid))
+        .then((x) => x.json()).catch(() => null),
+    ]);
     members = (r && !r.error && Array.isArray(r.members)) ? r.members : [];
+    if (ir && !ir.error) {
+      curIdentityName = String((ir.current && ir.current.name) || ir.name || '').trim();
+      curIdentityId = String((ir.current && ir.current.id) || ir.id || '').trim();
+    }
   } catch { members = []; }
+  const IDENTITY_AGENT_ALIAS_F = { fish: 'xiaoyu', whale: 'xiaojing' };
   // 切会话很快时会有几次并发请求，回来的顺序不一定 —— 只认最后那一次的会话
   if (String(sessionId || '') !== sid || request !== whoRailRequest) return;
   box.innerHTML = '';
@@ -15878,14 +15902,21 @@ async function refreshWhoRail() {
     const id = String(m.id || '');
     const off = m.enabled === false;
     const isMain = idx === firstOn;
-    b.className = 'whoBtn' + (isMain ? ' first' : '') + (off ? ' off' : '');
+    /* 【2026-12-29】当前身份正是她 → 锁住这颗牌：借用她的身份说话期间，屋里不许启用她 */
+    const byIdentity = (curIdentityId && IDENTITY_AGENT_ALIAS_F[curIdentityId] === id)
+      || (!!curIdentityName && String(m.name || '').trim() === curIdentityName);
+    const locked = byIdentity && off;
+    b.className = 'whoBtn' + (isMain ? ' first' : '') + (off ? ' off' : '') + (locked ? ' lockedByIdentity' : '');
     b.textContent = String(m.name || '她');
     b.dataset.agentId = id;
+    if (locked) b.dataset.lockedByIdentity = '1';
     b.style.setProperty('--whoC', String(m.color || ''));
     b.title = [
       isMain ? '主智能体 —— 这一轮唯一有 Agent 工作能力：她先说，下面的人依次接话'
         : `第 ${idx + 1} 个（顺序从上往下）：接话的人，没有 Agent 工作能力`,
-      off ? '现在是关着的：这一轮她一句话都不说（点一下打开）' : '点一下关掉她这一轮；长按可上下拖动换顺序',
+      locked
+        ? '你现在正用她的身份说话——借用期间不能在屋里启用她。换个身份后即可启用。'
+        : (off ? '现在是关着的：这一轮她一句话都不说（点一下打开）' : '点一下关掉她这一轮；长按可上下拖动换顺序'),
       '长按可上下拖动换顺序；双击 = 把她的名字填进输入框',
     ].join('\n');
     b.onclick = () => {
@@ -15893,6 +15924,11 @@ async function refreshWhoRail() {
       b._dragged = false;
       // 2026-11-02：不再有「常亮不给点灭」的例外 —— 小鱼、小鲸也能点
       if (dragged) return;
+      /* 【2026-12-29】锁住时点了不开：只提示原因（服务端 toggle 同样会拒） */
+      if (locked) {
+        try { toast('你现在是「' + (m.name || '她') + '」身份——不能把 TA 启用到屋里，等换个身份再启用。'); } catch { /* 忽略 */ }
+        return;
+      }
       toggleWhoBtn(m.id, off);
     };
     b.ondblclick = () => callIntoRoom(String(m.name || ''));

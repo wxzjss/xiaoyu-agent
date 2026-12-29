@@ -7666,7 +7666,7 @@ const server = createServer(async (req, res) => {
   // 所以切身份这个动作**立即生效、不需要重启**，下一轮就按新身份走。
   /**
    * ═══════════════════════════════════════════════════════════════
-   * 【2026-11-14 主人钦点·身份与「屋里的人」双向互斥】
+   * 【2026-11-14 主人钦点·身份与「屋里的人」双向互斥】（2026-12-29 修订 ↓）
    * 截图实锤：以「小鲸」身份说话，同时「屋里的人」里也有小鲸 ——
    * 屏幕上全是「小鲸」，分不清是主人在扮演，还是智能体自己在说。
    * 两条硬规矩（服务端做闸，前端绕不过）：
@@ -7674,6 +7674,17 @@ const server = createServer(async (req, res) => {
    *   ② 当前身份是某智能体 → 不能把 TA 加进/启用到屋里。
    * 按名字对应（身份「小鱼」↔ 智能体「小鱼」），id 兜底
    * （fish↔xiaoyu、whale↔xiaojing）。
+   *
+   * 【2026-12-29 主人修订·未启用可借身份，借用期锁启用】
+   * 主人原话：「【屋里的人】里某个智能体未启用时，可以用该智能体身份说话，
+   * 且在用这个智能体身份过程中无法在【屋里的人】启用该智能体」。
+   * 新口径（服务端做闸，前端绕不过）：
+   *   ① 已启用的智能体 → 仍不许切她的身份（启用着 + 主人扮她 = 屏幕全是她，
+   *      分不清演还是真说——这条防混淆保留）；
+   *   ② 未启用的智能体 → 可以切她的身份（屋里没开、只有借来的身份在说话，不混淆）；
+   *   ③ 借用期间 → 在屋里不能启用她（toggle 开启与加入屋里两条路都拒；
+   *      关掉她本来就关着，无需挡）。换回别的身份后即可启用。
+   * identityBlockedByGroup 只认「启用着」；agentBlockedByIdentity 不变（③）。
    * ═══════════════════════════════════════════════════════════════
    */
   const IDENTITY_AGENT_ALIAS = { fish: 'xiaoyu', whale: 'xiaojing' };
@@ -7686,8 +7697,15 @@ const server = createServer(async (req, res) => {
       for (const aid of ids) {
         const ag = getAgent(aid) || {};
         const agName = String(ag.name || '').trim();
-        if (alias && aid === alias) return agName || aid;
-        if (nm && agName && agName === nm) return agName;
+        const hit = (alias && aid === alias) || (nm && agName && agName === nm);
+        if (!hit) continue;
+        /* 【2026-12-29 修订】只有「启用着」才挡切换：未启用的可以借身份说话
+         *（借用期间屋里启用被 agentBlockedByIdentity 锁住，见 toggle/加入两处）。
+         * 启没启用认 mateSwitchOn（小鱼/小鲸认各自 presence，其余认牌子表），
+         * 跟屋里牌子、主智能体判据同一套。查不动按启用处理（保守挡）。 */
+        let on = true;
+        try { on = mateSwitchOn(aid, sid); } catch { on = true; }
+        if (on) return agName || aid;
       }
     } catch { /* 查不动就放行，别把切换整个卡死 */ }
     return null;
@@ -7720,13 +7738,14 @@ const server = createServer(async (req, res) => {
     }
     const id = String(payload?.id || '');
     if (!id) return json(res, 400, { error: '没说是哪个身份' });
-    /* 【2026-11-14】屋里还有这个智能体 → 不许切她的身份（截图那个「全是小鲸」的根子） */
+    /* 【2026-11-14】屋里还有这个智能体 → 不许切她的身份（截图那个「全是小鲸」的根子）
+     * 【2026-12-29 修订】只挡「启用着」的：未启用的可以借身份说话（借用期屋里启不了她） */
     {
       const _sidCheck = String(payload?.sessionId || '').trim() || getLastSessionId() || '';
       const _blocked = identityBlockedByGroup(id, _sidCheck);
       if (_blocked) {
         return json(res, 409, {
-          error: '「' + _blocked + '」还在屋里——先把 TA 移出屋里（或换个别的人），不然分不清是你在演还是她在说。',
+          error: '「' + _blocked + '」在屋里还开着——先关掉 TA（或换个别的人），不然分不清是你在演还是她在说。',
         });
       }
     }

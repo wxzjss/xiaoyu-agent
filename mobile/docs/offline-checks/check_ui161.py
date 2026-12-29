@@ -51,7 +51,7 @@ ok("⑤ 等会儿记住远端版本", 'putString(K_UPD_SNOOZED, finfo.remoteVers
 ok("⑤ 同版不再重复弹（snoozed 比较）", "snoozedVer.equals(finfo.remoteVersion)" in cs)
 ok("⑥ Updater.appendDiag 公开静态存在", 'public static void appendDiag(Activity host, String line)' in upd)
 ok("⑥ 静默路经 appendDiag 落痕", 'Updater.appendDiag(this, "upd-silent "' in raw)
-ok("⑦ 版本 1.1.109", "versionName '1.1.109'" in io.open(G, encoding="utf-8").read())
+ok("⑦ 版本 1.1.110", "versionName '1.1.110'" in io.open(G, encoding="utf-8").read())
 ok("⑦ 版本码 133", "versionCode 134" in io.open(G, encoding="utf-8").read())
 
 print()

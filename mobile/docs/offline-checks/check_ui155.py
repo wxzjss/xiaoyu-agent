@@ -87,7 +87,7 @@ ok("忙时旧文案「插话」已下线（按钮不再写插话字样）",
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.101", "versionName '1.1.109'" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.110'" in gradle)
 ok("versionCode 134", "versionCode 134" in gradle)
 
 print()

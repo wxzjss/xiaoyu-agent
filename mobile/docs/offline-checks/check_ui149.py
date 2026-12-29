@@ -73,13 +73,13 @@ ok("节流窗 UPD_CHECK_GAP_MS 两小时", "UPD_CHECK_GAP_MS = 2L * 3600L * 1000
 cs = body_of(act, "private void checkUpdateSilently()")
 ok("checkUpdateSilently 函数体取到", len(cs) > 600)
 ok("节流：读戳未满窗直接 return", "sp.getLong(K_UPD_CHECKED_AT" in cs and "UPD_CHECK_GAP_MS" in cs)
-ok("节流：真查前先打戳", "putLong(K_UPD_CHECKED_AT" in cs)
+ok("节流：拿到版本号才打戳（1.1.107：查前打戳会烧窗）", "putLong(K_UPD_CHECKED_AT" in cs and cs.index('finfo.remoteVersion == null') < cs.index("putLong(K_UPD_CHECKED_AT") and "remoteVersion.isEmpty()" in cs)
 ok("占闸 updateBusy=true", "updateBusy = true;" in cs)
-ok("无更新/异常都还闸", cs.count("updateBusy = false") >= 2)
-ok("弹窗前先还闸（post 回调第一句还闸再弹窗）", re.search(r"updateBusy = false;.*?if \(isFinishing\(\) \|\| isDestroyed\(\)\) return;", cs, re.S) is not None)
-ok("已下好走 existingApk 验包", "existingApk(info.remoteVersion)" in cs)
+ok("无更新/异常都还闸（1.1.107：回调开头统一还闸）", cs.count("updateBusy = false") >= 1)
+ok("弹窗前先还闸（post 回调第一句还闸再弹窗）", re.search(r"updateBusy = false;.*?if \(destroyed\) return;", cs, re.S) is not None)
+ok("已下好走 existingApk 验包", "existingApk(finfo.remoteVersion)" in cs)
 ok("未下好接手动下载流", "checkUpdateManually();" in cs)
-ok("已下好直接 install", "u.install(ready)" in cs)
+ok("已下好直接 install", "u2.install(ready)" in cs)
 ok("旧口径已删：静默路不再直接 download", "u.download(info" not in cs)
 
 # ── 触发点：冷启动 + 回前台各一 ──────────────────────────────────
@@ -114,8 +114,8 @@ ok("fetchVersionTag 只读终点URL抠/tag/", "/tag/" in ft and "getURL()" in ft
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.101", "versionName '1.1.106'" in gradle)
-ok("versionCode 132", "versionCode 132" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.107'" in gradle)
+ok("versionCode 133", "versionCode 133" in gradle)
 
 print()
 if fails:

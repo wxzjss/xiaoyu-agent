@@ -225,3 +225,7 @@ python check_ui159.py
 echo
 echo "── 56/xx 手机【拉一下】三处接线 + 只问一把口径 哨兵 ──"
 python check_ui160.py
+
+echo
+echo "-- 57/xx 启动静默查更新三修 哨兵 --"
+python check_ui161.py

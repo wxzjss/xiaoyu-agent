@@ -285,6 +285,11 @@ public class LocalChatActivity extends Activity {
     private static final String K_UPD_CHECKED_AT = "updCheckedAt";
     /** 静默查更新节流：两小时内不重查。手动检查不受这个约束。 */
     private static final long UPD_CHECK_GAP_MS = 2L * 3600L * 1000L;
+    /**
+     * 【1.1.107 加】主人点了「等会儿」的那个远端版本名。静默查到同版就不再弹，
+     * 直到出了更新的版本。手动检查不受这个约束（点了就查、查到就下）。
+     */
+    private static final String K_UPD_SNOOZED = "updSnoozedVer";
 
     private static final String DEFAULT_BASE = "https://api.deepseek.com/v1";
 
@@ -1106,70 +1111,134 @@ public class LocalChatActivity extends Activity {
      *   · 静默 → 只有需要用户动作（装一下）时才出声
      */
     private void checkUpdateSilently() {
-        if (isFinishing() || isDestroyed() || updateBusy) return;
-        /* 【1.1.95 加·节流】每次回前台都进到这里，但两小时内只真查一次。
-         * 以前只有冷启动 onCreate 触发一次，没杀后台直接切回来根本不查 —
-         * 主人报「启动没弹、手动却能检出」就是这么来的（手动走 checkUpdateManually，
-         * 不受这里任何节流影响）。戳在真查之前就打上：查失败下次也不用等冷启动，
-         * 满两小时自然再试；窗口期内的回前台走 onResume 还会再调一次，节流直接放行跳过。 */
+        if (destroyed || updateBusy) return;
+        /* 【1.1.107 改·节流戳挪到查成功之后】1.1.95 的节流戳在真查之前就打上：
+         * 启动那一刻没网/墙了 → 戳烧掉两小时窗口 → 两小时内冷启动全跳过 →
+         * 主人看到「启动没弹、手动却能检出」（手动走 checkUpdateManually 不受节流）。
+         * 现在戳只在「任一渠道拿到版本号」时才打：已是最新也打（省得每次启动都查），
+         * 全渠道失败/异常不打，下次启动（或回前台满窗）马上再试。
+         * 另：入口不再用 isFinishing() 挡 —— 那是弹窗那一刻的判据（留在回调里）；
+         * 进程级 destroyed 只挡「这份界面已经没了」。冷启动 onCreate 末尾这趟
+         * postDelayed 常在首帧布局期触发，isFinishing 在个别 ROM 上会短暂为真。 */
+        long last = 0L;
+        String snoozed = "";
         try {
-            long last = sp == null ? 0L : sp.getLong(K_UPD_CHECKED_AT, 0L);
-            if (last > 0L && System.currentTimeMillis() - last < UPD_CHECK_GAP_MS) return;
-            if (sp != null) sp.edit().putLong(K_UPD_CHECKED_AT, System.currentTimeMillis()).apply();
+            if (sp != null) {
+                last = sp.getLong(K_UPD_CHECKED_AT, 0L);
+                if (last > 0L && System.currentTimeMillis() - last < UPD_CHECK_GAP_MS) return;
+                snoozed = sp.getString(K_UPD_SNOOZED, "");
+            }
         } catch (Throwable ignored) {
         }
-        /* 【1.1.95 改·占闸 + 查到立刻问】旧静默路有两个毛病：
-         * ① 不设 updateBusy，跟手动检查互抢 — 手动正跑下载时静默检查直接 return，
-         *    或者反过来静默下着一半手动点检查被弹掉，时序一乱谁都弹不出来；
-         * ② 必须先把整包（40MB）下完才弹窗 — 慢、切后台、锁屏、被回收任意一个
-         *    都让弹窗那一刻消失，异常还全被吞，主人只看到「启动没反应」。
-         * 现在跟手动检查同一个闸：check 已占就走开。查到新版直接弹窗问，
-         * 已下好同版的包（existingApk 验过）直接装；没下好就接 checkUpdateManually
-         * 那条带进度的下载流，不在静默路里偷偷下大包。 */
+        final String snoozedVer = snoozed == null ? "" : snoozed.trim();
+        /* 占闸跟手动检查共用一把：check 已占就走开（手动那条路本来就带结果弹窗）。 */
         updateBusy = true;
         new Thread(() -> {
+            com.xiaoyu.agent.mobile.net.Updater.Info info = null;
+            Throwable boom = null;
             try {
                 com.xiaoyu.agent.mobile.net.Updater u =
                         new com.xiaoyu.agent.mobile.net.Updater(this);
-                com.xiaoyu.agent.mobile.net.Updater.Info info = u.check();
-                if (!info.hasUpdate) {                  // 已是最新 / 查不到 —— 都不吵人
-                    ui.post(() -> updateBusy = false);
+                info = u.check();
+            } catch (Throwable t) {
+                boom = t;
+            }
+            final com.xiaoyu.agent.mobile.net.Updater.Info finfo = info;
+            final Throwable fboom = boom;
+            final long seqAtStart = updSeq;
+            ui.post(() -> {
+                updateBusy = false;
+                if (seqAtStart != updSeq) return;
+                if (destroyed) return;
+                /* 【没查到可信结果：不打戳、不弹窗】全渠道失败时 check() 返回
+                 * hasUpdate=false + message="检查失败：…"——静默路不打扰主人，
+                 * 但也不烧节流：下次启动/回前台立刻再试（1.1.107 修）。 */
+                if (fboom != null || finfo == null || finfo.remoteVersion == null
+                        || finfo.remoteVersion.isEmpty()) {
+                    updLog("silent-check-noresult boom=" + fboom + " msg="
+                            + (finfo == null ? "" : finfo.message));
                     return;
                 }
-                final java.io.File ready = u.existingApk(info.remoteVersion);
-                ui.post(() -> {
-                    updateBusy = false;
-                    if (isFinishing() || isDestroyed()) return;
-                    try {
-                        new android.app.AlertDialog.Builder(this)
-                                .setTitle("有新版本 " + info.remoteVersion)
-                                .setMessage(ready != null
-                                        ? "安装包已经下好了（现在是 " + info.localVersion + "）。\n\n"
-                                                + "装完会重启一次，聊天记录不会丢。现在装吗？"
-                                        : "发现了新版本（现在是 " + info.localVersion + "）。\n\n"
-                                                + "点「现在装」会开始下载（需要流量约 40MB），下完直接问你要不要装。")
-                                .setPositiveButton(ready != null ? "装一下" : "现在装", (d, w) -> {
-                                    if (ready != null) {
-                                        boolean ok = u.install(ready);
-                                        if (!ok) {
-                                            Toast.makeText(LocalChatActivity.this,
-                                                    "需要先允许「安装未知应用」，已经帮你跳到设置页",
-                                                    Toast.LENGTH_LONG).show();
-                                        }
-                                    } else {
-                                        checkUpdateManually();
+                /* 拿到了版本号（最新或有新版）才打节流戳。 */
+                try {
+                    if (sp != null) {
+                        sp.edit().putLong(K_UPD_CHECKED_AT, System.currentTimeMillis()).apply();
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (!finfo.hasUpdate) {
+                    updLog("silent-check-latest local=" + finfo.localVersion
+                            + " remote=" + finfo.remoteVersion);
+                    return;
+                }
+                /* 主人刚点过「等会儿」的同一版：不重复弹（出了更新的版本再问）。 */
+                if (!snoozedVer.isEmpty() && snoozedVer.equals(finfo.remoteVersion)) {
+                    updLog("silent-check-snoozed ver=" + snoozedVer);
+                    return;
+                }
+                /* 【查到新版立刻弹窗——这一刻绝不静默丢弃】旧版这里先放行更新闸、
+                 * 再判 isFinishing 就整趟作废：窗口正被收/切后台回来重建时弹窗被挡下，
+                 * 节流戳却已烧 → 两小时内再也不问。现在：弹窗前自增 updSeq 作废在途
+                 * 旧趟，弹成功才算数；弹不出就把节流戳清掉（下次启动/回前台再问），
+                 * 并记一行日志（更新诊断文件），下次手动检查也能对上。 */
+                updSeq++;
+                try {
+                    com.xiaoyu.agent.mobile.net.Updater u2 =
+                            new com.xiaoyu.agent.mobile.net.Updater(this);
+                    final java.io.File ready = u2.existingApk(finfo.remoteVersion);
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle("有新版本 " + finfo.remoteVersion)
+                            .setMessage(ready != null
+                                    ? "安装包已经下好了（现在是 " + finfo.localVersion + "）。\n\n"
+                                            + "装完会重启一次，聊天记录不会丢。现在装吗？"
+                                    : "发现了新版本（现在是 " + finfo.localVersion + "）。\n\n"
+                                            + "点「现在装」会开始下载（需要流量约 40MB），下完直接问你要不要装。")
+                            .setPositiveButton(ready != null ? "装一下" : "现在装", (d, w) -> {
+                                if (ready != null) {
+                                    boolean ok = u2.install(ready);
+                                    if (!ok) {
+                                        Toast.makeText(LocalChatActivity.this,
+                                                "需要先允许「安装未知应用」，已经帮你跳到设置页",
+                                                Toast.LENGTH_LONG).show();
                                     }
-                                })
-                                .setNegativeButton("等会儿", null)
-                                .show();
+                                } else {
+                                    checkUpdateManually();
+                                }
+                            })
+                            .setNegativeButton("等会儿", (d, w) -> {
+                                /* 记住这一版：同版不再弹（手动检查仍可查），出了新版再问。 */
+                                try {
+                                    if (sp != null) {
+                                        sp.edit().putString(K_UPD_SNOOZED, finfo.remoteVersion).apply();
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            })
+                            .show();
+                    updLog("silent-popup-shown ver=" + finfo.remoteVersion
+                            + " ready=" + (ready != null));
+                } catch (Throwable t) {
+                    /* 弹不出也不能吞：清节流戳让下次启动/回前台再问，并落一行日志。 */
+                    updLog("silent-popup-failed ver=" + finfo.remoteVersion + " err=" + t);
+                    try {
+                        if (sp != null) sp.edit().remove(K_UPD_CHECKED_AT).apply();
                     } catch (Throwable ignored) {
                     }
-                });
-            } catch (Throwable ignored) {
-                updateBusy = false;
-                /* 静默路径：一切异常都不上报 —— 它就是"顺手帮你看看" */
-            }
+                }
+            });
         }, "xiaoyu-update-check").start();
+    }
+
+    /** 【1.1.107 加】启动静默查更新留痕：写进更新诊断文件（跟下载/安装同一份）。
+     * 静默路以前什么都不留，出问题只能靠猜；现在每次查的结果都记一行，
+     * 下次手动检查或反馈时能直接对上是哪条渠道/哪一步断的。 */
+    private volatile long updSeq = 0L;
+
+    private void updLog(String line) {
+        try {
+            com.xiaoyu.agent.mobile.net.Updater.appendDiag(this, "upd-silent " + line);
+        } catch (Throwable ignored) {
+        }
     }
 
     /**

@@ -380,6 +380,25 @@ public final class Updater {
     }
 
     /** 【1.1.11 加】上次已经下好在本地的新版 APK（重进应用时直接用，不再重下）。 */
+    /**
+     * 【1.1.107 加】给启动静默查更新留痕用：把一行记进更新诊断文件（跟下载/安装同一份日志）。
+     * 静默路以前全吞异常，查不到、弹不出的原因一行都没有，下次只能靠猜。
+     * 只记版本与结果，不记任何密钥。
+     */
+    public static void appendDiag(Activity host, String line) {
+        try {
+            File dir = com.xiaoyu.agent.mobile.LocalFileProvider.updateDir(host);
+            if (dir == null) return;
+            File f = new File(dir, "update-diag.txt");
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true);
+            String s = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.CHINA)
+                    .format(new java.util.Date()) + " " + (line == null ? "" : line) + "\n";
+            fos.write(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            fos.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public File existingApk(String remoteVersion) {
         if (remoteVersion == null || remoteVersion.isEmpty()) return null;
         File dir = apkDir();

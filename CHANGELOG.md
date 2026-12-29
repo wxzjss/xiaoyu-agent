@@ -1,5 +1,11 @@
 # 变更记录
 
+## 1.1.99
+
+- **修·手机版普通会话发图从没写 `lastImage`，导致 `reference:"last"` 第一次调改图必失败（主人报）**：主人原话——「她每次第一次调用工具改图都会失败，第二次才能抓到图改」。失败详情：`generate_image` 传 `reference:"last"` → `失败：这个会话还没有可改的图（最近一张图不存在）`；成功例子同 prompt 改传路径节里的文件名 `img-…-0.jpg` 才成功。取证：手机普通会话发送路径（`{role:"user"}` 拼请求 + 存 `archived`）落盘图后只写存档 `images[]`，从未写 `Session.lastImage`——只有生图会话 `startImageTurn` 的带图分支写了（`target.lastImage = newest`）。语言模型工具 `ImageGenTool` 传 `reference="last"` 时走 `host.lastImagePath()`，读的正是这个字段 → 恒空 → 第一次必报失败；她失败后改传路径节给的文件名（`resolveFile` 直查 `chat-images/`）绕过字段才成功——不是设计的两步流程，是写点缺口。修两层：①正根——chat 发送落盘后写 `target.lastImage`（最后一张），跟桌面 `server.mjs` 三处写点同口径（桌面那边主人发图/插话带图/生图成功都写 `_lastImage`）；②自愈——`lastImagePath()` 字段为空或文件不存在时，从本会话消息存档倒序反查最后一张带 `images` 的消息并回写字段，1.1.99 之前攒下的老会话第一次改图也能直接抓到，不用重发图。桌面端同步加同口径兜底：`server.mjs` 的 `getLastImage` 钩子先验文件存在，字段缺失/文件被清时从 `messages` 的 `_images`/`_out` 倒序反查回写并落盘——桌面端删图后改图同样不再死。
+- **电脑版** 1.1.99（`server.mjs` 反查兜底）；**手机版** versionCode 125 / 1.1.99。
+- 门禁：新增手机 `check_ui153`（chat 写字段只出现一次 + 生图路径不破 + `lastImagePath` 反查 + 版本）；新增桌面 `check-lastimage-199.mjs`（三处写点 + 反查 `_images/_out` + 存在性先验）；全量 `run-all-checks` 复跑确认既有绿不回退。诚实边界：无真机自证（`adb devices` 为空），需主人装 1.1.99 后在语言模型会话里发图、直接让她 `reference:"last"` 改图确认第一次即中；老会话不重发图直接改也应命中反查兜底。
+
 ## 1.1.98
 
 - **改·手机版等待字口径反转（主人令）**：主人原话——「发消息前会有空白气泡，这个空白气泡改成【正在等待回复】，当第一个字出现时【正在等待回复】这几个字消失，当最后一个字结束时如果这一轮还没结束，那么就再起一个气泡显示【正在等待回复】，以此类推。」1.1.96 的独立底行（`showWaitRow` 钉在最下面、整轮才消失）整套删除；现改为：`startTurn`/`beginUiSeg`/`attachLiveTurn` 恢复时占位气泡初值直接画「正在等待回复…」、`bubbleShown` 记账同步为 `WAIT_TEXT`，首字出现整段替换（不 append 叠字）；一段文字吐完、本轮还没结束（工具循环下一轮）时，`tickTurn` 在段末另起一个装等待字的小气泡（`showSegWaitBubble`，幂等），下一段占位气泡建好时摘掉上一段尾巴——以此类推。整轮收尾 `hideWaitRow` 只剩「清占位 + 摘尾巴」收尾口。哨兵：新增 `check_ui152`；`check_ui150` 转退役守门（原独立底行断言全失效，改断言旧底行已下线）。

@@ -22,7 +22,7 @@ check_ui149.py — 1.1.98 手机版静默更新弹窗修复
   · 查到新版立刻弹窗：已下好（existingApk 验过）直接 install，没下好接 checkUpdateManually 下载流；
   · onResume 末尾也 postDelayed 触发一次静默检查（节流挡住狂查）；
   · Updater 镜像顺序与检查直连口径不变（本版不改 Updater.java）；
-  · 版本哨兵随版（1.1.98 / versionCode 124 时绿）。
+  · 版本哨兵随版（1.1.99 / versionCode 125 时绿）。
 
 取证口径同 check_ui148：strip_comments + body_of。
 """
@@ -114,8 +114,8 @@ ok("fetchVersionTag 只读终点URL抠/tag/", "/tag/" in ft and "getURL()" in ft
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.98", "versionName '1.1.98'" in gradle)
-ok("versionCode 124", "versionCode 124" in gradle)
+ok("版本号 1.1.99", "versionName '1.1.99'" in gradle)
+ok("versionCode 125", "versionCode 125" in gradle)
 
 print()
 if fails:

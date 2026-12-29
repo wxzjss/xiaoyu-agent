@@ -20,7 +20,7 @@ check_ui146.py — 1.1.90 手机版插话对齐电脑版（步骤边界 drain，
      send() 忙时同样分流，runTurn 挂 .steer(...)，子 Agent 不挂；
   ⑤ appendSteerArchive 三路共用幂等：正常收尾（appendAssistantReply 内）、
      失败收尾（finalizeFailedTurn）、停止且无回复时（stopTurn else 分支）；
-  ⑥ 版本哨兵 随当前版（1.1.93 / versionCode 124）。
+  ⑥ 版本哨兵 随当前版（1.1.93 / versionCode 125）。
 
 取证口径同 check_ui137/138/141/143/144：strip_comments + body_of。
 """
@@ -120,8 +120,8 @@ stb = body_of(act, "private void stopTurn()")
 ok("停止无回复时补写插话", "} else {" in stb and "appendSteerArchive(turn.session, turn);" in stb)
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.94", "versionName '1.1.98'" in gradle)
-ok("手机 versionCode 124", "versionCode 124" in gradle)
+ok("手机版本号 1.1.94", "versionName '1.1.99'" in gradle)
+ok("手机 versionCode 125", "versionCode 125" in gradle)
 
 print()
 if fails:

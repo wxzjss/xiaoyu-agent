@@ -10132,6 +10132,12 @@ public class LocalChatActivity extends Activity {
                     JSONArray arr = new JSONArray();
                     for (String n : keptNames) arr.put(n);
                     archived.put("images", arr);
+                    /* 【1.1.99 修·主人报：每次第一次调 generate_image 改图都失败，reference:"last" 报「还没有可改的图」】
+                     * 普通会话发图这条路以前从没写过 lastImage（只有生图会话 startImageTurn 写了），
+                     * 于是语言模型传 reference="last" 时 lastImagePath() 恒空——失败后她改传路径节
+                     * 里的文件名才绕过去。现在跟桌面 server.mjs 同口径：主人刚发来的图就是本会话
+                     * 「最近一张图」，最后一张入字段。 */
+                    target.lastImage = keptNames.get(keptNames.size() - 1);
                 }
                 target.messages.put(archived);
                 // 【0.9.52】动过的会话排到侧边栏前面
@@ -11479,9 +11485,28 @@ public class LocalChatActivity extends Activity {
             @Override
             public String lastImagePath() {
                 Session s = activeSession;
-                if (s == null || s.lastImage.isEmpty()) return "";
-                File f = imageFile(s.lastImage);
-                return f == null ? "" : f.getAbsolutePath();
+                if (s == null) return "";
+                if (!s.lastImage.isEmpty()) {
+                    File f = imageFile(s.lastImage);
+                    if (f != null) return f.getAbsolutePath();
+                }
+                /* 【1.1.99 兜底·自愈老会话】字段为空或指向的文件已不在时，从会话消息存档
+                 * 倒序反查最后一张带 images 的消息取其最后一张——存档 images[] 一直在，
+                 * 所以 1.1.99 之前攒下的会话第一次改图也能直接抓到，不必等主人重发图。
+                 * 顺手把字段补上（下次 save() 就带走），跟桌面端反查口径一致。 */
+                try {
+                    for (int i = s.messages.length() - 1; i >= 0; i--) {
+                        List<String> names = namesOf(s.messages.optJSONObject(i));
+                        if (names == null) continue;
+                        String newest = names.get(names.size() - 1);
+                        File f = imageFile(newest);
+                        if (f != null) {
+                            s.lastImage = newest;
+                            return f.getAbsolutePath();
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return "";
             }
 
             @Override

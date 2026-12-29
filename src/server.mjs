@@ -17317,7 +17317,25 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
     get: (sid) => {
       try {
         const s = getSession(String(sid || ''));
-        return s && typeof s._lastImage === 'string' ? s._lastImage : '';
+        if (!s) return '';
+        let v = typeof s._lastImage === 'string' ? s._lastImage : '';
+        if (v && __liveExists(v)) return v;
+        /* 【1.1.99 兜底·跟手机 lastImagePath() 同口径】字段缺失或指向的图已被清理时，
+         * 从会话消息存档倒序反查：用户消息的 _images、助手消息的 _out 里最后一张图片。
+         * 存档一直在，第一次 reference="last" 就能抓到，不必等主人重发。 */
+        const msgs = Array.isArray(s.messages) ? s.messages : [];
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i] || {};
+          const cands = [...(Array.isArray(m._images) ? m._images : []), ...(Array.isArray(m._out) ? m._out.filter((o) => o && o.kind === 'image').map((o) => o.path) : [])].filter(Boolean);
+          for (let j = cands.length - 1; j >= 0; j--) {
+            if (__liveExists(cands[j])) {
+              s._lastImage = cands[j];
+              try { saveSession(s); } catch {}
+              return cands[j];
+            }
+          }
+        }
+        return '';
       } catch { return ''; }
     },
     set: (sid, p) => {

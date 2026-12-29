@@ -14,7 +14,7 @@ scripts/check-edit-prompt.mjs 对真实代码跑正反用例):
   ② 改图命中词表含指代表现(这张/那张/上一张/原图/它/其)与续接词(继续改/接着调/顺便),
      子句承接与对比调整两条正则在;
   ③ 调用方未动:startImageTurn 仍以 looksLikeEditPrompt 判兜底、ImageGenTool 仍用;
-  ④ 版本哨兵 随当前版（1.1.93 / versionCode 124）。
+  ④ 版本哨兵 随当前版（1.1.93 / versionCode 125）。
 """
 import io, re, sys, os
 
@@ -72,8 +72,8 @@ ok("startImageTurn 仍用 looksLikeEditPrompt 判兜底", "ImageGen.looksLikeEdi
 ok("重试捞图优先级未动（捞图在关键词兜底之前）", act.find("lastUserImagePaths(target)") >= 0 and act.find("lastUserImagePaths(target)") < act.find("ImageGen.looksLikeEditPrompt(prompt)"))
 
 gradle = io.open(os.path.join(BASE, "..", "..", "app", "build.gradle"), encoding="utf-8").read()
-ok("手机版本号 1.1.94", "versionName '1.1.98'" in gradle)
-ok("手机 versionCode 124", "versionCode 124" in gradle)
+ok("手机版本号 1.1.94", "versionName '1.1.99'" in gradle)
+ok("手机 versionCode 125", "versionCode 125" in gradle)
 
 print()
 if fails:

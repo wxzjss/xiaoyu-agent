@@ -11,11 +11,10 @@ import { createArchiveWork } from './archive-work.mjs';
  * 契约就是「坏掉不拖主流程」：appendJournal 全程 try/catch 不抛，这里再包一层吞错，
  * 双保险保证发事件失败不拖收尾落盘顺序。 */
 import { appendJournal } from './harness/journal.mjs';
-/* 【2026-11-08 加·整轮空闲看门狗】以前只有「等模型」那层有超时，卡在别处没人管 */
-import { createTurnWatchdog } from './harness/turn-watchdog.mjs';
+/* 【1.1.111 删·整轮看门狗】createTurnWatchdog 已随 turn-watchdog.mjs 整道拆除（误杀实锤），挂载见 startServer 内删除说明。 */
 /* 【2026-11-27 加·B1-4】首字延迟 / 整轮耗时打点（只写指标文件，不进对话、不上屏）。 */
 import { noteTurnLatency } from './harness/telemetry.mjs';
-import { TURN_IDLE_MAX_MS, TOOL_MAX_MS, LLM_IDLE_MS } from './deadline.mjs';
+import { TOOL_MAX_MS, LLM_IDLE_MS } from './deadline.mjs';
 // 小鲸在场的开关。必须在顶层导入：以前写在接口分支里用 await import，
 // 出了分支 whaleOn 就没了，而每轮收尾那句 if (whaleOn()) 还在 —— 每轮都崩。
 import { whaleOn, setWhaleOn, markWhaleSpoke, whaleSpokeThisTurn, forgetWhaleSession } from './whale-presence.mjs';
@@ -33,9 +32,7 @@ import { runAgent, systemPrompt, repairHistory } from './agent.mjs';
 /* 【2026-12-06 加】删会话要清「压缩史」那本账（按会话 id 一个文件）。
  * 不清就是孤儿，且 id 复用时会串到新会话头上（见 forgetCtxLive 的注释）。 */
 import { forgetCtxLive } from './ctx-live.mjs';
-/* 【2026-12-28 补】删会话要清 repeat-guard 的重复调用账（repeat-ledger.json，按会话为键）。
- * 不清的话 id 复用时新会话顶着上一个会话的重复计数开口。 */
-import { forgetRepeatSession } from './harness/repeat-guard.mjs';
+/* 【1.1.111 删·重复守卫】forgetRepeatSession 已随 repeat-guard.mjs 整道拆除；孤儿账本 repeat-ledger.json / repeat-hits.jsonl 在数据目录 .state 下，收口时一并清掉。 */
 /* 【2026-11-19 加】工具「正在跑」的落盘账。历史不是唯一证据 —— 整轮没落盘时
  * 只有这本账知道「她刚才调过什么」。见 src/tool-journal.mjs 顶部注释。 */
 import { liveTools } from './tool-journal.mjs';
@@ -63,6 +60,8 @@ import { readWhaleMemory, memoryPath as whaleMemoryPath } from './whale-memory.m
 // 全局闲聊记忆（跨会话）—— 也给 /api/memory/book 一并吐出来
 import { readCasualText as readCasualMemory, memoryPath as casualMemoryPath } from './my-memory.mjs';
 import { editMessage, undoEdit, editInfo, editDigest, digestLines, syncMemoryAfterEdit, unsyncMemoryAfterEdit, locateByMsgAt, purgeMemoryForMessages } from './edit.mjs';
+/* 【1.1.111·触顶解锁】被压段存档读写（folded.mjs）：摘要条插件可解锁段、解锁定结构化回读 */
+import { readIndex as _foldedReadIndex, findSegment as _foldedFind, readSegmentMessages as _foldedReadMsgs, writeSegmentMessages as _foldedWriteMsgs, deleteSegment as _foldedDeleteSeg } from './folded.mjs';
 // 整份数据备份：会话 / 人设 / 模型配置 / 设置，换电脑或重装时救命用。
 import { backupSummary, buildBackup, restoreBackup } from './backup.mjs';
 // 进行中那一轮的草稿：边跑边落，进程被杀也不会把已经说出来的话全丢。
@@ -500,9 +499,7 @@ function forgetEverythingAboutSession(id) {
    * 静态哨兵扫 `x[sessionId] =` 扫不到它 —— 是新写的那条门禁当场抓出来的。
    * 不清的后果：id 复用之后新会话一开口，实况块就说「你已经压过 5 次」。 */
   step('ctx-live', () => forgetCtxLive(id));              // 上下文实况 / 压缩史
-  /* 【2026-12-28 补】重复调用账（repeat-ledger.json）：按会话为键的落盘账，
-   * 删会话不清就是永久孤儿，id 复用时新会话顶着旧计数开口。 */
-  step('repeat-ledger', () => forgetRepeatSession(id));   // 重复调用检测账本
+  /* 【1.1.111 删·重复账本】repeat-ledger 的清账行已随 repeat-guard 模块拆除，不再有按会话存的重复账。 */
   return done;
 }
 
@@ -928,7 +925,16 @@ function publicSession(session) {
        其余 context 消息（_sysNote 等程序代递话）仍整条不上屏，口径不动。 */
     if (m && m.summary === true && m.context === true) {
       const _raw = typeof m.content === 'string' ? m.content : '';
-      const _seg = (_raw.match(/【压缩记忆·(seg-[\w-]+)】/) || [])[1] || '';
+      /* 【1.1.111·触顶解锁】段号两路认：老路【压缩记忆·seg-…】（自写摘要指纹）+ 新路
+       * 【存档段·seg-…】（compress.mjs 真压时写的存档 id）。前端据 hasArchive 决定
+       * 触顶再滚一次能不能解锁；没段号的老摘要只显摘要、不给解锁。 */
+      /* 【触顶解锁·优先级（后端严检）】存档段 id 是真能拉的那份（index 里登记过的
+       * seg-<from>-<to>-<时间戳>）；【压缩记忆·…】是 currentSegId 指纹 id，folded 索引里
+       * 根本没有、拉了必 404。二者同在时必须先认存档段，只认到指纹（老摘要、没有新存档
+       * 行）才回落指纹——指纹老路 give不了 unlock，但 /api/csum-text 老口径还能按它查
+       * 前缀（findSegment 的唯一前缀），别误伤。 */
+      const _seg = ((_raw.match(/【存档段·(seg-[\w-]+)】/) || [])[1]
+        || (_raw.match(/【压缩记忆·(seg-[\w-]+)】/) || [])[1] || '');
       /* 正文交给界面：剥掉程序给模型的头注（「下面是程序自动生成的…」两段套话），
        * 只留从「【早期对话摘要」起的真摘要；截断 1500 字，界面展开看全文可再拉。 */
       let _body = _raw;
@@ -938,6 +944,9 @@ function publicSession(session) {
         role: 'user',
         csum: true,
         seg: _seg,
+        /* 【1.1.111】这条摘要对应哪段存档（触顶解锁用）。有段号才填；前端拿它
+         * 判「再往上滚一次能解锁吗」。没填 = 只显摘要（老数据，没存盘）。 */
+        hasArchive: _seg ? _seg : undefined,
         text: _body.length > 1500 ? _body.slice(0, 1500) : _body,
         /* 【2026-12-28 时间口径补齐】主流程 user 带 at、assistant 落盘带 _at；
          * 三处 turn 的 ts 一律走 at → _at → 0，跟 user 那条原有兜底对齐。
@@ -6655,7 +6664,7 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/csum-text') {
     const sid = String(url.searchParams.get('sid') || '');
     const seg = String(url.searchParams.get('seg') || '');
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid) || !/^seg-\d+-[0-9a-f]+$/.test(seg)) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid) || !/^seg-[\w-]+$/.test(seg)) {
       return json(res, 400, { ok: false, error: 'bad sid or seg' });
     }
     const dir = join(config.dataDir, '.state', 'folded', sid);
@@ -6683,6 +6692,51 @@ const server = createServer(async (req, res) => {
       from: entry.from ?? null, to: entry.to ?? null,
       text: page,
     });
+  }
+  /* 【1.1.111·触顶解锁】一段存档的结构化 turns（前端 prepend 画气泡用，只读）。
+   *   GET /api/csum-turns?sid=&seg=
+   * 关键口径：这是**只画给人看**的投影，绝不进 session.messages、不进模型上下文。
+   * 每条带 segId + segLocal（段内序号）+ msgAt（原时间戳）：回退/删除/编辑/分支
+   * 靠这三个字段在服务端定位存档条目，绝不把 segLocal 当会话真下标用。
+   * structured=false（老纯文本段）时前端只给看/删整段，不给回退/分支。
+   * 工具结果条不单独成 turn（跟正常 publicSession 一样挂回 assistant）。 */
+  if (req.method === 'GET' && url.pathname === '/api/csum-turns') {
+    const sid = String(url.searchParams.get('sid') || '');
+    const seg = String(url.searchParams.get('seg') || '');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid) || !/^seg-[\w-]+$/.test(seg)) {
+      return json(res, 400, { ok: false, error: 'bad sid or seg' });
+    }
+    const r = _foldedReadMsgs(sid, seg);
+    if (!r.ok) return json(res, 200, { ok: false, error: r.error || '读不到这一段存档' });
+    const _toolRes = new Map();
+    for (const m of r.messages) {
+      if (m && m.role === 'tool' && m.tool_call_id) _toolRes.set(String(m.tool_call_id), String(m.content ?? ''));
+    }
+    const turns = [];
+    for (let k = 0; k < r.messages.length; k++) {
+      const m = r.messages[k];
+      if (!m || m.context || m.role === 'system' || m.role === 'tool') continue;
+      const ts = typeof m.at === 'number' ? m.at : (typeof m._at === 'number' ? m._at : 0);
+      const base = { segId: seg, segLocal: k, msgAt: ts || undefined, archived: true, structured: r.structured };
+      if (m.role === 'user') {
+        let shown = typeof m._text === 'string' ? m._text : (Array.isArray(m.content) ? m.content.filter((p) => p && p.type === 'text').map((p) => p.text).join('\n') : String(m.content ?? ''));
+        turns.push({ ...base, role: 'user', text: typeof shown === 'string' ? shown.trim() : '', ts, who: typeof m._who === 'string' && m._who ? m._who : undefined });
+      } else if (m.role === 'assistant') {
+        const text = Array.isArray(m.content) ? m.content.filter((p) => p && p.type === 'text').map((p) => p.text).join('\n') : String(m.content ?? '');
+        /* 工具卡：跟 publicSession 同构（name/args/output），前端 ToolCard 直接能画 */
+        const tools = [];
+        if (Array.isArray(m.tool_calls)) {
+          for (const c of m.tool_calls) {
+            const nm = (c && c.function && c.function.name) || (c && c.name) || '';
+            const ag = (c && c.function && c.function.arguments) ?? (c && c.arguments) ?? '';
+            const cid = c && c.id ? String(c.id) : '';
+            tools.push({ name: String(nm), args: typeof ag === 'string' ? ag : JSON.stringify(ag), output: cid ? (_toolRes.get(cid) || '') : '' });
+          }
+        }
+        turns.push({ ...base, role: 'assistant', text: text.trim(), ts, reasoning: typeof m._reasoning === 'string' ? m._reasoning : '', tools, who: typeof m._who === 'string' && m._who ? m._who : undefined, whale: m._whaleSide === true ? (m._tale?.who ? String(m._tale.who) : (m._whale ? String(m._whale) : undefined)) : undefined });
+      }
+    }
+    return json(res, 200, { ok: true, seg, structured: r.structured, turns });
   }
   if (req.method === 'GET' && /^\/api\/turn\/\d+\/diff$/.test(url.pathname)) {
     const at = Number(url.pathname.match(/^\/api\/turn\/(\d+)\/diff$/)[1]);
@@ -11001,7 +11055,50 @@ const server = createServer(async (req, res) => {
    * 再叠一份新的系统提示就成两套规则了，模型会挑着看。
    */
   if (req.method === 'POST' && url.pathname === '/api/sessions/branch') {
-    const { id, at, title } = await body(req).catch(() => ({}));
+    const { id, at, title, segId, segLocal } = await body(req).catch(() => ({}));
+    /* 【1.1.111·存档条目分支】解锁条目点分支：新会话 = sysSeed（头部）+ 存档段[0..segLocal]
+     * + 原会话尾巴物化（当前 session.messages 全数深拷贝）。只点这颗按钮才物化——
+     * 单纯解锁看过不会进上下文（门禁钉死）。原会话一个字节不动。 */
+    if (isSessionId(id) && segId && Number.isInteger(Number(segLocal))) {
+      /* 【后端严检】和 GET /api/csum-turns 同一道白名单：segId 形制不对就别让它进存档通道，
+       * 免得拿指纹 id（seg-<head>-<10位十六进制>，索引里没有）去 readSegmentMessages 白跑一趟
+       * 还回落老路径把真 at 拿 segLocal 误折。坏 segId 直接 400。 */
+      if (!/^seg-[\w-]+$/.test(String(segId))) return json(res, 400, { error: 'bad segId' });
+      const _src = getSession(id);
+      if (!_src) return json(res, 404, { error: 'session not found' });
+      const _rd = _foldedReadMsgs(id, String(segId));
+      if (!_rd.ok || !_rd.structured) {
+        return json(res, 400, { error: '这一段只有老文本存档，没有结构化副本，不能从这里分支（可以正常点「看原文」翻看）' });
+      }
+      const _loc = Number(segLocal);
+      if (_loc < 0 || _loc >= _rd.messages.length) return json(res, 400, { error: '存档段里没有这一条' });
+      const _headN = typeof _src.messages?.[0]?.role === 'string' ? 1 : 0;
+      const _head = _src.messages.slice(0, _headN).map((m) => JSON.parse(JSON.stringify(m)));
+      const _arch = _rd.messages.slice(0, _loc + 1).map((m) => JSON.parse(JSON.stringify(m)));
+      /* 【后端严检】原 head=头部1条 + 尾巴=全部 messages 会把头部 system 在新会话里拼两次
+       * （前面 _head 一份、_tail 里又一份）—— repairHistory 能收口但留一份重复 system
+       * 副本污染新会话头部。尾巴从 _headN 之后取，和 rewind 存档分支的 _newMsgs 同口径。 */
+      const _tail = (_src.messages || []).slice(_headN).map((m) => JSON.parse(JSON.stringify(m)));
+      const _copied = [..._head, ..._arch, ..._tail];
+      repairHistory(_copied);
+      const _newId = newSessionId();
+      const _now = Date.now();
+      const _ns = {
+        id: _newId,
+        title: String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 40) || (_src.title ? `${_src.title} (分支)` : '分支会话'),
+        createdAt: _now, updatedAt: _now,
+        messages: _copied.length ? _copied : sysSeed(_newId),
+        rewinds: [],
+        mode: _src.mode?.word ? { word: _src.mode.word, since: _now } : null,
+        branchedFrom: { id, at: _loc, segId: String(segId) },
+      };
+      saveSession(_ns);
+      sessions.set(_newId, _ns);
+      try { copyMemory(id, _newId); } catch (err) { console.warn('[memory] 分支记忆没继承成：', String(err?.message ?? err)); }
+      try { const _ov = getOverride(id); setOverride(_newId, _ov.level ? { level: _ov.level } : { level: NEW_SESSION_DEFAULT_LEVEL }); } catch {}
+      setLastSessionId(_newId);
+      return json(res, 200, { session: publicSession(_ns), from: id, at: _loc, segId: String(segId) });
+    }
     if (!isSessionId(id)) return json(res, 400, { error: 'bad session id' });
     const src = getSession(id);
     if (!src) return json(res, 404, { error: 'session not found' });
@@ -11171,7 +11268,36 @@ const server = createServer(async (req, res) => {
   // 撤销时按后进先出还原，只动那一句，别的一句不碰。
 
   if (req.method === 'POST' && url.pathname === '/api/sessions/edit') {
-    const { id, at, text, msgAt } = await body(req).catch(() => ({}));
+    const { id, at, text, msgAt, segId, segLocal } = await body(req).catch(() => ({}));
+    /* 【1.1.111·存档条目编辑】解锁条目点编辑：只改存档文件（JSON+.txt+计数），
+     * 不动 session.messages、不进上下文（改的是「回头翻到的副本」，不是真身）。
+     * 定位一律走 segId+segLocal，绝不把 segLocal 当会话真下标。 */
+    if (isSessionId(id) && segId && Number.isInteger(Number(segLocal)) && typeof text === 'string') {
+      if (!/^seg-[\w-]+$/.test(String(segId))) return json(res, 400, { error: 'bad segId' });
+      const _rd = _foldedReadMsgs(id, String(segId));
+      if (!_rd.ok) return json(res, 400, { error: _rd.error || '读不到这一段存档' });
+      if (!_rd.structured) return json(res, 400, { error: '这一段只有老文本存档，没有结构化副本，不能编辑（可以用「看原文」翻看，或删整段）' });
+      const _loc = Number(segLocal);
+      const _m = _rd.messages[_loc];
+      if (!_m || (_m.role !== 'user' && _m.role !== 'assistant')) {
+        return json(res, 400, { error: '这一条不能改（已经不在这段存档里了）' });
+      }
+      if (!text.trim()) return json(res, 400, { error: '不能改成空的' });
+      const _before = typeof _m._text === 'string' ? _m._text : (typeof _m.content === 'string' ? _m.content : '');
+      if (_before === text) return json(res, 200, { ok: true, unchanged: true, segId: String(segId), segLocal: _loc });
+      if (_m.role === 'user') {
+        const _oldC = typeof _m.content === 'string' ? _m.content : '';
+        const _mark = _oldC.indexOf('【主人随这条消息一起发来的');
+        _m._text = text;
+        _m.content = _mark >= 0 ? text + '\n\n' + _oldC.slice(_mark) : text;
+      } else {
+        _m.content = text;
+      }
+      _m._editedAt = Date.now();
+      const _wr = _foldedWriteMsgs(id, String(segId), _rd.messages);
+      if (!_wr.ok) return json(res, 500, { error: _wr.error || '存存档失败' });
+      return json(res, 200, { ok: true, segId: String(segId), segLocal: _loc, before: _before, after: text });
+    }
     if (!isSessionId(id)) return json(res, 400, { error: 'bad session id' });
     const session = getSession(id);
     if (!session) return json(res, 404, { error: 'session not found' });
@@ -11310,7 +11436,62 @@ const server = createServer(async (req, res) => {
     // 【2026-11-12 主人定的新语义】回退 = 该条本身保留，删它【之后】所有消息（真删，非遮蔽）。
     // 【2026-12-20 主人改】消息旁【回退】按钮：连这条一起删（inclusive:true）。不带 inclusive 的（重发按钮）仍保留该条。
     // 旧语义（createRewind 遮蔽 + 快照/记忆还原）废弃，避免新旧逻辑打架。
-    const { id, at, inclusive } = await body(req).catch(() => ({}));
+    const { id, at, inclusive, segId, segLocal } = await body(req).catch(() => ({}));
+    /* 【1.1.111·存档条目回退】解锁条目点回退（用户明确动作）：把存档段 [segLocal..] 物化
+     * 到会话尾部之后，按 inclusive 语义砍掉（真删 membership 不留）。前端同按钮走
+     * rewind-preview 的存档分支拿预览文案；单纯解锁看过不会走到这里。
+     * 物化物：存档段[segLocal..]本就是要删的那截——砍完不剩，故先砍存档文件对应
+     * 段，剩余前缀（[0..segLocal)）留盘供以后解锁。尾巴（当前 session.messages）
+     * 在时间上晚于整段存档，整段一起删（回退到存档某条 = 那条之后全不要）。 */
+    if (isSessionId(id) && segId && Number.isInteger(Number(segLocal))) {
+      if (!/^seg-[\w-]+$/.test(String(segId))) return json(res, 400, { error: 'bad segId' });
+      const _s = getSession(id);
+      if (!_s) return json(res, 404, { error: 'session not found' });
+      if (runningTurns.get(id)) return json(res, 409, { error: '这一轮正在生成，等它说完或点停止再回退' });
+      const _rd = _foldedReadMsgs(id, String(segId));
+      if (!_rd.ok || !_rd.structured) {
+        return json(res, 400, { error: '这一段只有老文本存档，没有结构化副本，不能从这里回退（可以正常点「看原文」翻看）' });
+      }
+      const _loc = Number(segLocal);
+      if (_loc < 0 || _loc >= _rd.messages.length) return json(res, 400, { error: '存档段里没有这一条' });
+      /* 【后端严检·跟预览同判据】预览要求条目是真 user（server.mjs:11674），真执行这里只查
+       * 下标——拿 assistant/tool 条回退，_keepArch 会把 assistant 的 tool_calls 前缀物化成
+       * 孤儿对、预警文案也和预览对不上（预览说「只能回退到主人说的话」、真执行却照删）。
+       * 两道闸必须同口径，这里补上：非真 user 就 400，不动任何数据。
+       * 顺带把 _gone 里当前整段 messages 的 system 头去掉：_gone 头部 system 不该当
+       * 「被砍的对话」登记 _deletedKeys / purgeMemory——留着只是白算，删掉更干净。 */
+      const _tm = _rd.messages[_loc];
+      if (!_tm || _tm.role !== 'user' || _tm.context) return json(res, 400, { error: '只能回退到你自己说过的话' });
+      const _gone = [..._rd.messages.slice(inclusive ? _loc : _loc + 1), ...(_s.messages || []).slice(_s.messages?.[0]?.role === 'system' ? 1 : 0)];
+      const _keepArch = _rd.messages.slice(0, inclusive ? _loc : _loc + 1);
+      if (!Array.isArray(_s._deletedKeys)) _s._deletedKeys = [];
+      {
+        const _dead = new Set(_s._deletedKeys);
+        for (const _gm of _gone) { const _k = messageKey(_gm); if (_k) _dead.add(_k); }
+        _s._deletedKeys = [..._dead];
+      }
+      const _headN = typeof _s.messages?.[0]?.role === 'string' ? 1 : 0;
+      const _newMsgs = [...(_s.messages || []).slice(0, _headN), ..._keepArch.map((m) => JSON.parse(JSON.stringify(m)))];
+      _s.messages = _newMsgs;
+      repairHistory(_s.messages);
+      /* 摘要那条现在和存档前缀重复——删掉摘要条，预览/上下文不再双份（前端重画时以 session 为准） */
+      _s.messages = _s.messages.filter((m) => !(m && m.summary === true && m.context === true));
+      /* 存档文件收口：保留前缀段文件，删掉被砍的尾巴段文件（读写同一份） */
+      const _wr = _foldedWriteMsgs(id, String(segId), _keepArch);
+      if (!_wr.ok && _keepArch.length) console.warn('[rewind-arch] 存档回写失败：', _wr.error);
+      if (!_keepArch.length) { try { _foldedDeleteSeg(id, String(segId)); } catch {} }
+      /* 顺带把索引里其它更早的段一并留下（更早段在时间上比被砍的更早，保留供解锁） */
+      _s.rewinds = (Array.isArray(_s.rewinds) ? _s.rewinds : []).filter((rw) => {
+        const a = typeof rw === 'number' ? rw : rw && rw.at;
+        return Number.isInteger(a) && a < _s.messages.length;
+      });
+      saveSession(_s);
+      if (_gone.length) {
+        try { const _pg = purgeMemoryForMessages(id, _gone); if (_pg.changed) console.log('[rewind-arch] 记忆里清掉 ' + _pg.changed + ' 行'); } catch (e) { console.warn('[rewind-arch] 清记忆失败：' + String((e && e.message) || e)); }
+      }
+      console.log('[rewind-arch] session=' + id + ' seg=' + segId + ' kept=' + _keepArch.length + ' removed=' + _gone.length);
+      return json(res, 200, { ok: true, session: publicSession(_s), removed: _gone.length });
+    }
     if (!isSessionId(id)) return json(res, 400, { error: 'bad session id' });
     const session = getSession(id);
     if (!session) return json(res, 404, { error: 'session not found' });
@@ -11383,7 +11564,47 @@ const server = createServer(async (req, res) => {
    *   ② 反过来不处理：tool 结果被删、assistant 留着，那个形状上游接受。
    */
   if (req.method === 'POST' && url.pathname === '/api/sessions/message-delete') {
-    const { id, at, msgAt } = await body(req).catch(() => ({}));
+    const { id, at, msgAt, segId, segLocal } = await body(req).catch(() => ({}));
+    /* 【1.1.111·存档条目删除】解锁条目点删除：只从存档文件里删这一条（结构化段连它
+     * 名下的 tool 结果一起删；老文本段解析后删条回写成结构化），不动 session.messages。
+     * 删干净后若段只剩工具结果孤儿，一并清掉（repairHistory 收口在回读时做）。 */
+    if (isSessionId(id) && segId && Number.isInteger(Number(segLocal))) {
+      if (!/^seg-[\w-]+$/.test(String(segId))) return json(res, 400, { error: 'bad segId' });
+      const _sess = getSession(id);
+      if (!_sess) return json(res, 404, { error: 'session not found' });
+      if (runningTurns.get(id) && !runningTurns.get(id).ac.signal.aborted) {
+        return json(res, 409, { error: '这个会话正在跑，先点停止再删' });
+      }
+      const _rd = _foldedReadMsgs(id, String(segId));
+      if (!_rd.ok) return json(res, 400, { error: _rd.error || '读不到这一段存档' });
+      const _loc = Number(segLocal);
+      /* 【后端严检】structured=false（老纯文本段）只能整段删，这里逐条删会把解析文本回写成
+       * 结构化 JSON（writeSegmentMessages），等于替老段伪造真结构——后续回退/分支就敢物化
+       * 解析来的假消息。老段删条走下面整段删，结构化段才逐条删。 */
+      if (!_rd.structured) {
+        const _wrAll = _foldedDeleteSeg(id, String(segId));
+        if (!_wrAll.ok) return json(res, 500, { error: _wrAll.error || '删存档失败' });
+        return json(res, 200, { ok: true, segId: String(segId), segLocal: _loc, deletedInSeg: [_loc], session: publicSession(_sess) });
+      }
+      const _tgt = _rd.messages[_loc];
+      if (!_tgt) return json(res, 400, { error: '存档段里没有这一条' });
+      const _drop = new Set([_loc]);
+      if (_tgt.role === 'assistant' && Array.isArray(_tgt.tool_calls)) {
+        for (const c of _tgt.tool_calls) {
+          const cid = c && c.id ? String(c.id) : '';
+          if (!cid) continue;
+          for (let k = _loc + 1; k < _rd.messages.length; k++) {
+            const m = _rd.messages[k];
+            if (m && m.role === 'tool' && String(m.tool_call_id || '') === cid) _drop.add(k);
+          }
+        }
+      }
+      const _goneOne = _rd.messages.filter((_, k) => _drop.has(k));
+      const _keepMsgs = _rd.messages.filter((_, k) => !_drop.has(k));
+      const _wr = _keepMsgs.length ? _foldedWriteMsgs(id, String(segId), _keepMsgs) : _foldedDeleteSeg(id, String(segId));
+      if (!_wr.ok) return json(res, 500, { error: _wr.error || '删存档失败' });
+      return json(res, 200, { ok: true, segId: String(segId), segLocal: _loc, deletedInSeg: [..._drop], session: publicSession(_sess) });
+    }
     if (!isSessionId(id)) return json(res, 400, { error: 'bad session id' });
     const session = getSession(id);
     if (!session) return json(res, 404, { error: 'session not found' });
@@ -11464,7 +11685,30 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/api/sessions/rewind-preview') {
-    const { id, at } = await body(req).catch(() => ({}));
+    const { id, at, segId, segLocal } = await body(req).catch(() => ({}));
+    /* 【1.1.111·存档条目回退预览】跟真执行同一套判据：段存在、结构化、条目是真 user。
+     * removed 数 = 存档内该条到段末的条数 + 当前会话全部消息数（回退连尾巴一起删）。 */
+    if (isSessionId(id) && segId && Number.isInteger(Number(segLocal))) {
+      if (!/^seg-[\w-]+$/.test(String(segId))) return json(res, 200, { ok: false, at: Number(segLocal), error: 'bad segId', removed: 0, files: [], text: '' });
+      const _ps = getSession(id);
+      if (!_ps) return json(res, 404, { error: 'session not found' });
+      const _rd = _foldedReadMsgs(id, String(segId));
+      if (!_rd.ok || !_rd.structured) {
+        return json(res, 200, { ok: false, at: Number(segLocal), error: '这一段只有老文本存档，不能从这里回退', removed: 0, files: [], text: '' });
+      }
+      const _loc = Number(segLocal);
+      const _tm = _rd.messages[_loc];
+      if (!_tm || _tm.role !== 'user' || _tm.context) {
+        return json(res, 200, { ok: false, at: _loc, error: '只能回退到你自己说过的话', removed: 0, files: [], text: '' });
+      }
+      const _tailN = Array.isArray(_ps.messages) ? _ps.messages.length : 0;
+      const _removed = (_rd.messages.length - _loc) + _tailN;
+      return json(res, 200, {
+        ok: true, at: _loc, segId: String(segId),
+        text: typeof _tm._text === 'string' ? _tm._text : (typeof _tm.content === 'string' ? _tm.content : ''),
+        removed: _removed, files: [],
+      });
+    }
     if (!isSessionId(id)) return json(res, 400, { error: 'bad session id' });
     const session = getSession(id);
     if (!session) return json(res, 404, { error: 'session not found' });
@@ -14573,9 +14817,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         messages: wireMessages,
         sessionId,
         snap,
-        /* 【2026-12-27】主轮 = 主人真发新话这一条路：重复计数从零开始（repeat-guard）。
-         * 自动续轮（peer/排队/续答）不传 freshUserTurn，账本跨子轮次累加不断。 */
-        freshUserTurn: true,
+        /* 【1.1.111 删】freshUserTurn 已随重复守卫拆除：runAgent 不再有此参数，账本清零口径一并删净。 */
         // 压完立刻落盘。压缩是就地改 wireMessages（= session.messages 的浅拷贝，
         // 里面是同一批消息对象），不存的话这一轮中途退出，下次打开还是压缩前那一大坨。
         onCompressed: async () => {
@@ -14776,6 +15018,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
 
           if (ev.type === 'aborted') send({ type: 'aborted' });
           else if (ev.type === 'compressed') send({ type: 'compressed', before: ev.before, after: ev.after, removed: ev.removed, error: ev.error });
+          else if (ev.type === 'compressing') send({ type: 'compressing' });
           else if (ev.type === 'reasoning' || ev.type === 'text') {
             /* 【2026-11-02】提醒单独发、不攒进 _opAcc —— 攒进去就跟正文粘成一段，
              * 前端再也分不出哪句是提醒，只能整段当正文画（就是那个「中途换行」）。 */
@@ -16912,89 +17155,20 @@ function scheduleStuckRetry(sid, info = {}) {
 }
 
 export function startServer({ port = config.port, quiet = false, selfCheck = true } = {}) {
-  /**
-   * 【2026-11-08 加·整轮空闲看门狗（主人说「根治」）】
-   *
-   * 现场：三个会话同时卡住 —— events 不动、会话文件十几分钟不写，
-   * 界面上却一直显示「正在跑」。查下来只有「等模型」那层有 2 分钟超时，
-   * 卡在别处（工具、写盘、某个没人 resolve 的 await）完全没人管；
-   * `TURN_IDLE_MAX_MS` 更是只躺在常量表里，一行执行的代码都没有。
-   *
-   * 这个看门狗按「整轮静默」判：
-   *   · 正在等工具 → 按工具上限 +1 分钟（工具本来就允许跑二十分钟）
-   *   · 其余情况   → 5 分钟
-   * 超了先软掐（abort），60 秒还没退就强制清理（删条目 + 把 live 标 done），
-   * 让界面解冻 —— 主人至少能在会话里接着说话，而不是对着一个永远转圈的界面。
-   */
-  try {
-    if (!globalThis.__xyTurnWatchdog) {
-      globalThis.__xyTurnWatchdog = createTurnWatchdog({
-        turns: () => runningTurns.entries(),
-        liveOf: (sid) => liveLogs.get(sid),
-        abort: (sid) => {
-          try {
-            const t = runningTurns.get(sid);
-            if (t && t.ac && typeof t.ac.abort === 'function') t.ac.abort('turn-idle');
-          } catch (e) {}
-        },
-        forceClean: (sid) => {
-          try { runningTurns.delete(sid); } catch (e) {}
-          try {
-            const lv = liveLogs.get(sid);
-            if (lv) {
-              if (!Array.isArray(lv.events)) lv.events = [];
-              /* 【2026-11-08 改】以前写完这句就完了，主人还得自己打一句「接着做」。
-               * 现在 onStuck 已经在排队接回了，所以这句话要跟实际行为对上。 */
-              lv.events.push({ type: 'error', text: '这一轮卡得太久，我先把它强行收掉，马上重新接一次——你不用管。', at: Date.now() });
-              /* 【2026-11-08 加·主人说「根治」】光写 live.events 只在内存里，
-               * 切会话/刷新/重启就没了——主人就是这么丢了一整段话的。
-               * 所以同一句也落进会话历史，一定能看见。 */
-              try {
-                const _s = getSession(sid);
-                const _last = (_s && Array.isArray(_s.messages) && _s.messages.length) ? _s.messages[_s.messages.length - 1] : null;
-                if (_s && !(_last && _last.__turnErr)) {
-                  _s.messages.push({
-                    role: 'assistant',
-                    content: '⚠️ 这一轮卡太久，我先强行收掉、马上重接——你不用管。\n\n（要是没接回来，跟我说一声「接着办」，我照清单往下走。）',
-                    at: Date.now(),
-                    __turnErr: true,
-                  });
-                  saveSession(_s);
-                }
-              } catch {}
-              lv.done = true;
-              lv.endedAt = Date.now();
-            }
-          } catch (e) {}
-        },
-        idleMs: TURN_IDLE_MAX_MS,
-        toolIdleMs: TOOL_MAX_MS + 60000,
-        /* 等模型那一档：比 LLM 自己的空闲超时再宽 1 分钟 —— 让它先自己报错、走重试，
-         * 别跟看门狗抢着动手。 */
-        llmIdleMs: LLM_IDLE_MS + 60000,
-        /* 【2026-11-08 加】真要掐的时候先记一笔，掐完自动接回来 */
-        onStuck: (sid, info) => { try { scheduleStuckRetry(sid, info); } catch {} },
-        onLog: (tag, detail) => diagLog(tag, detail),
-      });
-      /* 【2026-11-12 主人钦定：不掐了】主人原话「删掉，不掐。她明明运行好好的，
-       * 突然就被掐了，我没看她停过」。实锤也支持主人：20:30 小鲸鱼好好干着活
-       * 被等模型那档掐掉 —— llm 层心跳（2dfba3b）让内层不报错，这把外刀却只看
-       * 「有没有字节流过来」就动手，把正常思考/心跳续命的一轮误判成僵死。
-       * 真上游挂掉仍然有人兜：llm 层自己的空闲超时会报错 → agent 续写 →
-       * 错误驱动的自动接回（upFailBook/scheduleStuckRetry）照常工作。
-       * 配置行和 onStuck 都留着，哪天要重新启用把这行改回去就行。 */
-      globalThis.__xyTurnWatchdog = { start: () => {}, stop: () => {}, _disabledByMaster: true };
-      diagLog('watchdog-disabled', '主人钦定不掐（2026-11-12）：外刀误杀正常轮，真实故障由 llm 层超时 + 错误接回兜底');
-      if (!quiet) {
-        console.log('  watchdog : 已停用（主人钦定不掐）—— 真实故障由 llm 层超时 + 错误驱动的自动接回兜底');
-      }
-    }
-  } catch (e) {
-    console.warn('[watchdog] 起不来（不影响主流程）：', String(e?.message ?? e));
-  }
+  /* 【1.1.111 删·整轮看门狗】
+   * turn-watchdog 模块与本处挂载整道拆除（自 2026-11-12 起挂载就是停用空壳，防回潮直接删干净）。
+   * 真卡死兜底不变：llm 空闲超时报错 → 错误驱动自动接回（scheduleStuckRetry 本体保留），
+   * 单工具 30 分钟、整轮 3 小时时间闸照常。 */
 
   // 知识库首次初始化：cards.json 不存在时写入内置踩坑卡（2026-11-12 主人钦点）
   try { initKnowledge(); } catch (e) { console.warn('[knowledge] 初始化失败（不影响主流程）：', String(e?.message ?? e)); }
+  /* 【1.1.111 自查书补齐】老机器 cards.json 已存在时 initKnowledge 会补缺的 kb-selfbook-* 章节
+   * （见 knowledge.mjs ensureSelfbookCards）；这里再显式调一次防 initKnowledge 入口改动漏补。 */
+  try {
+    import('./knowledge.mjs').then((m) => {
+      try { if (m && typeof m.ensureSelfbookCards === 'function') m.ensureSelfbookCards(); } catch {}
+    }).catch(() => {});
+  } catch {}
   const _bootT0 = Date.now();   /* 【2026-11-13】启动相位基准（boot-lag / boot-resume-sched 共用） */
 
   /* 【2026-11-13 修·重启慢（主人问「为什么重启很慢」）】
@@ -17625,6 +17799,78 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
     try { console.warn('[team] 通道挂不上（不影响主流程）：', e && e.message); } catch {}
   }
 
+  /* 【1.1.111 报错转修投递·主人规矩】impede.mjs 收的工单在这里落地：
+   *   · 有明确会话（takeRoutedTickets）→ steer(_sysNote) 给触发会话；她没在跑就
+   *     用 startTurnWithIntro 那条路（context+_sysNote 引子）叫醒，绝不冒充主人；
+   *   · 没归属（pending）→ 随机挑一个正在跑的会话 steer；没有在跑的就新建会话
+   *     （newSessionFor 同口径，不跑开场白）后投一条引子再起轮（同 startTurnWithIntro）。
+   *   · 投递全程 try/catch：投不出去的工单重新报回去（impede 会合并计数），不丢。
+   * 通道注入在 setTeamChannels 之后、MCP 启动段之前定义；启动段 flush 一次 pending。 */
+  const deliverFixTickets = async (list, sessionId) => {
+    try {
+      const arr = (Array.isArray(list) ? list : []).filter(Boolean);
+      if (!arr.length) return { ok: false };
+      const { formatFixTickets, reportFixTicket } = await import('./impede.mjs');
+      const text = formatFixTickets(arr);
+      const sid = String(sessionId || '').trim();
+      if (sid && sessions.has(sid)) {
+        if (runningTurns.has(sid)) {
+          steer(sid, text, { _sysNote: true });
+          return { ok: true, sid };
+        }
+        const sess = sessions.get(sid);
+        const msgs = Array.isArray(sess.messages) ? sess.messages : [];
+        if (msgs.length) {
+          msgs.push({ role: 'user', context: true, _sysNote: true, _at: Date.now(), content: text });
+          sess.updatedAt = Date.now();
+          try { saveSession(sess); } catch {}
+          await startQueuedTurn(sid, null);
+          return { ok: true, sid };
+        }
+      }
+      const running = [...runningTurns.keys()].filter((x) => sessions.has(x));
+      if (running.length) {
+        const pick = running[Math.floor(Math.random() * running.length)];
+        steer(pick, text, { _sysNote: true });
+        return { ok: true, sid: pick };
+      }
+      const made = await newSessionFor({ title: '报错工单', agentId: 'xiaoyu' });
+      const nid = made && made.id;
+      if (nid) {
+        const sess = sessions.get(nid);
+        if (sess) {
+          const msgs = Array.isArray(sess.messages) ? sess.messages : [];
+          msgs.push({ role: 'user', context: true, _sysNote: true, _at: Date.now(), content: text });
+          sess.updatedAt = Date.now();
+          try { saveSession(sess); } catch {}
+          await startQueuedTurn(nid, null);
+          return { ok: true, sid: nid };
+        }
+      }
+      for (const t of arr) { try { reportFixTicket(t); } catch {} }
+      return { ok: false };
+    } catch (e) {
+      try { console.warn('[impede] 投递工单失败：', e && e.message); } catch {}
+      return { ok: false };
+    }
+  };
+  /* 取走全部 pending + 全 routed：有明确归属的优先按归属投，剩下的走随机/新建 */
+  const flushFixTickets = async () => {
+    try {
+      const { takePendingTickets, takeRoutedTickets } = await import('./impede.mjs');
+      const pending = takePendingTickets();
+      const routed = [];
+      for (const sid of [...sessions.keys()]) {
+        const list = takeRoutedTickets(sid);
+        if (list && list.length) routed.push({ sid, list });
+      }
+      for (const r of routed) await deliverFixTickets(r.list, r.sid);
+      if (pending.length) await deliverFixTickets(pending, '');
+    } catch (e) {
+      try { console.warn('[impede] flush 失败：', e && e.message); } catch {}
+    }
+  };
+
   /* 【2026-11-16 主人钦点·后台作业整套删掉】
    *
    * 原话：「把后台作业的有关代码全删了，要求代码层面做到要么前台要么子Agent」。
@@ -17836,15 +18082,51 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
        * loadAndRegisterMcpTools 之前做，否则这轮的工具表里没有 blender。 */
       try { ensureBlenderRegistered(); } catch { /* 补登记失败不影响启动 */ }
       try {
+        /* 【1.1.111】并行＋逐台即时登记：onServer 每台 connect 后立刻回——
+         * 接上的那台当场登记（不等慢的那台）、打日志；没接上的那台状态留
+         * SERVER_STATUS（提示词台面段读），且 impede 工单已生成、connect 时就
+         * 报了（mcp.mjs 里），这里只 flush 投递给会话 AI 让她直接修。
+         * 老 .catch 全吞的口径改：失败不再只打 logLine，必须让会话 AI 看见。 */
         import('./mcp.mjs')
-          .then((m) => m.loadAndRegisterMcpTools())
-          .then((r) => {
-            if (r && r.tools && r.tools.length) {
-              const ok = (r.servers || []).filter((s) => s && s.ok).map((s) => s.id);
-              console.log('[mcp] 已接入外部工具 ' + r.tools.length + ' 个' + (ok.length ? '（server: ' + ok.join(', ') + '）' : ''));
-            }
+          .then(async (m) => {
+            try {
+              const { setMcpStatusLister } = await import('./persona.mjs');
+              if (typeof setMcpStatusLister === 'function' && typeof m.mcpServerStatus === 'function') {
+                setMcpStatusLister(() => m.mcpServerStatus());
+              }
+            } catch {}
+            /* 工单投递通道已在启动闭包里就绪（deliverFixTickets/pending 在 listen 前就挂了）：
+             * flush 一次历史遗留 pending + 刚生成的 mcp 工单 */
+            try { flushFixTickets(); } catch {}
+            await m.loadAndRegisterMcpTools({
+              onServer: (row, defs) => {
+                try {
+                  if (row && row.ok) {
+                    console.log('[mcp] 已接入外部工具 server=' + row.id + ' ' + (row.toolCount || (defs ? defs.length : 0)) + ' 个');
+                  } else if (row && !row.ok) {
+                    console.warn('[mcp] server=' + row.id + ' 没接上：' + String(row.error || '未知原因') + '（已生成报错工单投递会话 AI）');
+                  }
+                } catch {}
+              },
+            });
+            /* 全部跑完后把连接失败那批工单再 flush（connect 时已报，onServer 后统一投） */
+            try { flushFixTickets(); } catch {}
           })
-          .catch(() => { /* 接不上绝不影响启动 */ });
+          .catch((e) => {
+            try { console.warn('[mcp] 接入失败：' + String((e && e.message) || e)); } catch {}
+            try {
+              import('./impede.mjs').then((im) => {
+                if (im && typeof im.reportFixTicket === 'function') {
+                  im.reportFixTicket({
+                    source: 'mcp-boot',
+                    file: join(config.dataDir, '.state', 'mcp.json'),
+                    reason: 'MCP 启动接入失败：' + String((e && e.message) || e),
+                  });
+                  flushFixTickets();
+                }
+              }).catch(() => {});
+            } catch {}
+          });
       } catch { /* 同上 */ }
       /**
        * 【2026-11-11 加·「干活中途退出重启后，我很早以前发过的消息跑到聊天最底下」】
@@ -18277,6 +18559,31 @@ async function bootAutoStartOneBot(quiet) {
 }
 
 /**
+ * 【共用·新建会话】QQ 开新会话与报错工单投递（deliverFixTickets，新建分支）同用这一份：
+ * 走新建会话正路、但不跑开场白（省一次模型调用），名字直接用传进来的 title。
+ * 放在模块级是因为 deliverFixTickets 在 startServer 闭包里、mountQq 的对象属性
+ * 不在那个作用域里；函数逻辑与原 mountQq 内联版逐字相同。
+ */
+async function newSessionFor({ title = '', agentId = 'xiaoyu' } = {}) {
+  const id = newSessionId();
+  const now = Date.now();
+  const session = {
+    id,
+    title: String(title || 'QQ 会话').slice(0, 40),
+    createdAt: now,
+    updatedAt: now,
+    messages: sysSeed(id),
+    _openingPending: false,
+  };
+  saveSession(session);
+  sessions.set(id, session);
+  try { ensureMemory(id); } catch {}
+  setLastSessionId(id);
+  try { if (agentId) setSessionAgent(id, agentId); } catch {}
+  return { id };
+}
+
+/**
  * 【把 QQ 这一侧装到服务器身上】2026-11-01
  *
  * 为什么放在文件末尾、而不是写在某个函数里面：mountQq 要的是「一堆已经存在的函数」，
@@ -18315,24 +18622,7 @@ mountQq({
    *     而且开场白会调一次模型、白花钱。
    *   · 名字直接用传进来的 title。
    */
-  newSessionFor: async ({ title = '', agentId = 'xiaoyu' } = {}) => {
-    const id = newSessionId();
-    const now = Date.now();
-    const session = {
-      id,
-      title: String(title || 'QQ 会话').slice(0, 40),
-      createdAt: now,
-      updatedAt: now,
-      messages: sysSeed(id),
-      _openingPending: false,
-    };
-    saveSession(session);
-    sessions.set(id, session);
-    try { ensureMemory(id); } catch {}
-    setLastSessionId(id);
-    try { if (agentId) setSessionAgent(id, agentId); } catch {}
-    return { id };
-  },
+  newSessionFor,
 });
 
 if (isDirectRun) startServer({ selfCheck: process.env.XY_TEST_INSTANCE !== '1' }).catch((err) => {

@@ -30,8 +30,9 @@
 
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { config } from './config.mjs';
 
 /** MCP 协议版本：2024-11-05 是当前最广泛实现的版本，握手时按这个报。 */
@@ -291,8 +292,14 @@ export class McpClient {
   /** 调一个工具，把 content 摊平成小鱼的文本结果。 */
   async callTool(name, args) {
     const res = await this.request('tools/call', { name, arguments: args || {} }, this.server.timeoutMs);
-    const text = flattenContent(res && res.content);
-    return { ok: !(res && res.isError === true), output: text || '（MCP 工具没有返回文本）' };
+    // 图片必须落盘成真文件并回到 images 通道，否则它只剩一句文字占位、
+    // 界面画不出来，模型还会以为图已经发了（现场已抓见任务说明）。
+    const { text, images } = flattenContentDetailed(res && res.content, this.server && this.server.id, name);
+    const body = text || '（MCP 工具没有返回文本）';
+    if (images.length) {
+      return { ok: !(res && res.isError === true), output: { text: body, images } };
+    }
+    return { ok: !(res && res.isError === true), output: body };
   }
 
   close() {
@@ -302,6 +309,92 @@ export class McpClient {
   }
 }
 
+/**
+ * 把 MCP content 里的 image 段落成真图片文件。
+ *
+ * 现场：检查鱼调 `mcp__blender__look` 截图，外面回了 `type:'image'` 的
+ * base64 + mimeType；原来 flattenContent 只留一句 `[图片：image/png]`，
+ * 图数据直接丢、连文件都没有。模型看不到图却在正文里写「已在屏幕上」，
+ * 屏幕上实际一张卡都没有 —— 这就是那条「说发了实际没发」。
+ *
+ * 协议里图片就是 `{data: base64, mimeType}` 这一形制；没有现成落点，
+ * 这里落到 `<dataDir>/genimg/mcp-img-<server>-...` 并返回绝对路径，
+ * 后续走 agent 的 images 通道进上下文、走 outbox 登记上屏（见 tools 出口）。
+ * 落盘失败时返回空路径，由调用方如实改写成「未落盘」说明，绝不伪装成已发。
+ */
+export function saveMcpImage(dataB64, mimeType, serverId, toolName) {
+  const clean = String(dataB64 || '').trim().replace(/\s+/g, '');
+  if (!clean) return '';
+  const buf = Buffer.from(clean, 'base64');
+  if (!buf || !buf.length || buf.length < 32) return '';
+  const extByMime = {
+    'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg',
+    'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp',
+  };
+  let ext = extByMime[String(mimeType || '').toLowerCase()] || '';
+  if (!ext) {
+    if (buf[0] === 0x89 && buf[1] === 0x50) ext = 'png';
+    else if (buf[0] === 0xff && buf[1] === 0xd8) ext = 'jpg';
+    else if (buf.length > 12 && String(buf.subarray(0, 4)) === 'RIFF' && String(buf.subarray(8, 12)) === 'WEBP') ext = 'webp';
+    else if (buf.length > 6 && String(buf.subarray(0, 6)).startsWith('GIF8')) ext = 'gif';
+    else ext = 'png';
+  }
+  const dir = join(config.dataDir, 'genimg');
+  mkdirSync(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const tag = createHash('sha1').update(buf).digest('hex').slice(0, 10);
+  const safeServer = String(serverId || 'mcp').replace(/[\\/:*?"<>|]/g, '_').slice(0, 24) || 'mcp';
+  const safeTool = String(toolName || 'img').replace(/[\\/:*?"<>|]/g, '_').slice(0, 24) || 'img';
+  const path = join(dir, stamp + '-mcp-' + safeServer + '-' + safeTool + '-' + tag + '.' + ext);
+  writeFileSync(path, buf);
+  return path;
+}
+
+/**
+ * 带图片的摊平：文本照旧摊平，image 段落盘成路径进 images 数组。
+ * 导出给门禁与将来别的接入点复用；flattenContent 保持老签名（只回文本）。
+ */
+export function flattenContentDetailed(content, serverId, toolName) {
+  if (!Array.isArray(content)) return { text: '', images: [] };
+  const parts = [];
+  const images = [];
+  for (const c of content) {
+    if (!c || typeof c !== 'object') continue;
+    if (c.type === 'text' && typeof c.text === 'string') { parts.push(c.text); continue; }
+    if (c.type === 'image') {
+      const mime = String(c.mimeType || c.mime || 'image/png');
+      let saved = '';
+      try { saved = saveMcpImage(c.data || c.base64 || '', mime, serverId, toolName); } catch { saved = ''; }
+      if (saved) {
+        images.push(saved);
+        parts.push('[图片已落盘：' + saved + '（约 ' + Math.max(1, Math.round(saved.length / 1024)) + 'KB 路径回执，图本周已随工具结果进上下文并会自动挂到聊天卡片上）]');
+      } else {
+        parts.push('[图片未落盘：' + mime + '（数据为空或无法保存，在聊天里没发出、模型也没有看见这张图——别说「已发给主人/已在屏幕上」）]');
+      }
+      continue;
+    }
+    if (c.type === 'resource' && c.resource) {
+      const r = c.resource;
+      if (typeof r.text === 'string') parts.push(r.text);
+      else if (typeof r.blob === 'string') {
+        // resource blob 同样是图片二进制：能落盘就落盘，落不下就如实说
+        const _m = String(r.mimeType || 'image/png');
+        let _saved = '';
+        try { _saved = saveMcpImage(r.blob, _m, serverId, toolName); } catch { _saved = ''; }
+        if (_saved) {
+          images.push(_saved);
+          parts.push('[资源图片已落盘：' + _saved + '（会自动挂到聊天卡片上）]');
+        } else {
+          parts.push('[资源：' + String(r.uri || '') + '（二进制未落盘，在聊天里没发出）]');
+        }
+      } else parts.push('[资源：' + String(r.uri || '') + ']');
+      continue;
+    }
+    try { parts.push(JSON.stringify(c)) } catch { parts.push('[无法序列化的内容]'); }
+  }
+  return { text: parts.join('\n'), images };
+}
+
 /** 把 MCP 的 content 数组摊平成人能读的文本。 */
 export function flattenContent(content) {
   if (!Array.isArray(content)) return '';
@@ -309,7 +402,15 @@ export function flattenContent(content) {
   for (const c of content) {
     if (!c || typeof c !== 'object') continue;
     if (c.type === 'text' && typeof c.text === 'string') { parts.push(c.text); continue; }
-    if (c.type === 'image') { parts.push('[图片：' + String(c.mimeType || 'image') + ']'); continue; }
+    if (c.type === 'image') {
+      // 老签名只回文本：落盘成功也不能塞路径冒充正文里已显示——
+      // 统一用 flattenContentDetailed 的真回执由 callTool 走 images 通道。
+      const hasData = typeof c.data === 'string' && c.data.trim().length >= 32;
+      parts.push(hasData
+        ? '[图片：' + String(c.mimeType || 'image') + '（图已落盘处理中，路径在 images 通道回给模型）]'
+        : '[图片：' + String(c.mimeType || 'image') + '（数据为空，未落盘——在聊天里没发出）]');
+      continue;
+    }
     if (c.type === 'resource' && c.resource) {
       const r = c.resource;
       if (typeof r.text === 'string') parts.push(r.text);
@@ -352,45 +453,146 @@ export function toToolDefinition(serverId, t) {
 /** 调外部工具：连接不在就报清楚原因，不抛。 */
 async function callExternal(serverId, toolName, args) {
   const client = LIVE.get(serverId);
-  if (!client) return { ok: false, output: '外部工具 server=' + serverId + ' 现在不可用（进程没起来或已退出）。' };
+  if (!client) {
+    const st = SERVER_STATUS.get(serverId);
+    reportFixTicket({
+      source: 'mcp-call',
+      file: st && st.file ? st.file : join(config.dataDir, '.state', 'mcp.json'),
+      reason: '外部工具 server=' + serverId + ' 现在不可用（进程没起来或已退出）' + (st && st.error ? '；连接时报错：' + st.error : ''),
+      detail: '工具：' + toolName,
+    });
+    return { ok: false, output: '外部工具 server=' + serverId + ' 现在不可用（进程没起来或已退出）。' + (st && st.error ? '连接时报错：' + st.error : '') };
+  }
   try {
     return await client.callTool(toolName, args);
   } catch (e) {
-    return { ok: false, output: '调用外部工具失败：' + String((e && e.message) || e) };
+    const errText = String((e && e.message) || e);
+    reportFixTicket({
+      source: 'mcp-call',
+      file: (SERVER_STATUS.get(serverId) || {}).file || join(config.dataDir, '.state', 'mcp.json'),
+      reason: '调用外部工具 server=' + serverId + ' 的 ' + toolName + ' 失败：' + errText,
+      detail: '参数键：' + Object.keys(args || {}).join(', '),
+    });
+    return { ok: false, output: '调用外部工具失败：' + errText };
+  }
+}
+
+/* 【1.1.111 报错转修·主人规矩】本模块的连接/登记失败不再只 console.warn 吞掉：
+ *   统一经 reportFixTicket() 变成「文件路径＋原因」工单，交会话 AI 直接修
+ *   —— 启动路没直连会话时，impede.mjs 先落盘 <数据目录>/.state/fix-tickets.json，
+ *      server.mjs 启动后取走投递（pendingFixTickets）。reportFixTicket 在此用动态
+ *      import 懒加载（impede 也可能 import 本文件会成环），失败只记日志、绝不抛。 */
+let _impedeP = null;
+function reportFixTicket(ticket) {
+  try {
+    if (!_impedeP) _impedeP = import('./impede.mjs');
+    _impedeP.then((m) => {
+      try { if (m && typeof m.reportFixTicket === 'function') m.reportFixTicket(ticket); } catch {}
+    }).catch(() => {});
+  } catch { /* 报错工单通道本身失败不影响主链路 */ }
+}
+
+/* 每台 server 的当前状态（给提示词台面动态段读）：serverId -> {ok, toolCount, error, command, file} */
+const SERVER_STATUS = new Map();
+
+export function mcpServerStatus() {
+  return [...SERVER_STATUS.values()].map((s) => ({ ...s }));
+}
+
+/** 把一台 server 的工具定义登记进三处（缺一不可，见下方注释）。失败报工单、不抛。 */
+async function registerOneServerTools(serverId, defs) {
+  if (!defs || !defs.length) return false;
+  try {
+    const mod = await import('./tools.mjs');
+    if (typeof mod.registerExternalTools === 'function') mod.registerExternalTools(defs);
+    /* 三处登记缺一不可，否则会出现"配了用不上"：
+     *   tools.mjs     —— 可执行表 + 发给模型的 schema
+     *   features.mjs  —— isToolEnabled/enabledToolNames 的门（否则被判"关着"）
+     *   tool-deferral —— 不进存根化（否则第一次用要先 expand_tools 白跳一轮） */
+    const names = defs.map((t) => t.name);
+    const feat = await import('./features.mjs');
+    if (typeof feat.registerAlwaysOnToolNames === 'function') feat.registerAlwaysOnToolNames(names);
+    const defer = await import('./tool-deferral.mjs');
+    if (typeof defer.registerCoreToolNames === 'function') defer.registerCoreToolNames(names);
+    return true;
+  } catch (e) {
+    logLine('server=' + serverId + ' 注册工具失败：' + String((e && e.message) || e));
+    reportFixTicket({
+      source: 'mcp-register',
+      file: join(config.dataDir, '.state', 'mcp.json'),
+      reason: 'server=' + serverId + ' 工具登记失败：' + String((e && e.message) || e),
+      detail: '工具名：' + defs.map((t) => t.name).join(', '),
+    });
+    return false;
   }
 }
 
 /**
  * 连接所有配置里的 server，返回 { tools, servers:[{id, ok, toolCount, error}] }。
  * 单个 server 失败不影响其它。
+ *
+ * 【1.1.111 改·并行＋逐台即时登记】原来是 for 循环串行 await 全部 server、
+ * 全跑完才一次性登记：排在前面的快 server（Blender 约 13 秒接上 14 个工具）要等
+ * 后面慢 server（StudioTwin initialize 超时 120 秒）整批跑完才进工具表——首轮
+ * 请求赶在登记完成前发出，模型工具表里就没有 mcp__*，只能满盘搜桥文件。现在
+ * 每台各跑各的、谁先接上谁先登记；全部跑完仍返回汇总（启动日志/自检照用）。
+ * onServer 回调经 opts 传入：每台出结果那一刻立刻回，server 启动段可据此打日志。
  */
 export async function loadMcpTools(opts) {
   const o = opts || {};
   if (!mcpEnabledByEnv()) return { tools: [], servers: [], error: '' };
   const cfg = readMcpConfig(o.file);
   if (!cfg.enabled) return { tools: [], servers: [], error: cfg.error };
-  const tools = [];
-  const servers = [];
-  for (const server of cfg.servers) {
+  const onServer = typeof o.onServer === 'function' ? o.onServer : null;
+  const cfgFile = mcpConfigPath();
+  const connectOne = async (server) => {
     if (!isAllowedCommand(server)) {
-      servers.push({ id: server.id, ok: false, toolCount: 0, error: '命令不在白名单：' + server.command });
+      const row = { id: server.id, ok: false, toolCount: 0, error: '命令不在白名单：' + server.command };
+      SERVER_STATUS.set(server.id, { ...row, command: server.command, file: cfgFile });
       logLine('server=' + server.id + ' 命令不在白名单，跳过（要放宽就在配置里设 allowAnyCommand=true 并写绝对路径）');
-      continue;
+      reportFixTicket({
+        source: 'mcp-connect',
+        file: cfgFile,
+        reason: 'server=' + server.id + ' 命令不在白名单，已跳过：' + server.command,
+        detail: '要放宽就在配置里给这台设 allowAnyCommand=true 并写绝对路径。',
+      });
+      if (onServer) { try { onServer(row, []); } catch {} }
+      return row;
     }
     const client = new McpClient(server);
     try {
       await client.start();
       LIVE.set(server.id, client);
       const list = await client.listTools();
-      for (const t of list) tools.push(toToolDefinition(server.id, t));
-      servers.push({ id: server.id, ok: true, toolCount: list.length, error: '' });
+      const defs = list.map((t) => toToolDefinition(server.id, t));
+      SERVER_STATUS.set(server.id, { id: server.id, ok: true, toolCount: list.length, error: '', command: server.command, file: cfgFile });
       logLine('server=' + server.id + ' 接上 ' + list.length + ' 个工具');
+      const row = { id: server.id, ok: true, toolCount: list.length, error: '' };
+      if (onServer) { try { onServer(row, defs); } catch {} }
+      return { ...row, _defs: defs };
     } catch (e) {
       try { client.close() } catch { /* 关不掉也没关系 */ }
       LIVE.delete(server.id);
-      servers.push({ id: server.id, ok: false, toolCount: 0, error: String((e && e.message) || e) });
-      logLine('server=' + server.id + ' 连接失败：' + String((e && e.message) || e));
+      const errText = String((e && e.message) || e);
+      SERVER_STATUS.set(server.id, { id: server.id, ok: false, toolCount: 0, error: errText, command: server.command, file: cfgFile });
+      logLine('server=' + server.id + ' 连接失败：' + errText);
+      reportFixTicket({
+        source: 'mcp-connect',
+        file: cfgFile,
+        reason: 'server=' + server.id + ' 连接失败：' + errText,
+        detail: '命令：' + server.command + ' ' + (server.args || []).join(' '),
+      });
+      if (onServer) { try { onServer({ id: server.id, ok: false, toolCount: 0, error: errText }, []); } catch {} }
+      return { id: server.id, ok: false, toolCount: 0, error: errText };
     }
+  };
+  const results = await Promise.all(cfg.servers.map((s) => connectOne(s)));
+  const tools = [];
+  const servers = [];
+  for (const r of results) {
+    const { _defs, ...row } = r;
+    servers.push(row);
+    if (_defs) tools.push(..._defs);
   }
   return { tools, servers, error: '' };
 }
@@ -398,26 +600,32 @@ export async function loadMcpTools(opts) {
 /**
  * 连接 + 注册进工具表（server 启动时调一次）。
  * 动态 import tools.mjs 是为了避免 tools.mjs ↔ mcp.mjs 的循环依赖。
+ *
+ * 【1.1.111 改·逐台即时登记】不再等全部 server 跑完才登记：onServer 回调里
+ * 哪台先接上就先登记哪台的工具（registerOneServerTools），慢/失败的 server
+ * 不再拖住快的那台；失败那台的状态留在 SERVER_STATUS 里，提示词台面段与
+ * 报错工单都能读到。返回汇总形态与老版一致（server.mjs 启动日志照用）。
  */
 export async function loadAndRegisterMcpTools(opts) {
-  const r = await loadMcpTools(opts);
-  if (!r.tools.length) return r;
-  try {
-    const mod = await import('./tools.mjs');
-    if (typeof mod.registerExternalTools === 'function') mod.registerExternalTools(r.tools);
-    /* 三处登记缺一不可，否则会出现"配了用不上"：
-     *   tools.mjs     —— 可执行表 + 发给模型的 schema
-     *   features.mjs  —— isToolEnabled/enabledToolNames 的门（否则被判"关着"）
-     *   tool-deferral —— 不进存根化（否则第一次用要先 expand_tools 白跳一轮） */
-    const names = r.tools.map((t) => t.name);
-    const feat = await import('./features.mjs');
-    if (typeof feat.registerAlwaysOnToolNames === 'function') feat.registerAlwaysOnToolNames(names);
-    const defer = await import('./tool-deferral.mjs');
-    if (typeof defer.registerCoreToolNames === 'function') defer.registerCoreToolNames(names);
-  } catch (e) {
-    logLine('注册外部工具失败：' + String((e && e.message) || e));
+  const o = { ...(opts || {}) };
+  const outerOnServer = typeof o.onServer === 'function' ? o.onServer : null;
+  const allTools = [];
+  const allServers = [];
+  o.onServer = (row, defs) => {
+    allServers.push(row);
+    if (defs && defs.length) {
+      allTools.push(...defs);
+      registerOneServerTools(row.id, defs);
+    }
+    if (outerOnServer) { try { outerOnServer(row, defs); } catch {} }
+  };
+  const r = await loadMcpTools(o);
+  /* loadMcpTools 无 onServer 时的兜底（理论到不了）：有工具却没登记过就补登一次 */
+  if (r.tools && r.tools.length && !allTools.length) {
+    await registerOneServerTools('all', r.tools);
+    allTools.push(...r.tools);
   }
-  return r;
+  return { tools: allTools.length ? allTools : (r.tools || []), servers: allServers.length ? allServers : (r.servers || []), error: r.error || '' };
 }
 
 /** 退出时清理所有外部进程。 */

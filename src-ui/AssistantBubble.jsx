@@ -154,10 +154,20 @@ export default function AssistantBubble({ it, ask, streaming, modelBadge }) {
      *   · actionOwner（链尾，cont=true）：它满足 `it.cont`，得放行。 */
     if (it.actionMoved) return;
     if (it.cont && !it.actionOwner) return;
-    try { window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId)); } catch (e) {}
-    try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
-    try { window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []); } catch (e) {}
-    try { window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts); } catch (e) {}
+    /* 【1.1.111·存档条目】回复气泡的四个动作走存档分支（见 UserBubble 同段说明）；
+     * 重发不给存档条目（重发=回退+重问，存档条目没有真身轮次可重问）。 */
+    if (it.archived) {
+      const _a = { segId: it.segId, segLocal: it.segLocal, msgAt: it.ts, structured: it.structured };
+      try { window.attachArchRewind && window.attachArchRewind(w, _a); } catch (e) {}
+      try { window.attachArchEdit && window.attachArchEdit(w, _a, () => beginEdit(it.key, null, _a)); } catch (e) {}
+      try { window.attachArchBranchBtn && window.attachArchBranchBtn(w, _a); } catch (e) {}
+      try { window.attachArchDelBtn && window.attachArchDelBtn(w, _a); } catch (e) {}
+    } else {
+      try { window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId)); } catch (e) {}
+      try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
+      try { window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []); } catch (e) {}
+      try { window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts); } catch (e) {}
+    }
     /* 【2026-12-06 加·复制要拷整轮】
      * 不带第二个参数时，复制只读自己这条 div 里的 .bubble —— 多段轮的按钮
      * 现在挂在链尾，那样就只能拷到最后一段。items.js 收尾时把整轮正文汇总到
@@ -173,7 +183,7 @@ export default function AssistantBubble({ it, ask, streaming, modelBadge }) {
         Array.isArray(_cb) && _cb.length ? () => _cb.join('\n\n') : undefined,
         _aa.length ? () => _aa : undefined);
     } catch (e) {}
-  }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text]);
+  }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text, it.archived, it.segId, it.segLocal, it.structured]);
 
   /* 超过 4 万字的长回复折起来（阈值和原来一致；短回复一个字都不折） */
   useEffect(() => {

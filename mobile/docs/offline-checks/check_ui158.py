@@ -67,8 +67,8 @@ chk("未答仍恢复 interrupted", 'keep.put("interrupted", true);' in body_r an
 
 gradle_path = os.path.join(os.path.dirname(__file__), "..", "..", "app", "build.gradle")
 gradle = io.open(gradle_path, encoding="utf-8").read()
-chk("版本 1.1.110", "versionName '1.1.110'" in gradle)
-chk("版本码 133", "versionCode 134" in gradle)
+chk("版本 1.1.111", "versionName '1.1.111'" in gradle)
+chk("版本码 133", "versionCode 137" in gradle)
 
 print("")
 if fails:

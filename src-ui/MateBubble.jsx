@@ -24,16 +24,25 @@ export default function MateBubble({ it, ask }) {
     const w = wrap.current;
     if (!w) return;
     try { if (!w.querySelector('.msgTime') && window.attachTime) window.attachTime(w, it.ts); } catch (e) {}
-    try { window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId)); } catch (e) {}
-    try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
-    try { window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []); } catch (e) {}
-    try { window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts); } catch (e) {}
+    /* 【1.1.111·存档条目】与 UserBubble 同口径：四动作走存档分支，重发不给。 */
+    if (it.archived) {
+      const _a = { segId: it.segId, segLocal: it.segLocal, msgAt: it.ts, structured: it.structured };
+      try { window.attachArchRewind && window.attachArchRewind(w, _a); } catch (e) {}
+      try { window.attachArchEdit && window.attachArchEdit(w, _a, () => beginEdit(it.key, null, _a)); } catch (e) {}
+      try { window.attachArchBranchBtn && window.attachArchBranchBtn(w, _a); } catch (e) {}
+      try { window.attachArchDelBtn && window.attachArchDelBtn(w, _a); } catch (e) {}
+    } else {
+      try { window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId)); } catch (e) {}
+      try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
+      try { window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []); } catch (e) {}
+      try { window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts); } catch (e) {}
+    }
     /* 【2026-12-28 加·复制带附件】与 UserBubble 同口径：把本条 it.atts 递给复制按钮。 */
     try {
       const _ma = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
       window.attachCopyBtn && window.attachCopyBtn(w, undefined, _ma.length ? () => _ma : undefined);
     } catch (e) {}
-  }, [it.rewindId, it.ts, it.key, ask && ask.at, ask && ask.text]);
+  }, [it.rewindId, it.ts, it.key, ask && ask.at, ask && ask.text, it.archived, it.segId, it.segLocal, it.structured]);
 
   /* 她发的文件（A2 收编）：由 items.js 直出成独立条目，不再往气泡上挂。 */
 

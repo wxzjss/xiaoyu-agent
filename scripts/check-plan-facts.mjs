@@ -69,7 +69,6 @@ const NEW_MARKERS = ['待建', '新建', '已建'];
  */
 const PENDING_KNOWN = new Set([
   'check-truncated-toolcall.mjs',   // P1-1
-  'check-repeat-guard.mjs',         // P1-3
   'check-journal-append.mjs',       // P1-5
   'check-tool-self-desc.mjs',       // P1-6
   'check-compress-budget.mjs',      // P1-7

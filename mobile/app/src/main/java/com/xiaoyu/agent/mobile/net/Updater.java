@@ -83,6 +83,98 @@ public final class Updater {
             "https://github.com/" + REPO + "/releases/latest",
     };
 
+    /**
+     * 【1.1.111 加·渠道速度记忆】
+     *
+     * 主人原话：「不能按速度快慢排序吗？速度快的先检查，检查到了就不用速度慢的通道，
+     * 如果没检查到、后面的通道检查到了，那下次就先用那个通道。」
+     * 以前 check() 固定顺序挨个问完五个渠道才认（最坏约 75 秒），哪怕第一个就查到了。
+     * 现在每个渠道记 EMA 近似耗时（SharedPreferences，跨重启保留），每次按速度升序问、
+     * 问到第一个可用版本立即停；命中记速度排第一，失败加倍往后降。无记录用默认表顺序。
+     * 下载镜像 MIRROR_PREFIX 同理：上次下得最快的下次先试。
+     */
+    private static final String PREF_CHAN = "updChanScores";
+
+    private static String chanKey(String ch) {
+        if (ch == null) return "x";
+        if ("api".equals(ch)) return "api";
+        if (ch.contains("ghfast.top")) return "dl_ghfast";
+        if (ch.contains("gh-proxy.com") && ch.contains("api.github.com")) return "proxy_api";
+        if (ch.contains("gh-proxy.com")) return "proxy_web";
+        if (ch.contains("ghproxy.net")) return "ghnet_web";
+        if (ch.contains("github.com") && ch.contains("/releases/latest")) return "web";
+        return "x" + Math.abs(ch.hashCode());
+    }
+
+    private static String dlChanKey(String prefix) {
+        if (prefix == null || prefix.isEmpty()) return "dl_direct";
+        if (prefix.contains("ghfast.top")) return "dl_ghfast";
+        if (prefix.contains("gh-proxy.com")) return "dl_proxy";
+        if (prefix.contains("ghproxy.net")) return "dl_ghnet";
+        return "dl_x";
+    }
+
+    private double chanMs(String key) {
+        try {
+            double v = host.getSharedPreferences(PREF_CHAN, Activity.MODE_PRIVATE)
+                    .getFloat(key, -1f);
+            return v > 0 ? v : Double.POSITIVE_INFINITY;
+        } catch (Throwable t) {
+            return Double.POSITIVE_INFINITY;
+        }
+    }
+
+    private void chanOk(String key, double ms) {
+        try {
+            android.content.SharedPreferences sp = host.getSharedPreferences(PREF_CHAN, Activity.MODE_PRIVATE);
+            float prev = sp.getFloat(key, -1f);
+            float next = (prev > 0 && ms > 0) ? (prev * 0.5f + (float) ms * 0.5f)
+                    : (float) (ms > 0 ? ms : 4000);
+            sp.edit().putFloat(key, next).putInt(key + "_fail", 0).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void chanFail(String key) {
+        try {
+            android.content.SharedPreferences sp = host.getSharedPreferences(PREF_CHAN, Activity.MODE_PRIVATE);
+            float prev = sp.getFloat(key, -1f);
+            float base = prev > 0 ? prev : 8000f;
+            float next = Math.min(base * 2f, 120000f);
+            int fails = sp.getInt(key + "_fail", 0) + 1;
+            sp.edit().putFloat(key, next).putInt(key + "_fail", fails).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 按历史速度升序排渠道；无记录排在有记录后、保持原相对顺序（稳定排序）。 */
+    private java.util.List<String> orderedChannels() {
+        java.util.List<String> list = new java.util.ArrayList<>();
+        java.util.Collections.addAll(list, CHECK_CHANNELS);
+        java.util.Collections.sort(list, (a, b) -> {
+            double ma = chanMs(chanKey(a)), mb = chanMs(chanKey(b));
+            int c = Double.compare(ma, mb);
+            if (c != 0) return c;
+            return Integer.compare(java.util.Arrays.asList(CHECK_CHANNELS).indexOf(a),
+                    java.util.Arrays.asList(CHECK_CHANNELS).indexOf(b));
+        });
+        return list;
+    }
+
+    /** 下载镜像按历史速度排：上次下得最快的排最前。 */
+    private String[] orderedMirrors() {
+        java.util.List<String> list = new java.util.ArrayList<>();
+        java.util.Collections.addAll(list, MIRROR_PREFIX);
+        java.util.Collections.sort(list, (a, b) -> {
+            double ma = chanMs(dlChanKey(a)), mb = chanMs(dlChanKey(b));
+            int c = Double.compare(ma, mb);
+            if (c != 0) return c;
+            return Integer.compare(java.util.Arrays.asList(MIRROR_PREFIX).indexOf(a),
+                    java.util.Arrays.asList(MIRROR_PREFIX).indexOf(b));
+        });
+        return list.toArray(new String[0]);
+    }
+
     private static final int NET_TIMEOUT = 15000;
     /** APK 上限 80MB：再大就不是我们这个壳了，防呆。 */
     private static final long MAX_APK = 80L * 1024 * 1024;
@@ -142,8 +234,11 @@ public final class Updater {
         String bestRemote = "";
         StringBuilder errs = new StringBuilder();
         Exception lastErr = null;
-        for (String ch : CHECK_CHANNELS) {
+        // 【1.1.111】按速度排序、问到即停：第一个给出版本号的渠道就认（不再等其余渠道问完对账）。
+        // 命中记速度（下次排第一），失败记惩罚往后降；全挂才拼错因报失败。
+        for (String ch : orderedChannels()) {
             String got = "";
+            long t0 = System.currentTimeMillis();
             try {
                 if ("api".equals(ch)) {
                     String json = httpGet(API_LATEST, 60000);
@@ -157,21 +252,21 @@ public final class Updater {
                     got = o.optString("tag_name", "");
                 }
             } catch (Exception e) {
+                chanFail(chanKey(ch));
                 lastErr = e;
                 if (errs.length() > 0) errs.append("；");
                 errs.append(channelName(ch)).append(":").append(brief(e));
                 continue;
             }
             if (got == null || got.isEmpty()) {
+                chanFail(chanKey(ch));
                 if (errs.length() > 0) errs.append("；");
                 errs.append(channelName(ch)).append(":没拿到版本号");
                 continue;
             }
-            got = got.replaceFirst("(?i)^v", "");
-            /* 多渠道对账：取最大的版本号（compare 按段比数字）。 */
-            if (bestRemote.isEmpty() || compare(got, bestRemote) > 0) {
-                bestRemote = got;
-            }
+            chanOk(chanKey(ch), Math.max(1, System.currentTimeMillis() - t0));
+            bestRemote = got.replaceFirst("(?i)^v", "");
+            break;
         }
         if (bestRemote.isEmpty()) {
             info.message = "检查失败：所有渠道都没查到（" + (errs.length() > 0 ? errs.toString() : brief(lastErr)) + "）";
@@ -257,8 +352,10 @@ public final class Updater {
         File out = new File(dir, asset);
 
         Exception last = null;
-        for (String prefix : MIRROR_PREFIX) {
+        // 【1.1.111】镜像按历史速度排序：上次下得最快的先试，下成记速度、下挂降级
+        for (String prefix : orderedMirrors()) {
             String url = prefix + urlPath;
+            long t0 = System.currentTimeMillis();
             try {
                 fetchToFile(url, out, progress);
                 if (out.length() <= 0) throw new Exception("下到 0 字节");
@@ -268,8 +365,10 @@ public final class Updater {
                  * 大小校验只能防截断，真正防"下错东西"的是包名 + 签名，见 verify()。 */
                 verify(out);
                 info.apk = out;
+                chanOk(dlChanKey(prefix), Math.max(1, System.currentTimeMillis() - t0));
                 return out;
             } catch (Exception e) {
+                chanFail(dlChanKey(prefix));
                 last = e;
                 try {
                     //noinspection ResultOfMethodCallIgnored

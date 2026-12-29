@@ -15,9 +15,17 @@
 //      且不含实测 DNS 死掉的 ghfast.top 检查口（它在下载表原位不动）。
 //
 // 跑法：node scripts/check-update-channels.mjs
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+
+// 【严检修】latestRelease 会按渠道速度记忆落盘 .state/update-channels.json；本门禁
+// 的桩 fetch 会给真渠道名记下假耗时（实测 120000 超时分、失败计数）。必须在任何
+// 产品模块加载前把 MINI_AGENT_DATA 指到临时目录隔离（产品 import 在下方动态 import）。
+if (!process.env.MINI_AGENT_DATA) {
+  process.env.MINI_AGENT_DATA = mkdtempSync(join(tmpdir(), 'xy-check-chan-'));
+}
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 let pass = 0, fail = 0;
@@ -114,8 +122,8 @@ ok('桌面含 gh-proxy 网页', /gh-proxy\.com.*releases\/latest/.test(desk));
 ok('桌面含 ghproxy.net 网页', /ghproxy\.net.*releases\/latest/.test(desk));
 ok('桌面含 GitHub 网页兜底', /github\.com.*releases\/latest/.test(desk));
 ok('桌面检查表不含 ghfast 检查口', !/ghfast\.top\/`?\$\{API_LATEST\}/.test(desk) && !desk.includes('ghfast.top/' + '${API_LATEST}'));
-ok('桌面下载表 MIRRORS 仍含 ghfast 第一', /const MIRRORS = \[\s*\(u\) => 'https:\/\/ghfast\.top\/'/.test(desk));
-ok('桌面 latestRelease 遍历每渠道', /for \(const ch of CHECK_CHANNELS\)/.test(desk));
+ok('桌面下载镜像默认序仍 ghfast 第一（1.1.111 起按速度排序、无记录保默认序）', desk.includes("name: '镜像ghfast'") && desk.indexOf("name: '镜像ghfast'") < desk.indexOf("name: '镜像gh-proxy'"));
+ok('桌面 latestRelease 遍历渠道（1.1.111：按速度排序后遍历）', /for \(const ch of ordered\)/.test(desk) && desk.includes('orderChannels'));
 ok('桌面网页渠道抠 /tag/', desk.includes('/tag/'));
 ok('桌面 webOnly 如实报拿不到附件', desk.includes('拿不到附件清单'));
 ok('updater.mjs 下载前拦 webOnly', deskUp.includes('rel.webOnly') && deskUp.includes('拿不到附件'));

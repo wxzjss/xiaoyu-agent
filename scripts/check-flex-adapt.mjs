@@ -91,92 +91,14 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
     && /(改测试|删断言|伪造|\.skip)/.test(src));
 }
 
-/* ═══════════════ 4. repeat-guard（1.1.69 重做版）：单本账 + 三规则，近似磨能认出来 ═══════════════ */
+/* ═══════════════ 4. 重复守卫整道已删（反向守，1.1.111） ═══════════════ */
 {
-  const src = read('src/harness/repeat-guard.mjs');
-  /* 4a. 近似判定仍在（规则三·失败近似磨用 Dice 相似度），但不再是独立的「近似循环道」，
-   *     它是统一 checkBeforeCall 里的三条规则之一。 */
-  t.ok('4a. 有「近似」判定（Dice 相似度在规则三里）',
-    /NEAR_RATIO/.test(src) && /diceSimilarity/.test(src));
-
-  /* 4b. 反向保护（新口径）：同参第 2 次不许拦（正常重试/改完再读核对），
-   *     第 3 次才拦 —— SAME_KEY_LIMIT 必须 = 2。旧 [3,5,8] 阈值点已随四道判据全删。 */
-  t.ok('4b. SAME_KEY_LIMIT=2（第 2 次放行、第 3 次拦；旧阈值点 [3,5,8] 已删）',
-    /SAME_KEY_LIMIT\s*=\s*2/.test(src));
-
-  /* 4c. 【1.1.69】统一拦单次：三条规则命中都是同一动作（blocked + 合成配对结果），
-   *     例外只剩 watch_worker 一个（等回执是本职）；plan 不再豁免（写动作走状态变更解冻）。 */
-  t.ok('4c. 统一拦单次且例外只剩 watch_worker（plan 走状态变更解冻）',
-    /BLOCK_EXEMPT/.test(src) && /watch_worker/.test(src) && /blocked/.test(src)
-      && !/REPEAT_BLOCK_EXEMPT/.test(src));
+  const agentCode = read('src/agent.mjs');
+  t.ok('4. repeat-guard 模块已删、agent 无 checkBeforeCall 接线',
+    !fs.existsSync(path.join(ROOT, 'src', 'harness', 'repeat-guard.mjs'))
+    && !/checkBeforeCall/.test(agentCode));
 }
 
-/* ═══════════════ 4d. 近似检测动态实跑（真调，验「改一点点再试」抓得住） ═══════════════ */
-{
-  let rg;
-  try {
-    rg = await import('../src/harness/repeat-guard.mjs?b=' + Date.now());
-  } catch (e) {
-    t.skip('4d. 近似检测实跑', e.message);
-  }
-  if (rg) {
-    const { checkBeforeCall, noteResult, resetRepeat } = rg;
-    /* 真跑一笔：先判定（放行才算真跑）→ 记账。返回判定（null=放行）。 */
-    const run = (sid, tool, args, out, ok) => {
-      const r = checkBeforeCall(sid, tool, args);
-      if (!r || !r.blocked) noteResult(sid, tool, args, out, ok);
-      return r;
-    };
-    /* 模拟真实病灶：拿命令拼路径，每次改一点点（变量名/引号/目录名微调），
-     * 但「用命令读一个 json」这件事没变，每次都失败 —— 这正是磨下去的样子。
-     * ⚠️ 新规则三要求「连败 ≥2 次 + 本次与上次近似」才拦：前 2 次失败放行，第 3 次拦。 */
-    resetRepeat();
-    const cmds = [
-      '{"command":"cat $HOME/AppData/settings.json"}',
-      '{"command":"cat $HOME/AppData/settings1.json"}',
-      '{"command":"cat $HOME/AppData/settings2.json"}',
-    ];
-    const rs = cmds.map((c) => run('near-sid', 'run_command', c, 'ERROR: 找不到文件', false));
-    t.ok('4d. 「改一点点再试」连败后第 3 次被拦（规则三 failNear）',
-      rs[0] === null && rs[1] === null && !!rs[2] && rs[2].blocked === true && rs[2].rule === 'failNear',
-      JSON.stringify(rs.map((r) => ({ rule: r && r.rule }))));
-
-    /* 4e. 但「真的在干不同的事」不许误报 —— 三条完全不同的命令 */
-    resetRepeat();
-    const diff = [
-      '{"command":"git status"}',
-      '{"command":"node --version"}',
-      '{"command":"ls -la /d/小鱼Agent/src"}',
-    ].map((c) => run('diff-sid', 'run_command', c, 'ERROR: 失败', false));
-    t.ok('4e. 三条不相干的命令不误报', diff.every((r) => r === null),
-      JSON.stringify(diff.map((r) => r && r.rule)));
-
-    /* 4e2 ⚠️ 最关键的防误报：**批量读不同文件、且每次都成功** —— 绝不许报。
-     *     这条就是 `check-repeat-guard` 第 1g 条那个场景，也是这个功能最容易翻车的地方。 */
-    resetRepeat();
-    const batch = ['a.txt', 'b.txt', 'c.txt', 'd.txt'].map((f) =>
-      run('batch-sid', 'read_file', JSON.stringify({ path: f }), '文件 ' + f + ' 的独特内容词条各不相同', true));
-    t.ok('4e2. 批量读不同文件且都成功 → 一次都不许报（防噪音）',
-      batch.every((r) => r === null), JSON.stringify(batch.map((r) => r && r.rule)));
-
-    /* 4f. 换工具就断链（近似链按工具分条；她真的换了路，不该继续说她在磨） */
-    resetRepeat();
-    run('mix-sid', 'run_command', '{"command":"cat a.json"}', 'ERROR: 失败', false);
-    run('mix-sid', 'run_command', '{"command":"cat b.json"}', 'ERROR: 失败', false);
-    const mixed = run('mix-sid', 'read_file', '{"path":"a.json"}', '文件内容某某干活中', true);
-    t.ok('4f. 换了工具就断链（真换路不算打转）', mixed === null,
-      JSON.stringify({ rule: mixed && mixed.rule }));
-
-    /* 4g. 拦下时的提示也必须是一次性的（不攒历史）：_internal + _dropRetryHint */
-    resetRepeat();
-    run('once-sid', 'run_command', '{"command":"cat a.json"}', 'ERROR: 失败', false);
-    run('once-sid', 'run_command', '{"command":"cat b.json"}', 'ERROR: 失败', false);
-    const once = run('once-sid', 'run_command', '{"command":"cat c.json"}', 'ERROR: 失败', false);
-    t.ok('4g. 拦下提示带 _internal + _dropRetryHint（一次性，不进历史）',
-      !!(once && once.message && once.message._internal === true && once.message._dropRetryHint === true));
-    resetRepeat();
-  }
-}
 
 /* ═══════════════ 5. plan replan：不删步骤、必须带原因（红线） ═══════════════ */
 {

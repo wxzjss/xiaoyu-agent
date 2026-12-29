@@ -125,33 +125,12 @@ export const TOOL_MAX_MS = msOr(process.env.TOOL_MAX_TIMEOUT_MS, 30 * 60 * 1000,
  */
 export const TOOL_NOTICE_MS = msOr(process.env.TOOL_NOTICE_TIMEOUT_MS, 10 * 60 * 1000, DEADLINE_TEST_MODE ? 100 : 30 * 1000, 'TOOL_NOTICE_TIMEOUT_MS');
 
-/** 整轮允许的最长静默（默认 60 分钟，最少给 10 分钟）—— 这个管「完全不动」（哑转闸 2026-10-29 已删） */
 /**
- * 整轮静默上限（这一轮里一直没有任何事件）。
- *
- * 【2026-11-08 改·60 分钟 → 5 分钟，而且这次真的有人用它】
- *
- * 这个常量以前只是躺在表里：`harness/recovery.mjs` 的 DEADLINES 引了一下，
- * **没有任何代码真的按它去判**。所以卡住的轮次可以挂到天荒地老 ——
- * 实测三个会话同时卡着、events 不动、会话文件十几分钟不写，界面一直显示「正在跑」。
- *
- * 现在由 `harness/turn-watchdog.mjs` 真正执行它：
- * 整轮静默超过这个数就掐；正在等工具的那段时间另算（TOOL_MAX_MS + 1 分钟），
- * 因为工具本来就允许跑很久。
- *
- * 【2026-11-08 再改·5 分钟 → 12 分钟，而且「等模型」另立一档】
- *
- * 5 分钟这条线是照「界面卡住」定的，可它把**正在正常思考**也算进去了：
- * 只要上游在思考阶段不吐字，事件流就不动，5 分钟一到照样掐。
- * 主人凌晨那六个被掐的会话，全都是这么死的。
- *
- * 现在分三档（见 turn-watchdog 的 pickLimit）：
- *   · 最后一条事件是模型吐字 → 用 LLM_IDLE_MS + 1 分钟（等模型，本来就该由 LLM 层管）
- *   · 最后一条是 tool_start     → 用 TOOL_MAX_MS + 1 分钟（工具允许跑很久）
- *   · 其余（真·什么都不在等）  → 用这个 12 分钟
- * 只有第三档才是「真空转」，那才是真卡死，12 分钟已经够狠了。
+ * 【1.1.111 删·整轮静默上限 TURN_IDLE_MAX_MS】
+ * 原由 harness/turn-watchdog.mjs 按「整轮静默多久掐轮」执行；主人判定判空转误杀正常长思考，
+ * 看门狗模块连同本常量整道拆除。真卡死由 LLM_IDLE_MS（等模型 8 分钟）、TOOL_MAX_MS（单工具
+ * 30 分钟）、agent.mjs 的 TURN_WALL_LIMIT_MS（整轮 3 小时）三道兜底，与猜空转无关。
  */
-export const TURN_IDLE_MAX_MS = msOr(process.env.TURN_IDLE_MAX_MS, 12 * 60 * 1000, DEADLINE_TEST_MODE ? 1 : 30 * 1000, 'TURN_IDLE_MAX_MS');
 
 function fmtMins(ms) {
   const m = ms / 60000;
@@ -242,7 +221,7 @@ export function withTimeout(work, ms, opts = {}) {
  * 读流的地方每收到一块就 watch.beat()。
  */
 export class StallWatch {
-  constructor(limitMs = TURN_IDLE_MAX_MS) {
+  constructor(limitMs = LLM_IDLE_MS) {
     this.limitMs = limitMs;
     this.lastAt = Date.now();
     this.lastWhat = '开跑';

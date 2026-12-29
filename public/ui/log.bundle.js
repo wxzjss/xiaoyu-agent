@@ -7296,24 +7296,30 @@
     applyLiveDelta: () => applyLiveDelta,
     beginEdit: () => beginEdit,
     bump: () => bump,
+    compressingSeq: () => compressingSeq,
     dropPending: () => dropPending,
     dropPendingByText: () => dropPendingByText,
     dropPendingForScreen: () => dropPendingForScreen,
     endEdit: () => endEdit,
+    forgetUnlocked: () => forgetUnlocked,
     getEdit: () => getEdit,
     getSnapshot: () => getSnapshot,
     getVersion: () => getVersion,
     getWindowStart: () => getWindowStart,
+    isCompressing: () => isCompressing,
     isWindowTouched: () => isWindowTouched,
     notify: () => notify,
     openMap: () => openMap,
     pushNote: () => pushNote,
     pushPendingUser: () => pushPendingUser,
+    setCompressing: () => setCompressing,
     setHistory: () => setHistory,
     setLive: () => setLive,
     setPendingRewind: () => setPendingRewind,
     setWindowStart: () => setWindowStart,
-    subscribe: () => subscribe
+    subscribe: () => subscribe,
+    unlockSegment: () => unlockSegment,
+    unlockedSegs: () => unlockedSegs
   });
   var listeners = /* @__PURE__ */ new Set();
   var version = 0;
@@ -7381,13 +7387,89 @@
     return false;
   }
   var histWin = /* @__PURE__ */ new Map();
+  var archUnlocked = /* @__PURE__ */ new Map();
+  var compState = /* @__PURE__ */ new Map();
+  var _compSeq = 0;
+  function setCompressing(sid, on) {
+    const _sid = String(sid || "") || effectiveSid();
+    if (!_sid) return;
+    const cur = compState.get(_sid) || { on: false, timer: 0 };
+    if (cur.timer) {
+      try {
+        clearTimeout(cur.timer);
+      } catch (e) {
+      }
+      cur.timer = 0;
+    }
+    cur.on = !!on;
+    if (on) {
+      cur.timer = setTimeout(() => {
+        const c = compState.get(_sid);
+        if (c && c.on) {
+          c.on = false;
+          bump();
+        }
+      }, 12e4);
+    }
+    compState.set(_sid, cur);
+    bump();
+  }
+  function isCompressing(sid) {
+    const c = compState.get(String(sid || "") || effectiveSid());
+    return !!(c && c.on);
+  }
+  function compressingSeq() {
+    return _compSeq;
+  }
+  function unlockedFor(sid) {
+    const st = archUnlocked.get(String(sid || ""));
+    return st && Array.isArray(st.turns) ? st.turns : [];
+  }
+  function unlockedSegs(sid) {
+    const st = archUnlocked.get(String(sid || ""));
+    return st && Array.isArray(st.segs) ? st.segs.slice() : [];
+  }
+  async function unlockSegment(sid, segId) {
+    const _sid = String(sid || "") || effectiveSid();
+    const _seg = String(segId || "");
+    if (!_sid || !_seg) return { ok: false, error: "\u6CA1\u6709\u53EF\u89E3\u9501\u7684\u6BB5\u53F7" };
+    let st = archUnlocked.get(_sid);
+    if (!st) {
+      st = { segs: [], turns: [], loadingSeg: null };
+      archUnlocked.set(_sid, st);
+    }
+    if (st.segs.includes(_seg) || st.loadingSeg === _seg) return { ok: false, error: "\u8FD9\u4E00\u6BB5\u5DF2\u7ECF\u5728\u770B\u5566" };
+    if (st.loadingSeg) return { ok: false, error: "\u6B63\u5728\u62C9\u4E0A\u4E00\u6BB5\uFF0C\u7A0D\u7B49\u4E00\u4E0B" };
+    st.loadingSeg = _seg;
+    try {
+      const r = await fetch("/api/csum-turns?sid=" + encodeURIComponent(_sid) + "&seg=" + encodeURIComponent(_seg)).then((x) => x.json()).catch(() => null);
+      if (!r || !r.ok) {
+        st.loadingSeg = null;
+        return { ok: false, error: r && r.error || "\u62C9\u4E0D\u5230\u8FD9\u4E00\u6BB5\u5B58\u6863" };
+      }
+      const turns = Array.isArray(r.turns) ? r.turns : [];
+      if (!st.segs.includes(_seg)) st.segs.push(_seg);
+      st.turns = turns.concat(st.turns);
+      st.loadingSeg = null;
+      bump();
+      return { ok: true, seg: _seg, count: turns.length, structured: r.structured !== false };
+    } catch (e) {
+      st.loadingSeg = null;
+      return { ok: false, error: String(e && e.message || e) };
+    }
+  }
+  function forgetUnlocked(sid) {
+    const _sid = String(sid || "") || effectiveSid();
+    if (archUnlocked.delete(_sid)) bump();
+  }
   var seq = 0;
   var edit = null;
-  function beginEdit(key, at) {
+  function beginEdit(key, at, arch) {
     edit = {
       key: String(key || ""),
       at: Number.isFinite(Number(at)) ? Number(at) : null,
-      sid: screenSid()
+      sid: screenSid(),
+      arch: arch && arch.segId && Number.isFinite(Number(arch.segLocal)) ? { segId: String(arch.segId), segLocal: Number(arch.segLocal) } : null
     };
     bump();
   }
@@ -7456,7 +7538,23 @@
       /* 只画本屏的乐观气泡 —— 别的会话的账不属于这一屏（串消息根治） */
       pendingUser: pendingUser.filter((p) => !p.sid || p.sid === _eff),
       notes,
-      windowStart: histWin.get(_eff) || 0
+      windowStart: histWin.get(_eff) || 0,
+      /* 【1.1.111】触顶解锁的存档段 turns（本屏的，只画不进上下文；见 unlockedFor） */
+      archTurns: (() => {
+        try {
+          return unlockedFor(_eff);
+        } catch {
+          return [];
+        }
+      })(),
+      /* 【1.1.111】正在压缩上下文（WorkBuddy 同款提示；灭点在 index.html 的 compressed/done/aborted） */
+      compressing: (() => {
+        try {
+          return isCompressing(_eff);
+        } catch {
+          return false;
+        }
+      })()
     };
   }
   var liveCache = /* @__PURE__ */ new Map();
@@ -7567,6 +7665,7 @@
     if (changedScreen) {
       histWin.delete(_sid);
       histTouched.delete(_sid);
+      archUnlocked.delete(_sid);
       edit = null;
     }
     bump();
@@ -7852,7 +7951,33 @@
           }
           if (tts >= createdAt + TS_SLACK) newer = true;
         }
-        if (anyTs) return !(hit || newer);
+        if (anyTs && (hit || newer)) return false;
+        if (anyTs && !hit && !newer) {
+          try {
+            const _stT = logState();
+            const _lvT = _stT && _stT.live;
+            const _endedT = _lvT && (_lvT.running === false || _lvT.done === true) && _lvT.awaitingHistory !== true;
+            if (!_endedT) return true;
+          } catch {
+            return true;
+          }
+        }
+      }
+      try {
+        const _st2 = logState();
+        const _lv2 = _st2 && _st2.live;
+        const _ended2 = _lv2 && (_lv2.running === false || _lv2.done === true) && _lv2.awaitingHistory !== true;
+        if (_ended2 && arr.length) {
+          const _pl2 = Number(p.pushLen);
+          const _from2 = Number.isFinite(_pl2) && _pl2 >= 0 ? _pl2 : 0;
+          for (let i = _from2; i < arr.length; i++) {
+            const t = arr[i];
+            if (!t || t.role !== "user" || isSysUserText(t.text)) continue;
+            const tt = nz(t);
+            if (tt && (tt === n || tt.endsWith(n) || n.endsWith(tt))) return false;
+          }
+        }
+      } catch {
       }
       if (lastUserText && (lastUserText === n || lastUserText.endsWith(n))) return false;
       if (texts.some((t) => t === n || t.endsWith(n))) return false;
@@ -7907,6 +8032,34 @@
     setWindowStart,
     getWindowStart,
     isWindowTouched,
+    unlockSegment,
+    unlockedSegs,
+    forgetUnlocked,
+    /* 【1.1.111·正在压缩上下文】index.html 的 SSE 在 compressing/compressed 事件上开关这盏灯 */
+    setCompressing,
+    isCompressing,
+    /* 【1.1.111】存档条目被服务端改完（编辑/删除/回退/分支）后前端统一收口：
+     * 清本屏解锁账 + 拉盘上最新历史重画（对标 EditArea.refreshHistory 的口径）。
+     * 单纯「解锁看过」绝不走这里——只有点回退/删除/编辑/分支才动数据。 */
+    refreshAfterArchiveOp: async () => {
+      try {
+        forgetUnlocked(effectiveSid());
+      } catch {
+      }
+      try {
+        const sid = effectiveSid();
+        const r = await fetch("/api/sessions/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: sid })
+        }).then((x) => x.json()).catch(() => null);
+        if (r && r.session && Array.isArray(r.session.turns) && typeof window.renderTurns === "function" && String(effectiveSid()) === sid) {
+          window.turnsInFlight && window.turnsInFlight.delete && window.turnsInFlight.delete(sid);
+          window.renderTurns(r.session.turns, { force: true, noCarry: true });
+        }
+      } catch (e) {
+      }
+    },
     beginEdit,
     endEdit,
     getEdit
@@ -8009,7 +8162,61 @@
     if (turn.csum) {
       const _ct = String(turn.text || "");
       if (!_ct && !turn.seg) return out;
-      out.push({ kind: "csum", key: "t-" + abs + "-csum", text: _ct, seg: String(turn.seg || ""), isLive: false });
+      out.push({ kind: "csum", key: "t-" + abs + "-csum", text: _ct, seg: String(turn.seg || ""), isLive: false, hasArchive: String(turn.hasArchive || turn.seg || ""), rewindId: numOrNull(turn.rewindId) });
+      return out;
+    }
+    if (turn.archived) {
+      const akey = "a-" + String(turn.segId || "x") + "-" + Number(turn.segLocal);
+      const _common = {
+        archived: true,
+        segId: String(turn.segId || ""),
+        segLocal: Number.isFinite(Number(turn.segLocal)) ? Number(turn.segLocal) : null,
+        msgAt: numOrNull(turn.msgAt) != null ? Number(turn.msgAt) : null,
+        structured: turn.structured !== false,
+        ts: numOrNull(turn.ts),
+        isLive: false
+      };
+      if (turn.role === "user") {
+        const who = String(turn.who || "");
+        const isMate = Boolean(who) && who !== "\u4E3B\u4EBA";
+        out.push({ ..._common, kind: isMate ? "mate" : "user", key: akey, text: String(turn.text || ""), bubbles: hasText(turn.text) ? [String(turn.text || "")] : [], atts: [], who, tag: "", rewindId: null });
+        return out;
+      }
+      if (turn.role === "assistant") {
+        const _tools = Array.isArray(turn.tools) ? turn.tools : [];
+        const _text = String(turn.text || "");
+        const _reasoning = String(turn.reasoning || "");
+        if (hasText(_reasoning) && !hasText(_text)) {
+          out.push({ kind: "think", key: akey + "-th", text: _reasoning, running: false, isLive: false });
+        }
+        if (hasText(_text)) {
+          out.push({ ..._common, kind: turn.whale ? "mate" : "assistant", key: akey, bubbles: [_text], text: _text, who: String(turn.who || turn.whale || ""), whale: turn.whale || void 0, reasoning: _reasoning, rewindId: null, cont: false });
+        }
+        for (let _ti = 0; _ti < _tools.length; _ti++) {
+          const _t = _tools[_ti] || {};
+          if (String(_t.name || "") === "compress") continue;
+          out.push({
+            kind: "tool",
+            key: akey + "-tl" + _ti,
+            id: String(_t.id || ""),
+            name: String(_t.name || ""),
+            args: _t.args,
+            /* csum-turns 的 tools 不带 ok（存档投影只给 name/args/output）→ 缺省按已完成画，
+             * 只有明确 false 才画失败；绝不当「中断」误导主人。 */
+            status: _t.ok === false ? "err" : _t.ok === null ? "stopped" : "ok",
+            output: typeof _t.output === "string" || _t.output == null ? String(_t.output ?? "") : (() => {
+              try {
+                return JSON.stringify(_t.output);
+              } catch (e) {
+                return String(_t.output);
+              }
+            })(),
+            ms: Number(_t.ms) || 0,
+            isLive: false
+          });
+        }
+        return out;
+      }
       return out;
     }
     if (turn.role === "system" || turn.context || turn.sysNote) return out;
@@ -8067,24 +8274,6 @@
       }
     } else if (hasText(text) || outs.length) {
       if (turn._process === true || turn.process === true) {
-        if (hasText(text)) {
-          out.push({
-            kind: "assistant",
-            key,
-            who: String(turn.who || "").trim() || mainAgentName(),
-            bubbles: [text],
-            reasoning: _attachReasoning,
-            /* 有正文时挂在这里；没正文时思考走独立 think 条 */
-            rewindId: numOrNull(turn.rewindId),
-            ts: numOrNull(turn.ts),
-            edited: Boolean(turn.edited),
-            cont: false,
-            usage: turn.usage || null,
-            model: String(turn.usage && turn.usage.model || ""),
-            replyChars: String(text || "").length,
-            userChars: Number(userChars) || 0
-          });
-        }
       } else if (hasText(text)) {
         out.push({
           kind: "assistant",
@@ -8197,20 +8386,6 @@
         if (!visibleText(it.t)) continue;
         if (/^\s*【压缩记忆[·・]/.test(String(it.t || ""))) continue;
         if (it.process === true || it._process === true) {
-          if (visibleText(it.t)) {
-            out.push({
-              kind: "assistant",
-              key,
-              who: speaker,
-              bubbles: [String(it.t || "")],
-              reasoning: _takeThink(it.reasoning),
-              rewindId: null,
-              ts: T,
-              edited: false,
-              cont: false,
-              isLive: true
-            });
-          }
           continue;
         }
         out.push({
@@ -8448,6 +8623,7 @@
     const showLive = running || awaitingHistory;
     const all = showLive && liveItems.length ? trimTurnsForLive(snap.turns, { hasPending: _hasPending, pendingLanded: _pendingLanded, startedAt: Number(snap.live?.startedAt) || 0, liveTurnIndex: _liveTurnIndex }) : snap.turns;
     const sid = snap.sid;
+    const _archTurns = Array.isArray(snap.archTurns) ? snap.archTurns : [];
     let start = Number(getWindowStart(sid)) || 0;
     if (!isWindowTouched(sid)) start = Math.max(0, all.length - WINDOW);
     start = Math.max(0, Math.min(start, all.length));
@@ -8588,7 +8764,27 @@
       _head.actionMoved = true;
     }
     const _liveEnded = snap.live?.running === false && !awaitingHistory;
-    const pend = _liveEnded || _pendingLanded ? [] : (snap.pendingUser || []).map((p) => ({
+    const _pendLandedHist = (() => {
+      try {
+        const _t = Array.isArray(snap.turns) ? snap.turns : [];
+        const _pl = (snap.pendingUser || [])[0] ? Number((snap.pendingUser || [])[0].pushLen) : NaN;
+        const _from = Number.isFinite(_pl) && _pl >= 0 ? _pl : 0;
+        const _norm2 = (x) => String(x == null ? "" : x).replace(/\s+/g, "");
+        const _mine = (snap.pendingUser || []).map((p) => _norm2(p && p.text)).filter(Boolean);
+        if (!_mine.length) return false;
+        for (let _i = _from; _i < _t.length; _i++) {
+          const _tm = _t[_i];
+          if (!_tm || _tm.role !== "user") continue;
+          const _tt = _norm2(_tm.text);
+          if (!_tt) continue;
+          if (_mine.some((n) => _tt === n || _tt.endsWith(n) || n.endsWith(_tt))) return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    })();
+    const pend = _liveEnded || _pendingLanded || _pendLandedHist ? [] : (snap.pendingUser || []).map((p) => ({
       kind: p.who && p.who !== "\u4E3B\u4EBA" ? "mate" : "user",
       key: p.id.indexOf("p") === 0 ? "p-" + p.id.slice(1) : "p-" + p.id,
       text: p.text,
@@ -8610,14 +8806,34 @@
       }
     }
     const noteItems = (snap.notes || []).map((n) => ({ kind: "note", key: n.id, text: n.text, actions: n.actions || null }));
+    const _archItems = [];
+    for (let _ai = 0; _ai < _archTurns.length; _ai++) {
+      const _at = _archTurns[_ai];
+      const _part = turnToItems(_at, -1 - _ai, 0);
+      for (const _it of _part) _archItems.push(_it);
+    }
+    if (snap.compressing) {
+      noteItems.unshift({ kind: "note", key: "compressing-hint", text: "\u6B63\u5728\u538B\u7F29\u4E0A\u4E0B\u6587\u2026\uFF08\u628A\u66F4\u65E9\u7684\u6765\u56DE\u6298\u6210\u6458\u8981\uFF0C\u539F\u6587\u5B58\u6863\u53EF\u89E6\u9876\u89E3\u9501\uFF09" });
+    }
+    const _archSegsDone = /* @__PURE__ */ new Set();
+    for (const _at of _archTurns) if (_at && _at.segId) _archSegsDone.add(String(_at.segId));
+    let _topArchSeg = "";
+    for (const _it of items) {
+      if (_it && _it.kind === "csum" && _it.hasArchive && !_archSegsDone.has(String(_it.hasArchive))) {
+        _topArchSeg = String(_it.hasArchive);
+        break;
+      }
+    }
     return {
       running,
       start,
       totalTurns: all.length,
+      archSeg: _topArchSeg,
+      archCount: _archItems.length,
       /* 【2026-11-11】历史这一份先过一道「插话劈段」：带 steerAt 的插话要把她那段话
        * 劈成两半、自己嵌在中间（见 applySteerSplits）。只对历史做 —— pend 是新发的
        * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。 */
-      items: dedupeFileCards(applySteerSplits(items).concat(pend, live, noteItems))
+      items: dedupeFileCards(_archItems.concat(applySteerSplits(items), pend, live, noteItems))
     };
   }
 
@@ -8892,6 +9108,32 @@
         endEdit();
         return;
       }
+      let _arch = null;
+      try {
+        const e = getEdit();
+        if (e && e.arch) _arch = e.arch;
+      } catch (e) {
+      }
+      if (_arch) {
+        setBusy(true);
+        const ra = await fetch("/api/sessions/edit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: window.sessionId, segId: _arch.segId, segLocal: _arch.segLocal, text: next })
+        }).then((x) => x.json()).catch(() => null);
+        setBusy(false);
+        if (!ra || ra.error) {
+          note("\u6539\u4E0D\u4E86\uFF1A" + (ra && ra.error || "\u7F51\u7EDC\u9519\u8BEF"));
+          return;
+        }
+        endEdit();
+        note("\u6539\u597D\u4E86\uFF08\u6539\u7684\u662F\u538B\u7F29\u5B58\u6863\u91CC\u7684\u539F\u6587\uFF0C\u4E0D\u8FDB\u5F53\u524D\u4E0A\u4E0B\u6587\uFF09\u3002");
+        try {
+          window.__logStore && window.__logStore.refreshAfterArchiveOp && await window.__logStore.refreshAfterArchiveOp();
+        } catch (e) {
+        }
+        return;
+      }
       setBusy(true);
       const r = await fetch("/api/sessions/edit", {
         method: "POST",
@@ -8927,6 +9169,14 @@
       await refreshHistory();
     };
     const undo = async () => {
+      try {
+        const e = getEdit();
+        if (e && e.arch) {
+          note("\u538B\u7F29\u5B58\u6863\u91CC\u7684\u8FD9\u53E5\u6CA1\u6709\u300C\u64A4\u9500\u4E0A\u6B21\u4FEE\u6539\u300D\u2014\u2014\u8981\u6539\u56DE\u76F4\u63A5\u518D\u7F16\u8F91\u4E00\u6B21\u5373\u53EF\u3002");
+          return;
+        }
+      } catch (e) {
+      }
       setBusy(true);
       const r = await fetch("/api/sessions/edit-undo", {
         method: "POST",
@@ -9046,6 +9296,26 @@
         if (!w.querySelector(".msgTime") && window.attachTime) window.attachTime(w, it.ts);
       } catch (e) {
       }
+      if (it.archived) {
+        const _a = { segId: it.segId, segLocal: it.segLocal, msgAt: it.ts, structured: it.structured };
+        try {
+          window.attachArchRewind && window.attachArchRewind(w, _a);
+        } catch (e) {
+        }
+        try {
+          window.attachArchEdit && window.attachArchEdit(w, _a, () => beginEdit(it.key, null, _a));
+        } catch (e) {
+        }
+        try {
+          window.attachArchBranchBtn && window.attachArchBranchBtn(w, _a);
+        } catch (e) {
+        }
+        try {
+          window.attachArchDelBtn && window.attachArchDelBtn(w, _a);
+        } catch (e) {
+        }
+        return;
+      }
       try {
         window.attachRewind && window.attachRewind(w, it.rewindId);
       } catch (e) {
@@ -9071,7 +9341,7 @@
         );
       } catch (e) {
       }
-    }, [it.rewindId, it.ts, it.key]);
+    }, [it.rewindId, it.ts, it.key, it.archived, it.segId, it.segLocal, it.structured]);
     const editing = (() => {
       try {
         const e = getEdit();
@@ -9226,21 +9496,41 @@
       }
       if (it.actionMoved) return;
       if (it.cont && !it.actionOwner) return;
-      try {
-        window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId));
-      } catch (e) {
-      }
-      try {
-        window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId);
-      } catch (e) {
-      }
-      try {
-        window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []);
-      } catch (e) {
-      }
-      try {
-        window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts);
-      } catch (e) {
+      if (it.archived) {
+        const _a = { segId: it.segId, segLocal: it.segLocal, msgAt: it.ts, structured: it.structured };
+        try {
+          window.attachArchRewind && window.attachArchRewind(w, _a);
+        } catch (e) {
+        }
+        try {
+          window.attachArchEdit && window.attachArchEdit(w, _a, () => beginEdit(it.key, null, _a));
+        } catch (e) {
+        }
+        try {
+          window.attachArchBranchBtn && window.attachArchBranchBtn(w, _a);
+        } catch (e) {
+        }
+        try {
+          window.attachArchDelBtn && window.attachArchDelBtn(w, _a);
+        } catch (e) {
+        }
+      } else {
+        try {
+          window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId));
+        } catch (e) {
+        }
+        try {
+          window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId);
+        } catch (e) {
+        }
+        try {
+          window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []);
+        } catch (e) {
+        }
+        try {
+          window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts);
+        } catch (e) {
+        }
       }
       try {
         const _cb = it.copyBubbles;
@@ -9252,7 +9542,7 @@
         );
       } catch (e) {
       }
-    }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text]);
+    }, [it.rewindId, it.ts, it.cont, it.actionOwner, it.actionMoved, it.key, ask && ask.at, ask && ask.text, it.archived, it.segId, it.segLocal, it.structured]);
     (0, import_react4.useEffect)(() => {
       const w = wrap.current;
       if (!w) return;
@@ -9372,28 +9662,48 @@
         if (!w.querySelector(".msgTime") && window.attachTime) window.attachTime(w, it.ts);
       } catch (e) {
       }
-      try {
-        window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId));
-      } catch (e) {
-      }
-      try {
-        window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId);
-      } catch (e) {
-      }
-      try {
-        window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []);
-      } catch (e) {
-      }
-      try {
-        window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts);
-      } catch (e) {
+      if (it.archived) {
+        const _a = { segId: it.segId, segLocal: it.segLocal, msgAt: it.ts, structured: it.structured };
+        try {
+          window.attachArchRewind && window.attachArchRewind(w, _a);
+        } catch (e) {
+        }
+        try {
+          window.attachArchEdit && window.attachArchEdit(w, _a, () => beginEdit(it.key, null, _a));
+        } catch (e) {
+        }
+        try {
+          window.attachArchBranchBtn && window.attachArchBranchBtn(w, _a);
+        } catch (e) {
+        }
+        try {
+          window.attachArchDelBtn && window.attachArchDelBtn(w, _a);
+        } catch (e) {
+        }
+      } else {
+        try {
+          window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId));
+        } catch (e) {
+        }
+        try {
+          window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId);
+        } catch (e) {
+        }
+        try {
+          window.attachRetry && window.attachRetry(w, ask ? [{ at: ask.at, text: ask.text }] : []);
+        } catch (e) {
+        }
+        try {
+          window.attachDelBtn && window.attachDelBtn(w, it.rewindId, it.ts);
+        } catch (e) {
+        }
       }
       try {
         const _ma = Array.isArray(it.atts) ? it.atts.filter((a) => a && a.path) : [];
         window.attachCopyBtn && window.attachCopyBtn(w, void 0, _ma.length ? () => _ma : void 0);
       } catch (e) {
       }
-    }, [it.rewindId, it.ts, it.key, ask && ask.at, ask && ask.text]);
+    }, [it.rewindId, it.ts, it.key, ask && ask.at, ask && ask.text, it.archived, it.segId, it.segLocal, it.structured]);
     const editing = (() => {
       try {
         const e = getEdit();
@@ -9999,7 +10309,8 @@
   var import_jsx_runtime10 = __toESM(require_jsx_runtime());
   function SysNote({ it, sid }) {
     const acts = Array.isArray(it.actions) ? it.actions : [];
-    const isProcess = it.process === true;
+    if (it.process === true || it._process === true) return null;
+    const isProcess = false;
     const [open, setOpen] = (0, import_react12.useState)(false);
     const fullText = String(it.text || "").replace(/^[\s\u3000]+|[\s\u3000]+$/g, "");
     const oneLine = (() => {
@@ -10653,7 +10964,7 @@
   function LogView() {
     (0, import_react17.useSyncExternalStore)(subscribe, getVersion, getVersion);
     const snap = getSnapshot();
-    const merged = (0, import_react17.useMemo)(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
+    const merged = (0, import_react17.useMemo)(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart, snap.archTurns, snap.compressing]);
     const rows = (0, import_react17.useMemo)(() => toRows(merged.items), [merged]);
     const __renderT0 = (0, import_react17.useRef)(0);
     if (typeof performance !== "undefined" && performance.now) __renderT0.current = performance.now();
@@ -10875,6 +11186,9 @@
       const prev = sidRef.current;
       sidRef.current = snap.sid;
       if (prev === null || prev === snap.sid) return;
+      archPending.current = false;
+      archKeepFromBottom.current = null;
+      archSegRef.current = "";
       atBottomRef.current = true;
       followRef.current = true;
       userScrolledRef.current = false;
@@ -10915,11 +11229,43 @@
     const startRef = (0, import_react17.useRef)(0);
     startRef.current = merged.start;
     const olderPending = (0, import_react17.useRef)(false);
+    const archSegRef = (0, import_react17.useRef)("");
+    archSegRef.current = merged.archSeg || "";
+    const archPending = (0, import_react17.useRef)(false);
+    const archFlight = (0, import_react17.useRef)(0);
+    const archKeepFromBottom = (0, import_react17.useRef)(null);
     (0, import_react17.useLayoutEffect)(() => {
       const el = listRef.current || document.getElementById("log");
       if (!el) return;
       const tryLoad = () => {
-        if (startRef.current <= 0) return;
+        if (startRef.current <= 0) {
+          if (archPending.current) return;
+          const _seg = archSegRef.current;
+          if (!_seg) return;
+          let _done = [];
+          try {
+            _done = unlockedSegs(snap.sid);
+          } catch (e) {
+          }
+          if (_done.includes(_seg)) return;
+          archPending.current = true;
+          const _flight = ++archFlight.current;
+          archKeepFromBottom.current = el.scrollHeight - el.scrollTop;
+          setTimeout(() => {
+            if (archFlight.current === _flight) archPending.current = false;
+          }, 4e3);
+          unlockSegment(snap.sid, _seg).then((r) => {
+            archPending.current = false;
+            if (!r || !r.ok) {
+              archKeepFromBottom.current = null;
+              return;
+            }
+          }).catch(() => {
+            archPending.current = false;
+            archKeepFromBottom.current = null;
+          });
+          return;
+        }
         if (olderPending.current) return;
         olderPending.current = true;
         keepFromBottom.current = el.scrollHeight - el.scrollTop;
@@ -10943,6 +11289,13 @@
       writeTop(el.scrollHeight - keepFromBottom.current);
       keepFromBottom.current = null;
     }, [merged.start]);
+    (0, import_react17.useLayoutEffect)(() => {
+      archPending.current = false;
+      const el = listRef.current;
+      if (!el || archKeepFromBottom.current == null) return;
+      writeTop(el.scrollHeight - archKeepFromBottom.current);
+      archKeepFromBottom.current = null;
+    }, [snap.archTurns]);
     const lastItem = merged.items.length ? merged.items[merged.items.length - 1] : null;
     return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(import_jsx_runtime15.Fragment, { children: [
       rows.map((r) => (

@@ -134,8 +134,8 @@ ok("renderLiveSeg 非 append 路退回整段 setText", "cur.bubbles.get(i).setTe
 ok("renderLiveSeg bubbleShown 存原文注释钉死", "bubbleShown 存的 _prevShown 是上次的 part 原文" in raw)
 
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.94", "versionName '1.1.110'" in gradle)
-ok("versionCode 134", "versionCode 134" in gradle)
+ok("版本号 1.1.94", "versionName '1.1.111'" in gradle)
+ok("versionCode 137", "versionCode 137" in gradle)
 
 print()
 if fails:

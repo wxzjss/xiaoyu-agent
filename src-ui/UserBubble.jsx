@@ -98,6 +98,18 @@ export default function UserBubble({ it }) {
     const w = wrap.current;
     if (!w) return;
     try { if (!w.querySelector('.msgTime') && window.attachTime) window.attachTime(w, it.ts); } catch (e) { /* 没时间就不画 */ }
+    /* 【1.1.111·存档条目】it.archived 时 rewindId 恒 null，下面四个老入口一个都不会挂。
+     * 改走存档分支（index.html 的 attachArch*）：定位一律 segId+segLocal(+msgAt)，
+     * 编辑/删除只动存档文件；回退/分支才在点按钮时物化。structured=false（老纯文本段）
+     * 只给删除整段，不给编辑/回退/分支（没有真结构，物化会造假）。 */
+    if (it.archived) {
+      const _a = { segId: it.segId, segLocal: it.segLocal, msgAt: it.ts, structured: it.structured };
+      try { window.attachArchRewind && window.attachArchRewind(w, _a); } catch (e) {}
+      try { window.attachArchEdit && window.attachArchEdit(w, _a, () => beginEdit(it.key, null, _a)); } catch (e) {}
+      try { window.attachArchBranchBtn && window.attachArchBranchBtn(w, _a); } catch (e) {}
+      try { window.attachArchDelBtn && window.attachArchDelBtn(w, _a); } catch (e) {}
+      return;
+    }
     try { window.attachRewind && window.attachRewind(w, it.rewindId); } catch (e) {}
     try { window.attachEdit && window.attachEdit(w, it.rewindId, () => beginEdit(it.key, it.rewindId)); } catch (e) {}
     try { window.attachBranchBtn && window.attachBranchBtn(w, it.rewindId); } catch (e) {}
@@ -109,7 +121,7 @@ export default function UserBubble({ it }) {
       window.attachCopyBtn && window.attachCopyBtn(w, undefined,
         _ua.length ? () => _ua : undefined);
     } catch (e) {}
-  }, [it.rewindId, it.ts, it.key]);
+  }, [it.rewindId, it.ts, it.key, it.archived, it.segId, it.segLocal, it.structured]);
 
   const editing = (() => { try { const e = getEdit(); return !!e && e.key === it.key; } catch (e) { return false; } })();
   const cls = 'msg user' + (editing ? ' editing' : '') + (it.edited ? ' edited' : '');

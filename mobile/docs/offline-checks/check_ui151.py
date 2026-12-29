@@ -67,8 +67,8 @@ ok("④ 检索命中与片段走带路径口径（retrieveOld 内 low/t 两处�
    "String low = msgPlainWithPaths(m).toLowerCase" in act)
 
 # 版本哨兵
-ok("版本号 1.1.101", "versionName '1.1.110'" in gradle)
-ok("versionCode 134", "versionCode 134" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.111'" in gradle)
+ok("versionCode 137", "versionCode 137" in gradle)
 
 print(f"\n== {'全部通过' if fails == 0 else str(fails) + ' 条失败'} ==")
 sys.exit(1 if fails else 0)

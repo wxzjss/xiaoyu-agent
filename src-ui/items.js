@@ -316,7 +316,63 @@ function turnToItems(turn, abs, userChars) {
   if (turn.csum) {
     const _ct = String(turn.text || '');
     if (!_ct && !turn.seg) return out;
-    out.push({ kind: 'csum', key: 't-' + abs + '-csum', text: _ct, seg: String(turn.seg || ''), isLive: false });
+    out.push({ kind: 'csum', key: 't-' + abs + '-csum', text: _ct, seg: String(turn.seg || ''), isLive: false, hasArchive: String(turn.hasArchive || turn.seg || ''), rewindId: numOrNull(turn.rewindId) });
+    return out;
+  }
+  /* 【1.1.111·存档条目（解锁段）】turn.archived=true：abs 是 seg-local 序号（不是
+   * 会话真下标，绝不拿去调真身接口）。画法跟普通历史同一套组件，但每条多带
+   * segId/segLocal/msgAt——按钮点击时走存档分支（见 index.html 的 attach*）。
+   * abs 传 -1-segLocal 避开真下标空间，保证 key 不与真历史撞。 */
+  if (turn.archived) {
+    const akey = 'a-' + String(turn.segId || 'x') + '-' + Number(turn.segLocal);
+    const _common = {
+      archived: true,
+      segId: String(turn.segId || ''),
+      segLocal: Number.isFinite(Number(turn.segLocal)) ? Number(turn.segLocal) : null,
+      msgAt: numOrNull(turn.msgAt) != null ? Number(turn.msgAt) : null,
+      structured: turn.structured !== false,
+      ts: numOrNull(turn.ts),
+      isLive: false,
+    };
+    if (turn.role === 'user') {
+      const who = String(turn.who || '');
+      const isMate = Boolean(who) && who !== '主人';
+      out.push({ ..._common, kind: isMate ? 'mate' : 'user', key: akey, text: String(turn.text || ''), bubbles: hasText(turn.text) ? [String(turn.text || '')] : [], atts: [], who, tag: '', rewindId: null });
+      return out;
+    }
+    if (turn.role === 'assistant') {
+      const _tools = Array.isArray(turn.tools) ? turn.tools : [];
+      const _text = String(turn.text || '');
+      const _reasoning = String(turn.reasoning || '');
+      /* 【1.1.111】工具行独立成条（跟真历史同一画法，LogView 折成柜子）：
+       * AssistantBubble 只画正文、不画工具，所以光把 tools 挂字段上等于不显示。
+       * 顺序与真历史一致：无正文时思考独立成 think 条、有正文时思考挂气泡。 */
+      if (hasText(_reasoning) && !hasText(_text)) {
+        out.push({ kind: 'think', key: akey + '-th', text: _reasoning, running: false, isLive: false });
+      }
+      if (hasText(_text)) {
+        out.push({ ..._common, kind: turn.whale ? 'mate' : 'assistant', key: akey, bubbles: [_text], text: _text, who: String(turn.who || turn.whale || ''), whale: turn.whale || undefined, reasoning: _reasoning, rewindId: null, cont: false });
+      }
+      for (let _ti = 0; _ti < _tools.length; _ti++) {
+        const _t = _tools[_ti] || {};
+        if (String(_t.name || '') === 'compress') continue;
+        out.push({
+          kind: 'tool',
+          key: akey + '-tl' + _ti,
+          id: String(_t.id || ''),
+          name: String(_t.name || ''),
+          args: _t.args,
+          /* csum-turns 的 tools 不带 ok（存档投影只给 name/args/output）→ 缺省按已完成画，
+           * 只有明确 false 才画失败；绝不当「中断」误导主人。 */
+          status: _t.ok === false ? 'err' : (_t.ok === null ? 'stopped' : 'ok'),
+          output: typeof _t.output === 'string' || _t.output == null ? String(_t.output ?? '')
+            : (() => { try { return JSON.stringify(_t.output); } catch (e) { return String(_t.output); } })(),
+          ms: Number(_t.ms) || 0,
+          isLive: false,
+        });
+      }
+      return out;
+    }
     return out;
   }
   if (turn.role === 'system' || turn.context || turn.sysNote) return out;
@@ -469,26 +525,18 @@ function turnToItems(turn, abs, userChars) {
      * 只是屏幕上是干净的：只有柜子和她最终那句话。
      */
     if (turn._process === true || turn.process === true) {
-      /* 【2026-11-17 晚·主人口径定案】主人原话：「我要的是像你现在这样就好，正常显示」。
-       * 不再按字数分档、不再藏、不再降级成灰字条 —— 有正文就一律走正常气泡，
-       * 跟她非过程轮的答复一模一样。从根上杜绝「她的话消失」。 */
-      if (hasText(text)) {
-        out.push({
-          kind: 'assistant',
-          key,
-          who: String(turn.who || '').trim() || mainAgentName(),
-          bubbles: [text],
-          reasoning: _attachReasoning,   /* 有正文时挂在这里；没正文时思考走独立 think 条 */
-          rewindId: numOrNull(turn.rewindId),
-          ts: numOrNull(turn.ts),
-          edited: Boolean(turn.edited),
-          cont: false,
-          usage: turn.usage || null,
-          model: String((turn.usage && turn.usage.model) || ''),
-          replyChars: String(text || '').length,
-          userChars: Number(userChars) || 0,
-        });
-      }
+      /* 【2026-12-29 主人钦点·干活时闭嘴，仅汇报时说话】
+       *
+       * 截图现场：她几乎每调用一次工具就冒一句「（尾巴轻晃，马上核对…）」，
+       * 气泡和工具行交替刷满屏，安静干活反而看不见重点。
+       *
+       * 判据不变（带 tool_calls 的那条 = 过程话，_process 标记由 agent.mjs 打），
+       * 只是显示口径改回「一个像素都不画」：
+       *   · 正文不进气泡、不进灰字条、不进系统提示 —— 屏幕只留工具行和结论；
+       *   · 内容仍在历史/上下文里（她自己看得见上一圈说了什么），只是主人看不见；
+       *   · 思考链另走 reasoning/think 条（柜子），不受这条影响；
+       *   · 纯递话轮、最终汇报走非 _process 的那条路，照常正常气泡（不误伤）。
+       * 11-17 那版「有正文就正常画」正是现在这屏旁白的来源，12-29 以本口径为准。 */
     } else if (hasText(text)) {
     out.push({
       kind: 'assistant',
@@ -688,21 +736,8 @@ function liveToItems(items, running, startedAt) {
        * 现在跟历史那半边一个口径：**不上屏**。它仍在事件流和上下文里，她自己看得见。
        */
       if (it.process === true || it._process === true) {
-        /* 【2026-11-17 晚·主人口径定案】与历史半边一致：有正文就正常气泡，不分档、不藏、不灰字。 */
-        if (visibleText(it.t)) {
-          out.push({
-            kind: 'assistant',
-            key,
-            who: speaker,
-            bubbles: [String(it.t || '')],
-            reasoning: _takeThink(it.reasoning),
-            rewindId: null,
-            ts: T,
-            edited: false,
-            cont: false,
-            isLive: true,
-          });
-        }
+        /* 【2026-12-29 主人钦点·干活闭嘴】与历史半边一致：过程话直播也不上屏。
+         * 思考链仍由 think 条单独画（_takeThink 不消费这里的 reasoning），正文静静留在上下文。 */
         continue;
       }
       out.push({
@@ -1129,6 +1164,12 @@ export function buildMerged(snap) {
     : snap.turns;
   const sid = snap.sid;
 
+  /* 【1.1.111·触顶解锁段 turns】前面已按 seg-local 画好一截（_archParts 对应
+   * turnToItems 的存档分支，abs 编号走负数避开真下标空间）；这里只保留计数
+   * 语义：它们不占 all 的窗口、不进 totalTurns（窗口是给真历史的）。返回时
+   * return 里会带 archCount 供 LogView 触顶判断「还有没有下一段能解锁」。 */
+  const _archTurns = Array.isArray(snap.archTurns) ? snap.archTurns : [];
+
   /* 窗口：只画最近 WINDOW 轮（长会话一次性建上万个节点会把主线程顶住） */
   let start = Number(getWindowStart(sid)) || 0;
   /* 【2026-11-11 修·虚拟化恒不生效】原条件 `start >= 0 && all.length - start >= WINDOW`
@@ -1482,7 +1523,32 @@ export function buildMerged(snap) {
    * live 真被置 null 之后，store 的 dropLandedPending 已把账收干净，
    * pendingUser 自然为空，不会把「收尾后」误判成「刚发出」。 */
   const _liveEnded = snap.live?.running === false && !awaitingHistory;
-  const pend = (_liveEnded || _pendingLanded) ? [] : (snap.pendingUser || []).map((p) => ({
+  /* 【2026-12-29 加·aborted 后 live 还在 running 时也不能尾拼 pend】
+   * 点停止后 SSE 先到、服务端登记还没摘的那一拍，snap.live 仍是
+   * running=true（settle 还没把 running:false 写进来），上面的闸够不着，
+   * pend 就被无条件尾拼到 live 段前面 —— 主人那句已落盘的话被画出
+   * 第二份沉到底部。历史里已有同文 user（且排在 pushLen 之后）时，
+   * 这份乐观副本就是已落盘那条的影子，先行收掉不拼；
+   * 还没落盘（历史里没有同文）时一字不动，照常画乐观气泡。 */
+  const _pendLandedHist = (() => {
+    try {
+      const _t = Array.isArray(snap.turns) ? snap.turns : [];
+      const _pl = (snap.pendingUser || [])[0] ? Number((snap.pendingUser || [])[0].pushLen) : NaN;
+      const _from = Number.isFinite(_pl) && _pl >= 0 ? _pl : 0;
+      const _norm2 = (x) => String(x == null ? '' : x).replace(/\s+/g, '');
+      const _mine = (snap.pendingUser || []).map((p) => _norm2(p && p.text)).filter(Boolean);
+      if (!_mine.length) return false;
+      for (let _i = _from; _i < _t.length; _i++) {
+        const _tm = _t[_i];
+        if (!_tm || _tm.role !== 'user') continue;
+        const _tt = _norm2(_tm.text);
+        if (!_tt) continue;
+        if (_mine.some((n) => _tt === n || _tt.endsWith(n) || n.endsWith(_tt))) return true;
+      }
+      return false;
+    } catch { return false; }
+  })();
+  const pend = (_liveEnded || _pendingLanded || _pendLandedHist) ? [] : (snap.pendingUser || []).map((p) => ({
     kind: p.who && p.who !== '主人' ? 'mate' : 'user',
     key: p.id.indexOf('p') === 0 ? 'p-' + p.id.slice(1) : 'p-' + p.id,
     text: p.text,
@@ -1506,13 +1572,42 @@ export function buildMerged(snap) {
   }
   const noteItems = (snap.notes || []).map((n) => ({ kind: 'note', key: n.id, text: n.text, actions: n.actions || null }));
 
+  /* 【1.1.111·触顶解锁段 prepend】已解锁的存档 turns 画在 csum 条之前（更老在前）。
+   * 它们只画不进上下文：abs 走 seg-local 负空间，绝不当 session真下标用。
+   * 触顶判断（LogView）需要知道：画面最顶那条 csum 还有没有下一段没解锁。 */
+  const _archItems = [];
+  for (let _ai = 0; _ai < _archTurns.length; _ai++) {
+    const _at = _archTurns[_ai];
+    const _part = turnToItems(_at, -1 - _ai, 0);
+    for (const _it of _part) _archItems.push(_it);
+  }
+  /* 【1.1.111·正在压缩上下文提示】只画一条系统行，压完即灭（compressed 事件清掉）。
+   * 不进上下文、不落盘；只亮在对话流尾部（她正在干活的那一刻）。 */
+  if (snap.compressing) {
+    noteItems.unshift({ kind: 'note', key: 'compressing-hint', text: '正在压缩上下文…（把更早的来回折成摘要，原文存档可触顶解锁）' });
+  }
+
+  /* 下一段可解锁段：items 里按老→新第一个「还没解锁」的带存档 csum。
+   * store 解锁时新段接在已解锁段更老的一侧（concat），解锁顺序是「离人最近的
+   * csum 段先拉、然后往更老走」，所以已解锁集从已画出的存档条目本身现取
+   * （turn.segId），不依赖任何外部计数；多段压缩时第一段画完这才往第二段走，
+   * 不会像「恒取最顶 csum」那样拉完第一段就卡在已解锁上。 */
+  const _archSegsDone = new Set();
+  for (const _at of _archTurns) if (_at && _at.segId) _archSegsDone.add(String(_at.segId));
+  let _topArchSeg = '';
+  for (const _it of items) {
+    if (_it && _it.kind === 'csum' && _it.hasArchive && !_archSegsDone.has(String(_it.hasArchive))) { _topArchSeg = String(_it.hasArchive); break; }
+  }
+
   return {
     running,
     start,
     totalTurns: all.length,
+    archSeg: _topArchSeg,
+    archCount: _archItems.length,
     /* 【2026-11-11】历史这一份先过一道「插话劈段」：带 steerAt 的插话要把她那段话
      * 劈成两半、自己嵌在中间（见 applySteerSplits）。只对历史做 —— pend 是新发的
      * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。 */
-    items: dedupeFileCards(applySteerSplits(items).concat(pend, live, noteItems)),
+    items: dedupeFileCards(_archItems.concat(applySteerSplits(items), pend, live, noteItems)),
   };
 }

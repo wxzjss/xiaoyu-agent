@@ -18,7 +18,9 @@ import { autoRatioVerdict, contextWindowOf } from './rates.mjs';
 import { autoVerdictFromCompact } from './compact-core.mjs';
 import { askWhaleCompress } from './whale-judge.mjs';
 // 折掉的原文存盘（见 folded.mjs 顶部）。存盘失败不影响压缩，只是少一层保险。
-import { currentSegId } from './folded.mjs';   // 【1.1.79】只留段号指纹给压缩记忆对段校验；saveSegment 存盘已删（Codex 式：摘要接管窗口，原文不存盘）
+// 【1.1.111 恢复存档·主人新令】被压段只读落盘 .state/folded/，供前端触顶解锁画回给人看；
+// 绝不注回模型上下文（上下文仍只有摘要+尾巴）。存盘失败只报 impede 工单、不挡压缩。
+import { saveSegment, currentSegId } from './folded.mjs';
 // 压缩后「刚才看过哪些文件」的提示（见 read-track.mjs 顶部说明）
 import { restoreHint } from './read-track.mjs';
 
@@ -279,6 +281,42 @@ function headLength(messages) {
 }
 
 /**
+ * 【2026-12-07·当前轮硬底线】最后一条「真实主人消息」的位置（找不到则 -1）。
+ *
+ * 这是 Codex compact.rs 的核心保法（COMPACT_USER_MESSAGE_MAX_TOKENS）：压缩只
+ * 换窗、绝不把当前轮正在进行的那段对话折掉 —— 切点最多只能落在当前轮起点，
+ * 当前轮的 user 原文、assistant 的 tool_calls、tool 结果一条都不动。
+ *
+ * 此前 findCut / clampCut / 削尾循环只守三条（不吃头部、至少留几条、不拆工具
+ * 对），唯独没守这一条：主人刚发完消息、她刚调完第一批工具、下一轮轮首就
+ * 触发压缩时，切点若落在当前轮 user 之前（或削尾循环按条数 floor 一路删
+ * 到只剩 8 条、而当前轮一条 user 加一次工具调用已不止一条数），当前轮的
+ * user 与进行中的 tool_calls 就被整轮吞掉 —— 模型下一轮拿不到任务输入，
+ * 只能空转收尾或因孤儿 tool 结果被网关 400 终止，体感就是「刚开始回答
+ * 就被压缩了，消息和工具调用都吞了，自动停了」。
+ *
+ * 判据与 slimHistory / stripImages 同口径（compact-core.mjs 的 turnStart）：
+ *  - summary 消息 = 上一段折叠的产物，它之后的第一个真实 user 才是当前轮起点；
+ *  - 真实 user = role==='user' 且 !context && !_sysNote && !_internal && !summary。
+ *    context:true 是人设/规矩副本与摘要，_sysNote 是一次性工作单，都不算
+ *    「当前轮起点」—— 若把工作单当起点，摘要/工作单之后的真实任务正文会被
+ *    误折，等于换了个入口吞消息。
+ * 【诚实边界】压缩落在「两个真实 user 之间」（中间只剩 assistant/tool 的旧
+ * 残片，如上一轮尾部没有图的那种）时，最后一块仍归当前轮 —— 这与 slim/
+ * stripImages 的口径一致；Codex 是按预算从最新往旧保留真实 user 原文多条，
+ * 我们只保最末一轮，多轮更早的真实 user 仍可进摘要，这是本轮不顺手改的。
+ */
+function lastRealUserIndex(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.summary) return i + 1 < messages.length ? i + 1 : i;
+    if (m.role === 'user' && !m.context && !m._sysNote && !m._internal) return i;
+  }
+  return -1;
+}
+
+/**
  * 从尾部往前攒够 keepTokens，得到候选切点，再往前挪到安全位置。
  * 安全 = 不把 assistant(tool_calls) 和它的 tool 结果拆开。
  */
@@ -482,7 +520,7 @@ export function forgetOversize(sessionId) {
   return true;
 }
 
-function findCut(messages, start, keepTokens, sessionId) {
+function findCut(messages, start, keepTokens, sessionId, notBefore = -1) {
   // 至少留最后一个来回：keepTokens 再小也不能把尾巴删空。
   // 以前专业模式把预算夹到 0 的时候，这里返回 start，整段历史全没了 ——
   // 模型拿到的是一个空上下文，等于当场失忆，活干不下去。
@@ -495,17 +533,22 @@ function findCut(messages, start, keepTokens, sessionId) {
   // 切点只需守两条规矩：至少留 floor 条、且不拆工具对。floor 得服从
   // 「真有那么多东西可留吗」—— 可留的不足 4 条就让一步，留 1 条也算压过了。
   const compressible = Math.max(1, messages.length - start);
+  // 【1.1.111·当前轮硬底线】切点不得越过 notBefore（当前轮最后一条真实 user
+  // 的下标）：从尾巴往前攒够预算后，cut 最多只能退到这里，再往前就是把
+  // 当前轮的 user + 进行中的 tool_calls 一起折掉（事故原形，见 lastRealUserIndex）。
+  // notBefore 缺省 -1 = 没这口子（旧调用/无当前轮），行为与以前一致。
+  const floorIdx = Math.max(start, Math.min(notBefore >= 0 ? notBefore : start, messages.length - 1));
   const floor = Math.max(1, Math.min(4, compressible - 1 || 1));
   let acc = 0;
   let cut = messages.length;
   let taken = 0;
-  for (let i = messages.length - 1; i >= start; i--) {
+  for (let i = messages.length - 1; i >= floorIdx; i--) {
     if (acc >= keepTokens && taken >= floor) break;
     acc += estimateTokens([messages[i]], sessionId);
     cut = i;
     taken++;
   }
-  while (cut > start) {
+  while (cut > floorIdx) {
     const at = messages[cut];
     const prev = messages[cut - 1];
     const splitsTool = at?.role === 'tool' || (prev?.role === 'assistant' && prev?.tool_calls?.length);
@@ -1311,13 +1354,21 @@ export async function compressHistory({
     auditCompress(sessionId, { before, after: before, body: 0, es: 0, compressed: true, reason: "trimmed-oversize" });
     return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
   }
+  // 【2026-12-07·当前轮硬底线（Codex 式）】
+  // 压缩只换窗，不能动当前轮：最后一条真实主人消息起（连同其后助手回复、
+  // tool_calls、tool 结果）整段永不进折叠区。findCut / clampCut / 尾巴兜底 /
+  // 落盘前削尾循环全部认这条线；当前轮本身已超预算时就只能压它之前的旧
+  // 对话，压不到线内就维持现状（见下面 needTurnGuard），绝不先吞当前轮再停机。
+  // 这条线在 compressHistory 本体内算，llm.mjs 的溢出救援再压走同一入口、
+  // 同样受保护，不用只改 agent.mjs 调用点。
+  const _turnStart = lastRealUserIndex(messages);
+  const __myCutMs = String(selfNote ?? "").match(/切点\s*[=:：]\s*(\d+)/);
   // 【2026-10-31 · 我自己定切点】
   // 我写的摘要里只要有一行「切点=N」，就按我说的 N 切，不信程序的预算（边界照样守）。
-  const __myCutMs = String(selfNote ?? "").match(/切点\s*[=:：]\s*(\d+)/);
   const myCut = __myCutMs ? Number(__myCutMs[1]) : -1;
-  let cut = findCut(messages, start, keepTarget, sessionId);
+  let cut = findCut(messages, start, keepTarget, sessionId, _turnStart);
   if (myCut > 0) {
-    const guarded = clampCut(messages, start, myCut, MIN_KEEP_MSGS, false);
+    const guarded = clampCut(messages, start, myCut, MIN_KEEP_MSGS, false, _turnStart);
     if (guarded !== cut) console.log("[compress] 按我指定的切点: 要 " + myCut + "，夹回 " + guarded + "（程序算的是 " + cut + "）");
     cut = guarded;
   }
@@ -1381,17 +1432,20 @@ export async function compressHistory({
     // 现在最多退到「除了留 1 条什么都别留」为止。
     const tailCap = Math.max(1, messages.length - start);
     const wantTail = hardTail ? 1 : Math.min(MIN_KEEP_MSGS, Math.max(1, tailCap - 1 || 1));
-    while (keepCount < wantTail && probe > start) {
+    // 1.1.111：兜底往前挪也不能越过当前轮起点（probe 最低只能退到 _turnStart）
+    const _probeFloor = _turnStart >= 0 ? Math.max(start, _turnStart) : start;
+    while (keepCount < wantTail && probe > _probeFloor) {
       let back = probe - 1;
+      if (back < _probeFloor) back = _probeFloor;
       // 不拆工具对：往前挪时如果 probe 是 tool 或前一条是带 tool_calls 的 assistant，就继续往前
-      while (back > start) {
+      while (back > _probeFloor) {
         const at = messages[back];
         const prev = messages[back - 1];
         const splitsTool = at?.role === 'tool' || (prev?.role === 'assistant' && prev?.tool_calls?.length);
         if (!splitsTool) break;
         back--;
       }
-      if (back <= start) break;
+      if (back <= _probeFloor) break;
       probe = back;
       keepCount = messages.length - probe;
     }
@@ -1453,7 +1507,10 @@ export async function compressHistory({
     const t = estimateTokens(messages, sessionId);
     const startDry = headLength(messages);
     const keepDry = resolveKeepTokens({ keepTokens, limit: cap, model });
-    const cutDry = findCut(messages, startDry, keepDry, sessionId);
+    // 1.1.111：探线也必须认当前轮底线，否则 foldCount 会高报（把当前轮也算进
+    // 可折），agent.mjs 拿到高报后去写「把当前轮折掉」的摘要，真压时又只压
+    // 当前轮之前 —— 摘要与实际折段错位。探线真值与真压一致才能救回它。
+    const cutDry = findCut(messages, startDry, keepDry, sessionId, _turnStart);
     const foldCount = Math.max(0, cutDry - startDry);
     return {
       compressed: false,
@@ -1502,8 +1559,14 @@ export async function compressHistory({
     '- 尽量短。够后面接着干就行。宁可少写，也不要破坏上面这个格式。',
   ].join('\n');
 
-  /** 这一轮摘要用哪份提示词：她自己那份（默认）还是老死提示词。 */
-  const summarySystem = process.env.COMPRESS_HER_SUMMARY === '0' ? SUMMARY_SYSTEM : HER_SUMMARY_SYSTEM;
+  /** 【2026-12-29 主人令：必须自己写、不许外包给模型 —— 外包摘要选择已显式停用】
+   *  HER_SUMMARY_SYSTEM（本函数）与 SUMMARY_SYSTEM（模块级）的选择逻辑已删：
+   *  主压缩路径永不选外包摘要，只认她亲手写的压缩记忆（下方 __selfNoteApplied
+   *  分支；没有就 no-self-note-keep-original 原文不动）。两个常量保留仅作历史
+   *  档案（scripts/check-compress-verbatim.mjs 仍按源文本钉五标签口径），
+   *  不得再接回任何选择/调用路径。 */
+  const summarySystem = null;
+  void summarySystem;
 
   let summaryText = '';
   /**
@@ -1937,7 +2000,25 @@ function auditCompress(sessionId, info) {
  * 8 条大约是「最后一两个来回」，既省地方又不至于断片。
  */
 const KEEP_FLOOR_MIN = 8;
-const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
+/** 【1.1.111·当前轮硬底线·条数版】keep 里「当前轮从哪一条开始」。
+ *
+ * keep = tail.slice()，tail 在上面切点处取尾（messages.slice(cut) 去 _ws），
+ * 所以 keep[0] 在原 messages 里的下标不是 start+cunto… 而是 messages.indexOf(keep[0])
+ * —— 直接用对象身份找：_turnStart 是 messages 的下标，keep 全部是 messages
+ * 对象的引用（slice/filter 不造新对象），找得到位置即当前轮在 keep 里的起点。
+ * 找不到（当前轮已被 _ws 过滤等）按 0 处理，老行为。
+ *
+ * 【为什么守这里也要守当前轮】事故路径：findCut 已经把切点守住（不越当前轮），
+ * 可落盘前这个循环还要按 landAt 从 keep 最前一路删到 keepFloor=8 —— 当前轮
+ * 在 keep 里的起点（例如 3）小于 8 时，循环会把当前轮的 user + tool_calls
+ * 一并删掉再停，只剩孤儿 tool 结果或 nothing。削尾循环必须与切点同守一条线。
+ */
+const _keepTurnIdx = _turnStart >= 0 ? keep.findIndex((m) => m === messages[_turnStart]) : -1;
+const _keepFloorByTurn = _keepTurnIdx >= 0 ? Math.max(1, keep.length - _keepTurnIdx) : 1;
+const keepFloor = Math.max(
+  _keepFloorByTurn,
+  Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length)),
+);
   while (guard++ < 200) {
     const next = withSummary(keep);
     // 【2026-10-27 补】这里不能拿 trigger 当目标。
@@ -1950,6 +2031,11 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
       : (trigger > 0 ? trigger : Math.floor(cap * 0.15));
     if (estimateTokens(next, sessionId) <= landAt) break;
     if (keep.length <= keepFloor) break;
+    // 【1.1.111·当前轮硬底线】keepFloor 已经吸收当前轮条数，这里仍不能把
+    // cutAt 扩大到吃进当前轮：cutAt 只准删 keep[0..当前轮起点) 这一段，
+    // 删不进就跳出（压完仍超线就下轮带着当前轮再压，宁超不少删）。
+    const _maxDroppable = _keepTurnIdx >= 0 ? keep.length - keepFloor : keep.length - keepFloor;
+    if (_maxDroppable <= 0) break;
     // 一次至少丢一条；保持工具调用和它的结果不拆开
     let cutAt = 1;
     while (cutAt < keep.length) {
@@ -1982,9 +2068,36 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
    * 摘要本身不用存（它是替换品，不是被替换的），尾巴还在上下文里。
    */
   /** 这一轮真正落盘的折叠存档（让返回值能把编号带出去，见文件末尾的 return） */
-  /* 【1.1.79·删翻原文·改Codex式】原「被折原文存盘 + 存不上整轮不压」整块删除。
-   * 现在：摘要生成成功就直接换窗（Codex compaction 效果）——原文不再落盘、没有存不上回滚这一说。
-   * 摘要五节清单必须留全（主人原话照抄、数、文件、命令原文），因为没留下的细节翻不回来。 */
+  /* 【1.1.111 恢复·触顶解锁存档】1.1.79 删过存盘（摘要接管窗口、原文不留盘），主人报
+   * 「压缩后滚轮触顶只能看摘要、以前消息全没了」。恢复：覆盖前把被折段（[start,cut)
+   * 的真消息 + 削尾循环丢的那截尾巴）存进 folded/，段号写进摘要消息尾行
+   * 【存档段·seg-…】——服务端投影抠它、前端触顶解锁拉它（只画不进上下文）。
+   * 存不上只 console.warn，照压不挡（见 folded.mjs 头注释）。 */
+  let _archiveEntry = null;
+  try {
+    const _lostOld = old.filter((m) => m && !m[SUMMARY_FLAG] && !m.context);
+    const _lostTail = tail.slice(0, Math.max(0, dropped || 0)).filter((m) => m && !m[SUMMARY_FLAG] && !m.context);
+    const _archiveMsgs = [..._lostOld, ..._lostTail];
+    if (_archiveMsgs.length && sessionId) {
+      const _fromIdx = messages.indexOf(_archiveMsgs[0]);
+      const _toIdx = messages.indexOf(_archiveMsgs[_archiveMsgs.length - 1]);
+      _archiveEntry = saveSegment({
+        sessionId,
+        fromIndex: _fromIdx >= 0 ? _fromIdx : start,
+        toIndex: _toIdx >= 0 ? _toIdx + 1 : cut + (_lostTail.length || 0),
+        messages: _archiveMsgs,
+        tokens: estimateTokens(_archiveMsgs, sessionId),
+        summary: __summaryBody,
+        reason: String(trigger ?? ''),
+      });
+      if (_archiveEntry && summaryMsg) {
+        summaryMsg.content = String(summaryMsg.content || '')
+          .replace(/\n?【存档段·[^\n】]*】/g, '') + '\n【存档段·' + _archiveEntry.id + '】';
+      }
+    }
+  } catch (e) {
+    try { console.warn('[compress] 被压段存档失败（本次照压）：', String((e && e.message) || e)); } catch {}
+  }
   messages.length = 0;
   messages.push(...next);
 
@@ -2029,6 +2142,8 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
     estBefore: _estimatedBefore, estAfter,
     removed: old.length + dropped, kept: keep.length,
     start: cut,
+    /* 【1.1.111】这次真压的存档段号（触顶解锁靠它拉原文；存不上为空串） */
+    archiveSegId: _archiveEntry ? _archiveEntry.id : '',
     ...(thin ? { thinTail: keep.length } : {}),
     ...(after > judgeLine ? { reason: 'still-over-limit' } : {}),
     ...(error ? { error } : {}),
@@ -2087,15 +2202,21 @@ function clampKeep(want, max) {
  * @param {number} want 她提的切点
  * @param {number} minKeep 尾巴至少留几条
  * @param {boolean} hardTail 是否是「必须压掉超大单条」的硬兜底
+ * @param {number} notBefore 当前轮硬底线（最后真实 user 下标）：可选参数，
+ *   缺省 -1 = 不启用（老调用方行为不变）。给出时切点最多只能落在这里，
+ *   她指定的「切点=N」也越不过这一条（见 lastRealUserIndex 的事故说明）。
  * @returns {number} 夹好之后的切点
  */
-export function clampCut(messages, start, want, minKeep = 8, hardTail = false) {
+export function clampCut(messages, start, want, minKeep = 8, hardTail = false, notBefore = -1) {
   const total = messages.length;
   let c = Math.floor(Number(want));
   if (!Number.isFinite(c)) return start;
 
   // ① 不吃头部
   if (c < start) c = start;
+  // ①b 当前轮硬底线：她指定的切点若落在当前轮 user 之后（cut > notBefore），
+  //    整段当前轮都会被折掉 —— 夹回 notBefore（最多只动当前轮之前的旧对话）。
+  if (notBefore >= 0 && c > notBefore) c = Math.max(start, notBefore);
 
   // ② 尾巴不能太薄（硬兜底除外 —— 那种情况就是要压掉大段）
   if (!hardTail) {
@@ -2116,6 +2237,11 @@ export function clampCut(messages, start, want, minKeep = 8, hardTail = false) {
     c--;
   }
 
+  // 【当前轮硬底线·方向定规】③是「往回退保护工具对」：切点变小 = 少折，是安全方向，
+  // 退过 notBefore 只会多留当前轮 user 与其工具对，绝不能像初版严检那样顶回 notBefore——
+  // 那会把前面 ②「尾巴至少留几条」的 maxCut 顶掉（实测 6 条小数组：②已经夹到2，顶回3就是
+  // 把当前轮 user 头一条折进摘要，底线被自己的补丁破掉）。守底线只需 ①b 那道右夹；
+  // 退过头有下面「不比 start 大就放弃她的切点」兜住。
   // 退过头了就退回原判 —— 让调用方用程序算的那个，别交出个明显不对的数
   if (c <= start) return start;
   return c;

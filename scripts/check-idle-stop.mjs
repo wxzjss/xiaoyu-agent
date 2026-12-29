@@ -11,13 +11,17 @@
  * plan 状态冷却）已连坐全删，新机制是单本账 + 三规则 + 统一拦单次
  * （harness/repeat-guard.mjs 的 checkBeforeCall / noteResult）。
  *
+ * 【1.1.111 整道拆除·主人判定】正常工作（plan/list_dir 同参第 3 次）被重复守卫
+ * 连环拦单次，模型转述成「操作额度用光」——判空转的标准不可靠，repeat-guard 与
+ * 整轮看门狗双双整删，本门禁 ④ 段改反向守。
+ *
  * 本门禁守：
  *   ① harness/idle-stop.mjs 模块文件已删，harness/index.mjs 不再导出它；
  *   ② agent.mjs 不再 import / 不再接线（createIdleGuard / _idleGuard / idleStopped 全无）；
  *   ③ src 与 public 静态代码里不得再出现空转自动停的文案（判空转 / 自动停在这儿了 / 空转刹停等）
  *      —— 注释里「已删除」说明除外（stripped 后的注释不算）；
  *   ④ 时间闸 TURN_WALL_LIMIT_MS 仍在（跑太久由它停，与「空转检测」是两回事）；
- *      新重复守卫唯一入口在（checkBeforeCall / noteResult）；旧四道判据不得回潮。
+ *      repeat-guard 已整道删除（反向守：模块不存在、agent/server/subagent 无接线）。
  */
 import './_isolate-env.mjs';
 import fs from 'node:fs';
@@ -62,19 +66,22 @@ t.ok('① harness/idle-stop.mjs 模块文件已不存在', !fs.existsSync(path.j
   }
 }
 
-/* ── ④ 时间闸与新重复守卫仍在；旧四道不得回潮 ── */
+/* ── ④ 时间闸仍在；重复守卫整道已删（反向守）；旧四道不得回潮 ── */
 {
   const code = strip(readSafe('src/agent.mjs') || '');
   t.ok('④ 长任务时间闸 TURN_WALL_LIMIT_MS 仍在', /TURN_WALL_LIMIT_MS/.test(code));
-  t.ok('④b 新重复守卫唯一入口在（checkBeforeCall / noteResult）',
-    /checkBeforeCall/.test(code) && /noteResult/.test(code));
-  const rgRaw = readSafe('src/harness/repeat-guard.mjs') || '';
-  t.ok('④c repeat-guard 模块仍在且只剩新入口（四道旧判据已删）',
-    /checkBeforeCall/.test(rgRaw) && /noteResult/.test(rgRaw)
-      && !/checkFutileResult|checkPlanEmptyStreak|checkFutileStreak|noteToolResult/.test(strip(rgRaw)));
+  t.ok('④b agent 静态代码无重复守卫接线（checkBeforeCall/noteResult/noteUserMessage）',
+    !/checkBeforeCall|noteResult|noteUserMessage/.test(code));
+  t.ok('④c repeat-guard 模块文件已不存在',
+    !fs.existsSync(path.join(ROOT, 'src', 'harness', 'repeat-guard.mjs')));
+  const srvCode = strip(readSafe('src/server.mjs') || '');
+  const subCode = strip(readSafe('src/subagent.mjs') || '');
+  t.ok('④d server/subagent 静态代码无重复守卫接线',
+    !/forgetRepeatSession|checkBeforeCall|noteResult/.test(srvCode)
+      && !/checkBeforeCall|noteResult/.test(subCode));
   /* 旧四道函数名不得在 agent 静态代码里回潮（checkRepeat 子串会误命中 checkBeforeCall 吗？
    * checkRepeat 不是 checkBeforeCall 的子串，安全） */
-  t.ok('④d agent 里旧四道判据名全无（checkRepeat 等不得回潮）',
+  t.ok('④e agent 里旧四道判据名全无（checkRepeat 等不得回潮）',
     !/checkRepeat\b|checkFutileResult|checkPlanEmptyStreak|checkFutileStreak|noteToolResult/.test(code));
 }
 

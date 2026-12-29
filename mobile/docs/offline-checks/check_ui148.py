@@ -83,8 +83,8 @@ ok("搜索跳条藏列时直接 scrollTo 落位", "if (listHiddenForChunk) scrol
 
 # ── 版本哨兵 ────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.94", "versionName '1.1.110'" in gradle)
-ok("versionCode 134", "versionCode 134" in gradle)
+ok("版本号 1.1.94", "versionName '1.1.111'" in gradle)
+ok("versionCode 137", "versionCode 137" in gradle)
 
 print()
 if fails:

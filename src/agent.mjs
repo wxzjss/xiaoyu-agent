@@ -76,10 +76,6 @@ import {
   createTurnMeter,
   noteCompaction,
   noteRepairSkipped,
-  /* 【1.1.69 全面重做】重复守卫只剩这两个口：执行前判定 + 跑完记账（旧四道判据全删）。 */
-  checkBeforeCall,
-  noteResult,
-  noteUserMessage,
   auditPrefix,
   roughSchemaTokens,
   classifyToolError,
@@ -1069,20 +1065,6 @@ export async function runAgent({
   onRoundTick = null,
   /** 【2026-11-01 主人：谁排第一谁就是主智能体】这一轮用哪张卡的身份干活。空=小鱼。 */
   agentId = '',
-  /**
-   * 【2026-12-27 加·重复计数清零口径；1.1.69 全面重做后口径不变】这一轮是不是「主人真发了新话」。
-   *
-   * 病灶：以前 `runAgent` 开头**无条件** `noteUserMessage` 清零账本。自动续轮
-   * （断流重续 / 排队接续 / 重启续答 / peer 叫醒）每起一次就把账清光，跨子轮次
-   * 打转永远攒不到阈值（鲸落实测：39 次一字不差叠加，离线重放该响 25 次，运行期一次没响）。
-   *
-   * 口径：只有主人真发新话这一条路传 true 才清零（server 的 /api/chat 主轮）；
-   * 其余自动轮默认 false，不清账 —— 它们接着的是同一件活，不是新任务。
-   * 默认 false 是安全的：忘了传的自动轮不会误清，忘了传的主轮顶多多记几轮，
-   * 下一次真发新话立刻清掉。判据只在 repeat-guard 一处（1.1.69 单本账 + 三规则，
-   * 命中只拦单次、整轮不杀，永不自动停轮）。
-   */
-  freshUserTurn = false,
 } = {}) {
   let usageTotal = null;
 
@@ -1150,11 +1132,6 @@ const _truncIds = new Map();
    * usageTotal 是累加值（这一轮一共灌进去多少），lastUsage 是最后那一次
    * （当前上下文多大）。两个数意思不同，都得留着 —— 界面上要分开写清楚。
    */
-  /* 【2026-12-27 改·清零只认主人真发新话】自动续轮起轮不清账（账本跨子轮次累加）。
-   * 口径全在 freshUserTurn 参数注释 + repeat-guard.mjs 的 noteUserMessage 头上。 */
-  if (freshUserTurn) {
-    try { noteUserMessage(sessionId); } catch { /* 记账失败不影响干活 */ }
-  }
   let lastUsage = null;
 
   setToolContext(sessionId, snap, signal);
@@ -1715,10 +1692,9 @@ for (let round = 0; round < config.maxRounds; round++) {
        */
       try { void Promise.resolve(onRoundTick({ round, messages })).catch(() => {}); } catch {}
     }
-    /* 【2026-12-27 删·空转自动停（第三次）】主人判定 v2 仍会误检测（正常长活里反复读同一文件
-     * 或状态句重样被误刹），故按主人原话整道删掉：模块、导出、接线全拆，不自动停、不提醒催写文件。
-     * 剩下的只有 repeat-guard 三道（精确重复 / 近似循环 / 结果指纹空转；1.1.57 起
-     * 精确命中阈值点只拦单次调用、合成配对结果，整轮不杀），永不自动停轮。 */
+    /* 【删·空转/重复拦截】主人判定判空转误杀正常轮询（plan/list_dir 同参第 3 次就拦），
+     * 故按主人原话整道删掉：重复守卫模块、导出、接线全拆，不拦单次、不自动停轮。
+     * 真卡死由单工具 30 分钟、等模型 8 分钟与下面 3 小时时间闸兜底。 */
     // 时间闸：这一轮跑太久就别再转了（见上面 TURN_WALL_LIMIT_MS 的说明）
     if (Date.now() - turnStartedAt > TURN_WALL_LIMIT_MS) {
       const mins = Math.round((Date.now() - turnStartedAt) / 60000);
@@ -2073,6 +2049,15 @@ for (let round = 0; round < config.maxRounds; round++) {
       } catch { /* 提示发不出去不影响干活 */ }
     }
     if (_canCompressNow() && _noteToUse && _gate.shouldFold && !_breakerOpen) {
+      /* 【1.1.111·压缩中提示·主人新令】开压前亮灯。旧「真静默」口径作废——
+       * 主人要和 WorkBuddy 一样在对话流尾部看到「正在压缩上下文…」。
+       * 灯只亮到 compressed/done/aborted/error 为止（前端灭灯 + 120s 保险）。
+       * onEvent 在这一层是 try 包着的，亮灯失败绝不挡压缩本身。 */
+      try { onEvent({ type: 'compressing' }); } catch { /* 亮灯失败不挡压缩 */ }
+      /* 【1.1.111 补漏用】这轮主压有没有已经发过 compressed 灭灯事件：
+       * 抛错支（下面 catch）、连败刚熔断支（accounting 里 justOpened）各发一条。
+       * 剩下「试过了但没压成」的静默支如果一条不发，灯就只能靠 done 兜底灭。 */
+      let _mainLightOffSent = false;
       try {
         compressed = await compressHistory({
           messages,
@@ -2088,6 +2073,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       } catch (e) {
         console.warn('[compress] 压缩抛了，这一轮照常答（原文一条不动）：', String(e?.message ?? e));
         compressed = { ...noCompress, error: String(e?.message ?? e) };
+        _mainLightOffSent = true;
         onEvent({ type: 'compressed', before: 0, after: 0, removed: 0, error: String(e?.message ?? e) });
       }
       /* 【2026-11-27 加·压缩观测】只写指标文件，不产生任何界面事件（静默要求不变）。
@@ -2126,6 +2112,7 @@ for (let round = 0; round < config.maxRounds; round++) {
             if (justOpened) {
               console.warn('[compress] 连续 ' + COMPRESS_BREAKER_FAILS + ' 次没压成 → 熔断 '
                 + Math.round(COMPRESS_BREAKER_COOLDOWN_MS / 60000) + ' 分钟，这期间只做 L2 瘦身');
+              _mainLightOffSent = true;
               onEvent({
                 type: 'compressed', before: 0, after: 0, removed: 0, breaker: true,
                 error: '压缩连续失败 ' + COMPRESS_BREAKER_FAILS + ' 次，暂停 L3 折叠 '
@@ -2135,6 +2122,21 @@ for (let round = 0; round < config.maxRounds; round++) {
           }
         }
       } catch { /* 记账失败不影响干活 */ }
+      /* 【1.1.111 补漏·静默不压也要灭灯】
+       * 这一轮确实试过压缩（上面发过 compressing），但 compressHistory 返回
+       * compressed:false —— 例：预置自写笔记没被认领 → rescueNote → 直接返回
+       * no-self-note-keep-original，有 error 也算不压成。抛错支、连败刚熔断支
+       * 已经发过 compressed，这轮不重复发；真压成支在下面 if(compressed.compressed)
+       * 里发。这里补一条：before/after/removed 归零（没折成东西，别冒充压成），
+       * error 透传返回值自带的那句；返回值没 error 就用中性说明，这轮未折叠。 */
+      if (compressed && !compressed.compressed && !_mainLightOffSent) {
+        try {
+          onEvent({
+            type: 'compressed', before: 0, after: 0, removed: 0,
+            error: compressed.error || '这轮未折叠',
+          });
+        } catch { /* 灭灯失败不影响干活，done 仍会兜底灭灯 */ }
+      }
     }
     /**
      * 【2026-11-27 加·「截断过」必须留痕，且不许冒充「压成了」】
@@ -2244,12 +2246,12 @@ for (let round = 0; round < config.maxRounds; round++) {
         }
       }
     }
-    /* 【2026-11-07 主人要·真静默压缩】原来这里要 pair 一条 tool_end 收掉「压缩中」那条条。
-     * 现在上面根本不推 tool_start 了，这里也不推任何事件。
-     * compressed / before / after 这些数字照旧走 console 和指标，界面静默。 */
+    /* 【1.1.111 改口径·原 2026-11-07「真静默压缩」作废】主人新令：压缩时要有
+     * 「正在压缩上下文…」提示（对标 WorkBuddy）。开压前的 compressing 事件已在
+     * 上面发出，这里 compressed 事件照常推（前端据此灭灯），数字仍走 console/指标。 */
     if (compressed?.compressed) {
       try {
-        console.log('[compress] 静默压完：'
+        console.log('[compress] 压缩完成：'
           + (compressed.before ?? '?') + ' → ' + (compressed.after ?? '?') + ' token');
       } catch {}
     }
@@ -2453,6 +2455,14 @@ for (let round = 0; round < config.maxRounds; round++) {
           tools: toolsForTurn(sessionId),
           signal,
           sessionId, // 让「会话级模型/思考强度」生效
+          /* 【1.1.111·溢出救援压缩中提示】llm 内部因上下文溢出再压一次时
+           * 回调到这里亮灯；不传的子 Agent 调用方不受影响（llm 侧可选回调）。 */
+          onCompressing: (on) => {
+            try {
+              if (on === false) onEvent({ type: 'compressed', before: 0, after: 0, removed: 0, rescue: true });
+              else onEvent({ type: 'compressing' });
+            } catch { /* 亮/灭灯失败不挡救援 */ }
+          },
         })) {
           if (ev.type === 'text') {
             /* 【2026-11-15 修·压缩记忆走岔路】push 只回"能给她看的那部分"；
@@ -3097,6 +3107,35 @@ for (let round = 0; round < config.maxRounds; round++) {
       /* 【2026-11-27 恢复·P2-7】无工具收尾这条也要带 model（最容易漏的一条）；_at 是落盘时刻，只给人看。 */
       if (String(text || '').trim() && !isFillerReply(text) && !_isPureRelayTurn) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId), _at: Date.now(), model: turnModel });
       /**
+       * 【1.1.111·「说发了实际没发」军规】正文声称已发/已在屏幕上，但本轮 outbox
+       * 里一件都没登记 —— 这种谎话必须当场纠正并写进历史，下一轮她自己能看见。
+       *
+       * 现场：检查鱼调 mcp__blender__look，工具只回了一句文字占位、图没落盘也没
+       * 上屏；她正文却写「已在你屏幕上跑通」「主人可见图」—— 主人屏幕上一张卡都
+       * 没有。根因是上游回图被丢（mcp.mjs 已在本版修好落盘+登记），但仍要堵模型
+       * 自己编的「已发」：凡正文出现这类断言且本轮 outbox 为空，收尾补一条纠正
+       * 消息（role:user + _sysNote，模型下一轮看得见、主人屏幕上是系统提示条）。
+       *
+       * 误伤守门：只认明确的「已发/已经发出/已在屏幕上/已上屏/可见图」类断言；
+       * 本轮只要登记过哪怕一件文件（outbox 非空）就放行（那是真发了）；
+       * 纯递话轮（_isPureRelayTurn）已整段吞掉不落库，这条不重复处理；
+       * 工具批轮（带 tool_calls 的 _process 话）正文走不了这条路，不在此拦。
+       */
+      try {
+        const _finalText = String(text || '');
+        const _claimedSent = /(已经|已)?(发给|发出|送到|递到|挂到|上屏|在你屏幕|在主人屏幕|到主人手上)|图已经|文件已经|已发出去|已在屏幕|屏幕上跑通|主人可见图|现在应当能看见|聊天里会看到|聊天里能看到卡片|图片已经直接发|已经直接发给主人/.test(_finalText);
+        const _hasFiles = Array.isArray(outbox) && outbox.length > 0;
+        if (_claimedSent && !_hasFiles && !_isPureRelayTurn) {
+          const _fix = '【程序纠正·刚才那句“图/文件已发”不成立】这一轮登记在案的文件是 0 件，聊天里没有任何卡片挂上去，'
+            + '主人屏幕上看不到你刚说的那张图/那份文件。以后只有当工具返回明确写了“已经交到主人手上/已挂到聊天卡片”'
+            + '（或本轮确有 send_file/generate_image 登记）时才可以说“已发/在屏幕上”；凡工具只回了图片占位文字'
+            + '（如「[图片：…]」）或只给了路径没登记上屏时，只能如实说“图在工具结果里、还没有发到聊天里”，'
+            + '需要主人看见就亲自补一句 send_file（或等工具出口登记后回执写明已挂卡）。';
+          messages.push({ role: 'user', content: _fix, _sysNote: true });
+          console.log('[sent-claim] 正文声称已发但本轮 outbox 为空，已插入纠正 · ' + _finalText.slice(0, 60).replace(/\n/g, ' '));
+        }
+      } catch { /* 纠正失败绝不连累收尾 */ }
+      /**
        * 【2026-11-04 修「压缩死循环」的最后一环 · 写进去】
        *
        * 我这一轮要是真写了【压缩记忆·seg-xxx】，得当场落进这个会话的本子。
@@ -3155,9 +3194,10 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 重启/补回草稿时前端一次性画成一大坨「我说的话」铺满屏幕。
        *
        * 做法：带工具调用的这条 assistant 消息，content 里的字是**过程旁白**，
-       * 打上 _process: true，前端把它画成灰字系统提示（或干脆折叠），
-       * 不再冒充「我对主人说的话」。content 本身照旧留着 ——
-       * 下一圈模型还要看得见自己上一圈说了什么，历史语义不变。 */
+       * 打上 _process: true。【2026-12-29 主人钦点升级：干活时闭嘴，仅汇报时说话】
+       * 前端（src-ui/items.js 历史路+直播路、SysNote.jsx）对 _process 一律一个像素都不画：
+       * 不进气泡、不降级灰字条。content 本身照旧留着、照旧发回模型 ——
+       * 下一圈模型还要看得见自己上一圈说了什么，历史语义不变；主人屏幕只留工具行与最终汇报。 */
       ...(String(text || '').trim() ? { _process: true } : {}),
     };
     /**
@@ -3258,26 +3298,8 @@ for (let round = 0; round < config.maxRounds; round++) {
     const _truncMarkOf = (call, i) => _truncIds.get(String(call && call.id)) ?? _truncIds.get('#i' + i) ?? '';
     const _blockedCalls = planBlockedCalls(assistantMsg.tool_calls, _truncMarkOf);
 
-    /**
-     * 【1.1.69 全面重做·重复守卫唯一收集口】
-     * 本批每个调用执行前过一遍 checkBeforeCall（单本账 + 三规则，判据全在
-     * harness/repeat-guard.mjs 里）：命中只拦这一次、合成配对 BLOCKED 结果，
-     * 整轮继续。被拦 id 必须在并行层划分**之前**算出来，否则会被
-     * executeBatch 内部跑掉。提示照收进 _repeatHits，批末一次性注入。
-     */
-    const _repeatHits = [];
-    const _repeatBlocked = new Map(); /* id -> 拒绝理由 */
-    for (const _c of assistantMsg.tool_calls) {
-      try {
-        const _r = checkBeforeCall(sessionId, _c.function.name, _c.function.arguments);
-        if (_r && _r.blocked) {
-          if (_r.message) _repeatHits.push(_r.message);
-          _repeatBlocked.set(String(_c.id), String(_r.blockReason || ''));
-        }
-      } catch { /* 守卫自己出问题，绝不能连累干活 */ }
-    }
     const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
-      .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id)) && !_repeatBlocked.has(String(c.id))))
+      .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id))))
       .filter((layer) => layer.length > 1)
       .map((layer) => [layer[0], layer]));
 
@@ -3292,20 +3314,6 @@ for (let round = 0; round < config.maxRounds; round++) {
         const _now = Date.now();
         onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: _now });
         messages.push({ role: 'tool', tool_call_id: call.id, content: 'ERROR: ' + _why });
-        onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok: false, output: _why, ts: _now });
-        continue;
-      }
-      /**
-       * 【1.1.69】重复守卫拦单次：不执行，但必须回一条配对工具结果 ——
-       * 悄悄跳过模型只会原样重发。与上面截断拦截同一先例（合成结果 + continue），
-       * 区别只在理由。被拦那次没真跑过，不记账（账只看真跑完拿到了什么）。
-       * 整轮继续往下走。
-       */
-      if (_repeatBlocked.has(String(call.id))) {
-        const _why = _repeatBlocked.get(String(call.id)) || '这一次没执行：与前面的调用重复。';
-        const _now = Date.now();
-        onEvent({ type: 'tool_start', id: call.id, name: call.function.name, args: call.function.arguments, ts: _now });
-        messages.push({ role: 'tool', tool_call_id: call.id, content: 'Tool call blocked by PreToolUse hook: ' + _why });
         onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok: false, output: _why, ts: _now });
         continue;
       }
@@ -3604,9 +3612,6 @@ for (let round = 0; round < config.maxRounds; round++) {
         ...(_durMs ? { _durMs } : {}),
       });
       onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot, ms: _durMs });
-      /* 【1.1.69 全面重做】唯一的记账口：这笔真跑完的调用记进重复守卫账本
-       * （工具+参数 key、结果指纹、成败、状态水位），执行前判定全靠它。 */
-      try { noteResult(sessionId, call.function.name, call.function.arguments, output, Boolean(ok)); } catch { /* 记账失败不影响干活 */ }
       /**
        * 一个工具跑完就检查一次「是不是被叫停了」。
        *
@@ -3787,20 +3792,6 @@ for (let round = 0; round < config.maxRounds; round++) {
       if (signal?.aborted) {
         onEvent({ type: 'aborted' });
         return { text, usage: usageTotal, aborted: true, files: outbox };
-      }
-    }
-    /**
-     * 【2026-11-27 恢复·P1-3】重复调用的提示在这里塞（工具已经全跑完，不影响执行）。
-     * 一次性形制：先摘上一批 _dropRetryHint，再 push 本批；提示自带 _internal + _dropRetryHint。
-     */
-    if (_repeatHits.length) {
-      try {
-        for (let _i = messages.length - 1; _i >= 0; _i -= 1) {
-          if (messages[_i] && messages[_i]._dropRetryHint) messages.splice(_i, 1);
-        }
-      } catch { /* 摘旧提示失败不影响这一轮 */ }
-      for (const _m of _repeatHits) {
-        messages.push({ role: 'user', content: String(_m.content || ''), _internal: true, _dropRetryHint: true, _sysDropped: true, context: true });
       }
     }
     /**

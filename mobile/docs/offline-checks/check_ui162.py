@@ -69,15 +69,16 @@ ok('live 上限夹帧（≤12、间隔 500..5000）', 'LIVE_MAX_FRAMES = 12' in 
 ok('授权结果回路 onProjectionGranted', 'onProjectionGranted(data)' in act and 'REQ_PROJECTION' in act)
 ok('销毁时收截屏窗（仅真退出）', 'if (isFinishing()) closeCaptureWindow();' in act)
 
-# ToolLoop Chinese summaries + repeat-guard exemption
+# ToolLoop Chinese summaries + repeat-guard 已整道拆除（1.1.111 反向守）
 ok('summarize 发通知中文行', '"send_notification".equals(name)' in tl and '给主人发通知' in tl)
 ok('summarize 截屏中文行（三档）', '"screen_capture".equals(name)' in tl and '截屏（半自动）' in tl and '实时看着屏幕（定帧）' in tl)
-ok('重复守卫对 screen_capture 放行', 'if ("screen_capture".equals(name)) return null;' in tl)
-ok('send_notification 进写类账', '"send_notification"' in tl)
+ok('重复守卫已整道拆除（screen_capture 豁免行不存在）', 'if ("screen_capture".equals(name)) return null;' not in tl)
+ok('rgCheckBefore 拦截口不存在（反向守）', 'String rgBlock = rgCheckBefore(' not in tl and 'void rgNoteResult(' not in tl)
+ok('send_notification 进写类集合 WRITE_TOOLS（催动手判据）', '"send_notification"' in tl and 'WRITE_TOOLS' in tl)
 
 # Version
-ok("versionName '1.1.110'", "versionName '1.1.110'" in gradle)
-ok('versionCode 134', 'versionCode 134' in gradle)
+ok("versionName '1.1.111'", "versionName '1.1.111'" in gradle)
+ok('versionCode 137', 'versionCode 137' in gradle)
 
 print()
 if fails:

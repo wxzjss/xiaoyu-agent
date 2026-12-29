@@ -1686,6 +1686,11 @@
       flex: 1; resize: none; min-height: 44px; max-height: 180px; padding: 10px 12px;
       background: #0f1319; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
       font: inherit; outline: none;
+      /* 【2026-12-29 主人小问题】灰字期间闪烁的光标变灰：caret-color 不设时浏览器默认
+       * 跟随文本颜色，而这时候 textarea 实际文字为空、光标贴着 #predictGhost 的灰字画，
+       * 视觉上用户会以为「光标也被预测灰字染了」。这里钉死为正文色，所有 textarea
+       * （含编辑框）一致：光标永远正常色，灰字继续是灰字，两回事。 */
+      caret-color: var(--text, #e6e6e6);
     }
     textarea:focus { border-color: var(--accent); }
     /* 【2026-11-13 主人钦点】发送按钮换【打开智能体面板】的 accent 描边 UI——
@@ -8510,7 +8515,18 @@ let sessionTitle = '';
  * 生产代码不碰它们。
  */
 try { Object.defineProperty(window, '__xyGetSessionId', { value: () => sessionId }); } catch { /* 忽略 */ }
-try { Object.defineProperty(window, '__xySetSessionId', { value: (v) => { /* 【发送缓冲】切走前把攒着的话立刻放行（此刻 sessionId 还是旧会话，runTurn 开局就捕获） */ try { if (typeof _holdFlushOnLeave === 'function') _holdFlushOnLeave(); } catch (e0) {} sessionId = String(v || ''); try { _predictSeq++; hidePredict(); } catch (e1) {} return sessionId; } }); } catch { /* 忽略 */ }
+try {
+  Object.defineProperty(window, '__xySetSessionId', {
+    value: (v) => {
+      /* 【发送缓冲】切走前把攒着的话立刻放行（此刻 sessionId 还是旧会话，runTurn 开局就捕获） */
+      try { if (typeof _holdFlushOnLeave === 'function') _holdFlushOnLeave(); } catch (e0) {}
+      sessionId = String(v || '');
+      /* 【2026-12-29】切会话：旧会话那份内存灰字收起（存档不动，切回来 restorePredict 捞本会话那份） */
+      try { _predictSeq++; hidePredict(); } catch (e1) {}
+      return sessionId;
+    },
+  });
+} catch { /* 忽略 */ }
 let sessionsCache = [];
 let pendingResume = false; // 插话之后要不要接着跑
 let stopping = false; // 正在停止，按钮锁住别再点
@@ -9526,7 +9542,7 @@ function actionsOf(wrap) {
 }
 
 function attachRewind(wrap, at) {
-  if (!wrap || !Number.isFinite(Number(at))) return;
+  if (!wrap || at == null || !Number.isFinite(Number(at))) return;
   wrap.dataset.rewindId = String(Number(at));
   if (wrap.querySelector('.rewindBtn')) return;
   const rb = document.createElement('button');
@@ -9561,7 +9577,7 @@ function attachRewind(wrap, at) {
  * 回调里把 editKey 记进 store，textarea 由 React 受控渲染（src-ui/EditArea.jsx）。
  * 编辑按钮本身的样式靠上面 .msgActions > button 容器规则，收编后不变。 */
 function attachEdit(wrap, at, onEdit) {
-  if (!wrap || !Number.isFinite(Number(at))) { if (wrap) wrap.classList.add('noRewind'); return; }
+  if (!wrap || at == null || !Number.isFinite(Number(at))) { if (wrap) wrap.classList.add('noRewind'); return; }
   wrap.dataset.editAt = String(Number(at));
   let eb = wrap.querySelector('.editBtn');
   if (!eb) {
@@ -9588,7 +9604,7 @@ function attachEdit(wrap, at, onEdit) {
  * 现在跟「编辑 / 回退」一样贴着那句话，鼠标移上去才露头，一眼就知道从哪儿分。
  */
 function attachBranchBtn(wrap, at) {
-  if (!wrap || !Number.isFinite(Number(at))) return;
+  if (!wrap || at == null || !Number.isFinite(Number(at))) return;
   if (wrap.querySelector('.branchBtn')) return;
   const bb = document.createElement('button');
   bb.type = 'button';
@@ -9622,8 +9638,91 @@ function attachBranchBtn(wrap, at) {
  * 所以后端记的是一条 at:-1 的登记记录（见 server.mjs 的 message-delete），
  * 只往 hidden 里塞这条的下标，不设回退点。
  */
+/* ══ 【1.1.111·存档条目四动作】解锁画出来的历史条目（archived=true）定位一律
+ * segId + segLocal（+msgAt），绝不套真下标。四颗按钮与真身版同形，只是回调换成
+ * 存档通道：编辑/删除只动存档文件；回退/分支才在点按钮时把存档段物化进会话。
+ * structured=false（老纯文本段）只许删除——没有真结构，物化会造假。 ══ */
+function _archOf(a) {
+  /* segLocal 必须显式非空：Number(null)===0 是整数，光靠 Number() 判定会把缺定位的
+   * 条目误判成第 0 条（存档定位错位）。参照 LogView 既有 `!= null` 口径。 */
+  if (!a || !a.segId || a.segLocal == null || !Number.isInteger(Number(a.segLocal)) || Number(a.segLocal) < 0) return null;
+  return { segId: String(a.segId), segLocal: Number(a.segLocal), msgAt: (Number.isFinite(Number(a.msgAt)) && Number(a.msgAt) > 0) ? Number(a.msgAt) : null, structured: a.structured !== false };
+}
+
+function attachArchRewind(wrap, arch) {
+  const a = _archOf(arch);
+  if (!wrap || !a || a.structured === false) return;
+  if (wrap.querySelector('.rewindBtn')) return;
+  const rb = document.createElement('button');
+  rb.type = 'button';
+  rb.className = 'rewindBtn';
+  rb.textContent = '↶ 回退';
+  rb.title = '把对话回退到这条之前';
+  rb.onclick = () => openRewindArch(a);
+  wrap.appendChild(rb);
+  wrap.classList.remove('noRewind');
+}
+
+function attachArchEdit(wrap, arch, onEdit) {
+  const a = _archOf(arch);
+  if (!wrap || !a || a.structured === false) { if (wrap) wrap.classList.add('noRewind'); return; }
+  let eb = wrap.querySelector('.editBtn');
+  if (!eb) {
+    eb = document.createElement('button');
+    eb.type = 'button';
+    eb.className = 'editBtn';
+    eb.textContent = '✎ 编辑';
+    eb.title = '改这句话的内容（只改压缩存档里的原文，不进当前上下文）';
+    actionsOf(wrap).appendChild(eb);
+  }
+  eb.onclick = () => { if (typeof onEdit === 'function') onEdit(); };
+  if (!wrap.querySelector('.rewindBtn')) wrap.classList.add('noRewind');
+}
+
+function attachArchBranchBtn(wrap, arch) {
+  const a = _archOf(arch);
+  if (!wrap || !a || a.structured === false) return;
+  if (wrap.querySelector('.branchBtn')) return;
+  const bb = document.createElement('button');
+  bb.type = 'button';
+  bb.className = 'branchBtn';
+  bb.textContent = '⑂ 分支';
+  bb.title = '把到这句话为止的对话复制到新会话（存档段会先物化进新会话）';
+  bb.onclick = () => branchHereArch(a, bb);
+  actionsOf(wrap).appendChild(bb);
+  wrap.classList.remove('noRewind');
+}
+
+function attachArchDelBtn(wrap, arch) {
+  const a = _archOf(arch);
+  if (!wrap || !a) return;
+  if (wrap.querySelector('.delBtn')) return;
+  const db = document.createElement('button');
+  db.type = 'button';
+  db.className = 'delBtn';
+  db.textContent = '删除';
+  db.title = '这一条从压缩存档里删掉（不动当前会话、不动记忆本）';
+  db.onclick = async () => {
+    if (busy) { alert('等这一轮说完再删，不然删到一半她又开始跑，会乱。'); return; }
+    if (!(await askConfirm({ title: '删除存档里的这条', body: '从压缩存档里删掉这一条？当前会话和记忆都不动。', ok: '删除', danger: true }))) return;
+    db.disabled = true;
+    try {
+      const r = await fetch('/api/sessions/message-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: sessionId, segId: a.segId, segLocal: a.segLocal, ...(a.msgAt ? { msgAt: a.msgAt } : {}) }),
+      }).then((x) => x.json()).catch((e) => ({ error: (e && e.message) || '连不上服务' }));
+      if (!r || r.error) { alert('删不掉：' + ((r && r.error) || '网络错误')); return; }
+      /* 存档盘变了：清解锁账重画（真历史刷新会把存档气泡冲掉，故走统一收口而不是 renderTurns） */
+      try { if (window.__logStore && window.__logStore.refreshAfterArchiveOp) await window.__logStore.refreshAfterArchiveOp(); } catch (e) {}
+    } finally { db.disabled = false; }
+  };
+  actionsOf(wrap).appendChild(db);
+  wrap.classList.remove('noRewind');
+}
+
 function attachDelBtn(wrap, at, msgAt) {
-  if (!wrap || !Number.isFinite(Number(at))) return;
+  if (!wrap || at == null || !Number.isFinite(Number(at))) return;
   if (wrap.querySelector('.delBtn')) return;
   const db = document.createElement('button');
   db.type = 'button';
@@ -11921,7 +12020,8 @@ function _hintSetText(t) {
 function showSending(startAt) {
   /* 【2026-12-26 加·输入框预测】新一轮开跑，之前那句预测立刻收走。
    * 【2026-12-27 改】主人发了新话 = 旧建议作废，连存档删（clearPredict），
-   * 等这一轮跑完 fetchPredict 会给新的。切会话只是路过时不走这儿，不误删。 */
+   * 等这一轮跑完 fetchPredict 会给新的。切会话只是路过时不走这儿，不误删。
+   * 【2026-12-29 钦点】真发送（含插话——插话那句也是主人发出的新话）才走这条删存档的路； */
   try { _predictSeq++; clearPredict(); } catch (e0) {}
   /* 【2026-11-16 主人报·「还是闪一下『小鱼已完成』」】
    *
@@ -12161,6 +12261,13 @@ function _flashDone() {
 }
 
 function syncSendBtn() {
+  /* 【2026-12-29 钦点·Tab 预测】按钮状态每次重算时顺手同步灰字去留：
+   * 输入框有任何内容（打字/粘贴/回退/程序填回）→ 灰字消失；删光/剪切空且没发送 → 灰字回来；
+   * 真发送已由 showSending 的 clearPredict 删了存档，这里捞不到东西、自然不回来。
+   * busy 在跑时 syncPredictVisibility 自己会挡住，不会把灰字画在生成中。
+   * 放在原函数体之前：原体只碰按钮与 busy class，不动 input.value/attachments，
+   * 所以同步前后输入框状态一致，不会互相踩。 */
+  try { if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e0) {}
   /* 【2026-11-12 加】运行态贴到 body 上 —— CSS 用它把消息上的按钮（重发/分支/删除…）藏起来；
    * 顺手认「跑完这一拍」并闪一句已完成。 */
   try {
@@ -12673,6 +12780,9 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
          * 「转圈永远在转」的 bug（2026-11-05 就漏过一处）。
          */
         const endTurnQuietly = () => {
+          /* 【1.1.111·正在压缩上下文】aborted/error/rate_limited 三条收尾路统一灭灯：
+           * 挂在 endTurnQuietly 里，三处调用点一处不漏（compressed/done 各自灭）。 */
+          try { if (window.__logStore && window.__logStore.setCompressing) window.__logStore.setCompressing(turnSession, false); } catch (e) {}
           /* 思考块 / 气泡都由 renderLog 统一收尾（这里没有局部句柄可收） */
           try { closeThink(); } catch {}
           /* 【2026-11-11 修·排队轮无人跟播（steer-fixer）】aborted / error 这几条路
@@ -12703,7 +12813,20 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
          * openThink / addTool / addWhaleBubble 就是回退，
          * check-no-dup-render.mjs 会挂。
          */
-        if (!onScreen()) continue;
+        if (!onScreen()) {
+          /* 【压缩中提示·离屏先记灯账】onScreen 只决定「画不画」，不决定「记不记账」：
+           * begin 是每会话 SSE 连接、灯按 sid 分账。离屏直接 continue 会丢灭点，
+           * 切回来钉 120 秒假灯；亮点也要在 continue 前记下，切回来正在压时才有提示。
+           * endTurnQuietly 在这行下面才定义（const），这里只直调 setCompressing。 */
+          try {
+            const _st = window.__logStore;
+            if (_st && _st.setCompressing) {
+              if (ev.type === 'compressing') _st.setCompressing(turnSession, true);
+              else if (ev.type === 'compressed' || ev.type === 'done' || ev.type === 'aborted' || ev.type === 'error') _st.setCompressing(turnSession, false);
+            }
+          } catch (e) {}
+          continue;
+        }
 
         /* 【2026-11-30 修·真增量两端都做了、中间没接线】
          *
@@ -12790,10 +12913,16 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
            * 她不走 /api/chat 的 done —— 这里不接，主人就得等 60 秒轮询才看见数字动。
            * 只管重画表，不碰气泡。
            */
+        } else if (ev.type === 'compressing') {
+          /* 【1.1.111·正在压缩上下文·主人新令】开压前亮灯：对话流尾部一行
+           * 「正在压缩上下文…」，不画工具卡、不进气泡（store compState + items.js
+           * 的 note 条）。旧「静默压缩」口径从此作废。按 turnSession 分账不串台。 */
+          try { if (window.__logStore && window.__logStore.setCompressing) window.__logStore.setCompressing(turnSession, true); } catch (e) {}
         } else if (ev.type === 'compressed') {
-          /* 【2026-10-31 · 静默压缩】主人要求：压缩静默，一个字都不弹。
-           * 原来这里会画一行「上下文 · 已压缩 / 旧对话折成摘要了…」。
-           * 现在只把数字刷新一下（球要跟着掉下来），聊天里不出现任何东西。 */
+          /* 【1.1.111 改口径·原 2026-10-31 静默压缩作废】压完了就灭灯，
+           * 数字照旧刷新（球要跟着掉下来）。熔断分支的 compressed 不开灯，
+           * 关一下无妨（setCompressing(false) 幂等）。 */
+          try { if (window.__logStore && window.__logStore.setCompressing) window.__logStore.setCompressing(turnSession, false); } catch (e) {}
           noteNewContent();
         } else if (ev.type === 'aborted') {
           /**
@@ -12807,7 +12936,19 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
            * 下面的 settleFromHistory 照常走：把屏幕对齐到历史。
            * 以前这条会「整屏一变」是因为历史里没有她的半截话（服务端没落），
            * 重画完就只剩主人的问题 —— 现在历史里有，重画前后内容一致，看不出跳。
+           *
+           * 【2026-12-29 加·aborted 当场对账】不能只靠 finally 里那一次
+           * settleFromHistory：服务端摘登记晚几百毫秒（saveSession 之后才删，
+           * 见 server.mjs 主轮 finally 的 _unregAfterSave），那一发 fetchLive
+           * 看到的还是 running=true 直接落空；之后 scheduleSendingRecheck 的
+           * attachLive 又被 streamDone 闸（index.html:12207-12212）挡住，
+           * pending 就一直挂着被尾拼到底部。这里立刻 nudgeLive 拉一拍
+           * running=false 快照进 store（followLive 看见 false 自行走
+           * finishTurn 收尾对账），再补一发 settleFromHistory 兜底——
+           * 两发都在本条事件处理内，不等延迟复核。
            */
+          try { nudgeLive(turnSession); } catch (e) {}
+          try { settleFromHistory(turnSession); } catch (e) {}
           endTurnQuietly();
         } else if (ev.type === 'error') {
           endTurnQuietly();
@@ -12862,6 +13003,8 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
           /* 【2026-11-10 A2 收编】与 files 同一支：sentfile 也只是信号，
            * 文件卡由服务端清单（k:'file'）→ FileCard 画，见上面的分支说明。 */
         } else if (ev.type === 'done') {
+          /* 【1.1.111·正在压缩上下文】轮结束了 → 灭灯（compressed 已灭过则幂等）。 */
+          try { if (window.__logStore && window.__logStore.setCompressing) window.__logStore.setCompressing(turnSession, false); } catch (e) {}
           /* 【2026-12-25 加·每轮结束弹「下一句」】她这一轮答完了 → 让输入框上方那行
            * 去问一次模型，按上下文给 4 条主人可能想说的话。整段是异步的、失败静默，
            * 不影响通知 / 收尾 / 后面那些补拉逻辑。 */
@@ -13078,6 +13221,8 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
             attachments = Array.isArray(sending) ? sending.slice() : [];
             renderAttachBar();
             syncSendBtn();
+            /* 失败放回 = 真字入框：灰字让位防叠字（只藏不删，2026-12-29 同口径） */
+            try { if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e) {}
             /* 【2026-12-26 修·F5 复活】放回来了，持久层也记上 */
             try { window.syncAttachStore(); } catch {}
             autosizeInput();
@@ -13430,6 +13575,8 @@ function editPending(id) {
     for (const a of (it.atts || [])) { try { attachments.push(a); } catch (e) {} }
     autosizeInput();
     syncSendBtn();
+    /* 编辑待发搬回输入框 = 真内容入框：灰字让位（只藏不删，2026-12-29 同口径） */
+    try { if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e) {}
     try { renderAttachBar(); } catch (e) {}
     /* 【2026-12-26 修·F5 复活】从队列搬回输入框了，持久层也跟着记上 */
     try { window.syncAttachStore(); } catch (e) {}
@@ -14166,7 +14313,7 @@ async function interject(_passed = null) {
      * 里手写 DOM（两套账的种子）。现在走系统提示：store → React SysNote。 */
     addSysNote('⚠ 这句没插进去：' + (r && r.error ? r.error : '网络错误'));
     // 话给回主人，别让他白打一遍
-    if (!input.value.trim()) { input.value = text; autosizeInput(); }
+    if (!input.value.trim()) { input.value = text; autosizeInput(); try { if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e) {} }
     if (atts.length) {
       attachments = [...atts, ...attachments];
       renderAttachBar();
@@ -14384,7 +14531,7 @@ let _imeComposing = false;
 let _imeEndAt = 0;
 try {
   input.addEventListener('compositionstart', () => { _imeComposing = true; });
-  input.addEventListener('compositionend', () => { _imeComposing = false; _imeEndAt = Date.now(); });
+  input.addEventListener('compositionend', () => { _imeComposing = false; _imeEndAt = Date.now(); try { if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e) {} });
   input.addEventListener('blur', () => { _imeComposing = false; });
 } catch {}
 /** 这一下回车是不是「输入法上屏」，不该当发送 */
@@ -14413,10 +14560,11 @@ input.addEventListener('keydown', (e) => {
    * 整段填进输入框变成可编辑草稿（**不发送**），跟 Codex 的交互一致。
    * 带修饰键的 Tab（Shift+Tab / Ctrl+Tab 等）不拦，留给原来的快捷键。 */
   if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing) {
-    if (_predictText && !String(input.value || '').trim()) {
+    /* 【2026-12-29 钦点】输入框原文长度 > 0 就不接受预测（只打了空格也算有内容）；拼音上屏中也不接受 */
+    if (_predictText && !String(input.value || '').length && !(typeof _imeComposing !== 'undefined' && _imeComposing)) {
       e.preventDefault();
       const t = _predictText;
-      clearPredict();   /* 接受了 = 这条建议用掉了，存档一起删（不然删光字它又复活） */
+      clearPredict();   /* 接受了 = 这条建议用掉了，存档一起删（不然删光字它又复活）——2026-12-29 钦点：只有真用掉才删存档 */
       input.value = t;
       try { autosizeInput(); syncSendBtn(); } catch (e1) {}
       try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (e2) {}
@@ -14611,22 +14759,28 @@ function restoreDraft(skipIfTyping) {
         input.value = '';
         try { autosizeInput(); } catch {}
         try { syncSendBtn(); } catch {}
+        /* 切会话清掉别会话残留字 → 空框按本会话存档恢复灰字（syncSendBtn 已先同步一次，这里再明确调一次兜底） */
+        try { if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e) {}
       }
       return;
     }
     input.value = t;
     autosizeInput();
     syncSendBtn();
+    /* 草稿恢复 = 程序填入真字：灰字立刻让位（只藏不删，2026-12-29 钦点同口径） */
+    try { if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e) {}
     // 光标放末尾，接着往下写
     try { input.setSelectionRange(t.length, t.length); } catch {}
   } catch {}
 }
 
 input.addEventListener('input', () => {
-  /* 【2026-12-26 加·输入框预测】主人自己开始打字 → 预测建议直接让位（跟 Codex 一样，可忽略）。
-   * 【2026-12-27 改】打字 = 不要这条建议了，连存档一起删（clearPredict），
-   * 不是只收起画面 —— 否则删光字灰字还会从存档里复活。 */
-  try { clearPredict(); } catch (e0) {}
+  /* 【2026-12-29 主人钦点·Tab 预测去留新口径】输入框里有任何内容（文字、拼音、
+   * 符号、粘贴、回退填回来的原文……）→ 灰字只是暂时藏起来；内容被删光/剪切空
+   * 且没经【回车】【发送】发出去 → 原来的灰字回来。删存档的事只留给 Tab 接受、
+   * 真发送、关预测开关；syncPredictVisibility 统一管这件事，本监听器先调它。
+   * （以前这里无条件 clearPredict 把存档删了，删光字灰字永远回不来。） */
+  try { syncPredictVisibility(); } catch (e0) {}
   autosizeInput();
   syncSendBtn();
   if (_draftTimer) clearTimeout(_draftTimer);
@@ -14643,11 +14797,21 @@ input.addEventListener('input', () => {
  * 改法跟草稿（xy.draft.<sid>）同规矩：每条灰字按会话存一份 localStorage
  * （xy.predict.<sid>），内存里那份（_predictText/_predictSid）只是当前屏幕正在显示的。
  *   · hidePredict()  只收起画面，不删存档（切会话、开始新一轮时用）；
- *   · clearPredict() 画面收起 + 删掉当前会话的那份存档（主人打字、按 Tab 接受、
- *     发新一轮、关预测开关时用 —— 这些是「主人已经不要这条建议了」）；
+ *   · clearPredict() 画面收起 + 删掉当前会话的那份存档（只留给 Tab 接受、
+ *     真发送、关预测开关 —— 这些才是「主人已经不要这条建议了」）；
  *   · restorePredict() 切回会话 / 启动回到该会话时，按当前 sessionId 把它那份捞回来画。
  * 分会话存还有个附带好处：A 的灰字永远不会出现在 B 的输入框里（恢复只认当前 sid）。
- * 存档只存建议文字本身（服务端已擦成一句 ≤60 字），不存会话内容。 */
+ * 存档只存建议文字本身（服务端已擦成一句 ≤60 字），不存会话内容。
+ *
+ * 【2026-12-29 主人钦点·两条新口径】
+ * ① 只要输入框里有内容（文字、拼音、符号、粘贴、回退填回的原话都算），灰字就消失；
+ *    但只是 hidePredict 收画面，不删存档。内容被删除/剪切等途径消掉、且没经【回车】
+ *    【发送】发出去 → 灰字从存档里回来。判定走 syncPredictVisibility()（单一入口：
+ *    input 事件、拼音 compositionend、程序填回/清空草稿、附件增删都调它）。
+ *    注意「有内容」按原始长度算：只打了个空格也算有内容，灰字不许压在空格上。
+ * ② 同一会话只许一份预测：内存只留 _predictText 一份，存档 key 只留一份，
+ *    新预测进来 _predictSeq 自增作废旧的在途请求（旧趟回来直接弃），
+ *    savePredictFor 覆盖同 key —— 所以「同一会话两份预测、新替换旧」在三个层面都堵死了。 */
 let _predictText = '';
 let _predictSid = '';
 let _predictSeq = 0;
@@ -14676,7 +14840,46 @@ function hidePredict() {
   const g = document.getElementById('predictGhost');
   if (g) g.style.display = 'none';
 }
-/* 收起画面 + 删掉当前会话的存档：主人打字 / 按 Tab 接受 / 发新一轮 / 关开关时用 */
+/* 【2026-12-29 钦点·灰字去留单一入口】输入框当前状态 → 灰字该藏还是该回：
+ *   - 有内容（原文长度 > 0，含空格）或挂着附件 或 _imeComposing（拼音预编辑未上屏）
+ *     → 只 hidePredict 收画面，存档不动（删光了还能回来）；
+ *   - 完全空、无附件、非 busy/在跑 → 从当前会话存档把灰字捞回来画；
+ *   - busy 还没有 turns 记录（runTurn 开局清空输入框那一瞬）→ 不捞，防闪现。
+ * 真发送由 showSending 里的 clearPredict 连存档删，这里绝不删存档。 */
+function syncPredictVisibility() {
+  try {
+    if (!input) return;
+    const hasText = String(input.value || '').length > 0;
+    const hasAtts = typeof attachments !== 'undefined' && attachments && attachments.length > 0;
+    let composing = false;
+    try { composing = !!_imeComposing; } catch (e) {}
+    if (hasText || hasAtts || composing) { hidePredict(); return; }
+    if (typeof busy !== 'undefined' && busy) {
+      /* 发送已把预测删存档时什么都不做；但若只是刚开跑还没轮次记录的空窗，
+       * 把刚被 hidePredict 清掉的内存指针按存档恢复回去，别把唯一那份弄丢。 */
+      try {
+        if (typeof turnsInFlight === 'undefined' || !turnsInFlight || !turnsInFlight.size) {
+          if (!_predictText && sessionId) {
+            const again = loadPredictFor(sessionId);
+            if (again) { _predictText = again; _predictSid = String(sessionId); }
+          }
+        }
+      } catch (e) {}
+      return;
+    }
+    if (typeof turnsInFlight !== 'undefined' && turnsInFlight && turnsInFlight.size) return;
+    if (composing) return;
+    /* 【2026-12-29 回退叠字·甲路】内存里还留着上一份灰字（刚被 hidePredict 清空画面、或 resize 重画丢了指针）
+     * 时直接按当前会话存档重画——存档与内存必一致（同一份），只取与当前会话匹配的那一份，防串台。 */
+    if (!_predictText && sessionId) {
+      const again = loadPredictFor(sessionId);
+      if (again) { showPredict(again, sessionId); return; }
+    }
+    if (typeof _imeComposing === 'undefined' || !_imeComposing) restorePredict();
+  } catch (e0) {}
+}
+window.syncPredictVisibility = syncPredictVisibility;
+/* 收起画面 + 删掉当前会话的存档：只留给 Tab 接受 / 真发送 / 关开关用（主人钦点 2026-12-29） */
 function clearPredict() {
   const sid = _predictSid || sessionId;
   hidePredict();
@@ -14707,11 +14910,13 @@ function showPredict(text, sid) {
   const owner = sid ? String(sid) : String(sessionId || '');
   if (sid && sessionId !== sid) return;
   if (typeof busy !== 'undefined' && busy) return;
-  if (String(input.value || '').trim()) return;
+  /* 【2026-12-29 钦点】输入框原文长度 > 0 就不画：只打一个空格也算有内容（trim 口径会漏）。 */
+  if (String(input.value || '').length) return;
   if (typeof attachments !== 'undefined' && attachments && attachments.length) return;
+  /* 同会话只一份：内存直接覆盖上一份；存档还是同一个 key，setItem 覆盖 —— 新的顶掉旧的。 */
   _predictText = t;
   _predictSid = owner;
-  /* 按会话存一份（刷新/重启/切走再切回来还能捞回来；当前会话的打字清除走 clearPredict 删它） */
+  /* 按会话存一份（刷新/重启/切走再切回来还能捞回来；主人打字只 hide 不删，Tab接受/发送/关开关才清） */
   if (owner) savePredictFor(owner, t);
   g.textContent = '';
   const s = document.createElement('span');
@@ -14803,7 +15008,7 @@ async function fetchPredict(sid) {
       } else {
         try { await loadFeatures(); } catch (e) {}
         load();
-        if (!on) clearPredict();   /* 关开关 = 不要灰字了，连存档删（不然重开开关它又冒出来） */
+        if (!on) clearPredict(); else if (typeof syncPredictVisibility === 'function') syncPredictVisibility();   /* 关开关 = 不要灰字了，连存档删（不然重开开关它又冒出来）；开开关空框就把存档画回来（2026-12-29） */
       }
     } finally { b.disabled = false; }
   };
@@ -19603,7 +19808,7 @@ if (featList) {
       try { if (typeof window.refreshSuggestChips === 'function') window.refreshSuggestChips(); } catch (e) {}
     }
     if (id === 'tabPredict') {
-      try { if (!next) clearPredict(); } catch (e) {}   /* 关开关连存档删；开开关不自动补画，等下一轮预测或切回会话时 restore */
+      try { if (!next) clearPredict(); else if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e) {}   /* 关开关连存档删；开开关按当前输入框状态：空就把存档画回来（2026-12-29） */
       try { if (window.__xyTabPredSw && window.__xyTabPredSw.refresh) window.__xyTabPredSw.refresh(); } catch (e) {}
     }
     // 视频背景是纯界面开关，改完立刻生效，不用等下一句
@@ -21648,13 +21853,53 @@ window.__xyBack = function () {
    * 之前只读 running，于是「设置里显示已经是最新的 0.9.26」和「右下角还是 0.9.25」
    * 能同时出现在一个屏幕上 —— 主人没法判断到底在跑哪一版，只能来问。
    * 现在只要两者不一致就直接写在角上，并说清要重启。
+   *
+   * 【1.1.111 补】新版走「官方安装包已下好」这条路时（updateStatus.ready），
+   * 右下角原来不提醒 —— 提醒只躺在设置页里，主人启动时根本看不见。
+   * 现在：有已下好待装的新版就把角标点成琥珀色、写明版本号，点一下滚到设置页更新区；
+   * 每 60 秒复核一次状态，运行中定时查（3 小时一轮）发现的新版也会即时点亮角标。
    */
+  let runVer = '';
+  const paintRun = () => {
+    if (!runVer) return;
+    tag.textContent = 'v' + runVer;
+    tag.style.color = '';
+    tag.style.opacity = '';
+    tag.title = '';
+  };
+  const paintReady = (to) => {
+    tag.textContent = 'v' + runVer + '（新版 v' + to + ' 已下好，点我去装）';
+    tag.style.color = '#d8a657';
+    tag.style.opacity = '.95';
+    tag.style.cursor = 'pointer';
+    tag.title = '新版 v' + to + ' 已经下好并校验过了。点这里去设置页点「装一下」——会关掉程序、装完自动再打开（会话和设置都不动）。';
+  };
+  tag.onclick = () => {
+    const el = document.getElementById('updInstall') || document.getElementById('updCheck');
+    if (el) {
+      const wrap = el.closest('[id]') || el;
+      (wrap.scrollIntoView ? wrap : el).scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else {
+      toast('新版在设置页的更新区，点「装一下」就换掉 (๑•̀ㅂ•́)و✧');
+    }
+  };
+  const checkReady = () => {
+    if (!runVer) return;
+    fetch('/api/update/status')
+      .then((r) => r.json())
+      .then((s) => {
+        if (s && s.ready && s.ready.to) paintReady(s.ready.to);
+        else paintRun();
+      })
+      .catch(() => paintRun());
+  };
   fetch('/api/health')
     .then((r) => r.json())
     .then((h) => {
       if (!h) return;
       const run = h.running || h.version;
       if (!run) return;
+      runVer = run;
       if (h.versionStale && h.target) {
         tag.textContent = 'v' + run + '（已下好 v' + h.target + '，重启后生效）';
         tag.style.color = '#d8a657';
@@ -21662,10 +21907,12 @@ window.__xyBack = function () {
         tag.title = '现在跑的是 v' + run + '；更新器已经把 v' + h.target
           + ' 下载好了，重启小鱼Agent 才会用上（会话和设置都不动）。';
       } else {
-        tag.textContent = 'v' + run;
+        paintRun();
+        checkReady();
       }
     })
     .catch(() => {});
+  setInterval(checkReady, 60000);
 })();
 
 // ---- 左上角：按会话切模型 / 思考强度 ----------------------------------------
@@ -22837,8 +23084,11 @@ const rwText = document.getElementById('rwText');
 const rwFiles = document.getElementById('rwFiles');
 let rewindAt = null;
 
+let rewindArch = null;
+
 async function openRewind(at) {
   rewindAt = at;
+  rewindArch = null;
   rwText.textContent = '（查询中…）';
   rwFiles.textContent = '';
   if (rewindDlg && !rewindDlg.open) rewindDlg.showModal();
@@ -22860,18 +23110,44 @@ async function openRewind(at) {
   }
 }
 
+/* 【1.1.111·存档条目版回退】复用同一个回退框：preview 带 segId+segLocal，
+ * 确认后走存档分支（服务端把存档前缀物化进原会话、删摘要条）。定位绝不套真下标。 */
+async function openRewindArch(a) {
+  const _a = _archOf(a);
+  if (!_a || _a.structured === false) return;
+  rewindAt = null;
+  rewindArch = _a;
+  rwText.textContent = '（查询中…）';
+  rwFiles.textContent = '这是压缩存档里的一条：确认后会把它之前的存档段拉回当前会话，这条及之后（含当前尾巴）删掉。';
+  if (rewindDlg && !rewindDlg.open) rewindDlg.showModal();
+  const r = await fetch('/api/sessions/rewind-preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: sessionId, segId: _a.segId, segLocal: _a.segLocal }),
+  }).then((x) => x.json()).catch(() => null);
+  if (!r || r.error) {
+    rwText.textContent = '查不了：' + ((r && r.error) || '网络错误');
+    return;
+  }
+  rwText.textContent = r.text || '（这条没有文字）';
+}
+
 const rwCancel = document.getElementById('rwCancel');
-if (rwCancel) rwCancel.onclick = () => { rewindDlg.close(); rewindAt = null; };
+if (rwCancel) rwCancel.onclick = () => { rewindDlg.close(); rewindAt = null; rewindArch = null; };
 
 const rwGo = document.getElementById('rwGo');
 if (rwGo) {
   rwGo.onclick = async () => {
-    if (rewindAt == null) return;
+    if (rewindAt == null && !rewindArch) return;
     rwGo.disabled = true;
+    /* 【1.1.111】存档回退：带 segId+segLocal 走存档分支物化，不套真下标 at。 */
+    const _body = rewindArch
+      ? { id: sessionId, segId: rewindArch.segId, segLocal: rewindArch.segLocal, inclusive: true }
+      : { id: sessionId, at: rewindAt, inclusive: true };
     const r = await fetch('/api/sessions/rewind', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: sessionId, at: rewindAt, inclusive: true }),
+      body: JSON.stringify(_body),
     }).then((x) => x.json()).catch(() => null);
     rwGo.disabled = false;
     rewindDlg.close();
@@ -22902,8 +23178,14 @@ if (rwGo) {
      * （turnsInFlight 里有它）就直接 return，于是服务端已经把后面那些藏起来了，
      * 屏幕上却一条都没少。回退本来就是整屏重画，必须 force。 */
     try { turnsInFlight.delete(sessionId); } catch (e) {}
+    /* 【1.1.111】存档回退成功后先清解锁账（盘上已变）：renderTurns 会整屏换真历史，
+     * 解锁气泡会被新数据顶掉；再走统一收口保证清干净、不留串屏残影。 */
+    if (rewindArch) {
+      try { if (window.__logStore && window.__logStore.forgetUnlocked) window.__logStore.forgetUnlocked(sessionId); } catch (e) {}
+    }
     try { renderTurns(r.session.turns || [], { force: true, noCarry: true }); } catch (e) {}
     try { resetScrollStick(); } catch (e) {}
+    rewindAt = null; rewindArch = null;
     /* 【2026-11-15 修·`hint is not defined`（主人截图那条红字）】
      * 这里原来写 `if (hint) hint.textContent = …`，而 `hint` 这个变量根本不存在
      * （页面里只有一堆各自函数内的局部 hint）。`if (hint)` 本身就要读这个自由变量，
@@ -22915,6 +23197,10 @@ if (rwGo) {
     const back = rwText.textContent;
     if (input && back && back !== '（这条没有文字）') {
       input.value = back;
+      /* 【2026-12-29 主人报】回退填回来的字和 Tab 灰字叠在一起、还都是灰的看着像一回事。
+       * 根因：回退是程序赋值、不走 input 事件，灰字没人收还盖在真字上面。
+       * 这里立刻收灰字（只藏不删存档：这段字删光、没发送，灰字照样回来，符合钦点口径）。 */
+      try { if (typeof syncPredictVisibility === 'function') syncPredictVisibility(); } catch (e) {}
       try { input.focus(); } catch (e) {}
     }
   };
@@ -22941,6 +23227,43 @@ async function branchHere(at, btn) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: sessionId, at: Number(at) }),
+    }).then((x) => x.json()).catch((e) => ({ error: e && e.message ? e.message : '连不上服务' }));
+    if (!r || r.error) {
+      alert('分支失败：' + ((r && r.error) || '网络错误'));
+      return;
+    }
+    const newId = r.session && r.session.id;
+    if (!newId) {
+      alert('分支失败：服务端没给新会话');
+      return;
+    }
+    await refreshSessions({ silent: true }).catch(() => {});
+    await switchSessionSafe(newId);
+    const hint = document.getElementById('sessHint');
+    if (hint) {
+      hint.textContent = '已分支到新会话，原来那个还在列表里';
+      setTimeout(() => { try { hint.textContent = ''; } catch {} }, 4000);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* 【1.1.111·存档条目版分支】带 segId+segLocal：服务端把存档段[0..local]物化进新会话
+ * （头部+存档前缀+当前尾巴），原会话原样保留。绝不把 segLocal 当真下标。 */
+async function branchHereArch(a, btn) {
+  const _a = _archOf(a);
+  if (!_a || _a.structured === false) return;
+  if (busy) {
+    alert('等这一轮说完再分支，不然分支里的对话是半截的。');
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/sessions/branch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: sessionId, segId: _a.segId, segLocal: _a.segLocal }),
     }).then((x) => x.json()).catch((e) => ({ error: e && e.message ? e.message : '连不上服务' }));
     if (!r || r.error) {
       alert('分支失败：' + ((r && r.error) || '网络错误'));
@@ -23005,6 +23328,7 @@ async function createSessionEx(opts = {}) {
     return false;
   }
   sessionId = r.session.id;
+  /* 【2026-12-29】新建会话：内存灰字收起（新会话本就没有自己的存档，不串台） */
   try { _predictSeq++; hidePredict(); } catch (e0) {}
   sessionTitle = fixMojibake(r.session.title || '');
   localStorage.setItem(STORE_KEY, sessionId);

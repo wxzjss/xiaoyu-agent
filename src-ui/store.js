@@ -125,6 +125,95 @@ function _anyToolHolding(now) {
 }
 /** 历史窗口起点（只画最近 N 轮）。key 是 sid。 */
 const histWin = new Map();
+
+/* ── 【1.1.111·触顶解锁已压缩历史】──────────────────────────────
+ * 主人令：保留【这段对话已压缩】【看摘要】，滚轮触顶后再往上滚一次解锁
+ * 以前历史消息可见（对标 WorkBuddy：压缩只是 timeline 事件、原文不消失）。
+ * 解锁 = 前端把存档段 turns prepend 到摘要条之前，**只画、不进上下文**
+ * （session.messages 一字不动；门禁钉死）。切会话收摊（见 setHistory）。
+ * key 是 sid，值是 turn 数组（按解锁顺序：先解锁的段在前、后解锁的接在其后，
+ * 直到最老段）。解锁状态只在内存里，刷新页面重新触顶即可再拉。 */
+const archUnlocked = new Map();   /* sid -> { segs: [segId...], turns: [...], loadingSeg: string|null } */
+
+/* ── 【1.1.111·正在压缩上下文提示】主人令：压缩时和 WorkBuddy 一样亮一行提示。
+ * 不画工具卡、不进气泡：只是店里的一盏灯，压完（compressed 事件 / done / aborted /
+ * error）立刻灭。状态只在内存（刷新即没），sid 分账防跨屏。存档条目外独立一条线。 */
+const compState = new Map();        /* sid -> {tree:any,on:boolean,timer} */
+let _compSeq = 0;
+
+export function setCompressing(sid, on) {
+  const _sid = String(sid || '') || effectiveSid();
+  if (!_sid) return;
+  const cur = compState.get(_sid) || { on: false, timer: 0 };
+  if (cur.timer) { try { clearTimeout(cur.timer); } catch (e) {} cur.timer = 0; }
+  cur.on = !!on;
+  if (on) {
+    /* 保险：事件丢了（SSE 断开、页面切换）也别把「正在压缩」钉死在屏上 */
+    cur.timer = setTimeout(() => {
+      const c = compState.get(_sid);
+      if (c && c.on) { c.on = false; bump(); }
+    }, 120000);
+  }
+  compState.set(_sid, cur);
+  bump();
+}
+
+export function isCompressing(sid) {
+  const c = compState.get(String(sid || '') || effectiveSid());
+  return !!(c && c.on);
+}
+
+export function compressingSeq() { return _compSeq; }
+
+function unlockedFor(sid) {
+  const st = archUnlocked.get(String(sid || ''));
+  return st && Array.isArray(st.turns) ? st.turns : [];
+}
+
+/** 这个会话已经解锁了哪些段（LogView 触顶时判断还有没有下一段可解锁）。 */
+export function unlockedSegs(sid) {
+  const st = archUnlocked.get(String(sid || ''));
+  return st && Array.isArray(st.segs) ? st.segs.slice() : [];
+}
+
+/** 触顶再滚一次：拉一段存档 turns 并入解锁列表（拉一段画一段）。segId 由调用方
+ * 按「摘要条从老到新」给下一个还没解锁的；拉失败返回 {ok:false,error} 不改账。 */
+export async function unlockSegment(sid, segId) {
+  const _sid = String(sid || '') || effectiveSid();
+  const _seg = String(segId || '');
+  if (!_sid || !_seg) return { ok: false, error: '没有可解锁的段号' };
+  let st = archUnlocked.get(_sid);
+  if (!st) { st = { segs: [], turns: [], loadingSeg: null }; archUnlocked.set(_sid, st); }
+  if (st.segs.includes(_seg) || st.loadingSeg === _seg) return { ok: false, error: '这一段已经在看啦' };
+  if (st.loadingSeg) return { ok: false, error: '正在拉上一段，稍等一下' };
+  st.loadingSeg = _seg;
+  try {
+    const r = await fetch('/api/csum-turns?sid=' + encodeURIComponent(_sid) + '&seg=' + encodeURIComponent(_seg))
+      .then((x) => x.json()).catch(() => null);
+    if (!r || !r.ok) {
+      st.loadingSeg = null;
+      return { ok: false, error: (r && r.error) || '拉不到这一段存档' };
+    }
+    const turns = Array.isArray(r.turns) ? r.turns : [];
+    /* 【顺序钉死】st.turns 是「从老到新」的整列：先解锁的段是离人最近的（新侧）
+     * 在后，后解锁的段更老须排到前面——新段拼在已看内容之前（prepend 语义），
+     * 否则两段都解锁后新老写反、key 也跟着乱。 */
+    if (!st.segs.includes(_seg)) st.segs.push(_seg);
+    st.turns = turns.concat(st.turns);
+    st.loadingSeg = null;
+    bump();
+    return { ok: true, seg: _seg, count: turns.length, structured: r.structured !== false };
+  } catch (e) {
+    st.loadingSeg = null;
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+/** 存档条目被回退/删除后：把这个会话的解锁账清掉（盘上已变，重新触顶拉新版）。 */
+export function forgetUnlocked(sid) {
+  const _sid = String(sid || '') || effectiveSid();
+  if (archUnlocked.delete(_sid)) bump();
+}
 let seq = 0;
 
 /**
@@ -170,12 +259,20 @@ let seq = 0;
  */
 let edit = null;
 
-/** 进入编辑态（key：item 的 key；at：回退点下标，保存时要用） */
-export function beginEdit(key, at) {
+/**
+ * 进入编辑态（key：item 的 key；at：回退点下标，保存时要用）。
+ * 【1.1.111·存档编辑】arch 给出时（{segId,segLocal}）：这行活在压缩存档里，
+ * 保存走存档通道只改存档文件，绝不把 segLocal 当会话真下标去改当前会话。
+ * 存档必须结构化（structured!==false）；老纯文本段没有真结构，不进编辑态。
+ */
+export function beginEdit(key, at, arch) {
   edit = {
     key: String(key || ''),
     at: Number.isFinite(Number(at)) ? Number(at) : null,
     sid: screenSid(),
+    arch: arch && arch.segId && Number.isFinite(Number(arch.segLocal))
+      ? { segId: String(arch.segId), segLocal: Number(arch.segLocal) }
+      : null,
   };
   bump();
 }
@@ -281,6 +378,10 @@ export function getSnapshot() {
     pendingUser: pendingUser.filter((p) => !p.sid || p.sid === _eff),
     notes,
     windowStart: histWin.get(_eff) || 0,
+    /* 【1.1.111】触顶解锁的存档段 turns（本屏的，只画不进上下文；见 unlockedFor） */
+    archTurns: (() => { try { return unlockedFor(_eff); } catch { return []; } })(),
+    /* 【1.1.111】正在压缩上下文（WorkBuddy 同款提示；灭点在 index.html 的 compressed/done/aborted） */
+    compressing: (() => { try { return isCompressing(_eff); } catch { return false; } })(),
   };
 }
 
@@ -457,6 +558,10 @@ export function setHistory(sid, turns) {
      */
     histWin.delete(_sid);
     histTouched.delete(_sid);
+    /* 【1.1.111】切走这个会话的存档解锁：解锁只画不进上下文，换屏就收摊，
+     * 回来重新触顶解锁（内容在盘上，随时能拉）。别的会话的解锁账保留——
+     * 切回来接着看不丢，仅本屏的收（跟 edit 同口径，防串屏）。 */
+    archUnlocked.delete(_sid);
     edit = null;
   }
   bump();
@@ -859,8 +964,39 @@ function dropLandedPending(list, turns) {
         if (tt && (tt === n || tt.endsWith(n) || n.endsWith(tt)) && tts >= createdAt - TS_SLACK) { hit = true; break; }
         if (tts >= createdAt + TS_SLACK) newer = true;
       }
-      if (anyTs) return !(hit || newer);
+      if (anyTs && (hit || newer)) return false;
+      if (anyTs && !hit && !newer) {
+        try {
+          const _stT = logState();
+          const _lvT = _stT && _stT.live;
+          const _endedT = _lvT && (_lvT.running === false || _lvT.done === true) && _lvT.awaitingHistory !== true;
+          if (!_endedT) return true;
+        } catch { return true; }
+      }
     }
+    /* ── 【2026-12-29 加·aborted 收尾不再靠 ts 宽容窗硬猜】
+     * 本轮 live 已被确切收尾（running=false / done，非 awaitingHistory 的
+     * 「等历史」垫帧）且本会话历史里 pushLen 之后已经有本账的同文 user
+     * （哪怕它 ts=0——补落盘条没有 ts，上面时间判据整条跳过它）→ 就是它
+     * 落盘的那份，收掉乐观副本。正在跑的那一拍（running=true）不触发，
+     * 刚发出去还没落盘的账原样保留画乐观气泡，不冒吞字风险。
+     * 放在时间判据之后、老判据之前：时间判据已命中的账不重复判，
+     * 它漏掉的（ts=0 同文）在这里按下标兜住。 */
+    try {
+      const _st2 = logState();
+      const _lv2 = _st2 && _st2.live;
+      const _ended2 = _lv2 && (_lv2.running === false || _lv2.done === true) && _lv2.awaitingHistory !== true;
+      if (_ended2 && arr.length) {
+        const _pl2 = Number(p.pushLen);
+        const _from2 = Number.isFinite(_pl2) && _pl2 >= 0 ? _pl2 : 0;
+        for (let i = _from2; i < arr.length; i++) {
+          const t = arr[i];
+          if (!t || t.role !== 'user' || isSysUserText(t.text)) continue;
+          const tt = nz(t);
+          if (tt && (tt === n || tt.endsWith(n) || n.endsWith(tt))) return false;
+        }
+      }
+    } catch {}
     if (lastUserText && (lastUserText === n || lastUserText.endsWith(n))) return false;
     if (texts.some((t) => t === n || t.endsWith(n))) return false;
     /* 新规矩只对带 pushLen 的账生效（老账没有这个字段，走原判据） */
@@ -946,6 +1082,32 @@ window.__logStore = {
   setWindowStart,
   getWindowStart,
   isWindowTouched,
+  unlockSegment,
+  unlockedSegs,
+  forgetUnlocked,
+  /* 【1.1.111·正在压缩上下文】index.html 的 SSE 在 compressing/compressed 事件上开关这盏灯 */
+  setCompressing,
+  isCompressing,
+  /* 【1.1.111】存档条目被服务端改完（编辑/删除/回退/分支）后前端统一收口：
+   * 清本屏解锁账 + 拉盘上最新历史重画（对标 EditArea.refreshHistory 的口径）。
+   * 单纯「解锁看过」绝不走这里——只有点回退/删除/编辑/分支才动数据。 */
+  refreshAfterArchiveOp: async () => {
+    try { forgetUnlocked(effectiveSid()); } catch {}
+    try {
+      const sid = effectiveSid();
+      const r = await fetch('/api/sessions/select', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: sid }),
+      }).then((x) => x.json()).catch(() => null);
+      /* 拉的过程中主人可能切了会话：回来时应答会话不是当前屏就别画（不画到别屏头上）。
+       * forgetUnlocked 已按发出时的 sid 清过本地解锁账——换屏后那一屏 setHistory
+       * 本来就会收摊，这里多一道守卫只是不让旧 turns 串屏。 */
+      if (r && r.session && Array.isArray(r.session.turns) && typeof window.renderTurns === 'function' && String(effectiveSid()) === sid) {
+        window.turnsInFlight && window.turnsInFlight.delete && window.turnsInFlight.delete(sid);
+        window.renderTurns(r.session.turns, { force: true, noCarry: true });
+      }
+    } catch (e) { /* 拉不到就等下次刷新，屏幕保持当前样子 */ }
+  },
   beginEdit,
   endEdit,
   getEdit,

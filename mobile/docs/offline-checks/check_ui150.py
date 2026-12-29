@@ -25,7 +25,7 @@ ok("新口径：段末等待气泡 showSegWaitBubble 在册", "private boolean s
 ok("新口径：占位气泡初值 WAIT_TEXT 在册", 'addBubble("assistant", WAIT_TEXT)' in act)
 gradle = io.open(G, encoding="utf-8").read()
 ok("版本号 1.1.108", "versionName '1.1." + "109'" in gradle)
-ok("versionCode 134", "versionCode 134" in gradle)
+ok("versionCode 137", "versionCode 137" in gradle)
 print()
 if fails:
     print("FAIL %d 条" % len(fails)); sys.exit(1)

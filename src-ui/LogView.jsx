@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import { getSnapshot, getVersion, setWindowStart, subscribe } from './store.js';
+import { getSnapshot, getVersion, setWindowStart, subscribe, unlockSegment, unlockedSegs } from './store.js';
 import { buildMerged } from './items.js';
 import UserBubble from './UserBubble.jsx';
 import AssistantBubble from './AssistantBubble.jsx';
@@ -272,7 +272,10 @@ function toRows(items) {
 export default function LogView() {
   useSyncExternalStore(subscribe, getVersion, getVersion);
   const snap = getSnapshot();
-  const merged = useMemo(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart]);
+  /* 【1.1.111·触顶解锁】依赖必须含 archTurns：解锁是 store 外部状态（Map 里攒的 turns），
+   * 不带这一项 unlockSegment 的 bump 只会 bump version、buildMerged 的 useMemo 不重算，
+   * 存档气泡永远画不出来。 */
+  const merged = useMemo(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart, snap.archTurns, snap.compressing]);
   const rows = useMemo(() => toRows(merged.items), [merged]);
   /**
    * 【2026-11-28 加·帧耗时打点（FR-06 / B1-4 前端一半）】
@@ -692,6 +695,10 @@ export default function LogView() {
     sidRef.current = snap.sid;
     /* 首帧（prev 还是 null）不用动：下面那个滚动 effect 本来就会贴底 */
     if (prev === null || prev === snap.sid) return;
+    /* 切会话时上一屏正在拉的存档段不能窜到这一屏：清在途锁与视口还原账 */
+    archPending.current = false;
+    archKeepFromBottom.current = null;
+    archSegRef.current = '';
     atBottomRef.current = true;
     followRef.current = true;
     userScrolledRef.current = false;
@@ -766,12 +773,50 @@ export default function LogView() {
   const startRef = useRef(0);
   startRef.current = merged.start;
   const olderPending = useRef(false);
+  /* 【1.1.111·触顶解锁记账】archSegRef 在渲染期同步成 buildMerged 的 archSeg
+   * （画面最顶那个 csum 的可解锁段号）；archPending 挡住解锁在途时反复触发。
+   * 触顶先后：先补真历史窗口（start>0 走 setWindowStart）→ 窗口到 0 后再触发才解锁存档段。
+   * 解锁只画不进上下文：unlockSegment 纯前端拉 turns，不改 session.messages。 */
+  const archSegRef = useRef('');
+  archSegRef.current = merged.archSeg || '';
+  const archPending = useRef(false);
+  /* 在途解锁的序号：超时保险定时器只许关「自己这一发」的锁（4 秒后到点时若已有
+   * 第二发在途，旧定时器无条件清锁会放进来第二次拉——同段 store 有防重不丢数，
+   * 但第二次拉的视口还原账会错位；序号对不上就什么都不动）。 */
+  const archFlight = useRef(0);
+  /** 解锁后视口还原：prepend 后内容只在顶部变高，按「离底距离」还原即可（与补历史同口径）。 */
+  const archKeepFromBottom = useRef(null);
 
   useLayoutEffect(() => {
     const el = listRef.current || document.getElementById('log');
     if (!el) return;
     const tryLoad = () => {
-      if (startRef.current <= 0) return;
+      if (startRef.current <= 0) {
+        /* 【1.1.111】真历史窗口已到顶：再滚一次解锁压缩存档里更早的一段（对标 WorkBuddy）。
+         * 触发点不变（离顶 240px 内、且 start 已到 0 才进这里），所以正常往上翻不会误触。 */
+        if (archPending.current) return;
+        const _seg = archSegRef.current;
+        if (!_seg) return;
+        /* 本屏已解锁段（store 的 unlockedSegs）：这一段已在屏上就不再拉。
+         * 多段压缩时 archSeg 恒为最顶 csum——拉完它，下一段自然接上（store 按解锁顺序拼接）。 */
+        let _done = [];
+        try { _done = unlockedSegs(snap.sid); } catch (e) {}
+        if (_done.includes(_seg)) return;
+        archPending.current = true;
+        const _flight = ++archFlight.current;
+        archKeepFromBottom.current = el.scrollHeight - el.scrollTop;
+        setTimeout(() => { if (archFlight.current === _flight) archPending.current = false; }, 4000);   /* 保险：拉不到也放行重试 */
+        unlockSegment(snap.sid, _seg).then((r) => {
+          archPending.current = false;
+          if (!r || !r.ok) {
+            /* 拉失败：完全不动屏（解锁状态不改 successful 账），但把还原账清掉免得下一次补历史被误还原 */
+            archKeepFromBottom.current = null;
+            return;
+          }
+          /* 成功后 buildMerged 会 prepend（archTurns 依赖已补），视口还原交给下面那个 effect */
+        }).catch(() => { archPending.current = false; archKeepFromBottom.current = null; });
+        return;
+      }
       if (olderPending.current) return;
       olderPending.current = true;
       /* 先记「离底多远」，换完 DOM 由下面那个 effect 按这个数还原 —— 一像素都不跳 */
@@ -799,6 +844,16 @@ export default function LogView() {
     writeTop(el.scrollHeight - keepFromBottom.current);
     keepFromBottom.current = null;
   }, [merged.start]);
+
+  /* 【1.1.111·解锁后还原视口】archTurns 变了（新一段 prepend 上屏）就按「离底同样的距离」
+   * 还回去，他正看着的那条不动，只是上面多了一截。 */
+  useLayoutEffect(() => {
+    archPending.current = false;
+    const el = listRef.current;
+    if (!el || archKeepFromBottom.current == null) return;
+    writeTop(el.scrollHeight - archKeepFromBottom.current);
+    archKeepFromBottom.current = null;
+  }, [snap.archTurns]);
 
   const lastItem = merged.items.length ? merged.items[merged.items.length - 1] : null;
 

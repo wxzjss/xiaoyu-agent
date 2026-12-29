@@ -62,10 +62,8 @@ import { takeMail, formatMail } from './peer.mjs';
  * 小鱼照样喊他主人 —— 提示词自己先认了主人。所以这儿要拿身份对象去改写那几行。
  */
 import { currentIdentity, isOwnerIdentity } from './identity.mjs';
-/* 【1.1.74·主人「搞」】重复守卫两个口接进子循环（和主轮 agent.mjs 共用同一本账本逻辑）：
- * 键用本趟子智能体的 subSessionId——子 Agent 每趟独立一本账，不和主人会话的老账串、
- * 也不会被主会话记账污染。被拦那次不记账（没真跑），跑完的才记。 */
-import { checkBeforeCall, noteResult } from './harness/repeat-guard.mjs';
+/* 【1.1.111 删·重复守卫】原从 repeat-guard 借的 checkBeforeCall / noteResult 已随模块整道拆除
+ * （判空转误杀正常轮询），子循环不再有任何工具拦截，真卡死由工具超时与整轮时间闸兜底。 */
 
 /**
  * 她的手。
@@ -1467,14 +1465,7 @@ const progressReports = [];
 
         let out;
         const __tStart = Date.now();
-        /* 【1.1.74】重复守卫（1.1.69 三规则）子循环版：执行前判定，命中只拦这一次、
-         * 合成配对结果整轮继续；拦截理由只能喂回模型、绝不冒充调用失败原因（主观能动性）：
-         * 这里直接写进程侧出处的 BLOCKED 结果，和主轮 agent.mjs 同一句话模板。 */
-        let __rgBlock = null;
-        try { __rgBlock = checkBeforeCall(subSessionId, tc.name, tc.arguments); } catch { __rgBlock = null; }
-        if (__rgBlock && __rgBlock.blocked) {
-          out = { ok: false, output: 'Tool call blocked by PreToolUse hook: ' + String(__rgBlock.blockReason || '与前面的调用重复，本次不执行。'), _repeatBlocked: true, _repeatRule: __rgBlock.rule || '' };
-        } else if (!allowed.has(tc.name)) {
+        if (!allowed.has(tc.name)) {
           out = { ok: false, output: `「${tc.name}」不在你这个子智能体的权限里（只能查、不能改）。` };
         } else {
           /* 【1.1.62 验证位次批·心跳真信号】在飞跳：工具真在 runTool 的 await 里期间，
@@ -1498,18 +1489,11 @@ const progressReports = [];
           }
         }
 
-        /* 【1.1.74】记账（和主轮 agent.mjs:3374 同一口）：真跑完的才记；被拦那次
-         * 没执行、不记（记了会污染指纹轨迹）；权限挡下那次同理不记。
-         * output 必须是原文——noteResult 只做指纹和状态判据，不回写。 */
-        if (!(out && out._repeatBlocked) && allowed.has(tc.name)) {
-          try { noteResult(subSessionId, tc.name, tc.arguments, out.output, Boolean(out.ok)); } catch { /* 记账失败不影响干活 */ }
-        }
-        trace.push(`${tc.name} → ${out.ok ? '成' : '败'}${out && out._repeatBlocked ? '（守卫拦截）' : ''}：${String(out.output).slice(0, 120).replace(/\n/g, ' ')}`);
+        trace.push(`${tc.name} → ${out.ok ? '成' : '败'}：${String(out.output).slice(0, 120).replace(/\n/g, ' ')}`);
         {
           const __o = String(out.output || '').replace(/\r/g, '');
           const __first = (__o.split('\n').find((x) => x.trim()) || '').trim();
-          /* 【1.1.74】被拦那次没有真跑工具，不打 tool 落地心跳（假活信号不放行）；权限挡下照打（那是"跑过了、被拒了"的真信号，维持原状）。 */
-          try { if (onBeat && !(out && out._repeatBlocked)) onBeat({ round, tool: String(tc.name || '') }); } catch {}
+          try { if (onBeat) onBeat({ round, tool: String(tc.name || '') }); } catch {}
           onProgress(`${label} ${out.ok ? '✓' : '✗'} ${__first.slice(0, 110)}${__o.length > 110 ? ' …' : ''}`);
           /* 【2026-11-26 加】结构化那一路：带上完整参数与完整输出（各自有上限，
            * 免得一趟读大文件就把台账撑爆）。前端柜子里的抽屉就靠这一份。 */

@@ -9,8 +9,9 @@
  * 错在**掐完就撒手**：界面上那一轮就停在半路，没人接手，主人只能自己再打一句。
  *
  * 「自己停了」= 掐了 + 没人接。
- * 所以这个检查守的是后半截：
- *   · 掐之前一定先敲 onStuck（不然根本不知道要接）
+ * 【1.1.111 订正】整轮看门狗已整道拆除，不再有「掐之前先敲 onStuck」那半边；
+ * scheduleStuckRetry 现由错误驱动触发（llm 超时/断流报错 → 自动接回），本体不变。
+ * 所以这个检查守的是后半截（接回本体）：
  *   · 接之前一定等旧轮退干净（不然两轮同时改同一个 messages 数组）
  *   · 接的时候补一句框架消息（context: true，不画成主人说的话）说清原因
  *   · 接的动作走 startQueuedTurn（跟定时任务、插话接续同一条路）
@@ -18,19 +19,20 @@
  */
 import { makeChecker } from './_harness_util.mjs';
 import fs from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const t = makeChecker('harness / 掐轮后自动接回');
-const server = fs.readFileSync('src/server.mjs', 'utf8');
-const wd = fs.readFileSync('src/harness/turn-watchdog.mjs', 'utf8');
+// 【修】按脚本位置算根（原相对路径从影子 cwd 跑必 ENOENT，2026-12-29 收口时揪出）
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const server = fs.readFileSync(join(ROOT, 'src/server.mjs'), 'utf8');
 
-// ── 1. 看门狗那半边：要留出口子 ────────────────────────────────
-t.ok('看门狗支持 onStuck 回调', /const onStuck = typeof opts\.onStuck === 'function'/.test(wd));
-t.ok('onStuck 在 abort 之前敲（先把账记下来再动手）',
-  /onStuck\(sid[\s\S]{0,80}abort\(sid\)/.test(wd));
+// ── 1. 看门狗那半边已整道拆除（反向守）────────────────────────
+t.ok('turn-watchdog.mjs 模块文件已不存在（看门狗整道拆除）', !fs.existsSync(join(ROOT, 'src/harness/turn-watchdog.mjs')));
 
 // ── 2. server 那半边：真的接住了 ───────────────────────────────
 t.ok('server 定义了 scheduleStuckRetry', /function scheduleStuckRetry\(sid, info = \{\}\)/.test(server));
-t.ok('看门狗启动时把 onStuck 接上', /onStuck:\s*\(sid, info\) => \{\s*try \{ scheduleStuckRetry\(sid, info\); \}/.test(server));
+t.ok('看门狗挂载已整道拆除（onStuck 接线不再回潮）', !/onStuck:\s*\(sid, info\) => \{\s*try \{ scheduleStuckRetry/.test(server));
 t.ok('有次数上限常量（主人钦定 10）', /const STUCK_RETRY_MAX = 10;/.test(server));
 t.ok('有半小时窗口（过一阵子重新记账）', /const STUCK_RETRY_WINDOW = 30 \* 60 \* 1000;/.test(server));
 t.ok('超限时老实停手并留痕', /stuck-retry-give-up/.test(server));
@@ -43,8 +45,8 @@ t.ok('接的动作走 startQueuedTurn', /await startQueuedTurn\(sessionId, null\
 t.ok('接成功/失败都写 diag', /diagLog\('stuck-retry'/.test(server) && /diagLog\('stuck-retry-fail'/.test(server));
 
 // ── 3. 别把「主人点停止」也当成卡住去接 ────────────────────────
-/* scheduleStuckRetry 只挂在看门狗的 onStuck 上，而 onStuck 只在
- * 「静默超过上限」时才调用 —— 主人点停止走的是另一条路（signal.aborted），
+/* scheduleStuckRetry 现在由错误驱动触发（llm 超时/断流报错后接回），
+ * 不挂在 signal.aborted 那条路上 —— 主人点停止走的是 abort 路（signal.aborted），
  * 不会经过这里。这条断言是防止以后有人图省事把它挂到全局 abort 上。 */
 t.ok('scheduleStuckRetry 不挂在 abort / 点停止 那条路上',
   !/signal\.aborted[\s\S]{0,300}scheduleStuckRetry\(/.test(server));

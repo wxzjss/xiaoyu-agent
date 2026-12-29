@@ -524,6 +524,48 @@ export function beginOutbox() {
   return box;
 }
 
+/**
+ * 【1.1.111·工具回图统一登记】把一个图片路径登记成「本轮已真正发给主人」。
+ *
+ * 现场：`mcp__blender__look` 回图只剩一句文字占位、文件从没落盘，
+ * 工具出口把图喂进上下文给模型看，却不往聊天里挂卡片 —— 模型据此写
+ * 「图已在屏幕上」。根治做法是所有工具统一走这一处：凡结果里带的图
+ * （`{text, images:[路径]}`），出口就登记进 outbox + stashFileNow 落盘挂卡
+ * + pushEvent(sentfile) 当场上屏。登记成功才配说「已发」。
+ *
+ * 动态 import outbox.mjs 避开 tools ↔ outbox 潜在环；登记失败只告警不崩
+ * （图照样该进上下文让她判断，只是不能让正文再谎报上屏）。
+ */
+export async function registerToolImagesForOwner(imagePaths, note = '') {
+  const out = [];
+  if (!Array.isArray(imagePaths) || !imagePaths.length) return out;
+  let mod = null;
+  try { mod = await import('./outbox.mjs'); } catch { return out; }
+  const _c = (() => { try { return ctxNow() || {}; } catch { return {}; } })();
+  const box = Array.isArray(_c.outbox) ? _c.outbox : (Array.isArray(CTX.outbox) ? CTX.outbox : null);
+  const push = typeof _c.pushEvent === 'function' ? _c.pushEvent : null;
+  for (const p of imagePaths) {
+    const path = String(p || '').trim();
+    if (!path) continue;
+    if (!(await import('node:fs')).existsSync(path)) continue;
+    let pub;
+    try {
+      const norm = mod.normalizeSend(path);
+      if (!norm || !norm.entry) continue;
+      norm.entry.key = mod.stash(norm.entry);
+      pub = mod.publicEntry(norm.entry);
+    } catch { continue; }
+    const _already = !!(box && pub.key && box.some((x) => x && x.key && x.key === pub.key));
+    if (box && !_already) box.push(pub);
+    try { stashFileNow(pub); } catch {}
+    // 已在工具内登记过（generate_image / look_screen）的别再推第二遍事件，
+    // 免得前端同文件卡片抖动；出口这边的去重靠同一 key 认账。
+    try { if (push && !_already) push({ type: 'sentfile', file: pub, note: String(note || '') }); } catch {}
+    out.push(pub);
+  }
+  return out;
+}
+
 /** Resolve a model-supplied path inside the workspace; refuse escapes. */
 /**
  * 把路径定位到真实位置，并检查越界。
@@ -4393,7 +4435,35 @@ export async function runTool(name, rawArgs, sessionId, overrideSignal) {
   const run = async () => {
     const r = await runToolInner(name, rawArgs, sessionId);
     const clipped = await clipToolResult(name, r, sessionId, rawArgs);
-    return _noteCommandRisk(name, clipped, rawArgs);
+    const noted = _noteCommandRisk(name, clipped, rawArgs);
+    /**
+     * 【1.1.111·工具回图统一登记出口】
+     * 凡工具以 `{text, images:[路径]}` 回图（MCP 截图、video_sheet 等），
+     * 出口就把图登记进本轮 outbox 并落盘挂卡、当场推 sentfile 上屏。
+     * 以前只有 send_file / generate_image 自己登记；MCP 这类外部工具
+     * 回图只进上下文、不进聊天 —— 模型看得到图就在正文里谎称已发出。
+     * 已在工具内登记过的（generate_image）按 key 去重，不会重复挂卡。
+     */
+    try {
+      const _out = noted && noted.output;
+      if (_out && typeof _out === 'object' && Array.isArray(_out.images) && _out.images.length) {
+        const _pubs = await registerToolImagesForOwner(_out.images, '工具截图');
+        if (_pubs.length) {
+          try {
+            const _paths = _pubs.map((x) => x.path).filter(Boolean);
+            const _say = '\n【本工具返回的截图已挂到聊天卡片上（共 ' + _pubs.length + ' 张），主人现在应当能看见；正文里可正常引用路径，但不要重复用 send_file 再发一遍同一份。】';
+            if (typeof _out.text === 'string' && !_out.text.includes('已挂到聊天卡片')) {
+              _out.text = _out.text + _say;
+              noted.output = _out;
+            } else if (typeof _out.text === 'string' && _paths.length && !_out.text.includes(_paths[0])) {
+              _out.text = _out.text + '\n【已挂卡路径：' + _paths.join('；') + '】';
+              noted.output = _out;
+            }
+          } catch {}
+        }
+      }
+    } catch { /* 登记失败不影响工具结果本身 */ }
+    return noted;
   };
   // 【2026-11-08 严检补】sessionId 可能是空的（会话外跑、启动自检）。空的时候别往 ctx 里塞
   // 一个 undefined —— runWithToolContext 里是 { ...CTX, ...ctx }，塞进去会把全局那份好值盖成空。

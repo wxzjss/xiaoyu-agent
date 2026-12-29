@@ -8,15 +8,15 @@ import { useState } from 'react';
 export default function SysNote({ it, sid }) {
   const acts = Array.isArray(it.actions) ? it.actions : [];
   /**
-   * 【2026-11-16 主人要求·过程话别刷屏幕】
+   * 【2026-12-29 主人钦点·干活时闭嘴，仅汇报时说话】
    *
-   * 「工作过程中有时候重启时屏幕上会显示密密麻麻的你做了什么的话，
-   *   我希望是仅你自己可见的系统提示形式，不要直接发在我屏幕上让我看见。」
-   *
-   * 所以带 process 标记的这类提示默认只露**一行摘要**（首句截断），
-   * 想看全文才点「展开」。这样屏幕上永远不会再糊一大片灰字。
+   * 过程话（工具循环中间的旁白）现在由 items.js 直接不上屏——
+   * 不进气泡、也不降级成灰字系统提示。走到这里的 process 条只剩历史边角料，
+   * 一律不画（返回 null），免得旧直播清单把旁白又捡回来刷屏。
+   * 真系统提示（报错/限流/断线）不带 process，照常显示。
    */
-  const isProcess = it.process === true;
+  if (it.process === true || it._process === true) return null;
+  const isProcess = false;
   const [open, setOpen] = useState(false);
   /**
    * 【2026-11-17 主人问·这个框怎么这么大】

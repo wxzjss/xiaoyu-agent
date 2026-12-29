@@ -25,8 +25,8 @@ const DIR = path.join(__ROOT, 'scripts');
 const CORE = [
   ['check-chat-e2e.mjs', '发消息端到端（用户说话→她说话→收尾）'],
   ['check-live-sync.mjs', '仓库那份 == 真正在跑的那份（改了要生效）'],
-  ['check-turn-watchdog.mjs', '整轮看门狗（别再「自己停了」）'],
-  ['check-stuck-autoresume.mjs', '掐完自动接回'],
+  ['check-turn-watchdog.mjs', '整轮看门狗已整道拆除（反向守）'],
+  ['check-stuck-autoresume.mjs', '错误驱动自动接回（接回本体保留）'],
   ['check-resume-multi.mjs', '重启续跑（多会话不互相吃掉）'],
   ['check-pending-hint.mjs', '发送提示（预发送队列已删·两条路都直接插话）'],
   ['check-think-display.mjs', '思考链渲染（字数/标题/收展）'],

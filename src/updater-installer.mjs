@@ -28,6 +28,7 @@ import { writeFileSync, mkdirSync, existsSync, statSync, unlinkSync } from 'node
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { config } from './config.mjs';
+import { orderChannels, noteChannelOk, noteChannelFail } from './updater-channels.mjs';
 
 export const REPO = 'wxzjss/xiaoyu-agent';
 
@@ -45,12 +46,19 @@ const PAR = 4;
  * 镜像顺序 = 实测速度排序。
  * 第一个是主力（ghfast.top），后面两个是它抽风时的备胎，最后才是直连。
  */
-const MIRRORS = [
-  (u) => 'https://ghfast.top/' + u,
-  (u) => 'https://gh-proxy.com/' + u,
-  (u) => 'https://ghproxy.net/' + u,
-  (u) => u,
+const MIRROR_DEFS = [
+  { name: '镜像ghfast', host: 'https://ghfast.top' },
+  { name: '镜像gh-proxy', host: 'https://gh-proxy.com' },
+  { name: '镜像ghproxy.net', host: 'https://ghproxy.net' },
+  { name: '镜像直连', host: '' },
 ];
+const MIRRORS = MIRROR_DEFS.map((d) => (u) => (d.host ? d.host + '/' + u : u));
+
+/** 【1.1.111】下载镜像按历史速度排：上次下得最快的下次先探先下；无记录时保持默认顺序 */
+function orderedMirrorIdxs() {
+  const byName = new Map(MIRROR_DEFS.map((d, i) => [d.name, i]));
+  return orderChannels(MIRROR_DEFS.map((d) => d.name)).map((n) => byName.get(n)).filter((i) => i !== undefined);
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -135,9 +143,15 @@ async function latestReleaseViaChannel(ch) {
 export async function latestRelease() {
   const errs = [];
   let webHit = null;
-  for (const ch of CHECK_CHANNELS) {
+  // 【1.1.111】按历史速度排序：快的先问、问到（API 渠道）即停；哪个渠道这次命中就记下来，
+  // 下次它自动排第一。网页渠道命中也不能停 —— 它没有附件，仍要再问 API 渠道拿清单（若都挂才退回 webOnly）。
+  const byName = new Map(CHECK_CHANNELS.map((c) => [c.name, c]));
+  const ordered = orderChannels(CHECK_CHANNELS.map((c) => c.name)).map((n) => byName.get(n)).filter(Boolean);
+  for (const ch of ordered) {
+    const t0 = Date.now();
     try {
       const hit = await latestReleaseViaChannel(ch);
+      noteChannelOk(ch.name, Math.max(1, Date.now() - t0));
       if (hit.webOnly) {
         if (!webHit) webHit = hit;
         continue;
@@ -147,6 +161,7 @@ export async function latestRelease() {
       }
       return { ok: true, tag: hit.tag, version: hit.version, assets: hit.assets, via: ch.name };
     } catch (e) {
+      noteChannelFail(ch.name);
       const msg = String(e?.message ?? e);
       errs.push(`${ch.name}:${/timeout|aborted|fetch failed/i.test(msg) ? '连不上/超时' : msg.slice(0, 80)}`);
     }
@@ -260,17 +275,25 @@ export async function downloadInstaller(asset, opts = {}) {
   } catch {}
 
   // 先探一圈，把能用的线路排前面（不探出总长就不敢分片）
+  // 【1.1.111】按历史速度排序探测：上次最快的镜像排最前，探到即记速度、探挂即降级
   const good = [];
   let total = Number(asset.size || 0);
-  for (const mk of MIRRORS) {
+  for (const mi of orderedMirrorIdxs()) {
+    const mk = MIRRORS[mi];
     const u = mk(asset.url);
+    const t0 = Date.now();
     try {
       const t = await probeMirror(u);
+      noteChannelOk(MIRROR_DEFS[mi].name, Math.max(1, Date.now() - t0));
       if (t > 1000) {
         total = total || t;
         good.push({ url: u, total: t });
+      } else {
+        noteChannelFail(MIRROR_DEFS[mi].name);
       }
-    } catch {}
+    } catch {
+      noteChannelFail(MIRROR_DEFS[mi].name);
+    }
     if (good.length >= 2) break;
   }
   if (!good.length) throw new Error('所有镜像都下不动（这台机器的网络连不上 GitHub 及其镜像）');

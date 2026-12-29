@@ -799,7 +799,7 @@ export function modelNameForSession(sessionId) {
  *
  * 所以给调用方一个口子：传 idleMs 就用它（子Agent 传 2 分钟），不传维持 8 分钟。
  */
-export async function* streamChat({ messages, tools, signal, temperature, sessionId, model, idleMs }) {
+export async function* streamChat({ messages, tools, signal, temperature, sessionId, model, idleMs, onCompressing }) {
   /* 这一趟的静默上限：显式传入优先，否则沿用主轮那套 */
   const _idleCap = (Number.isFinite(Number(idleMs)) && Number(idleMs) > 0) ? Number(idleMs) : LLM_IDLE_MS;
   /**
@@ -963,7 +963,17 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
         } catch (e) {
           console.warn('[llm] 兜底摘要没造出来：', String(e?.message ?? e));
         }
-        const cr = await compressHistory({ messages, limit: cap, signal, selfNote: rescueNote || undefined });
+        /* 【1.1.111·正在压缩上下文提示】救援压开始前亮灯（可选回调，只有主轮
+         * 调用方传了才亮；子 Agent 等其它调用方不传 → 不发，互不干扰）。 */
+        try { if (typeof onCompressing === 'function') onCompressing(); } catch { /* 亮灯失败不挡救援压 */ }
+        let cr = null;
+        try {
+          cr = await compressHistory({ messages, limit: cap, signal, selfNote: rescueNote || undefined });
+        } finally {
+          /* 救援压结束就灭灯（成没成、抛没抛都要灭）：streamChat 是 generator，没有
+           * onEvent 出口，灭灯只能靠这对回调；前端 done/error/120s 保险是第二道防线。 */
+          try { if (typeof onCompressing === 'function') onCompressing(false); } catch {}
+        }
         if (cr && cr.compressed) noteRealTokens(cr.after, cr.after, sessionId);
         console.warn('[llm] 上游说超窗口（' + (over > 0 ? over : '没说大小') + '），压了一刀：' + JSON.stringify({ before: cr?.before, after: cr?.after, kept: cr?.kept }));
         if (cr && cr.compressed) {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { endEdit } from './store.js';
+import { endEdit, getEdit } from './store.js';
 
 /**
  * 编辑一条消息（2026-11-10 A1：编辑态进 React）。
@@ -52,6 +52,25 @@ export default function EditArea({ text, at, msgAt }) {
     const next = draft;
     if (!next.trim()) { note('不能改成空的。'); return; }
     if (next === String(text == null ? '' : text)) { endEdit(); return; }
+    /* 【1.1.111·存档编辑】这行若来自压缩存档（edit.arch）：只改存档文件，
+     * 保存成功后走 refreshAfterArchiveOp 收摊重拉，绝不按真历史刷新覆盖掉存档气泡；
+     * 记忆本子不碰（压缩摘要与原文是历史留存，不是现行记忆）。 */
+    let _arch = null;
+    try { const e = getEdit(); if (e && e.arch) _arch = e.arch; } catch (e) {}
+    if (_arch) {
+      setBusy(true);
+      const ra = await fetch('/api/sessions/edit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: window.sessionId, segId: _arch.segId, segLocal: _arch.segLocal, text: next }),
+      }).then((x) => x.json()).catch(() => null);
+      setBusy(false);
+      if (!ra || ra.error) { note('改不了：' + ((ra && ra.error) || '网络错误')); return; }
+      endEdit();
+      note('改好了（改的是压缩存档里的原文，不进当前上下文）。');
+      try { window.__logStore && window.__logStore.refreshAfterArchiveOp && await window.__logStore.refreshAfterArchiveOp(); } catch (e) {}
+      return;
+    }
     setBusy(true);
     const r = await fetch('/api/sessions/edit', {
       method: 'POST',
@@ -87,6 +106,8 @@ export default function EditArea({ text, at, msgAt }) {
   };
 
   const undo = async () => {
+    /* 【1.1.111·存档编辑】存档没有「撤销上次修改」这条后端通道，直接说清，不误调真身接口。 */
+    try { const e = getEdit(); if (e && e.arch) { note('压缩存档里的这句没有「撤销上次修改」——要改回直接再编辑一次即可。'); return; } } catch (e) {}
     setBusy(true);
     const r = await fetch('/api/sessions/edit-undo', {
       method: 'POST',

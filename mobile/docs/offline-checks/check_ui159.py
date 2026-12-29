@@ -38,8 +38,8 @@ chk("② 配方手动跑 ecj 拼 rt", "手动跑 ecj" in devkit and "dalvikvm -c
 chk("① 配方 EACCES 先 cp 文件区", "**EACCES**" in devkit)
 chk("③ ShellTools 说明无三件", "没有 python3/Node/ImageMagick/ffmpeg" in shell)
 chk("③ ShellTools 拼 rt+EACCES", "手动跑 ecj 要拼 rt.jar" in shell and "先 cp 到文件区再用" in shell)
-chk("版本 1.1.110", "versionName '1.1.110'" in gradle)
-chk("版本码 133", "versionCode 134" in gradle)
+chk("版本 1.1.111", "versionName '1.1.111'" in gradle)
+chk("版本码 133", "versionCode 137" in gradle)
 
 print("")
 if fails:

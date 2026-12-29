@@ -1,19 +1,18 @@
 /**
- * 【整轮空闲看门狗】
+ * 【整轮空闲看门狗已整道拆除】反向守门禁（1.1.111）
  *
- * 2026-11-08 主人说「根治」时，现场是这样的：
- *   三个会话同时卡住 —— events 不动、会话文件十几分钟不写，
- *   界面上一直显示「正在跑」。
+ * 旧版守两件事：看门狗按整轮静默掐轮（TURN_IDLE_MAX_MS 12 分钟 + 等模型/等工具两档，
+ * 旧行为用例全测它本身会掐）、2026-11-12 起停用空壳留着可重启用。
+ * 主人实测看门狗误杀长思考（llm 心跳续命、字节不流就被外刀掐上节拍），且
+ * repeat-guard 同样误拦正常轮询——判空转的标准不可靠，两者于 1.1.111 整道拆除：
+ * turn-watchdog.mjs 模块、TURN_IDLE_MAX_MS 常量、server 挂载全部删净。
  *
- * 查下来两处：
- *   ① 只有「等模型」那层有超时（withTimeout / stallGuard），
- *      卡在工具、写盘、某个没人 resolve 的 await 上，完全没人管；
- *   ② `TURN_IDLE_MAX_MS`（整轮空闲）**只是常量表里一个数字**，
- *      整个项目没有一行代码按它去判 —— 60 分钟的摆设。
- *
- * 这个检查守两件事：
- *   · 源码层面：常量真的被用在看门狗上、看门狗真的在 startServer 里启动
- *   · 行为层面：卡住的掐、等工具的不误杀、健康的更不误杀、软掐不退就硬清
+ * 本门禁改守：
+ *   · turn-watchdog.mjs 模块文件不存在、server 静态代码无 createTurnWatchdog/
+ *     __xyTurnWatchdog/watchdog-disabled，deadline.mjs 无 TURN_IDLE_MAX_MS 导出；
+ *   · 真卡死兜底保留：LLM_IDLE_MS 8 分钟 / TOOL_MAX_MS 30 分钟不变；
+ *   · 错误驱动自动接回本体保留（scheduleStuckRetry 定义在，详见 check-stuck-autoresume）；
+ *   · 续跑轮事件接 send 三条原样保留（与看门狗无关，防回潮误删）。
  */
 import { makeChecker } from './_harness_util.mjs';
 import fs from 'node:fs';
@@ -24,204 +23,40 @@ import { fileURLToPath } from 'node:url';
  * 就变成 scripts/src/server.mjs（多一层）直接 ENOENT。改成按本文件位置算根。 */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const t = makeChecker('harness / 整轮空闲看门狗');
-const server = fs.readFileSync(path.join(ROOT, 'src', 'server.mjs'), 'utf8');
-const dl = fs.readFileSync(path.join(ROOT, 'src', 'deadline.mjs'), 'utf8');
+const t = makeChecker('harness / 整轮空闲看门狗已整道拆除（反向守）');
+const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*\/\/.*$/gm, ' ');
+const server = strip(fs.readFileSync(path.join(ROOT, 'src', 'server.mjs'), 'utf8'));
+const dl = strip(fs.readFileSync(path.join(ROOT, 'src', 'deadline.mjs'), 'utf8'));
+const idx = strip(fs.readFileSync(path.join(ROOT, 'src', 'harness', 'index.mjs'), 'utf8'));
 
-// ── 1. 源码守卫 ────────────────────────────────────────────────
-/* 【2026-11-08 改】5 分钟 → 12 分钟。
- * 5 分钟那条线把「正在思考」也算进去了，主人凌晨六个会话全撞在这上面。 */
-t.ok('TURN_IDLE_MAX_MS 默认 12 分钟', /TURN_IDLE_MAX_MS = msOr\([^)]*12 \* 60 \* 1000/.test(dl));
-/* 【2026-11-11 改】4 分钟 → 8 分钟。
- * 依据是真机 diag.log：上游静默 313 秒（5 分 13 秒）被 4 分钟那把尺子掐了，
- * 而那一轮其实在正常干活 —— 推理模型 + 网关缓冲，5 分钟不吐字是常态。
- * 8 分钟 = 给「想得久」留足余量，又不是无限等（下面行为用例仍守「真空转要掐」）。 */
+// ── 1. 反向守：看门狗整道已删 ────────────────────────────────────
+t.ok('turn-watchdog.mjs 模块文件已不存在', !fs.existsSync(path.join(ROOT, 'src', 'harness', 'turn-watchdog.mjs')));
+t.ok('server 静态代码无 createTurnWatchdog 接线', !/createTurnWatchdog/.test(server));
+t.ok('server 静态代码无 __xyTurnWatchdog 挂载', !/__xyTurnWatchdog/.test(server));
+t.ok('server 静态代码无 watchdog-disabled 停用空壳', !/watchdog-disabled/.test(server));
+t.ok('deadline.mjs 已无 TURN_IDLE_MAX_MS 导出', !/export const TURN_IDLE_MAX_MS/.test(dl));
+t.ok('server 静态代码不再引用 TURN_IDLE_MAX_MS', !/TURN_IDLE_MAX_MS/.test(server));
+t.ok('harness/index.mjs 静态代码不再导出 turn-watchdog', !/turn-watchdog/.test(idx));
+
+// ── 2. 真卡死兜底保留：等模型 8 分钟 / 单工具 30 分钟 ──────────
+/* 依据（2026-11-11 真机 diag.log）：上游静默 313 秒被旧 4 分钟尺子掐，
+ * 那一轮其实在正常干活——推理模型+网关缓冲，5 分钟不吐字是常态。
+ * 8 分钟给足长思考余量，又不是无限等；单工具 30 分钟不变。 */
 t.ok('LLM_IDLE_MS 默认 8 分钟（推理模型+网关缓冲，5 分钟不吐字仍属正常）',
   /LLM_IDLE_MS = msOr\([^)]*8 \* 60 \* 1000/.test(dl));
-/* 【2026-11-12 主人钦定：不掐了】看门狗误杀正常轮（小鲸鱼好好干活被等模型档掐掉
- * —— llm 心跳让内层不报错，外刀只看字节就动手）。现在 server 不再启动它，
- * 但 createTurnWatchdog 模块和配置行全部保留，要重新启用改回 start() 即可。
- * 行为用例（下面第 2 段）照跑：模块本身没坏，只是不再挂到生产上。 */
-t.ok('看门狗已被停用（主人钦定不掐，2026-11-12）',
-  /_disabledByMaster/.test(server) && /watchdog-disabled/.test(server));
-t.ok('看门狗模块与配置行仍保留（随时可重新启用）',
-  /globalThis\.__xyTurnWatchdog = createTurnWatchdog\(/.test(server)
-  && /idleMs:\s*TURN_IDLE_MAX_MS/.test(server)
-  && /onStuck:\s*\(sid, info\)/.test(server));
+t.ok('TOOL_MAX_MS 默认 30 分钟', /TOOL_MAX_MS = msOr\([^)]*30 \* 60 \* 1000/.test(dl));
 
-// ── 2. 行为 ────────────────────────────────────────────────────
-const { createTurnWatchdog } = await import('../src/harness/turn-watchdog.mjs');
+// ── 3. 错误驱动自动接回本体保留（scheduleStuckRetry 不随看门狗删） ──
+t.ok('scheduleStuckRetry 本体仍在', /function scheduleStuckRetry\(sid, info = \{\}\)/.test(server));
 
-function makeWorld({ modelIdleMin = 18, toolIdleMin = 18, healthyIdleSec = 30 } = {}) {
-  const now = Date.now();
-  const turns = new Map([
-    ['stuckLLM', { startedAt: now - 20 * 60 * 1000 }],
-    ['stuckTool', { startedAt: now - 20 * 60 * 1000 }],
-    ['healthy', { startedAt: now - 20 * 60 * 1000 }],
-  ]);
-  const lives = new Map([
-    ['stuckLLM', { events: [{ type: 'tool_end', at: now - modelIdleMin * 60 * 1000 }] }],
-    ['stuckTool', { events: [{ type: 'tool_start', at: now - toolIdleMin * 60 * 1000 }] }],
-    ['healthy', { events: [{ type: 'text', at: now - healthyIdleSec * 1000 }] }],
-  ]);
-  const aborted = [];
-  const cleaned = [];
-  const wd = createTurnWatchdog({
-    turns: () => turns.entries(),
-    liveOf: (sid) => lives.get(sid),
-    abort: (sid) => aborted.push(sid),
-    forceClean: (sid) => cleaned.push(sid),
-    idleMs: 12 * 60 * 1000,
-    toolIdleMs: 31 * 60 * 1000,
-    llmIdleMs: 8 * 60 * 1000,
-  });
-  return { wd, now, aborted, cleaned };
-}
-
-{
-  const { wd, now, aborted } = makeWorld();
-  wd.scan(now);
-  t.ok('卡在等模型的被掐掉', aborted.includes('stuckLLM'), aborted.join(','));
-  t.ok('等工具的（18 分钟 < 31）不误杀', !aborted.includes('stuckTool'), aborted.join(','));
-  t.ok('一直在动的更不误杀', !aborted.includes('healthy'), aborted.join(','));
-}
-
-{
-  const { wd, now, aborted, cleaned } = makeWorld();
-  wd.scan(now);
-  t.ok('软掐之后先不硬清', cleaned.length === 0, cleaned.join(','));
-  wd.scan(now + 61000);
-  t.ok('软掐 60 秒还没退 → 硬清', cleaned.includes('stuckLLM'), cleaned.join(','));
-}
-
-{
-  /* 等工具超过 31 分钟：这时该掐了 */
-  const { wd, now, aborted } = makeWorld({ toolIdleMin: 33 });
-  wd.scan(now);
-  t.ok('等工具超过上限也要掐', aborted.includes('stuckTool'), aborted.join(','));
-}
-
-{
-  /* 事件里没有 at 字段（小鲸那条就不带）—— 不能因为算不出时间就误杀 */
-  const now = Date.now();
-  const turns = new Map([['noAt', { startedAt: now - 20 * 60 * 1000 }]]);
-  const lives = new Map([['noAt', { events: [{ type: 'whale' }] }]]);
-  const aborted = [];
-  const wd = createTurnWatchdog({
-    turns: () => turns.entries(),
-    liveOf: (sid) => lives.get(sid),
-    abort: (sid) => aborted.push(sid),
-    idleMs: 12 * 60 * 1000,
-    toolIdleMs: 31 * 60 * 1000,
-    llmIdleMs: 8 * 60 * 1000,
-  });
-  wd.scan(now);
-  t.ok('事件没有 at 时退回开跑时间判（不会漏判）', aborted.includes('noAt'), aborted.join(','));
-}
-
-/* ── 【2026-11-08 核心修复】别再把「想得久」当成「卡死了」 ──────────
- *
- * 主人报「做任务做着做着自己停了」，diag.log 里六个会话全是撞 5 分钟那条线。
- * 下面两条守的就是这个：静默很久但**还在正常等模型**的，不能掐。 */
-{
-  const now = Date.now();
-  const turns = new Map([['thinking', { startedAt: now - 9 * 60 * 1000 }]]);
-  /* 最后一条是模型吐的字（5 分 13 秒前，就是 diag.log 里那 313 秒）→ 此刻在等它回下一句
-   * → 走 llm 档（8 分钟），5.2 < 8 不掐。 */
-  const lives = new Map([['thinking', { events: [{ type: 'text', at: now - 313 * 1000 }] }]]);
-  const aborted = [];
-  const wd = createTurnWatchdog({
-    turns: () => turns.entries(),
-    liveOf: (sid) => lives.get(sid),
-    abort: (sid) => aborted.push(sid),
-    idleMs: 12 * 60 * 1000,
-    toolIdleMs: 31 * 60 * 1000,
-    llmIdleMs: 8 * 60 * 1000,
-  });
-  wd.scan(now);
-  t.ok('在等模型、静了 313 秒（真机被误杀那次）→ 不掐', !aborted.includes('thinking'), aborted.join(','));
-}
-{
-  const now = Date.now();
-  /* 整轮已经 9 分钟，但最后一条事件不带 at，算下来「静默」按开跑时间 = 9 分钟。
-   * 修复前整轮档是 5 分钟 → 必掐；现在 12 分钟 → 不该掐。 */
-  const turns = new Map([['quiet9', { startedAt: now - 9 * 60 * 1000 }]]);
-  const lives = new Map([['quiet9', { events: [{ type: 'whale' }] }]]);
-  const aborted = [];
-  const wd = createTurnWatchdog({
-    turns: () => turns.entries(),
-    liveOf: (sid) => lives.get(sid),
-    abort: (sid) => aborted.push(sid),
-    idleMs: 12 * 60 * 1000,
-    toolIdleMs: 31 * 60 * 1000,
-    llmIdleMs: 8 * 60 * 1000,
-  });
-  wd.scan(now);
-  t.ok('静了 9 分钟但不是真空转 → 不掐（修复前 5 分钟就误杀）', !aborted.includes('quiet9'), aborted.join(','));
-}
-{
-  /* 反过来：真·真空转（一直没有像样的事件）也要在 12 分钟后动手，不能变成永不管 */
-  const now = Date.now();
-  const turns = new Map([['dead', { startedAt: now - 13 * 60 * 1000 }]]);
-  const lives = new Map([['dead', { events: [{ type: 'whale' }] }]]);
-  const aborted = [];
-  const wd = createTurnWatchdog({
-    turns: () => turns.entries(),
-    liveOf: (sid) => lives.get(sid),
-    abort: (sid) => aborted.push(sid),
-    idleMs: 12 * 60 * 1000,
-    toolIdleMs: 31 * 60 * 1000,
-    llmIdleMs: 8 * 60 * 1000,
-  });
-  wd.scan(now);
-  t.ok('真·真空转 13 分钟 → 还是要掐', aborted.includes('dead'), aborted.join(','));
-}
-{
-  /* onStuck：掐之前要先敲一下（自动续跑靠它） */
-  const now = Date.now();
-  const turns = new Map([['x', { startedAt: now - 20 * 60 * 1000 }]]);
-  const lives = new Map([['x', { events: [{ type: 'tool_start', at: now - 40 * 60 * 1000 }] }]]);
-  const stuck = [];
-  const wd = createTurnWatchdog({
-    turns: () => turns.entries(),
-    liveOf: (sid) => lives.get(sid),
-    abort: () => {},
-    onStuck: (sid, info) => stuck.push({ sid, info }),
-    idleMs: 12 * 60 * 1000,
-    toolIdleMs: 31 * 60 * 1000,
-    llmIdleMs: 8 * 60 * 1000,
-  });
-  wd.scan(now);
-  t.ok('掐之前先敲 onStuck（自动续跑接得住）', stuck.length === 1 && stuck[0].sid === 'x', JSON.stringify(stuck));
-}
-
-{
-  /* 【2026-11-08 核心现场】续跑轮一个事件都不推，能空挂 12 分钟
-   * 【2026-11-11】等模型那档 4→8 分钟后，这里用 9 分钟：仍要早于整轮 12 分钟动手。 */
-  const now = Date.now();
-  const turns = new Map([['empty', { startedAt: now - 9 * 60 * 1000 }]]);
-  const lives = new Map([['empty', { events: [] }]]);
-  const aborted = [];
-  const wd = createTurnWatchdog({
-    turns: () => turns.entries(),
-    liveOf: (sid) => lives.get(sid),
-    abort: (sid) => aborted.push(sid),
-    idleMs: 12 * 60 * 1000,
-    toolIdleMs: 31 * 60 * 1000,
-    llmIdleMs: 8 * 60 * 1000,
-  });
-  wd.scan(now);
-  t.ok('一个事件都没有 → 按等模型那档 9 分钟就掐（不空挂到 12 分钟）', aborted.includes('empty'), aborted.join(','));
-}
-
-/* 源码守卫：续跑轮不许再把事件吞掉 */
-const serverSrc = fs.readFileSync(path.join(ROOT, 'src', 'server.mjs'), 'utf8');
+// ── 4. 续跑轮不许把事件吞掉（原有三条，与看门狗无关，原样保留） ──
 /* 判据认「续跑轮」这个函数体：它后面紧接着 repairHistory(history)。
  * 不能写「全文件不许有 onEvent: () => {}」——别的路径（小鲸、子智能体）
  * 有意用空回调，一刀切会冤枉它们。 */
 /* 【2026-11-16 修】判据只认死一种写法会冤枉重构：现在续跑轮是
  * `onEvent: (ev) => { _onResumeEvent(ev); }`，而 _onResumeEvent 函数体第一行
  * 就是 `try { send(ev); } catch {}`（还顺手记草稿）。两种写法都算接上了。 */
+const serverSrc = fs.readFileSync(path.join(ROOT, 'src', 'server.mjs'), 'utf8');
 const _sendDirect = /onEvent: \(ev\) => \{ try \{ send\(ev\); \} catch \{\} \},[\s\S]{0,120}repairHistory\(history\)/.test(serverSrc);
 const _sendViaResume = /onEvent: \(ev\) => \{ _onResumeEvent\(ev\); \},[\s\S]{0,120}repairHistory\(history\)/.test(serverSrc)
   && /const _onResumeEvent = \(ev\) => \{\s*try \{ send\(ev\); \} catch \{\}/.test(serverSrc);

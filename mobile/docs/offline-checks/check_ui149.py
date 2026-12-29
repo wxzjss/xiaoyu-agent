@@ -104,9 +104,9 @@ ok("检查渠道含 ghproxy.net 网页", "ghproxy.net/https://github.com" in cta
 ok("检查渠道含 GitHub 网页兜底", "https://github.com/" in ctail)
 chk = body_of(upd, "public Info check()")
 ok("check() 函数体取到", len(chk) > 800)
-ok("check 遍历 CHECK_CHANNELS 每渠道都试", "for (String ch : CHECK_CHANNELS)" in chk)
+ok("check 按速度排序遍历渠道（1.1.111）", "orderedChannels()" in chk and "chanKey(ch)" in chk)
 ok("check 网页渠道走 fetchVersionTag 抠 tag", "fetchVersionTag(ch)" in chk)
-ok("check 多渠道取最大版本对账", "compare(got, bestRemote) > 0" in chk)
+ok("check 问到即停（1.1.111：不再问完所有渠道）", "break;" in chk and "chanOk(chanKey(ch)" in chk)
 ok("check 全挂才报检查失败且拼各渠道错因", "所有渠道都没查到" in chk and "errs.append" in chk)
 ft = body_of(upd, "private static String fetchVersionTag")
 ok("fetchVersionTag 函数体取到", len(ft) > 400)
@@ -114,8 +114,8 @@ ok("fetchVersionTag 只读终点URL抠/tag/", "/tag/" in ft and "getURL()" in ft
 
 # ── 版本哨兵 ──────────────────────────────────────────────────────
 gradle = io.open(G, encoding="utf-8").read()
-ok("版本号 1.1.101", "versionName '1.1.110'" in gradle)
-ok("versionCode 134", "versionCode 134" in gradle)
+ok("版本号 1.1.101", "versionName '1.1.111'" in gradle)
+ok("versionCode 137", "versionCode 137" in gradle)
 
 print()
 if fails:

@@ -54,7 +54,10 @@ try {
   ok(dir.ok && dir.text.includes('hidden'), 'blender-director 正文写了 hidden 专科说明');
 
   // ⑤ 盘上检查：94 份 hidden 头齐全
-  const skillsRoot = join(process.cwd(), 'skills');
+  // 【2026-12-29 修】原写 join(process.cwd(), 'skills')：从 WorkBuddy 影子 cwd 跑
+  // 会 ENOENT 炸掉（skills 在仓库根）。改按本脚本位置算根（fileURLToPath + '..'）。
+  const { fileURLToPath } = await import('node:url');
+  const skillsRoot = join(fileURLToPath(new URL('../skills/', import.meta.url)));
   const entries = readdirSync(skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
   const blenderDirs = entries.filter((n) => n !== 'references' && !['before-claiming-done', 'debug-first', 'jury', 'unstick', 'weekly-report'].includes(n));
   let hiddenCount = 0, missingHead = [];
@@ -79,7 +82,8 @@ try {
   const probs = checkSkills();
   ok(!probs.some((p) => String(p).includes('references')), 'checkSkills 不报 references 目录问题');
 
-  // 原有 5 份老技能不在 hidden 里（误伤回归）
+  // 原有 5 份老技能不在 hidden 里（误伤回归，含 jury 等）
+  // 【2026-12-29 补】用户目录那 5 份（data/skills，如 jury）不在仓库 skills_root 里，不在本段核。
   for (const n of ['before-claiming-done', 'debug-first', 'jury', 'unstick', 'weekly-report']) {
     const f = join(skillsRoot, n, 'SKILL.md');
     const t = existsSync(f) ? readFileSync(f, 'utf8') : '';

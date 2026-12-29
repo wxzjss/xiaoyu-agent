@@ -183,9 +183,13 @@ ok("只读催动手还在（只提醒，不断活）",
 ok("撞轮数上限时仍明确交代（capNote：已到上限 / 回「继续」）",
    "capNote" in loop and "已经到上限" in loop,
    "撞顶还是静默收尾，看着像自己停了")
-ok("死循环保护还在（单轮工具上限 + 单请求超时）",
-   re.search(r"MAX_CALLS\s*=\s*\d+", loop) is not None and "setReadTimeout(180000)" in loop,
-   "保护拆没了")
+ok("单请求超时还在（180 秒）",
+   "setReadTimeout(180000)" in loop,
+   "单请求超时拆没了")
+ok("重复守卫三规则 + 单轮调用额度已整道拆除（1.1.111 反向守）",
+   "rgCheckBefore" not in loop and "rgNoteResult" not in loop
+   and re.search(r"MAX_CALLS\s*=\s*\d+", loop) is None,
+   "判空转的拦截又回潮了")
 
 print()
 print("== 四、版本号 1.1.27 / versionCode 65 ==")

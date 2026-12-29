@@ -109,7 +109,7 @@ const DEFAULT_CARDS = [
     content: [
       'resume.json（v2 结构，items 数组）记录「断在半路的轮」。记账点：每条轮路径**开局**就 markInterrupted（autoResume:true，taskLine=主人原话）；清账点：正常跑完/主人点停止（ac.abort reason=stop）→ dropInterrupted；quit/handoff 不清（退出路径会覆盖记更全的账）——硬杀/崩溃残留的账就是开机要自动续的那轮。',
       '',
-      '续跑执行 resumeInterruptedTurn：peek 不删（闸门没过不能把机会删了），真跑完才 dropInterrupted。开机 boot-resume-go → resume-enter → resume-go:intent。看门狗已停用（主人钦定不掐，误杀实锤），真实故障由 llm 层超时+错误接回兜底（STUCK_RETRY_MAX=10，give-up 落系统提示，主人亲自发消息清账重置额度）。',
+      '续跑执行 resumeInterruptedTurn：peek 不删（闸门没过不能把机会删了），真跑完才 dropInterrupted。开机 boot-resume-go → resume-enter → resume-go:intent。看门狗与重复守卫已于 1.1.111 整道拆除（看门狗误杀长思考、repeat-guard 误拦正常轮询成「操作额度用光」，判空转的标准不可靠），真实故障由 llm 层超时+错误接回兜底（STUCK_RETRY_MAX=10，give-up 落系统提示，主人亲自发消息清账重置额度），单工具 30 分钟与整轮 3 小时时间闸保留。',
       '',
       '注意：重启测续跑要等 resume-done 日志出现才算跑完（LLM 调用中会话文件几分钟不落盘是正常的，别误判「静默失败」）。',
     ].join('\n'),
@@ -142,6 +142,249 @@ const DEFAULT_CARDS = [
       '④npm run sync 只同步代码到运行实例；真正发版要 npm run pack:exe 重打 asar。',
       '',
       '⑤e2e/隔离实例用 scripts/_test-instance.mjs（自带 BASE 隔离+XY_REQUIRE_ISOLATED 双保险，防测试污染主人真身会话）。重启服务前查会话空闲（90 秒以上才动手），掐了干一半的活就是事故。',
+    ].join('\n'),
+  },
+  /* 【2026-12-29 主人钦点·小鱼自身自查书】查小鱼Agent自身（代码/配置/日志/构建在哪）
+   * 先翻这几章，照章路径进文件——不许满盘搜、不许说「没有这份资料」。
+   * 章节用标签「自查书」统一，knowledge_browse(query="自查书") 一次列全目录。
+   * 只在 cards.json 不存在时写一次（同 DEFAULT_CARDS 老规矩），写进去后是普通卡可改可删。 */
+  {
+    id: 'kb-selfbook-000',
+    title: '自查书 · 目录（先读这张，按标题进对应章节）',
+    author: '小鱼Agent',
+    tags: ['自查书', '目录', '必读'],
+    content: [
+      '查小鱼Agent自身先读这章目录，再按问题进对应章节精读（knowledge_read 带 id）。章节 id 与标题：',
+      '',
+      '· kb-selfbook-001 应用结构与启动：仓库布局、electron/main.cjs 与 src/server.mjs 谁管什么、端口怎么定。',
+      '· kb-selfbook-002 数据目录与会话存储：config.dataDir 怎么算、会话/记忆/知识卡/信箱各落在哪。',
+      '· kb-selfbook-003 提示词与人设组装：persona.mjs 各段拼装顺序、硬预算字数、改提示词先量余量。',
+      '· kb-selfbook-004 工具注册与可见面：tools.mjs 注册表、存根化、expand_tools、功能开关三道门。',
+      '· kb-selfbook-005 MCP 配置与接入：.state/mcp.json 怎么写、命令白名单、并行即时登记、状态看哪。',
+      '· kb-selfbook-006 记忆/知识/史书分工：会话记忆本、知识卡、手路、岁月史书各管什么、别写错本。',
+      '· kb-selfbook-007 上下文压缩：compact-core/compress 两层、当前轮硬底线、llm 溢出救援入口。',
+      '· kb-selfbook-008 更新机制：桌面 quickCheck 与手机 Updater、渠道速度记忆、右下角角标来源。',
+      '· kb-selfbook-009 桌面构建与 sync-live：build:ui、sync-live、打包输出目录、验包怎么验。',
+      '· kb-selfbook-010 手机版代码与构建：Gradle 缓存路径、JDK、assembleRelease、APK 落盘坑。',
+      '· kb-selfbook-011 日志体系与排查套路：diag.log/boot.log/console.log[MCP]/fix-tickets 各看什么。',
+      '· kb-selfbook-012 故障定位表：症状→先查哪个文件/日志→关键函数名，一表查完别绕圈。',
+      '',
+      '检索：knowledge_browse(query="自查书") 列全目录；或搜具体词（MCP、压缩、更新）直达章节。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-001',
+    title: '自查书 · 第一章 应用结构与启动',
+    author: '小鱼Agent',
+    tags: ['自查书', '架构'],
+    content: [
+      '仓库根 D:\\小鱼Agent。启动链：electron/main.cjs（窗口/托盘/重启/单实例锁）→ 拉起内嵌服务 src/server.mjs（startServer，端口默认 8788，actual 写 port.txt 与环境变量 XIAOYU_PORT）→ src/agent.mjs 是智能体循环（取信箱→调模型→执行工具→落盘）。',
+      '',
+      '关键文件地图：',
+      '· electron/main.cjs —— 桌面壳：窗口、托盘、自动更新弹窗自增 updSeq、快速版本检查入口 quickVersionCheck。',
+      '· src/server.mjs —— 服务与路由（超大单文件，两万行级）：会话存储、直播缓存 appendLiveCache、MCP 启动段、报错工单投递 deliverFixTickets/flushFixTickets、QQ 通道。',
+      '· src/agent.mjs —— 轮循环：每圈 stripImages→sweepDeadPointers→planTurnCompact→slim→compressHistory；收尾「声称已发但 outbox 空」军规纠正。',
+      '· src/llm.mjs —— 模型调用与 wireMessages；上下文溢出时 buildRescueNote→compressHistory 救援重发。',
+      '· src/tools.mjs —— 工具注册表与出口（registerExternalTools、registerToolImagesForOwner、runTool）；特性 src/features.mjs、存根化 src/tool-deferral.mjs。',
+      '· src/persona.mjs —— 提示词组装（REN 人设卡 + 各 BLOCK 段 + toolBlock 台面段）；src/session-memory.mjs / src/know.mjs / 本知识卡。',
+      '· src-ui/ —— React 前端源码，构建产物 public/ui/log.bundle.js（npm run build:ui）；旧 DOM 路径在 public/index.html 内联脚本（与 React 两套并存）。',
+      '· mobile/ —— 安卓版源码（Java），见第十章。',
+      '',
+      '查「程序起来没」：先看 <数据目录>/port.txt 端口，再 curl http://127.0.0.1:<port>/api/plugins；启动日志在数据根 boot.log，诊断在 .state/diag.log。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-002',
+    title: '自查书 · 第二章 数据目录与会话存储',
+    author: '小鱼Agent',
+    tags: ['自查书', '数据'],
+    content: [
+      '数据根（config.dataDir）怎么算，看 src/config.mjs：①环境变量 MINI_AGENT_DATA / XIAOYU_DATA_DIR 优先；②「%APPDATA%\\小鱼Agent\\data」的 .state 存在则用它（仓库直跑脚本看同一份真配置，别被探针环境变量带偏）；③回落仓库根。',
+      '',
+      '正式实例数据根：C:\\Users\\35453\\AppData\\Roaming\\小鱼Agent\\data（Windows 打包态）。三层加载顺序：<数据目录>/code/ → public/ → app.asar —— 改代码要 sync-live 才进生效目录（见第九章）。',
+      '',
+      '落盘地图（都在 <数据目录>/.state/ 下）：',
+      '· sessions/<sid>.json —— 会话真身（messages 一条消息一文件、带稳定 id 与 at 时间戳）；同目录 .tmp-/.bak 是旧副本，定位真会话靠标题+条数+updatedAt。',
+      '· memory/<sid>.md —— 会话记忆本（session-memory.mjs）；whale-memory.md 是小鲸跨会话本子。',
+      '· knowledge/cards.json —— 本知识库卡片（knowledge.mjs）；inbox/<sid>.json —— 插话/跟进信箱（inbox.mjs，steps 下一步/turns 下一轮）。',
+      '· peers/<sid>.jsonl —— 会话互递话信箱（peer.mjs）；mcp.json —— MCP 配置（见第五章）。',
+      '· fix-tickets.json —— 报错转修工单队列（impede.mjs）；update-channels.json —— 更新渠道速度分（updater-channels.mjs）。',
+      '',
+      '注意：数据根目录下那个 mcp.json（根目录、不带 .state）是空示例，真正生效的是 .state\\mcp.json——找配置先去 .state。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-003',
+    title: '自查书 · 第三章 提示词与人设组装',
+    author: '小鱼Agent',
+    tags: ['自查书', '提示词'],
+    content: [
+      '组装入口：src/persona.mjs 的 buildSystemPrompt(sessionId, ...)。段落顺序（改哪段先在这儿定位）：人设正文（persona-store：.state/persona.md 优先于随包 persona/xiaoyu.md）→ TASTE_BLOCK（说话腔调）→ FORMAT_BLOCK → WORK_STYLE_BLOCK → WEB_FIRST/AI_FLAVOR（按功能开关）→ know 索引 → REPORT_BLOCK（干完活四段式，无条件注入）→ OWNER_RULES_BLOCK（主人五条规矩）→ ADAPT/AUTONOMY → 三处维护（含查自身先翻自查书军规）→ 中断归因 → 会话记忆（最后，唯一每轮变长、保缓存前缀）。',
+      '',
+      '硬预算：提示词约 8700 字红线（scripts/check-prompt-facts.mjs 钉死）。加字前先量余量（加 AI_FLAVOR 后 8459 字、余量约 240），超了等量删减旧注，别硬塞。',
+      '',
+      '四段式：REPORT_BLOCK 标题必须照字面【结论】【动了什么】【怎么验的】【还剩什么】（标题进正文，不许只写序号）；唯一豁免是递话/回信/传话轮（ask_peer、被递话回复），其余交付收尾一律四段式。递话静默规矩在同段末条：不预告、不复述、收到别念出。',
+      '',
+      '卡片标题规矩在 toolBlock（persona.mjs 约 1142 行起）：【工具卡标题】description 一句话、写清看什么改什么；该段还现读 _listTools 的 enabledToolSchemas，MCP 台面段（mcp__* 名单与每台连接状态）也在这里组装，只在真有外部工具/有失败时出现。',
+      '',
+      '工具正则等硬事实别写进提示词又改代码——改提示词跑 scripts/check-prompt-facts.mjs 验。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-004',
+    title: '自查书 · 第四章 工具注册与可见面',
+    author: '小鱼Agent',
+    tags: ['自查书', '工具'],
+    content: [
+      '工具三层可见性（模型「看见工具」靠三处，缺一就出现「她说没有」的假象）：',
+      '①请求 tools 字段（enabledToolSchemas→applyDeferral）：MCP 已登记时进 CORE 全量；长尾存根化后只剩名字+一句话+参数骨架（tool-deferral.mjs）。',
+      '②系统提示工具清单（persona.mjs toolBlock）：只留 ABILITY_LIST + tips，不列长名单；名字全在 ① 里。',
+      '③执行门（runTool 查存在 + isToolEnabled）：剥 schema 只影响「知不知道参数」，不影响「调不调得动」。',
+      '',
+      '注册链三处缺一不可（tools.mjs registerExternalTools 可执行表+schema 同步补、内置优先防覆盖；features.mjs registerAlwaysOnToolNames 的 ALWAYS_ON 内存集专为外部工具开门；tool-deferral.mjs registerCoreToolNames 防存根化）。tools.mjs 约 4082 行起是这三处与 enabledToolSchemas/toolSchemasForRequest。',
+      '',
+      '盘点口径（实测 98 个内置工具）：常驻全量 CORE 19 个（read_file/write_file/list_dir/search_files/run_command/plan/web_search/fetch_url/check_ai_flavor/send_file/expand_tools/edit_file/find_files/memory_add/use_skill/memory_search/ask_subagent/spawn_workers/watch_worker）；存根档 64 个（参数说明被剥、靠 expand_tools 展开，先调 expand 别说没有）；全量长尾 15 个（browser_*/video_doctor 等）。MCP 外部工具接上时经 registerCoreToolNames 进 CORE；没接上直接从工具表消失——第五章处理。',
+      '',
+      '未知工具回执在 runToolInner（tools.mjs 约 4512 行）：编辑距离回候选名。工具上架规范在 docs/工具上架规范.md，四道门：执行表→功能归属 FEATURES→模型可见面→子 Agent 白名单；新工具必须有中文名、进 FEATURES 或 META 豁免，check-tool-surface 管这关。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-005',
+    title: '自查书 · 第五章 MCP 配置与接入',
+    author: '小鱼Agent',
+    tags: ['自查书', 'MCP'],
+    content: [
+      '配置真身：<数据目录>/.state/mcp.json（不是数据根的空示例）。格式：{enabled:true, servers:[{id, command, args, timeoutMs, allowAnyCommand}]}。enabled 不是 true 整表关；单台 enabled===false 跳过。',
+      '',
+      '现在两台（正式实例）：blender —— command 为 Python Scripts\\uvx.exe 绝对路径、args ["mcp-for-blender"]、allowAnyCommand:true、timeoutMs 60000，约 13 秒接上 14 个工具（工具名 mcp__blender__*）；studiotwin —— node D:\\模型\\studiotwin\\bridge\\studiotwin-mcp-bridge.mjs、timeoutMs 120000。',
+      '',
+      '接入链：src/mcp.mjs loadMcpTools（并行连接各 server、每台接上立即经 onServer 回调）、loadAndRegisterMcpTools 三处登记（见第四章）。【1.1.111 改】不再串行等齐：哪台先接上哪台先登记，慢台超时不再拖快台。',
+      '',
+      '命令白名单（isAllowedCommand）：裸名只许 node/npx/python/python3/uvx/uv/bunx/deno；带路径一律要 allowAnyCommand:true 且绝对路径——故意摩擦，防改名木马过闸。子进程环境只透传白名单变量（PATH/SystemRoot/TEMP/APPDATA 等），绝不整个 process.env。',
+      '',
+      '状态在哪看：①提示词台面段（persona.mjs toolBlock 现读 mcpServerStatus()：已登记点名、没接上点名+原因+配置文件路径）；②启动日志 console 里「已接入外部工具 server=xxx N 个」逐台打；③连接失败工单在 .state/fix-tickets.json（impede.mjs），会自动投给会话 AI 修。',
+      '',
+      'Blender uv 自举：没装 uv 时自动下载官方 uv、SHA-256 校验后托管到数据目录（ensureUvManaged），非交互跑 install-addon。uvxOk 探针（blenderStatus）口径与 .state/mcp.json 绝对路径配置不一致时，以实际 uvx.exe 存在与否为准。',
+      '',
+      'MCP 回图：callTool 返回 {text, images}、图落盘 genimg/ 并经 registerToolImagesForOwner 登记上屏（tools.mjs 出口）；「声称已发但 outbox 空」会被 agent 收尾军规纠正。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-006',
+    title: '自查书 · 第六章 记忆/知识/史书分工',
+    author: '小鱼Agent',
+    tags: ['自查书', '记忆'],
+    content: [
+      '四套各管一段，别写错本：',
+      '· 会话记忆本（.state/memory/<sid>.md，memory_add 写）：只记本会话重要事与长期全局，每轮拼提示词末尾（memoryBlock）；长期记忆关时只读。',
+      '· 工作本（清单绑定、短期按会话，勾完自动删）：干活进度，plan 工具维护，不是长期本。',
+      '· 知识卡（.state/knowledge/cards.json，本库）：「怎么做事」的经验与自查书，knowledge_browse/read/save/delete；全局共享、所有会话可见。',
+      '· 手路库（know_search/know_add/know_delete）：trigger+steps 轻量索引，常驻提示词的是索引（knowIndexBlock），正文按需翻。',
+      '· 岁月史书（chronicle_toc/search/read）：历史编年，翻阅式，不写工作进度。',
+      '',
+      '维护规矩（提示词【三处内容要维护】段）：技能本/知识卡/手路库发现过期、环境变了不再成立、或当初记错了，能改对的优先改（带 id 更新/同 trigger 覆盖），整份过时无可挽才删，删前在回复里说一句为什么删；随包出厂技能删不了，过期提醒主人。',
+      '',
+      '主动写规矩（KNOW_WRITE_BLOCK，无条件注入）：活干完回头看，这件事重做要绕大弯子吗？要就收尾前 know_add 记一条，judge 只有一句「下次同类活能不能照它迅速做完」。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-007',
+    title: '自查书 · 第七章 上下文压缩',
+    author: '小鱼Agent',
+    tags: ['自查书', '压缩'],
+    content: [
+      '两层：L2 slimHistory（src/compact-core.mjs，历史瘦身不改条数：降档/掐残/动参数都避开本轮起点之后）；L3 真折叠（src/compress.mjs compressHistory，把旧历史换成摘要、条数变少）。turn-slim.mjs slimRoundMessages 只压 wire 副本（不改原 messages），最近几圈与全局最近工具条原样。',
+      '',
+      '触发在 src/agent.mjs 每 round 开头：stripImages→sweepDeadPointers→planTurnCompact 量闸门（HARD 约 80%）→shouldSlim 先 slimHistory 并重量→无 selfNote 且 shouldFold 时 buildRescueNote 兜底摘原话→真调 compressHistory。批末工具批只做 L2 不做 L3（红线注释在 agent.mjs 批末段，怕拆工具配对）。',
+      '',
+      '当前轮硬底线（1.1.111，compress.mjs 本体）：lastRealUserIndex 定当前轮起点，findCut/clampCut 五处收口（主切点/myCut 守卫/dryPlan 探线/probeFloor/削尾循环）都不许越过它——当前轮的主人消息与正在调的工具调用永远完整保留。llm.mjs 的溢出救援入口（contextOverflowSize→buildRescueNote→compressHistory）自动受同一底线保护。',
+      '',
+      '诚实边界：只保最末一轮，多轮更早真实 user 仍可进摘要；当前轮自身超预算时只能压它之前、压不到线内维持现状。修压缩先跑 scripts/check-mcp-image-sent.mjs 第⑤组与 check-tool-image-wire.mjs。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-008',
+    title: '自查书 · 第八章 更新机制',
+    author: '小鱼Agent',
+    tags: ['自查书', '更新'],
+    content: [
+      '桌面：electron/main.cjs selfCheck 里 quickVersionCheck()（自检跳过也查）→ src/updater.mjs quickCheck（打包版真更新：查到下官方安装包记 ready、不自动装；开发态只查不盖）→ server.mjs startUpdateWatcher 每 3 小时复查（凌晨 1–7 点顺延，失败 6 小时节流）→ 界面右下角 buildTag 点亮（1.1.111 起读 ready.to，琥珀色角标、点击滚到设置更新区、每 60 秒复核、定时查发现即点亮）。',
+      '',
+      '渠道速度记忆（1.1.111）：src/updater-channels.mjs 落盘 .state/update-channels.json，每渠道记 EMA 近似耗时；orderChannels 按耗时升序（无记录靠后保默认序）、noteChannelOk 清失败、noteChannelFail 分数翻倍降级。桌面 latestRelease() 按排序遍历、API 命中即停；下载镜像 MIRROR_DEFS 带名表同理。手机 Updater.java 同口径（SharedPreferences updChanScores，orderedChannels/orderedMirrors）。',
+      '',
+      '静默与手动共用 Updater.check()（1.1.107 终版）：节流戳只在拿到可信 remoteVersion 后写（查前不烧窗口）、入口只认 destroyed、弹窗前自增 updSeq 作废旧趟、弹不出清戳下次再问并落诊断日志、点「等会儿」记住版本同版不声重复弹。',
+      '',
+      '查不到新版先分清：是渠道慢（看 update-channels.json 分数）还是节流戳烧了（看诊断日志）；手动「检查一下」应绕节流直接查。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-009',
+    title: '自查书 · 第九章 桌面构建与 sync-live',
+    author: '小鱼Agent',
+    tags: ['自查书', '构建'],
+    content: [
+      '改动生效三步：①桌面 UI 改动先 node esbuild.config.mjs（产物 public/ui/log.bundle.js）；②仓库根跑 node scripts/preflight.mjs（四关：src 全量 node --check、标识符、页面自检 check-ui、三处一致性）；③node scripts/sync-live.mjs（同步前自动跑 check-ui 闸、校验数据目录防探针污染）把代码同步到正式实例数据目录。正在跑的进程仍用旧内存代码，须重启正式实例才生效——别替主人启动，先查会话空闲（90 秒以上）。',
+      '',
+      '本机验证三连：exe FileVersion、注册表 DisplayVersion、resources\\app.asar 三者对版才算升版（正式安装在 %LOCALAPPDATA%\\Programs\\xiaoyu-mini-agent，静默安装参数 /S）。',
+      '',
+      '打包：项目本地 electron-builder.cmd + electronDist=node_modules/electron/dist（必须同时在）；输出换新目录（dist/installer-<ver>）防旧输出撞删除拦截；临时改 package.json 的 build.directories.output+electronDist（无 BOM UTF-8），打完还原为 dist/installer 且删 electronDist。附件命名固定 XiaoyuAgent-<ver>-Setup-x64.exe / -Portable.exe / -Mobile.apk。',
+      '',
+      '发版：本地长期只本地交付、不强推远端 main；推 HEAD:refs/heads/release-<ver> 新分支，再 scripts/release.mjs --commit <完整40位SHA> --assets-dir <目录>；发布后按 tag 复核 draft:false 且附件大小一致。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-010',
+    title: '自查书 · 第十章 手机版代码与构建',
+    author: '小鱼Agent',
+    tags: ['自查书', '手机版'],
+    content: [
+      '源码在 mobile/（Java）。无 gradlew：用 Gradle 8.11.1 缓存 C:\\Users\\35453\\.gradle\\wrapper\\dists\\gradle-8.11.1-bin\\6i7bnbvog6s3ywqrf1oo1hbef\\gradle-8.11.1\\bin\\gradle.bat + JDK C:\\Program Files\\Microsoft\\jdk-17.0.21.102-hotspot，跑 :app:assembleRelease --offline。验包用 D:/AndroidSdk/build-tools/35.0.0/aapt2.exe。',
+      '',
+      '构建后 APK 有时不在预期路径（app-release.apk 不落盘）：重跑 assembleRelease 或 --rerun-tasks 才落盘——发布前以实际文件存在+验包 versionCode 为准，别信记忆里的字节数。',
+      '',
+      '关键文件：net/Updater.java（静默更新与渠道速度）、ToolLoop（工具循环；repeat-guard 三规则与单轮 8 次调用上限已于 1.1.111 双端同步拆除，只留只读催动手提醒）、会话窗口化渲染（长会话只画最近窗）。哨兵在 mobile/docs/offline-checks/check_ui*.py，升版要同步改断言版本号。',
+      '',
+      '手机【拉一下】（1.1.106）：填了 Key 只问这一把；没填才按同地址回落对应组第一把已存 Key，绝不合并；pullSeq 防旧结果覆盖。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-011',
+    title: '自查书 · 第十一章 日志体系与排查套路',
+    author: '小鱼Agent',
+    tags: ['自查书', '排查'],
+    content: [
+      '第一站永远 <数据目录>/.state/diag.log 时间线：502、自动接回、重启、插话（interject-steered）、额度重置/放弃、中断归因、[sent-claim] 纠正全在这里，按时间找事发时刻再看代码。别上来猜、别满盘搜。',
+      '',
+      '各日志分工：',
+      '· .state/diag.log —— 诊断主线（server 写的结构化事件）。',
+      '· boot.log（数据根）—— 启动自检与服务起来（running: 行是隔离实例判据）。',
+      '· console 输出 —— [mcp] 段：逐台接上 N 个工具 / 没接上原因（1.1.111 起逐台打，不再整批吞）；[impede] 段：工单投递失败才有。',
+      '· .state/fix-tickets.json —— 报错工单队列（pending/routed/seen），「她为什么突然说要修某文件」先看这里。',
+      '· sessions/*.json —— 会话真身，核对「她到底说没说过这句」以此为准（标题+条数+updatedAt 定版，排除 .tmp-/.bak 副本）。',
+      '',
+      '三账分清（前端没渲染时）：会话历史（.state/sessions，服务端真相）/ 直播缓存（liveLogs events+items）/ 前端清单（照 items 画）。events 在涨 items 不动 = 渲染断了；历史有屏幕没有 = 补拉没触发。',
+      '',
+      '铁律：找问题不许猜，必须真看日志/真读文件再下结论；门禁红了先分清「断言错还是代码错」——断言口径问题改断言并注明，代码真错改代码并留痕，别为了绿而绿。',
+    ].join('\n'),
+  },
+  {
+    id: 'kb-selfbook-012',
+    title: '自查书 · 第十二章 故障定位表（症状→入口）',
+    author: '小鱼Agent',
+    tags: ['自查书', '故障'],
+    content: [
+      '按症状直达，别绕圈：',
+      '',
+      '· 「她说看不到/没有某 MCP 工具、满盘搜文件」→ 第五章：看提示词台面段与 .state/mcp.json+fix-tickets.json；代码 src/mcp.mjs loadMcpTools/loadAndRegisterMcpTools、src/persona.mjs toolBlock。',
+      '· 「她调了工具但图没发出来 / 正文谎报已发」→ src/tools.mjs registerToolImagesForOwner 出口登记；src/agent.mjs 收尾军规 [sent-claim]；门禁 check-mcp-image-sent。',
+      '· 「刚发消息就压缩、把当前轮吞了」→ 第七章：src/compress.mjs clampCut 底线、src/llm.mjs 溢出救援入口；门禁 check-mcp-image-sent 第⑤组。',
+      '· 「干活时话痨 / 括号旁白报幕」→ 显示层 src-ui/items.js + SysNote.jsx（_process 不上屏）；提示词 OWNER_RULES_BLOCK 工作时句 + TASTE_BLOCK 话少段；门禁 check-work-quiet。注意：旁白只靠提示词强要求，不做剥离堵截。',
+      '· 「Tab 预测叠字 / 删光不回来」→ public/index.html syncPredictVisibility（原文长度口径、只藏不删）；门禁 check-tab-predict-visibility。',
+      '· 「退出重进整轮重播」→ 草稿恢复防重（1.1.104 代次守卫+内容指纹）；先看 diag.log 时间线定位收尾点。',
+      '· 「更新查半天 / 查不到新版」→ 第八章：.state/update-channels.json 分数、诊断日志节流戳；桌面 src/updater-channels.mjs + src/updater-installer.mjs，手机 net/Updater.java。',
+      '· 「右下角版本号不提醒有新版」→ public/index.html paintBuildTag/paintReady + electron/main.cjs quickVersionCheck；ready.to 有没有值看 /api/update/status。',
+      '· 「未知工具 / 工具不存在」→ 第四章：先 expand_tools 展开存根；runToolInner（tools.mjs 约 4512 行）候选名回执。',
+      '· 「报错没人修、静默吞了」→ .state/fix-tickets.json 队列与 [impede] 日志；投递在 src/server.mjs deliverFixTickets/flushFixTickets，收单在 src/impede.mjs reportFixTicket。',
     ].join('\n'),
   },
 ];
@@ -196,10 +439,36 @@ function saveAll(list) {
 /** 首次初始化：写入内置踩坑卡（只在文件不存在时） */
 export function initKnowledge() {
   try {
-    if (existsSync(FILE)) return;
+    if (existsSync(FILE)) { ensureSelfbookCards(); return; }
     const cards = DEFAULT_CARDS.map((c) => normalizeCard(c)).filter(Boolean);
     saveAll(cards);
   } catch {}
+}
+
+/**
+ * 【1.1.111 自查书幂等补齐】卡文件已存在时（老机器），把缺的自查书章节按 id 补进去：
+ * id 不存在就 append（排书架末尾），已存在的一个字不动（主人改过的不覆盖）。
+ * 这样新机器第一次启动有自查书、老机器升级后也能翻到，不靠删用户卡文件。
+ */
+export function ensureSelfbookCards() {
+  try {
+    const cards = loadAll() || [];
+    const have = new Set(cards.map((c) => c.id));
+    let added = 0;
+    let maxOrder = cards.reduce((m, x) => Math.max(m, Number.isFinite(x.order) ? x.order : -1), -1);
+    for (const raw of DEFAULT_CARDS) {
+      if (!String(raw.id || '').startsWith('kb-selfbook-')) continue;
+      if (have.has(raw.id)) continue;
+      const c = normalizeCard({ ...raw, order: ++maxOrder });
+      if (!c) continue;
+      cards.push(c);
+      added++;
+    }
+    if (added) saveAll(cards);
+    return added;
+  } catch {
+    return 0;
+  }
 }
 
 /** 老卡一次性补 order：按创建时间（发布时间）从早到晚编号。只跑一次。 */

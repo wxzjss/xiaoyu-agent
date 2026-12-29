@@ -27,7 +27,7 @@
  *
  * 那个名字**已经被占了** —— `src/session-log.mjs` 是「会话日志导出成 zip」的功能
  * （271 行，已提交在 b414f78）。两个完全不同的东西不能同名，所以这个放
- * `src/harness/journal.mjs`，跟同批的 `repeat-guard.mjs` 并列。
+ * `src/harness/journal.mjs`（旧同批的 `repeat-guard.mjs` 已于 1.1.111 整道拆除）。
  */
 
 import fs from 'node:fs';

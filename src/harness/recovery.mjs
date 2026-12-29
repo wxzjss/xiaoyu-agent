@@ -18,14 +18,14 @@
  * 时再收口，改上限先改 RECOVERY_TABLE 那一处。
  */
 
-import { LLM_IDLE_MS, TOOL_MAX_MS, TOOL_NOTICE_MS, TURN_IDLE_MAX_MS } from '../deadline.mjs';
+import { LLM_IDLE_MS, TOOL_MAX_MS, TOOL_NOTICE_MS } from '../deadline.mjs';
 
-/** 唯一的时间常量出口，别再各处硬编码 */
+/** 唯一的时间常量出口，别再各处硬编码
+ * 【1.1.111】turnIdleMs 随 TURN_IDLE_MAX_MS 与整轮看门狗一并拆除，不再有整轮静默判据。 */
 export const DEADLINES = Object.freeze({
   llmIdleMs: LLM_IDLE_MS,
   toolMaxMs: TOOL_MAX_MS,
   toolNoticeMs: TOOL_NOTICE_MS,
-  turnIdleMs: TURN_IDLE_MAX_MS,
 });
 
 export const FAILURE_KIND = Object.freeze({

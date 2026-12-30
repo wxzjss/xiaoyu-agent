@@ -105,9 +105,24 @@ console.log('\n[保命兜底段] 不许只记得尾巴');
     .map((m) => (typeof m.content === 'string' ? m.content.replace(/\s+/g, ' ') : ''))
     .join('\n');
   const bodyLines = note.split('\n').filter((l) => l.startsWith('- '));
-  const notVerbatim = bodyLines.filter((l) => !flat.includes(l.slice(2).trim().slice(0, 40)));
-  ok(notVerbatim.length === 0, '每一行都是原文切片，没有一句是新编的',
+  /* 【2026-12-30 根治后放宽】目标节新增三行程序拼装话（【段开头·旧目标背景】/【最新主人要求…】/时效规矩）：
+   * 前两行是「标签 + 原话切片」拼接、第三行是程序规矩句——都不是模型新编的事实，
+   * 但也不再是纯原文行。判据改为：去掉这三行程序行后，其余每行仍须是原文切片；
+   * 同时断言这三行确实只是标签+原话（原话部分能命中原文）。 */
+  const PROG6 = /^- (【段开头·旧目标背景】|【最新主人要求·以这条为准|时效规矩：)/;
+  const notVerbatim = bodyLines.filter((l) => !PROG6.test(l) && !flat.includes(l.slice(2).trim().slice(0, 40)));
+  ok(notVerbatim.length === 0, '每一行都是原文切片（程序标签行除外），没有一句是新编的',
     notVerbatim.slice(0, 2).join(' | '));
+  const progLines = bodyLines.filter((l) => PROG6.test(l));
+  const progBad = progLines.filter((l) => {
+    const t = l.replace(/^- 【[^】]*】/, '').replace(/^- -? *时效规矩：/, '').trim();
+    if (t.startsWith('若最新要求与段开头旧目标')) return false; /* 时效规矩是程序句，豁免原话命中 */
+    /* 标签行是「标签 + 多条原话以；拼接」：每段都必须能在原文命中（任一段编造即红）。
+     * 原写法用 every 但段首带标签残留会误伤真切片——先剥标签再判。 */
+    return !t || !t.split('；').every((seg) => { const s2 = seg.trim(); return s2.length < 8 || flat.includes(s2.slice(0, 40)); });
+  });
+  ok(progLines.length >= 2 && progBad.length === 0, '程序标签行只拼标签+原话切片（时效句除外）',
+    progBad.slice(0, 2).join(' | '));
 
   /* ⑦ 清单带上了 */
   ok(note.includes('2. [ ] 写技能'), '清单原文带上');
@@ -131,7 +146,7 @@ console.log('\n[接线] 保命路径用的就是它');
 {
   const src = readFileSync(join(ROOT, 'src', 'compact-core.mjs'), 'utf8');
   ok(/export function buildRescueNote/.test(src), 'buildRescueNote 仍然导出');
-  ok(/## 目标（这一段开头主人要的，照抄）/.test(src), '目标节还在（别被人删回去）');
+  ok(/## 目标（段开头的旧目标 \+ 段尾最新主人要求）/.test(src), '目标节还在（别被人删回去）');
   ok(/## 坑（试过不通的，照抄我的原话）/.test(src), '坑节还在');
   const agent = readFileSync(join(ROOT, 'src', 'agent.mjs'), 'utf8');
   ok(/buildRescueNote/.test(agent), 'agent 侧确实调它（保命线那一档）');

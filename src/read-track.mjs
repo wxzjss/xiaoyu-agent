@@ -181,6 +181,7 @@ export function restoreHint(sessionId) {
 export function _clearAll() {
   book.clear();
   ranges.clear();
+  imgBook.clear();
 }
 
 /**
@@ -308,6 +309,34 @@ export function forgetRanges(sessionId) {
  */
 export function noteReadRange(sessionId, path, from, to, _total = 0) {
   try { _noteRange(sessionId, path, from, to); } catch { /* 记账永不影响主流程 */ }
+}
+
+/**
+ * 【2026-12-30 加·读图记账】read_image 成功看过哪张图，记一笔（同文件再看只更新时间）。
+ * 图片没有「分页缺口」概念：看过就是看过。回执在 borrowed-tools-defs 的 run 里拼，
+ * 这里只管记账 + 出一句「已看过」提示（同图第二次调才拼，避免首看回执变长占 token）。
+ * 路径口径与 noteFileRead 一致：调用方传的原始形态（相对/绝对都记原样），
+ * progressHint 那套区间账不适用图片，故单独一本 Map，不混进 ranges。
+ */
+const imgBook = new Map(); // sessionId -> Map(path -> {at, size})
+export function noteImageRead(sessionId, path, size = 0) {
+  try {
+    if (!sessionId || !path || typeof path !== 'string') return false;
+    let m = imgBook.get(sessionId);
+    if (!m) { m = new Map(); imgBook.set(sessionId, m); }
+    const had = m.has(path);
+    m.set(path, { at: Date.now(), size: Number(size) || 0 });
+    if (m.size > 40) { const k0 = m.keys().next().value; m.delete(k0); }
+    return had;
+  } catch { return false; }
+}
+export function imageReadHint(sessionId, path) {
+  try {
+    const m = imgBook.get(sessionId);
+    const e = m && m.get(path);
+    if (!e) return '';
+    return '（这张图你**已经看过**了（' + new Date(e.at).toLocaleString('zh-CN', { hour12: false }) + '）。图里画了什么以你上次看到的为准，别再调 read_image 重看一遍了——除非文件已经被改过。已经看到够用的就直接动手。）';
+  } catch { return ''; }
 }
 
 /** 测试用：看内部结构 */

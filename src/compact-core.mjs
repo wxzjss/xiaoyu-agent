@@ -339,6 +339,41 @@ const SLIM_MARK = '[已瘦身';
  * 占了上下文 93% 的 token，比没压过的原文（227 条平均 174 字）还占地方。
  * 带上 level 之后，「近档瘦过」的东西进了老档还能再降一级。
  */
+/**
+ * 【2026-12-30 加·瘦身狠档也要留一句结论】
+ *
+ * 旧病：2 档把工具结果正文一个字不留（只剩「已清空 N 字」），而「这条跑过得到了什么」
+ * 在她脑子里只剩字数——下一轮不知道结论，就回去重读原文补证据（鲸模鱼 1532 处旧占位
+ * 只剩字数、同一文件被连读 12 次就是这么来的）。信息不是被省掉，是被搬家时丢了包裹。
+ * 现在降 2 档时先从原文摘一句最像结论的话（末行优先、含成败词次之、否则首行）压成 ≤90 字，
+ * 拼进占位行当「结论：…」。只摘不写、零新编；摘不到就不拼（判据见 slimConclusionOf）。
+ * 1 档本来就留着正文残片（头尾样本），结论已在其中，不重复拼——省 token 且不改变 1 档形制。
+ */
+function slimConclusionOf(s) {
+  const raw = String(s || '');
+  if (raw.length < 300) return '';
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length >= 8 && l.length <= 240 && !l.startsWith('[已瘦身'));
+  if (!lines.length) return '';
+  /* 【判据要点】不能只认「含成败词」——真结论行与填充行都可能含「完成/结果」二字
+   * （探针第37行填充含「完成」撞中）。真结论行的形状：较短(≤80)且成败信息密度高。
+   * 打分：命中成败词 +2、含数字结论(共N/生成N/×N) +2、行长≤80 +1、靠后 +0.5；
+   * 取最高分行（平手取靠后者）。原 PICK 词表保留（作 +2 的来源），但不再是唯一判据。 */
+  const PICK = /成功|完成|已生成|已保存|已写入|已创建|输出|结果|共\s*\d+|找到|命中|不存在|没找到|失败|报错|错误|ENOENT|不存在的路径|无此|拒绝|超时|exit|code/i;
+  const score = (l, i, n) => {
+    let s = 0;
+    if (PICK.test(l)) s += 2;
+    if (/共\s*\d+|生成|保存到|已保存|完成，|成功[:：]|失败[:：]|exit\s*code|截断|省略/.test(l)) s += 2;
+    if (l.length <= 80) s += 1;
+    s += (i / Math.max(1, n)) * 0.5;
+    return s;
+  };
+  let pick = '', best = -1;
+  for (let i = 0; i < lines.length; i++) { const sc = score(lines[i], i, lines.length); if (sc > best) { best = sc; pick = lines[i]; } }
+  if (!pick) pick = lines[lines.length - 1];
+  const flat = pick.replace(/\s+/g, ' ').trim();
+  return flat.length > 90 ? flat.slice(0, 90) + '…' : flat;
+}
+
 function slimNote(file, origLen, level, dead = false) {
   let rel = '';
   if (file) {
@@ -1542,10 +1577,12 @@ export function slimHistory(messages, { sessionId = '', keepTail = SLIM_KEEP_TAI
       /* 先算出「打算换成什么」，**验完再落地** —— 见下面那道铁闸。 */
       let next = '';
       if (level >= 2) {
-        /* 狠档：正文一个字不留，只留「这条工具跑过、原文在哪」。
-         * 工具结果的价值是**当时的发现**，而发现早就被后来的结论吸收进
-         * assistant 正文和记忆本了；留半截代码只会让下一个「我」以为看过了。 */
-        next = slimNote(file, s.length, 2, _deadPtr);
+        /* 狠档：正文不留全篇，只留「这条工具跑过、原文在哪」+ 一句结论摘句（见 slimConclusionOf）。
+         * 旧注释假设「发现早被 assistant 正文吸收」——可正文自己也会被 slim/折叠掉，
+         * 假设不成立时占位只剩字数，她只能回去重读。结论摘句 ≤90 字，不改变「压完必须更短」铁闸，
+         * 且只在真降 2 档（原文够长）时才拼。 */
+        const _conc = slimConclusionOf(s);
+        next = slimNote(file, s.length, 2, _deadPtr) + (_conc ? ' 结论：' + _conc : '');
       } else {
         /* 近档：优先走「按行等距抽样」（列表型结果，比如 search_files 的命中列表、
          * list_dir 的目录清单）—— 保住每一段被省掉的区间各有一个代表，
@@ -2130,10 +2167,20 @@ export function buildRescueNote(messages, { planText = '', segId = '' } = {}) {
       && m.content.trim().length > 0,
   );
 
-  /* ① 目标 —— 这一段开头主人要什么。目标写在最前面，绝不在尾巴上。 */
+  /* ① 目标 —— 这一段开头主人要什么 + 段尾最新主人要求（时效最高，盖过开头旧目标）。
+   *
+   * 【2026-12-30 根治·旧目标污染】实测鲸模鱼：1598 条折叠段的开头两条是早已结束的
+   * StudioTwin 建模原话，她醒来先对旧目标自证、把当前 197–200 任务当背景，空转一小时。
+   * 旧写法只抄开头两条并写死「这一段开头主人要的，照抄」——等于命令她以旧目标为准。
+   * 现在：目标节先抄开头（保留出处），再抄段尾最后 2 条主人原话，并明写以最新一条为准；
+   * 最新要求与开头不同时，旧目标只作背景不得再当当前任务去自证/核查。零新编，仍是原话切片。
+   * ④「主人原话」节照旧头2尾5，两处可重合（头尾各一份，防任一节被瘦身/截断丢掉关键句）。 */
   if (users.length) {
-    out.push('## 目标（这一段开头主人要的，照抄）');
-    for (const m of users.slice(0, 2)) out.push('- ' + one(m.content, 260));
+    out.push('## 目标（段开头的旧目标 + 段尾最新主人要求）');
+    out.push('- 【段开头·旧目标背景】' + users.slice(0, 2).map((m) => one(m.content, 260)).join('；'));
+    const _tailU = users.slice(-2);
+    out.push('- 【最新主人要求·以这条为准，盖过上面旧目标】' + _tailU.map((m) => one(m.content, 260)).join('；'));
+    out.push('- 时效规矩：若最新要求与段开头旧目标不是同一件事，旧目标只作背景——不许再按旧目标自证、核查或重做；当前要干什么以最新要求 + 现在的清单为准。');
   }
 
   /**
@@ -2212,6 +2259,7 @@ export function buildRescueNote(messages, { planText = '', segId = '' } = {}) {
   if (planText && String(planText).trim()) {
     out.push('清单：');
     out.push(String(planText).trim().slice(0, 1200));
+    out.push('（这份清单是兜底那一刻的快照，步号/状态可能已变；以当前清单为准，别按这份快照回退重做已完成的步。）');
   }
 
   out.push('还没做完的事：按上面清单逐条对，别信我这里的摘录，回原文查。');

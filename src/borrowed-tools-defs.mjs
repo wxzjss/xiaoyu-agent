@@ -12,6 +12,7 @@ import { ctxNow, safePath } from './tools.mjs';
 import { termStart, termSend, termRead, termClose, listTerminals, findFiles, readImage, shrinkImageForContext, goalSet, describeForSend } from './borrowed-tools.mjs';
 import { editFile, batchFileList, ralphPlan, traceTurns } from './borrowed-tools2.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
+import { noteImageRead, imageReadHint } from './read-track.mjs';
 
 export const borrowedToolDefs = [
   {
@@ -137,14 +138,23 @@ export const borrowedToolDefs = [
       const kb = (r.size / 1024).toFixed(1);
       let small = null;
       try { small = await shrinkImageForContext(r.path); } catch { small = null; }
+      /* 【2026-12-30 根治·读图无回执逼无限补证据】同图同轮反复 read_image 时，
+       * 第二次起在回执尾拼一句「已看过、别重看」（记账在 read-track，路径用 r.path 规范形态）。
+       * 首看不拼（不占 token）；记账失败绝不影响看图本身。 */
+      let _again = '';
+      try {
+        const _sid = ctxNow()?.sessionId || '';
+        const _had = noteImageRead(_sid, r.path, r.size);
+        if (_had) _again = '\n' + imageReadHint(_sid, r.path);
+      } catch { _again = ''; }
       if (small) {
         return {
-          text: '[这是一张图片] ' + r.path + '（' + r.mime + '，' + kb + ' KB）—— 原图太大进不了上下文，已缩成 ' + small.width + '×' + small.height + ' 的小图给你看（要看原图细节，就再看原文件）。',
+          text: '[这是一张图片] ' + r.path + '（' + r.mime + '，' + kb + ' KB）—— 原图太大进不了上下文，已缩成 ' + small.width + '×' + small.height + ' 的小图给你看（要看原图细节，就再看原文件）。' + _again,
           images: [small.path],
         };
       }
       return {
-        text: '[这是一张图片] ' + r.path + '（' + r.mime + '，' + kb + ' KB）—— 图已经直接给你了，看就行，别去猜。',
+        text: '[这是一张图片] ' + r.path + '（' + r.mime + '，' + kb + ' KB）—— 图已经直接给你了，看就行，别去猜。' + _again,
         images: [r.path],
       };
     },

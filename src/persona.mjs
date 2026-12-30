@@ -19,7 +19,7 @@ import { knowIndexBlock } from './know.mjs';
 import { readMemory, memoryPath } from './session-memory.mjs';
 // 办事模式：开了就追加一段「你只派活、别自己动手」的规矩（见 task-mode.mjs）。
 import { taskOn, taskPromptBlock } from './task-mode.mjs';
-import { progressBlock } from './plan.mjs';
+import { progressBlock, loadPlan } from './plan.mjs';
 import { fishOn } from './fish-presence.mjs';
 // 会话绑的智能体卡：绑了自定义卡，基线人设就换成那张卡的正文（见 agents.mjs）。
 import { agentForSession, getAgent, groupAgentIds, mainAgentId } from './agents.mjs';
@@ -1404,12 +1404,35 @@ function memoryBlock(sessionId) {
   if (!body) return '';
   // 骨架刚建出来的那种（只有标题没有内容）就别往里塞了，白占 token
   if (body.replace(/[#\s（）()a-zA-Z\u4e00-\u9fa5/、，。-]/g, '') === '' && !body.includes('摘要：')) return '';
+  /**
+   * 【2026-12-30 根治·工作本旧待办盖过当前清单】
+   * 现象：巨型 ctx 里工作本旧条文（#149–#152 那批快照）与当前清单 197 并存，
+   * 模型按旧口径先核查半天才动手。旧防线只有提示词那句优先级（模型自觉），删除联动
+   * 又只删「带 [清单#N] 标记且恰好被勾的那一行」，自由文本旧待办删不掉。
+   * 这里注入时多做一刀（只读本函数，不动盘、不删文件）：读当前清单真实步号集合，
+   * 把 body 里「[清单#N]」且 N 不在当前清单（或该步已 done/skipped）的行注为已过滤，
+   * 并在注入块头明写以清单为准。清单读不到就原样注入（宁可旧口径在册，不许误剪活待办）。
+   */
+  try {
+    const st = loadPlan(sessionId);
+    const live = new Set((st.steps || []).filter((s) => s.status === 'pending' || s.status === 'doing').map((s) => Number(s.id)));
+    if (st.steps && st.steps.length && live.size >= 0) {
+      const lines = body.split(/\r?\n/);
+      const kept = lines.filter((l) => {
+        const m = /\[清单#(\d+)\]/.exec(l);
+        if (!m) return true;
+        return live.has(Number(m[1]));
+      });
+      if (kept.length !== lines.length) body = kept.join('\n').trim();
+    }
+  } catch { /* 清单读不到：原样注入 */ }
   let _memOff = false;
   try { _memOff = featureOnFor(sessionId, 'memory') === false; } catch { _memOff = false; }
   const out = [
     '【工作本】',
     '下面是你（小鱼）为这个会话记的工作本子：只属于当前这个会话，只记工作上的事 —— 任务目标、干到哪一步、卡在哪、下一步要做什么。它不是别人发给你的资料，是你自己记着的活儿进度。',
     '记两条边界：① 与主人之间重要的事、平时的日常聊天事别记这本，那是全局【记忆本】的事（跨所有会话共用的那本，记喜好/习惯/称呼/约定/近况）；② 这本是短期的，活儿干完就删 —— 清单勾完一步，程序会把工作本里对应那条删掉，不用你自己去翻。',
+    '【优先级·2026-12-30 根治】本子里若有旧步骤/旧待办与【正在办】清单对不上（步号已不存在、或清单里已 done/skipped、或清单已换了新任务），一律以清单为准，本子里的旧条只作背景、不许再按它核查或重做；清单步号超过 100 的长清单尤其如此。',
     '工作本随时按当前情况改：情况变了就用 workbook_note 把那一行改掉（同小节同开头只留一行），别越攒越多过期状态。',
     '它不是别人发给你的资料，是你自己记着的事 ——',
     /**

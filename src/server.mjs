@@ -14346,6 +14346,32 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
      * 只接「齐了的」：assistant(tool_calls) 里每个 id 都等到结果了才接，
      * 不然历史里会留半截，上游按 OpenAI 协议判非法直接 502。
      */
+    /**
+     * 【2026-12-30 修·图片不许等轮末才贴到最下面】
+     *
+     * 以前内联大图（模型正文里的 base64 图）和 outbox 兜底图只攒在 sentFiles 数组里，
+     * 整轮停下时才统一挂到「最后一条 assistant」的 _out 上，历史渲染又按「正文→_out→tools」
+     * 画，于是中途发的图全被拖到轮末 —— 主人看到的「一停轮图片全挤最下面」就是这么来的。
+     *
+     * 正修法：图一到手就往「当前正在跑的那条 assistant」上挂（stashFile 同款判据：
+     * 以本轮起点 turnStart 封底、倒着找最后一条非 context assistant；还没有就新建一条）。
+     * commitToolsNow 落盘时把新挂上的图一并存盘；轮末兜底时若发现「当前条」还不是
+     * 发生时那条（AI 又往下跑了几轮、甚至已收尾），就把图挪到发生时挂的那条上，
+     * 而不是继续堆在最后一条。只有确实没挂上的漏网之鱼，才留在轮末那条兜底。
+     * 同文件去重照旧（sameSentFile 认 key/内容签名，移动只留最新位置）。
+     */
+    const _fileCell = (f) => {  // 文件 → 它在盘上挂在哪条消息上（供轮末挪位用）
+      try {
+        const s = String((f && (f.key || f.path)) || '');
+        if (!s) return null;
+        for (let k = session.messages.length - 1; k >= 0; k--) {
+          const m = session.messages[k];
+          if (!m || !Array.isArray(m._out)) continue;
+          if (m._out.some((x) => x === f || String((x && (x.key || x.path)) || '') === s)) return { idx: k, item: f };
+        }
+      } catch {}
+      return null;
+    };
     const commitToolsNow = () => {
       try {
         let added = 0;
@@ -14684,6 +14710,36 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         } catch {}
         return -1;
       })();
+      /* 【2026-12-30】图一到手就挂到「当前那条 assistant」并落盘（位置 = 发生点）。
+       * 没挂上就老老实实留给轮末兜底；挂上后下轮的 commitToolsNow 还会再存一次盘。
+       * 判据跟 stashFile 完全同款（turnStart 封底 + 倒着找最后一条非 context assistant；
+       * 本轮还没有就新建）。同份文件出现两次 → 旧卡跟着走、新卡落在新的发生点。 */
+      const stashNow = (f) => {
+        try {
+          if (!f || !f.path) return false;
+          const ss = session;
+          if (!ss || !Array.isArray(ss.messages)) return false;
+          let ix = -1;
+          for (let q = ss.messages.length - 1; q >= Math.max(0, turnStart); q--) {
+            const m2 = ss.messages[q];
+            if (m2 && m2.role === 'assistant' && !m2.context) { ix = q; break; }
+          }
+          if (ix < 0) { ss.messages.push({ role: 'assistant', content: '', at: Date.now() }); ix = ss.messages.length - 1; }
+          if (!f.sig) { const _s = fileSigOf(f.path); if (_s) f.sig = _s; }
+          const pvOld = Array.isArray(ss.messages[ix]._out) ? ss.messages[ix]._out : [];
+          const pv = pvOld.filter((x) => x !== f && !sameSentFile(x, f));
+          for (let k = 0; k < ss.messages.length; k++) {  // 同份旧卡在别的条上 → 搬走，不留两张
+            if (k === ix || !Array.isArray(ss.messages[k]._out)) continue;
+            const kept = ss.messages[k]._out.filter((x) => !sameSentFile(x, f));
+            if (kept.length !== ss.messages[k]._out.length) ss.messages[k]._out = kept;
+          }
+          pv.push(f);
+          ss.messages[ix]._out = pv;
+          f._cell = ix;   // 记发生时挂在哪：轮末若「当前条」已前进，就按这个把图挪回去
+          try { saveSession(ss); } catch {}
+          return true;
+        } catch { return false; }
+      };
       const { usage, lastUsage, files: sentFiles } = await runWithToolContext({ sessionId, snap, signal: ac.signal, outbox: null,
         /* 【2026-11-11 加·askApproval 真注入】
          * 2026-11-10 三方审计抓的静默失效：ui-guard.askApproval 读 exec.askApproval，
@@ -14922,7 +14978,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
                 const _ex = _imgSink.push(String(ev.text));
                 if (_ex.images.length) {
                   for (const im of _ex.images) {
-                    try { sentFiles.push({ path: im.path, kind: im.kind || 'image' }); } catch {}
+                    try { const _f8 = { path: im.path, kind: im.kind || 'image' }; stashNow(_f8); sentFiles.push(_f8); } catch {}
                   }
                 }
                 if (_ex.text !== ev.text) ev = { ...ev, text: _ex.text };
@@ -15006,7 +15062,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
               const _f = _imgSink.flush();
               if (_f.images.length) {
                 for (const im of _f.images) {
-                  try { sentFiles.push({ path: im.path, kind: im.kind || 'image' }); } catch {}
+                  try { const _f9 = { path: im.path, kind: im.kind || 'image' }; stashNow(_f9); sentFiles.push(_f9); } catch {}
                 }
               }
               if (_f.text) {
@@ -15156,7 +15212,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         const _f = _imgSink.flush();
         if (_f.images.length) {
           for (const im of _f.images) {
-            try { sentFiles.push({ path: im.path, kind: im.kind || 'image' }); } catch {}
+            try { const _f9 = { path: im.path, kind: im.kind || 'image' }; stashNow(_f9); sentFiles.push(_f9); } catch {}
           }
         }
         if (_f.text) {
@@ -15205,7 +15261,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
              * 否则「话说一半就没了」这个老毛病换个地方再犯一次。 */
             const _fErr = _imgSink.flush();
             if (_fErr.images.length) {
-              for (const im of _fErr.images) { try { sentFiles.push({ path: im.path, kind: im.kind || 'image' }); } catch {} }
+              for (const im of _fErr.images) { try { const _f9 = { path: im.path, kind: im.kind || 'image' }; stashNow(_f9); sentFiles.push(_f9); } catch {} }
             }
             if (_fErr.text) { draftText += _fErr.text; send({ type: 'text', text: _fErr.text }); }
           } catch {}
@@ -15370,9 +15426,33 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
        * 画好的图 / 发出去的文件就凭空消失了（文件其实在盘上，只是没记进会话）。
        * 现在：找不到落脚点就自己补一条助手消息，绝不因为「没地方挂」而丢掉。 */
       {
-        const sent = Array.isArray(sentFiles) ? sentFiles.filter(Boolean) : [];
+        /* 【2026-12-30 修·轮末兜底不再把中途图搬到底部】
+         * 已当场挂过（stashNow / stashFile 记了 _cell）的图：留在发生时那条上，
+         * 「当前条」已前进就按 _cell 挪回去（其实 stashNow 挂之后除同份重发外没人搬它，
+         * 这一挪只防 commitToolsNow/收尾把「新当前条」误接管）。真没挂上的才走下面的
+         * 老兜底：挂到最后一条 assistant。去重口径一字不改。 */
+        const msgs = session.messages;
+        const _allSent = Array.isArray(sentFiles) ? sentFiles.filter(Boolean) : [];
+        const sent = [];
+        for (const _f of _allSent) {
+          if (_f && typeof _f._cell === 'number') {
+            const _cell = _fileCell(_f);
+            if (_cell && _cell.idx !== _f._cell && msgs[_f._cell]) {
+              const _src = msgs[_cell.idx];
+              const _oi = _src && Array.isArray(_src._out) ? _src._out.indexOf(_cell.item) : -1;
+              if (_oi >= 0) {
+                _src._out.splice(_oi, 1);
+                const _dst = Array.isArray(msgs[_f._cell]._out) ? msgs[_f._cell]._out : [];
+                if (!_dst.includes(_cell.item)) _dst.push(_cell.item);
+                msgs[_f._cell]._out = _dst;
+              }
+            }
+            delete _f._cell;  // 内部记账用完即删，不进盘（_out 条目会落盘，带 _ 前缀也别留）
+            continue;  // 已挂好，不进轮末兜底集合
+          }
+          sent.push(_f);
+        }
         if (sent.length) {
-          const msgs = session.messages;
           let idx = -1;
           for (let k = msgs.length - 1; k >= 0; k--) {
             const m = msgs[k];

@@ -23,6 +23,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { config } from './config.mjs';
 import { contextWindowOf, windowIsKnown, FALLBACK_WINDOW } from './rates.mjs';
 
@@ -449,4 +450,189 @@ export function ctxLiveText(sessionId, opts = {}) {
     + '只有当它真的出问题时才开口，而且说人话（「我这边上下文快满了，压了几次都不太管用」）。');
 
   return lines.join('\n');
+}
+
+/**
+ * 一行版实况（#797）：给「没有整段实况块的组装点」用 —— 子 Agent（subagent.mjs）那边
+ * 没有 contextMessage，那一趟发给模型的上下文里原本一个 token 数字都没有。
+ *
+ * 口径跟主路工具后尾巴【完全一致】（agent.mjs 3628 行那段）：
+ *   · 当前占用：优先 fresh 真数（调用方显式传 realTokens，或本模块 freshUsageOf ——
+ *     历史被压过失效的真值绝不算）→ 标「真数：上次网关回执」；没有就用调用方现算的
+ *     estimate → 标「本地估算，不是真数」。**绝不把估算说成真数。**
+ *   · 模型窗口：contextWindowOf(model)；windowIsKnown 为真才标「官方标注」，
+ *     认不出就照实写「认不出，按兜底 128,000 估，不是真值」—— 不许拿兜底冒充真值。
+ *   · 占比 = 已用 / 窗口。
+ * 量不出（没模型、没真数、没估算）返回空串跳过；整段包 try，绝不打断干活。
+ * 不新加独立消息：调用方把它挂进既有消息（systemPrompt 尾 / 工具结果末尾）。
+ *
+ * @param {string} sessionId
+ * @param {{model?:string, estimate?:number, realTokens?:number, battery?:object|null}} [opts]
+ *        battery：#802 电量段。显式传对象/null 用它（门禁喂合成数据用）；
+ *        不传则组装那一刻现算 readBatteryNow()（≤500ms，取不到标「电量未知」）。
+ * @returns {string} 一行（≤256 字），量不出时为空串
+ */
+/* ══════════════════════════════════════════════════════════════════
+ * 【#802·电量像时间一样实时同步给 AI】
+ *
+ * 取电量源（以盘面为准）：Electron 的 powerMonitor 只有 suspend/resume/onBattery/
+ * onAc 事件，**没有直接的电量百分比 API**（见 electron/main.cjs:562 那段），所以
+ * 走系统命令回退，跟 src/sysinfo.mjs 的 BAT_SCRIPT 同一套口径：
+ *   ① root\WMI BatteryStatus.RemainingCapacity / BatteryFullChargedCapacity
+ *      自己算百分比（Win32_Battery.EstimatedChargeRemaining 放电时会卡住不动，
+ *      2026-12-25 那次过期事故就是它）；
+ *   ② 容量读不到才退回 Win32_Battery.EstimatedChargeRemaining + BatteryStatus。
+ * Electron 主进程没把这个值传进 Node 侧（main.cjs 只挂电源事件），这里现算现查、
+ * **绝不读缓存旧值**：每次组装实况行那一刻同步起一次 powershell（timeout 500ms），
+ * 超时/失败/台式机无电池 → 返回 null，文案标「电量未知」，绝不编 0 或假数字。
+ * 实测本机冷启动约 530ms 会超时——按未知处理是设计口径，不是 bug：组装点是同步
+ * 路径，宁可标未知也不卡住发消息。
+ * 「约剩X分钟」只在 Win32_Battery.EstimatedRunTime 是有限正数时写（放电中）；
+ * 插着电时那个值是 71582788 分钟级哨兵，不写。
+ * 低电量阈值（写死，不可调）：**≤20% 且放电** → 追加「低电量，长任务先跟主人
+ * 说一声」。判据：20% 是笔记本还能干十来分钟的黄线，再低就该先说清，长任务
+ * 中途断电比慢一点更糟。
+ */
+const BAT_SCRIPT = [
+  '$ErrorActionPreference = "SilentlyContinue"',
+  '$r = Get-CimInstance -Namespace root/WMI -ClassName BatteryStatus | Select-Object -First 1',
+  '$f = Get-CimInstance -Namespace root/WMI -ClassName BatteryFullChargedCapacity | Select-Object -First 1',
+  'if ($r -and $f) { "CAP=$($r.RemainingCapacity)|$($f.FullChargedCapacity)|$([int]$r.Charging)|$([int]$r.Discharging)|$([int]$r.PowerOnline)" }',
+  '$b = Get-CimInstance Win32_Battery | Select-Object -First 1',
+  'if ($b) { "W32=$($b.EstimatedChargeRemaining)|$($b.BatteryStatus)|$($b.EstimatedRunTime)" }',
+].join(';');
+
+const LOW_BATTERY_PCT = 20;
+
+/** Windows 电池状态码粗分（CAP 路径缺状态时用） */
+function _batStatusKind(code, online) {
+  const c = Number(code);
+  if (c === 2 || c === 3) return 'online';
+  if (c === 1 || c === 4 || c === 5) return 'discharging';
+  if (c === 6 || c === 7 || c === 8 || c === 9 || c === 11) return 'charging';
+  if (online === true) return 'online';
+  if (online === false) return 'discharging';
+  return '';
+}
+
+/**
+ * 现算一次电量（同步，≤500ms）。解析跟 sysinfo._batteryFromOutput 同口径，
+ * 但**不读 sysinfo 的 30 秒缓存**——那是给轮首 contextMessage 用的旧值播种，
+ * 这里要的是组装那一刻的真值。
+ * @returns {{pct:number, kind:'charging'|'discharging'|'online'|'', remainMin:number}|null}
+ *          取不到（台式机无电池/命令失败/超时）返回 null
+ */
+export function readBatteryNow(timeoutMs = 500) {
+  try {
+    if (process.platform !== 'win32') return null;
+    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', BAT_SCRIPT],
+      { encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
+    return _batteryParse(String(out || ''));
+  } catch {
+    return null;
+  }
+}
+
+/** 解析 BAT_SCRIPT 输出。导出来给门禁喂合成数据验口径。 */
+export function _batteryParse(raw) {
+  let cap = null;
+  let w32 = null;
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const s = line.trim();
+    if (s.startsWith('CAP=')) {
+      const p = s.slice(4).split('|').map((x) => Number(String(x).trim()));
+      if (p.length >= 5 && p.every((x) => Number.isFinite(x))) {
+        cap = { rem: p[0], full: p[1], charging: p[2] === 1, discharging: p[3] === 1, online: p[4] === 1 };
+      }
+    } else if (s.startsWith('W32=')) {
+      const p = s.slice(4).split('|').map((x) => Number(String(x).trim()));
+      if (p.length >= 3 && Number.isFinite(p[0])) w32 = { pct: p[0], status: p[1], runTime: p[2] };
+    }
+  }
+  let pct = null;
+  let kind = '';
+  if (cap && cap.full > 0 && cap.rem >= 0) {
+    pct = Math.max(0, Math.min(100, Math.round(cap.rem / cap.full * 100)));
+    if (cap.discharging) kind = 'discharging';
+    else if (cap.charging && pct < 100) kind = 'charging';
+    else if (cap.online) kind = pct >= 100 ? 'online' : 'online';
+    else if (cap.charging) kind = 'charging';
+  } else if (w32 && w32.pct >= 0) {
+    pct = Math.max(0, Math.min(100, Math.round(w32.pct)));
+    kind = _batStatusKind(w32.status);
+  }
+  if (pct === null) return null;
+  /* 约剩分钟：只有放电且 EstimatedRunTime 是 1..1440 分钟的正常值才给（插电哨兵 71582788 不用） */
+  let remainMin = 0;
+  if (kind === 'discharging' && w32 && Number.isFinite(w32.runTime) && w32.runTime > 0 && w32.runTime <= 1440) {
+    remainMin = Math.round(w32.runTime);
+  }
+  return { pct, kind, remainMin };
+}
+
+/**
+ * 电量段文案（≤80 字）：「电量62%（充电中）」/「电量18%（放电中，约剩47分钟）」
+ * /「电量未知」。低电量（≤20% 且放电）追加提醒句。取不到绝不编数。
+ * @param {{pct:number, kind:string, remainMin:number}|null|undefined} b
+ */
+export function batterySeg(b) {
+  try {
+    if (!b || !Number.isFinite(Number(b.pct))) return '电量未知';
+    const pct = Math.max(0, Math.min(100, Math.round(Number(b.pct))));
+    const kind = String(b.kind || '');
+    let seg = '电量' + pct + '%';
+    if (kind === 'charging') seg += '（充电中）';
+    else if (kind === 'discharging') {
+      seg += '（放电中';
+      const rm = Number(b.remainMin);
+      /* 双挡：解析层已挡（≤1440），这里再挡一次哨兵值（71582788=插电时的假剩余） */
+      if (Number.isFinite(rm) && rm > 0 && rm <= 1440) seg += '，约剩' + Math.round(rm) + '分钟';
+      seg += '）';
+    } else if (kind === 'online') seg += '（接着电）';
+    /* 低电量阈值 ≤20% 且放电：长任务先跟主人说一声（判据见文件头 #802 注释） */
+    if (pct <= LOW_BATTERY_PCT && kind === 'discharging') seg += '。低电量，长任务先跟主人说一声';
+    return seg;
+  } catch {
+    return '电量未知';
+  }
+}
+
+export function ctxLiveLine(sessionId, opts = {}) {
+  try {
+    const sid = sidOf(sessionId);
+    const model = String((opts && opts.model) || '');
+    if (!model) return '';
+    let win = 0;
+    try { win = contextWindowOf(model) || 0; } catch { win = 0; }
+    if (!(win > 0)) win = FALLBACK_WINDOW;
+    let known = false;
+    try { known = windowIsKnown(model); } catch { known = false; }
+    /* 真数口径 = _freshTokensForGate 同款：调用方给的 realTokens 必须是「本趟拿到过回执
+     * 且没被压过期」的；没给就自己查 freshUsageOf（内部已挡 stale）。 */
+    let used = 0;
+    let real = false;
+    const rt = Number(opts && opts.realTokens);
+    if (Number.isFinite(rt) && rt > 0) { used = Math.round(rt); real = true; }
+    else {
+      try {
+        const f = freshUsageOf(sid);
+        if (f && f.tokens > 0) { used = f.tokens; real = true; }
+      } catch { /* 落回估算 */ }
+    }
+    if (!real) {
+      const est = Number(opts && opts.estimate);
+      if (Number.isFinite(est) && est > 0) used = Math.round(est);
+    }
+    if (!(used > 0)) return '';
+    const pct = Math.round((used / win) * 100);
+    const line = '〔程序实况〕当前上下文约 ' + thousands(used) + ' token'
+      + (real ? '（真数：上次网关回执）' : '（本地估算，不是真数）')
+      + ' / 模型窗口 ' + thousands(win) + ' token'
+      + (known ? '（官方标注）' : '（认不出，按兜底 ' + thousands(FALLBACK_WINDOW) + ' 估，不是真值）')
+      + '，已用约 ' + pct + '%。'
+      + ' ' + batterySeg(opts && opts.battery !== undefined ? opts.battery : readBatteryNow()) + '。';
+    return line.length <= 256 ? line : line.slice(0, 256);
+  } catch {
+    return '';
+  }
 }

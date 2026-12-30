@@ -1,7 +1,7 @@
 // Context compression: when the history gets too long, fold the old turns into one summary
 // message and keep the recent tail verbatim. Nothing is deleted from disk — only the prompt
 // gets shorter. The summary is itself merged into later summaries, so it rolls forward.
-import { mkdirSync, writeFileSync, appendFileSync, readdirSync, existsSync, renameSync, readFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, readdirSync, existsSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { chat } from './llm.mjs';
 import { config } from './config.mjs';
@@ -13,7 +13,7 @@ import { effectiveContextLimit } from './settings.mjs';
 // 那两条门槛（哪几档走得通、条数太少不压）留着没删，只是永远不会命中 ——
 // 删它们要动不少行，而留着不可能再出错，就先留着。
 // 自动档的「拿不准」地带交给小鲸判断（带冷却，不每轮花钱）
-import { autoRatioVerdict, contextWindowOf, windowIsKnown, shrunkWindowOf, shrinkFactorForFails, SHRINK_FLOOR_WINDOW } from './rates.mjs';
+import { autoRatioVerdict, contextWindowOf } from './rates.mjs';
 /* 【2026-11-27 加·C-1 第二半】统一判据的桥（默认关，COMPACT_UNIFIED=1 才切）。 */
 import { autoVerdictFromCompact } from './compact-core.mjs';
 import { askWhaleCompress } from './whale-judge.mjs';
@@ -26,95 +26,6 @@ import { restoreHint } from './read-track.mjs';
 
 /** 摘要消息的标记（只在本地用，不进 API 请求体）。 */
 const SUMMARY_FLAG = 'summary';
-
-/**
- * ══ 【2026-12-30 加·未知窗口自适应收缩账】══
- *
- * 背景（#763 查证）：模型 mmwmf4vjz99fl（windowIsKnown=false，兜底 128000）走
- * wanzij.cc，长流式反复 premature close（62 条流错误），短请求却秒通——上游
- * 真实上限无明文，本地按 128000 的水位压完照样超、照样被掐。
- *
- * 做法：该 model 的流被掐断（premature close 等）时按 model 记一笔账，落
- * .state/window-shrink.json（带时间戳与失败计数，重启不丢）；调用层取窗口时
- * 叠加收缩系数（1 次 ×0.5、2+ 次 ×0.25、下限 32000，纯函数口在 rates.mjs，
- * contextWindowOf 本身保持无状态纯查表）。窗口一出现真标注（windowIsKnown
- * 为真，或上游 400 回执给出真实上限被 WIN_NEAR 解析）→ 立刻以真值为准、
- * 清掉收缩账。只对 windowIsKnown=false 的模型记账——真窗口不许被流错误污染。
- */
-const SHRINK_LEDGER_FILE = 'window-shrink.json';
-function shrinkLedgerPath() { return join(config.dataDir, '.state', SHRINK_LEDGER_FILE); }
-function readShrinkLedger() {
-  try {
-    const j = JSON.parse(readFileSync(shrinkLedgerPath(), 'utf8'));
-    return (j && typeof j === 'object' && !Array.isArray(j)) ? { ...j } : {};
-  } catch { return {}; }
-}
-function writeShrinkLedger(led) {
-  try {
-    mkdirSync(join(config.dataDir, '.state'), { recursive: true });
-    writeFileSync(shrinkLedgerPath(), JSON.stringify(led, null, 2), 'utf8');
-  } catch { /* 记账失败绝不影响压缩/发请求，只是这次收缩不落盘 */ }
-}
-/** 这个 model 有没有收缩账（窗口一旦真标注，这笔账就会被清，这里再核一次窗口真伪，双保险）。 */
-export function windowShrinkOf(model) {
-  const key = String(model ?? '').trim();
-  if (!key) return null;
-  let known = false;
-  try { known = windowIsKnown(key); } catch { known = false; }
-  if (known) return null;
-  const rec = readShrinkLedger()[key];
-  if (!rec || !(Number(rec.fails) > 0)) return null;
-  const factor = shrinkFactorForFails(rec.fails);
-  return { model: key, fails: Math.floor(Number(rec.fails)), at: Number(rec.at) || 0, factor, floor: SHRINK_FLOOR_WINDOW };
-}
-/** 有效窗口：未知窗口且有收缩账 → 收缩后的窗口；已知真窗口 → 原样（真值优先）。 */
-export function effectiveWindowOf(model) {
-  let win = 0;
-  try { win = contextWindowOf(model) || 0; } catch { win = 0; }
-  const key = String(model ?? '').trim();
-  if (!key || !(win > 0)) return win;
-  let known = false;
-  try { known = windowIsKnown(key); } catch { known = false; }
-  if (known) return win;
-  const rec = readShrinkLedger()[key];
-  if (!rec || !(Number(rec.fails) > 0)) return win;
-  return shrunkWindowOf(win, rec.fails);
-}
-/**
- * 记一笔流被掐断的账（agent.mjs 的断流处理口调用）。
- * 只记 windowIsKnown=false 的模型；窗口一旦真标注就清账返回 null。
- * @returns {{fails:number, factor:number, window:number}|null}
- */
-export function noteStreamDropForModel(model) {
-  const key = String(model ?? '').trim();
-  if (!key) return null;
-  let known = false;
-  try { known = windowIsKnown(key); } catch { known = false; }
-  if (known) {
-    clearWindowShrink(key);
-    return null;
-  }
-  const led = readShrinkLedger();
-  const prev = led[key] && Number(led[key].fails) > 0 ? Math.floor(Number(led[key].fails)) : 0;
-  const fails = prev + 1;
-  led[key] = { fails, at: Date.now() };
-  writeShrinkLedger(led);
-  let win = 0;
-  try { win = contextWindowOf(key) || 0; } catch { win = 0; }
-  return { fails, factor: shrinkFactorForFails(fails), window: shrunkWindowOf(win, fails) };
-}
-/** 清掉某个 model 的收缩账（真窗口出现时调用）。 */
-export function clearWindowShrink(model) {
-  const key = String(model ?? '').trim();
-  if (!key) return;
-  try {
-    const led = readShrinkLedger();
-    if (Object.prototype.hasOwnProperty.call(led, key)) {
-      delete led[key];
-      writeShrinkLedger(led);
-    }
-  } catch { /* 清账失败不影响主流程 */ }
-}
 
 const SUMMARY_BLOCK_TAG = /^\s*(主人原话|主人要什么|已经做完|已完成|还没做完|未做完|待办|关键约束|结论|约束|现状|进度|背景|目标|备注)\s*[:：]/;
 const SUMMARY_FACT_LINE = /\d|[\\/][\w.-]+|`[\w.]+`|[\w-]+\.(mjs|js|json|md|html|ts|py|exe|ps1|txt)\b/;
@@ -644,20 +555,6 @@ function findCut(messages, start, keepTokens, sessionId, notBefore = -1) {
     if (!splitsTool) return cut;
     cut--;
   }
-  // 【2026-12-30 加·轮首降级切点】
-  // 循环退到 floorIdx 仍没凑够预算就返回 -1 → 上层报 nothing-safe-to-drop 原样放行。
-  // 真账（鲸模鱼 14:52）：当前轮最后一条真实 user 就是刚发的「继续」，floorIdx==_turnStart
-  // 只剩 1 条 < keepTarget，while 不进、cut 落到 floorIdx，本来这时「切点 == _turnStart」
-  // 恰恰是安全的——它之前的历史全折、当前轮 user 及其后一条不折——却被 -1 判死。
-  // 降级口径：预算凑不够就允许 cut==floorIdx（== notBefore 时即「保留当前轮 user 段 +
-  // 摘要段、折其之前历史」），但绝不许 cut>floorIdx。当前轮之前没有任何可折历史
-  // （floorIdx<=start）时如实返回 -1，不许造空摘要。
-  if (floorIdx > start && cut === floorIdx) {
-    const at = messages[floorIdx];
-    const prev = messages[floorIdx - 1];
-    const splitsTool = at?.role === 'tool' || (prev?.role === 'assistant' && prev?.tool_calls?.length);
-    if (!splitsTool) return floorIdx;
-  }
   return -1;
 }
 
@@ -1128,11 +1025,6 @@ export async function compressHistory({
    * 只有「这条回执之后历史没被改小过」时才该传 —— 见下面 before 那段注释。
    */
   realTokens = 0,
-  /**
-   * 【2026-12-30 加·schema 占比判据】本轮工具 schema 的固定 token 开销（harness
-   * roughSchemaTokens 那把尺子）。调用方测得到就传，测不到传 0（不判 overweight）。
-   */
-  schemaTokens = 0,
 } = {}) {
   const originalMessages = Array.isArray(messages) ? structuredClone(messages) : [];
   if (signal?.aborted) return { compressed: false, before: estimateTokens(messages, sessionId), after: estimateTokens(messages, sessionId), reason: 'aborted' };
@@ -1155,16 +1047,6 @@ export async function compressHistory({
   const _realIn = Number(realTokens);
   const _estimatedBefore = estimateTokens(messages, sessionId);
   let before = Number.isFinite(_realIn) && _realIn > 0 ? _realIn : _estimatedBefore;
-  // 【2026-12-30 加·未知窗口收缩在调用层叠加】contextWindowOf 保持纯函数；
-  // 这里取 win 时若该 model 有收缩账（流被掐断记的账），自动档按收缩后的有效窗口算。
-  // 显式数字档（limit 是主人填死的）不动——那是主人的命令，收缩只管自动档猜的窗口。
-  const _effWin = (() => { try { return effectiveWindowOf(model) || 0; } catch { return 0; } })();
-  const _shrink = (() => { try { return windowShrinkOf(model); } catch { return null; } })();
-  // 【2026-12-30 加·schema 占比】工具 schema 是每轮固定开销，折历史压不掉它。
-  // before 里 schema 占大头时，压完仍超线多半不是历史的锅——先标 schema-overweight
-  // 让日志/harness 说清「该换模型或减工具」，别静默吞、别拿历史背锅反复压。
-  const _schemaTok = Number.isFinite(Number(schemaTokens)) && Number(schemaTokens) > 0 ? Math.floor(Number(schemaTokens)) : 0;
-  const _schemaOverweight = _schemaTok > 0 && before > 0 && (_schemaTok / before) >= 0.35;
   const beforeOrigin = before;
   if (!Number.isFinite(cap) || cap <= 0) {
     return { compressed: false, before, after: before, reason: 'disabled' };
@@ -1226,17 +1108,9 @@ export async function compressHistory({
     /* 显式填了数字：填多少压多少 —— 但要把「输出预留 + 头顶余量」扣掉。 */
     trigger = computeTrigger(cap, resolveReservedCompletion(process.env.MAX_OUTPUT_TOKENS));
     judgeLine = trigger;
-  } else if (Math.abs(cap - Math.floor(contextWindowOf(model) * 0.7)) <= 1
-    || (_shrink && _effWin > 0 && Math.abs(cap - Math.max(32000, Math.floor(_effWin * 0.7))) <= Math.max(1, Math.floor(_effWin * 0.02)))) {
-    // 自动档：按比例判断。【2026-12-30】未知窗口有收缩账时，自动档 cap 是按收缩后
-    // 有效窗口算的（effectiveContextLimit 走 autoLimitFor 时的口径在调用层被收缩叠加），
-    // 判据窗口同步换成有效窗口——真窗口为优先：windowIsKnown 时 _effWin==contextWindowOf。
+  } else if (Math.abs(cap - Math.floor(contextWindowOf(model) * 0.7)) <= 1) {
+    // 自动档：按比例判断
     const autoVerdict = autoRatioVerdict(model, before);
-    const _rawAutoWin = autoVerdict.window;
-    const _judgeWin = _shrink && _effWin > 0 ? _effWin : _rawAutoWin;
-    const _judgeRatio = _judgeWin > 0 ? before / _judgeWin : 0;
-    const _act = _judgeWin > 0 && _judgeRatio >= 0.45;
-    const _crit = _judgeWin > 0 && _judgeRatio >= 0.3 && !_act;
     /**
      * 【2026-11-27 加·C-1 第二半：统一判据（默认关）】
      *
@@ -1245,7 +1119,7 @@ export async function compressHistory({
      *   · COMPACT_UNIFIED=1 → 真的改用统一判据（默认**关**，先靠双跑日志攒样本再切）。
      * 已知分歧带：窗口 45%~49% —— 旧判据 act、新判据 critical（问小鲸）。
      */
-    const _unified = autoVerdictFromCompact({ absTokens: before, window: _judgeWin });
+    const _unified = autoVerdictFromCompact({ absTokens: before, window: autoVerdict.window });
     if (process.env.COMPACT_DUAL && _unified.verdict !== autoVerdict.verdict) {
       try {
         console.warn('[compact-unify] 三态分歧：旧=' + autoVerdict.verdict + ' 新=' + _unified.verdict
@@ -1254,20 +1128,20 @@ export async function compressHistory({
       } catch { /* 日志失败不影响判断 */ }
     }
     const _unifiedOn = String(process.env.COMPACT_UNIFIED ?? '') === '1';
-    const _verdict = _unifiedOn ? _unified.verdict : (_act ? 'act' : _crit ? 'critical' : 'comfortable');
-    trigger = Math.floor(_judgeWin * 0.3); // 低于舒适线就一定不压
+    const _verdict = _unifiedOn ? _unified.verdict : autoVerdict.verdict;
+    trigger = Math.floor(autoVerdict.window * 0.3); // 低于舒适线就一定不压
     judgeLine = trigger; // 判定基准：舒适线（不受下面 trigger=0 影响）
     // 压完想落到多大：按窗口的 15%。小鲸说「压」只代表允许动手，
     // 不代表要压到只剩零头 —— 这一点必须和下面的 trigger 分开记（见 targetAfter）。
-    targetAfter = Math.floor(_judgeWin * 0.15);
+    targetAfter = Math.floor(autoVerdict.window * 0.15);
     if (_verdict === 'critical') {
       // 拿不准 —— 问小鲸。冷却期内沿用上次结论，不重复花钱。
       const judge = await askWhaleCompress({
         sessionId,
         model,
         before,
-        window: _judgeWin,
-        ratio: _judgeRatio,
+        window: autoVerdict.window,
+        ratio: autoVerdict.ratio,
         signal,
       });
       if (!judge.decide) {
@@ -1559,8 +1433,6 @@ export async function compressHistory({
     const tailCap = Math.max(1, messages.length - start);
     const wantTail = hardTail ? 1 : Math.min(MIN_KEEP_MSGS, Math.max(1, tailCap - 1 || 1));
     // 1.1.111：兜底往前挪也不能越过当前轮起点（probe 最低只能退到 _turnStart）
-    // 【2026-12-30 对齐】降级切点 cut==_turnStart 时，尾巴本就只有当前轮这一条，
-    // probe 已在底线、这段一格都挪不动——保持原样照压，别被「至少留 8 条」拖回上层。
     const _probeFloor = _turnStart >= 0 ? Math.max(start, _turnStart) : start;
     while (keepCount < wantTail && probe > _probeFloor) {
       let back = probe - 1;
@@ -1646,12 +1518,6 @@ export async function compressHistory({
       after: t,
       limit: cap,
       trigger,
-      // 【2026-12-30】schema 占比与收缩账一并报出去：让量线/日志看得见是谁在吃窗口
-      schemaTokens: _schemaTok,
-      schemaOverweight: _schemaOverweight,
-      nonSchemaTokens: Math.max(0, t - _schemaTok),
-      effectiveWindow: _effWin > 0 ? _effWin : (contextWindowOf(model) || 0),
-      windowShrink: _shrink,
       dryRun: true,
       needSelfCompress: foldCount > 0 && t >= Math.max(1, trigger),
       foldCount,
@@ -1662,8 +1528,8 @@ export async function compressHistory({
       // 于是"按段号校验摘要是不是这一段的"根本无从谈起。指纹只看
       // 「段从哪开始 + 开头那句话」，dryPlan 和真压算出来必定一致。
       segId: currentSegId(messages, sessionId) || ('seg-' + (sessionId || 'x') + '-' + Date.now()),
-      window: _effWin > 0 ? _effWin : (contextWindowOf(model) || 0),
-      ratio: (_effWin > 0 ? _effWin : (contextWindowOf(model) || 0)) ? t / (_effWin > 0 ? _effWin : (contextWindowOf(model) || 0)) : 0,
+      window: contextWindowOf(model) || 0,
+      ratio: contextWindowOf(model) ? t / contextWindowOf(model) : 0,
       kept: messages.length - cutDry,
       start: startDry,
       cut: cutDry,
@@ -2271,11 +2137,6 @@ const keepFloor = Math.max(
   auditCompress(sessionId, { before, after, body: __summaryBody.length, es: String(summaryText || '').length, compressed: true, reason: trigger });
   return {
     compressed: true, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount, hasSummary: true, before, after, limit: cap, trigger,
-    // 【2026-12-30】schema 占比/收缩账带出去：压完仍超线先看是不是 schema 吃的
-    schemaTokens: _schemaTok, schemaOverweight: _schemaOverweight,
-    nonSchemaTokens: Math.max(0, after - _schemaTok),
-    effectiveWindow: _effWin > 0 ? _effWin : (contextWindowOf(model) || 0),
-    windowShrink: _shrink,
     /* 【2026-12-07】同一把尺子的成对值 —— 拿去判「压了降多少」只能用这两个。
      * before/after 里 before 可能是外部真数，直接相除不代表任何真实比例。 */
     estBefore: _estimatedBefore, estAfter,

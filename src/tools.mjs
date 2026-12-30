@@ -73,6 +73,8 @@ import { adminOn } from './admin-mode.mjs';
 import { isImagePath, readImageDataUrl } from './attach.mjs';
 /* 【2026-12-26 加·AI味检测改内置】核心在 src/ai-flavor.mjs；工具 check_ai_flavor 见 t2s_convert 后面。 */
 import { detectAiFlavor, formatAiFlavorReport } from './ai-flavor.mjs';
+/* 【2026-12-30 加·#786】GitHub 并入功能更新检测（只读工具 check_updates，见 check_ai_flavor 后）。 */
+import { runCheckUpdatesTool } from './update-check.mjs';
 import { postMail, peekMail, takeMail, mailCount, formatMail } from './peer.mjs';
 import { listSessions, getLastSessionId } from './sessions-core.mjs';
 import { addTask, listTasks, removeTask, parseWhen } from './cron.mjs';
@@ -2562,6 +2564,24 @@ export const tools = [
       const raw = String(text == null ? '' : text);
       if (!raw.trim()) return 'ERROR：text 是空的，把要检查的正文放进 text 再调一次。';
       return formatAiFlavorReport(detectAiFlavor(raw));
+    },
+  },
+  /* 【2026-12-30 加·#786 只读工具】主动查登记表里 GitHub 并入项有没有新版。
+   * 只读 GitHub API、只读本地登记表，不下载、不写盘；查到新版时注记已排队走 _sysNote
+   * 递给运行中会话（不上屏冒充主人）。网络失败静默如实报，不假装查过。 */
+  {
+    name: 'check_updates',
+    description:
+      '只读查一次「自 GitHub 并入小鱼的功能/工具」有没有新版（登记表 skills/_update-sources.json 共 23 项）：逐项只读问 GitHub 上游最新版，与登记版本比对，返回有新版/无新版/没查成三类清单。查到新版时程序会把自更新注记（下载新版→比对落点→按对应技能/工具形式替换→先备份→跑门禁；AGPL 借鉴项只复核机制）递给正在运行的会话。只查不下载、不改任何文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean', description: '是否强制重新问 GitHub（不传=用本次启动已查结果，没查过才现查）' },
+      },
+      required: [],
+    },
+    async run({ force }) {
+      return runCheckUpdatesTool({ force: !!force });
     },
   },
   sayTool,

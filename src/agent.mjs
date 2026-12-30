@@ -88,20 +88,21 @@ import {
   compressHistory, estimateTokens, noteRealTokens,
   compressBreakerOpen, noteCompressFailure, noteCompressSuccess, compressBreakerState,
   COMPRESS_BREAKER_FAILS, COMPRESS_BREAKER_COOLDOWN_MS, isCompressSkipReason,
-  noteStreamDropForModel, clearWindowShrink, effectiveWindowOf,
 } from './compress.mjs';
 // 压缩要我亲手挑重点（2026-10-30 主人原话：不许外包给模型）。
 import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate, clearSelfNote } from './self-compress.mjs';
 /* 【2026-12-06 加】上下文实况：让她每轮都看得见「用了多少 / 窗口多大 / 压过几次」。
  * 这个模块只管**记账**和**拼文案**，绝不改历史、绝不发请求 —— 所以放在这里无所谓同步。 */
-import { noteUsage, realUsageOf, freshUsageOf, noteCompress, ctxLiveText, compressLogOf } from './ctx-live.mjs';
+import { noteUsage, realUsageOf, freshUsageOf, noteCompress, ctxLiveText, compressLogOf, batterySeg, readBatteryNow } from './ctx-live.mjs';
+/* 【2026-12-30 加·#786】GitHub 更新注记顺路投递：只取 update-check.mjs 排队的那一条，
+ * 本文件不发请求、不判版本。投递口径与下面既有 _sysNote 插入点完全一致（context+_sysNote）。 */
+import { takePendingUpdateNote } from './update-check.mjs';
 /* 这一轮的压缩水位（自动档按模型窗口算，主人也可以关掉/写死）。 */
 import { effectiveContextLimit } from './settings.mjs';
 // 【2026-11 全面重做压缩】内核：到线就动手，不再等我看见提示才想起来压。
 // 老的那套 `thinHistory`（trim-tools.mjs）不再用了 —— 它只在「这一轮的工具过程」里擦，
 // 历史里几百条旧工具结果碰都不碰，而后者才是大头。slimHistory 是它的超集。
 import { planTurnCompact, slimHistory, sweepDeadPointers, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages, decideCompact } from './compact-core.mjs';
-import { contextOverflowSize } from './thinking.mjs';
 import { currentSegId } from './folded.mjs';
 import { projectDocsBlock } from './harness/project-docs.mjs';
 // 清单：压缩记忆里要带「做到第几步」，所以得把清单读进来。
@@ -1379,14 +1380,6 @@ const _truncIds = new Map();
    */
   let win = 0;
   try { win = contextWindowOf(turnModel) || 0; } catch { win = 0; }
-  // 【2026-12-30 加·调用层叠加收缩】未知窗口有流断收缩账时，闸门/量线按有效窗口算；
-  // 已知真窗口（windowIsKnown）直接原样——收缩账在真标注出现时已被清掉（见 compress.mjs）。
-  try {
-    if (win > 0 && turnModel && !windowIsKnown(turnModel)) {
-      const ew = effectiveWindowOf(turnModel);
-      if (ew > 0) win = ew;
-    }
-  } catch { /* 收缩取不到就用真窗口查表值，别挡干活 */ }
 
   /**
    * 这一圈还能不能再走 L3 折叠（规则见上面 compressedThisTurn 那段）。
@@ -1927,8 +1920,6 @@ for (let round = 0; round < config.maxRounds; round++) {
           dryPlan: true,
           /* 【2026-12-07】跟闸门/量线用同一个数，免得「喊该压、压不动」。 */
           realTokens: _freshTokensForGate(),
-          /* 【2026-12-30】schema 固定开销传进去：占比判 overweight 时报出来，别静默吞 */
-          schemaTokens: (() => { try { return roughSchemaTokens(toolsForTurn(sessionId)); } catch { return 0; } })(),
         });
       } catch { /* 量不出来就照老路走，别卡住 */ }
       if (probe?.needSelfCompress) {
@@ -1960,6 +1951,26 @@ for (let round = 0; round < config.maxRounds; round++) {
         }
       }
     }
+    /* 【2026-12-30 加·#786 GitHub 更新注记投递】
+     * 启动异步检测（server.mjs listen 回调后 kickoff，不阻塞启动、失败静默）若查到新版，
+     * update-check.mjs 会把注记排队在本模块状态里；这里在每轮组装上下文时顺路取走投递——
+     * 走与上面自压工作单完全一致的 {role:'user', context:true, _sysNote:true} 口径：
+     * 模型看得见（正在运行的 AI 当场就能按注记的自更新流程处理），前端按 _sysNote 不画
+     * 主人气泡（#761 两道窄闸不动，本处不新加任何路径）。取走即清，只递一次；
+     * 历史里已有同款注记时不重复递（check-update-sources 门禁守这三行）。 */
+    try {
+      const _updNote = takePendingUpdateNote();
+      if (_updNote) {
+        const _updSeen = messages.some(
+          (m) => m && m._sysNote === true && typeof m.content === 'string'
+            && m.content.includes('GitHub 上游有新版了'),
+        );
+        if (!_updSeen) {
+          messages.push({ role: 'user', content: _updNote, context: true, _sysNote: true });
+          console.log('[update-check] GitHub 上游新版注记已递给运行中会话（_sysNote，不冒充主人）');
+        }
+      }
+    } catch { /* 更新注记投递失败不挡这一轮 */ }
     /**
      * 【2026-11 重做 · L3 真折叠，三个条件全满足才动】
      *
@@ -2081,8 +2092,6 @@ for (let round = 0; round < config.maxRounds; round++) {
           selfPlan: planText,
           /* 【2026-12-07】同上：到线判断用真数，压完算 after 仍然按真实消息量。 */
           realTokens: _freshTokensForGate(),
-          /* 【2026-12-30】schema 固定开销：占比判 overweight 时报出来，别静默吞 */
-          schemaTokens: (() => { try { return roughSchemaTokens(toolsForTurn(sessionId)); } catch { return 0; } })(),
         });
       } catch (e) {
         console.warn('[compress] 压缩抛了，这一轮照常答（原文一条不动）：', String(e?.message ?? e));
@@ -2593,12 +2602,6 @@ for (let round = 0; round < config.maxRounds; round++) {
 
         const status = Number(err?.status ?? 0);
         const text_ = String(err?.text ?? err?.message ?? '');
-        // 【2026-12-30 加·真窗口出现即清收缩账】上游 400 回执给出真实上限（WIN_NEAR
-        // 解析口径在 thinking.mjs contextOverflowSize）→ 以真值为准，清掉该 model 的收缩账。
-        try {
-          const _trueWin = contextOverflowSize(status, text_ || String(err?.cause?.message || ''));
-          if (_trueWin && _trueWin >= 4096) clearWindowShrink(turnModel);
-        } catch { /* 清账失败不影响主流程 */ }
         // 诊断：把断流/重试的真实错误原样打到 stderr，别只靠消息文字猜。
         // 2026-10-26 连着几轮都报「连接一直断」，只看聚合消息分不清是网关掐的、
         // 超时了、还是我们自己 abort 的。这行留着一阵，等确认稳了再摘。
@@ -2683,12 +2686,6 @@ for (let round = 0; round < config.maxRounds; round++) {
         if (isStreamDropped(err)) {
           const partial = text.trim();
           const n = bumpStreak(sessionId + ':drop');
-          // 【2026-12-30 加·未知窗口自适应收缩记账】流被掐断按 model 记一笔账
-          // （落 .state/window-shrink.json，重启不丢）；已知真窗口的模型不记、还清旧账。
-          try {
-            const _w = noteStreamDropForModel(turnModel);
-            if (_w) console.warn('[window-shrink] 未知窗口流断记账：model=' + turnModel + ' fails=' + _w.fails + ' factor=' + _w.factor + ' effWin=' + _w.window);
-          } catch { /* 记账失败绝不挡断流续写 */ }
 
           /**
            * 【2026-11-17 主人要求·无论断多少次都要续上，且一个字都不能丢】
@@ -3648,11 +3645,17 @@ for (let round = 0; round < config.maxRounds; round++) {
             const _known = (() => { try { return windowIsKnown(turnModel); } catch { return false; } })();
             const _fmt = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
             const _pct = Math.round((_ctxUsed / _ctxWin) * 100);
+            /* 【#802·电量段】与 ctxLiveLine 同口径：组装那一刻现算（≤500ms），
+             * 取不到标「电量未知」绝不编数；≤20% 且放电追加「低电量，长任务先跟主人说一声」。 */
+            const _batSeg = (() => {
+              try { return batterySeg(readBatteryNow()); }
+              catch { return '电量未知'; }
+            })();
             const _tail = '\n\n〔程序实况·工具后〕当前上下文约 ' + _fmt(_ctxUsed) + ' token'
               + (_ctxReal ? '（真数：上次网关回执）' : '（本地估算）')
               + ' / 模型窗口 ' + _fmt(_ctxWin) + ' token'
               + (_known ? '（官方标注）' : '（认不出，按兜底估，不是真值）')
-              + '，已用约 ' + _pct + '%。';
+              + '，已用约 ' + _pct + '%。 ' + _batSeg + '。';
             if (typeof toolContent === 'string') toolContent += _tail;
             else if (Array.isArray(toolContent)) toolContent.push({ type: 'text', text: _tail });
           }

@@ -5633,6 +5633,25 @@ public class LocalChatActivity extends Activity {
      * startTurn 把这条拼在人设前面（contains 防重复），管的是**干活时的汇报话量**，
      * 跟人设里的闲聊节奏（15 字拆气泡）不冲突：这里压的是汇报/过程叙述。
      */
+    /**
+     * 【#785 手机端提示词增量·只同步提示词级，不同步运行时】
+     * 手机版纯 Java、无 Python/Node/.NET：sculta 建模口径句、caveman 说话层、
+     * superpowers 检查铁律、learnharness 四步法只以提示词口径进 system（startTurn 拼接，
+     * contains 防重复）。运行时依赖型（filee/graphify/openui 服务/hyperframes 渲染/ppt 渲染链）
+     * 在对应技能说明里已逐项标「做不了，产物回电脑出」，这里不假装能跑。
+     */
+    private static final String PROMPT_LEVEL_RULE =
+            "【提示词级增量·手机端】\n"
+            + "· 建模口径：几何建模、工业零件类任务先给可执行的脚本口径（基本体+操作管道），手机无法跑建模运行时时如实说「做不了，产物回电脑出」，不要假装已生成模型。\n"
+            + "· 说话层：先给结论再补理由，砍客套与铺垫，代码/路径/数字/报错原文逐字保留，不许为压缩改坏载荷。\n"
+            + "· 检查铁律：说「做完了/跑通了」之前必须有验证证据（命令与退出码、产物路径与字节、或明说没验）；没验就直说没验，不许把「看起来对」说成完成。\n"
+            + "· 学习四步：要带主人学新东西时先测水平（Measure）→定路径（Plan）→逐级教（Teach）→练习验真懂（Practice），未过先补地基，不许跳步硬讲。\n"
+            /* 【#806 意图判定·手机同步（≤120字）】闲聊直接答不调工具；真问题先自查
+             * 是否真的全面，盘上能查的用工具查实，盘外时效内容联网搜后标来源；
+             * 仍不确定就明说查到什么、还差什么。手机取不到的工具边界照旧标法，
+             * 不假装能联网查盘上没有的文件（如本机文件系统以工具表为准）。 */
+            + "· 意图判定（#806）：先判意图——闲聊/陪聊/吐槽/确认收到直接答，不调工具、不拆清单；要事实/结果/操作先自查是否真的全面、是否最新，只记得大概别硬答，盘上有的（文件/会话/主人原话）先用工具查实，盘外时效内容联网搜后标来源，仍不确定就说清已查到什么、还差什么。";
+
     private static final String K_TALKLESS = "talkLess";
     private static final String TALKLESS_RULE =
             "【话少模式】\n"
@@ -10826,6 +10845,8 @@ public class LocalChatActivity extends Activity {
         if (!sys.contains("【报错先查根因")) sys = AUTONOMY_RULE + "\n\n" + sys;
         /* 【1.1.75 加·话少模式（默认关，设置页开）】开了才拼；contains 防重复，和上面三条同一路。 */
         if (sp.getBoolean(K_TALKLESS, false) && !sys.contains("【话少模式】")) sys = TALKLESS_RULE + "\n\n" + sys;
+        /* 【#785 加·手机端提示词级增量】sculta 口径句/caveman 说话层/superpowers 检查铁律/四步法，常驻拼接（见 PROMPT_LEVEL_RULE 注释）。 */
+        if (!sys.contains("【提示词级增量·手机端】")) sys = PROMPT_LEVEL_RULE + "\n\n" + sys;
         Session target = activeSession;
         String model = modelFor(target);
         /* 【1.1.51 改·切换模型时自动测】发请求也走动态表：@applyThinking(JSONObject, ThinkingLevel[], ThinkingLevel)——存的档位不在现在这家支持的表里就不发（落回默认）。 */
@@ -11112,6 +11133,8 @@ public class LocalChatActivity extends Activity {
                  * 都要重新追加一次（哈希没变就只是不带取代头）；稳定节（system 全文 +
                  * 历史回放）逐字节不动，前缀缓存能吃满。哈希只记账判断「变没变」用。 */
                 long realAtMs = target.lastPromptAt;
+                /* 【#802·电量现算】组装这块实况的那一刻读粘性广播，填进 ThreadLocal 供 liveBlock 拼电量段 */
+                try { ContextMeter.setLiveBattery(ContextMeter.readBatteryNow(this)); } catch (Throwable ignored) {}
                 String ctxText = ContextMeter.liveBlock(model, target.messages.length(),
                         requestMessages.length(), target.digestCount,
                         target.digest == null ? 0 : target.digest.length(), requestMessages,
@@ -12268,6 +12291,8 @@ public class LocalChatActivity extends Activity {
             /* 首段已经由 startTurn 立好；重问时在循环末尾 beginSeg 新起一段 */
             for (int attempt = 0; attempt < 2; attempt++) {
                 if (toolsOn) {
+                    /* 【#802·电量现算】ToolLoop 工具尾巴在同一线程读 ThreadLocal 里的现算电量 */
+                    try { ContextMeter.setLiveBattery(ContextMeter.readBatteryNow(this)); } catch (Throwable ignored) {}
                     ToolLoop loop = new ToolLoop(turn.url, turn.key, turn.messages, true,
                             () -> turn.cancelled,
                             text -> {
@@ -12800,6 +12825,8 @@ public class LocalChatActivity extends Activity {
          */
         if (url != null && !url.isEmpty() && key != null && !key.isEmpty()) {
             reg.add(new com.xiaoyu.agent.mobile.net.SubAgentTool(url, key, model, reg, extraBody)
+                    /* 【#802·电量现算】组装点现读粘性广播，链进子路轮首实况行 */
+                    .batteryNow(ContextMeter.readBatteryNow(this))
                     /* 【#775】子 Agent 跟主对话同一套协议/备用协议与熔断键 */
                     .protocol(liveTurn != null ? liveTurn.protocol : protocolFor())
                     .fallbackProtocol(liveTurn != null ? liveTurn.fallbackProtocol : fallbackProtocolFor(activeSession))

@@ -313,6 +313,8 @@ function turnToItems(turn, abs, userChars) {
    * 对齐 Codex/Muse 的 /compact（上下文换摘要、画面记录不清除）。
    * 摘要正文服务端已剥头注并截断 1500 字；展开全文点 CsumBar 里的「看摘要」，
    * 老段原文走 /api/csum-text 只读分页。空摘要（没字也没段号）不占位。 */
+  /* 【#805 修·压缩灯】csum 必须在 role 分支之前短路：其 role 恒为 user（server.mjs 转写），
+   * 落到下面 user 分支就会被画成主人气泡。 */
   if (turn.csum) {
     const _ct = String(turn.text || '');
     if (!_ct && !turn.seg) return out;
@@ -327,6 +329,9 @@ function turnToItems(turn, abs, userChars) {
     /* 【2026-12-30】存档防御层：停止注记（assistant+sysNote）服务端本就不该交出来，
      * 万一混进来也整条不上屏（跟普通历史/服务端同口径）。 */
     if (turn.role === 'assistant' && turn.sysNote) return out;
+    /* 【2026-12-30】量线提醒（user+_sysNote→sysNote）同口径：每工具后程序注入的提醒
+     * 服务端（csum-turns）已整条挡死，前端再兜一层——绝不按【主人】盖标上屏（对齐 #761）。 */
+    if (turn.role === 'user' && turn.sysNote) return out;
     const akey = 'a-' + String(turn.segId || 'x') + '-' + Number(turn.segLocal);
     const _common = {
       archived: true,
@@ -1628,7 +1633,9 @@ export function buildMerged(snap) {
     for (const _it of _part) _archItems.push(_it);
   }
   /* 【1.1.111·正在压缩上下文提示】只画一条系统行，压完即灭（compressed 事件清掉）。
-   * 不进上下文、不落盘；只亮在对话流尾部（她正在干活的那一刻）。 */
+   * 不进上下文、不落盘；只亮在对话流尾部（她正在干活的那一刻）。
+   * 【#805 修·压缩灯】灭灯口径全在 store.setCompressing（compressed/done/aborted/error/
+   * rate_limited + 120s 保险），前端 SSE 在 public/index.html 的 compressing/compressed 支开关。 */
   if (snap.compressing) {
     noteItems.unshift({ kind: 'note', key: 'compressing-hint', text: '正在压缩上下文…（把更早的来回折成摘要，原文存档可触顶解锁）' });
   }

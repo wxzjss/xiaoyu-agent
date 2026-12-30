@@ -8167,6 +8167,7 @@
     }
     if (turn.archived) {
       if (turn.role === "assistant" && turn.sysNote) return out;
+      if (turn.role === "user" && turn.sysNote) return out;
       const akey = "a-" + String(turn.segId || "x") + "-" + Number(turn.segLocal);
       const _common = {
         archived: true,
@@ -9590,17 +9591,6 @@
         }
       });
     }, [bubbles.join("\0")]);
-    (0, import_react4.useEffect)(() => {
-      const w = wrap.current;
-      if (!w || !it.usageRow) return;
-      try {
-        if (w.querySelector(":scope > .turnUsage")) return;
-        if (typeof window.appendTurnUsage === "function") {
-          window.appendTurnUsage(it.usage || null, it.rewindId, it.model || "", w, true, it.replyChars, it.userChars);
-        }
-      } catch (e) {
-      }
-    }, [it.usageRow, it.rewindId, it.usage, it.model, it.replyChars, it.userChars]);
     const editing = (() => {
       try {
         const e = getEdit();

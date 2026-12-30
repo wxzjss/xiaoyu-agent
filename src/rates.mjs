@@ -433,29 +433,3 @@ export function autoRatioVerdict(model, beforeTokens) {
   else if (ratio >= AUTO_COMFORT_RATIO) verdict = 'critical';
   return { ratio, window: win, verdict };
 }
-
-/**
- * 【2026-12-30 加·未知窗口收缩的纯函数口】
- *
- * 背景：windowIsKnown=false 的模型（兜底 128000）走某些中转时，长流式反复
- * premature close、短请求却秒通——上游真实上限多半远小于兜底值，可本地还按
- * 128000 的水位压、压完照样超。处理办法是在调用层按「流被掐断的次数」分档
- * 收缩有效窗口：1 次 ×0.5，2 次及以上 ×0.25，下限 32000。
- *
- * 纪律：contextWindowOf 保持纯函数（查表、无状态），门禁可能钉它；
- * 收缩只发生在调用层——失败计数与收缩账由 compress.mjs 持久化到 .state，
- * 这里只提供「次数 → 系数」和「窗口 × 系数」两个纯计算口。
- */
-export const SHRINK_FLOOR_WINDOW = 32000;
-/** 流被掐断次数 → 有效窗口系数：0 次原样，1 次腰斩，2+ 次四分。 */
-export function shrinkFactorForFails(fails) {
-  const f = Math.floor(Number(fails) || 0);
-  if (!(f > 0)) return 1;
-  return f === 1 ? 0.5 : 0.25;
-}
-/** 有效窗口 = 原窗口 × 系数（不低于下限 32000）。 */
-export function shrunkWindowOf(win, fails) {
-  const w = Number(win);
-  if (!(w > 0)) return 0;
-  return Math.max(SHRINK_FLOOR_WINDOW, Math.floor(w * shrinkFactorForFails(fails)));
-}

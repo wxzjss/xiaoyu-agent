@@ -218,6 +218,9 @@ public final class SubAgentTool {
                  * 否则递归下去没人拦（理由见 ToolRegistry.without 的注释）。 */
                 registry == null ? null : registry.without("spawn_agents"),
                 extraBody);
+        /* 【#802·电量现算】子路跑在子线程，ToolLoop 的 ThreadLocal 读不到主路那格；
+         * 在这条子线程上把组装点链进来的电量填回 ThreadLocal，工具尾巴才读得到。 */
+        try { com.xiaoyu.agent.mobile.ContextMeter.setLiveBattery(this.batteryNowArr); } catch (Exception ignored) {}
         /* 模型名走 builder —— ToolLoop 里 model 是独立字段，不在构造参数里 */
         if (model != null && !model.isEmpty()) loop.model(model);
         /* 【#775】协议、备用协议、熔断键跟主对话同一套 */
@@ -258,8 +261,63 @@ public final class SubAgentTool {
      * 跟主对话**故意不一样**：它不需要小鱼的语气，需要的是「干活利索、只交结论」。
      * 让它也卖萌的话，交回来的东西全是颜文字，主 Agent 还得再读一遍废话。
      */
+    /* 【#797·子路轮首实况】手机主路每轮有 ContextMeter.liveBlock（LocalChatActivity 组装点现算），
+     * 子路原来只靠共用的 ToolLoop 工具尾巴 —— 第一圈发出前模型看不到任何数字。
+     * 这里在拼子路自己的 system（msgs[0]）时现算一行挂在尾巴：优先本趟上次回执真数
+     * （ToolLoop.lastPromptTokens，此刻子路还没发过请求一般为 0 → 走本地估算并明写），
+     * 模型窗口 ContextMeter.windowOf(model)：认得出标「官方标注」，认不出标兜底估不是真值。
+     * 量不出/=_=0 跳过，绝不打断干活；不新加消息（只拼进既有 systemPrompt）。 */
+    /* 【#802·电量现算】子路没有 Android Context（构造点只传 url/key/model），
+     * 自己拿不到粘性广播。改由组装点（LocalChatActivity 建 SubAgentTool 时）
+     * 把当刻读到的电量经 batteryNow(int[],int) 链进来；没链到 = 未知，标「电量未知」。 */
+    private int[] batteryNowArr;
+
+    /** 组装点在构造后链入现算电量 {pct,kind}（null=未知）。链式返回 this。 */
+    public SubAgentTool batteryNow(int[] b) {
+        this.batteryNowArr = b;
+        return this;
+    }
+
+    private String ctxLiveLineForJob(Job job) {
+        try {
+            String m = (model == null || model.isEmpty()) ? "" : model.trim();
+            if (m.isEmpty()) {
+                try { m = ""; } catch (Exception ignored) { m = ""; }
+            }
+            if (m.isEmpty()) return "";
+            int win = com.xiaoyu.agent.mobile.ContextMeter.windowOf(m);
+            if (win <= 0) return "";
+            /* 本趟还没有 ToolLoop 在跑，真数只能等第一圈回执后由工具尾巴报（已接、共用）；
+             * 轮首这行现算本地估算：systemPrompt 全文 + 任务（这正是第一圈真发出去那串）。 */
+            JSONArray probe = new JSONArray();
+            probe.put(new JSONObject().put("role", "system").put("content", systemPrompt(job)));
+            probe.put(new JSONObject().put("role", "user").put("content", job.task == null ? "" : job.task));
+            int used = com.xiaoyu.agent.mobile.ContextMeter.estimateTokens(probe);
+            if (used <= 0) return "";
+            boolean known = com.xiaoyu.agent.mobile.ContextMeter.windowKnown(m);
+            int pct = (int) Math.round(used * 100.0 / win);
+            String batSeg;
+            try {
+                int[] b = batteryNowArr;
+                batSeg = (b == null || b.length < 2)
+                        ? "电量未知"
+                        : com.xiaoyu.agent.mobile.ContextMeter.batterySeg(b[0], b[1]);
+            } catch (Exception ignored) {
+                batSeg = "电量未知";
+            }
+            return "〔程序实况·子路轮首〕当前上下文约 "
+                    + com.xiaoyu.agent.mobile.ContextMeter.thousands(used) + " token"
+                    + "（本地估算，不是真数：子路第一圈还没拿到网关回执）"
+                    + " / 模型窗口 " + com.xiaoyu.agent.mobile.ContextMeter.thousands(win) + " token"
+                    + (known ? "（官方标注）" : "（认不出，按兜底估，不是真值）")
+                    + "，已用约 " + pct + "%。 " + batSeg + "。";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     private String systemPrompt(Job job) {
-        return REASONING_LANGUAGE_RULE + "\n\n"
+        String base = REASONING_LANGUAGE_RULE + "\n\n"
                 + "你是小鱼（一个手机 AI 助手）派出的子 Agent，名字叫「" + job.name + "」。\n"
                 + "你的职责：把交给你的那件事干完，然后**只交结论**。\n"
                 + "\n"
@@ -273,6 +331,8 @@ public final class SubAgentTool {
                 + "5. 做不到就直接说做不到、卡在哪一步，不要硬编一个答案。\n"
                 + "\n"
                 + WORK_PACE_RULE;
+        String line = ctxLiveLineForJob(job);
+        return (line == null || line.trim().isEmpty()) ? base : base + "\n\n" + line;
     }
 
     private static String brief(Throwable e) {

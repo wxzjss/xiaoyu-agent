@@ -33,6 +33,9 @@ _*.json
 # 只放行这两个（都是有专属门禁、被多处 import 的公共件），其余 `_*.mjs` 照旧忽略。
 !scripts/_sweep-tmp.mjs
 !scripts/_ui-src.mjs
+# 【2026-12-30 #786】更新检测登记表也要进仓库：`_*.json` 那条会把它吞了，
+# clone 下来就是空表、检测器查无可查。只放行这一份。
+!skills/_update-sources.json
 
 # 语音合成本地产物（venv 有几千个文件，绝不能进仓库）
 voice/venv/

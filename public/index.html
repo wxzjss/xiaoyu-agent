@@ -9542,7 +9542,7 @@ function addUser(text, tag, atts, target, rewindId, who = '') {
      · attachRetry       —— 重发按钮（.retryBtn，.msgActions 容器）
      · attachTime        —— 时间戳（.msgTime，挂 .msg）
      · maybeFoldBubble   —— 超长正文折叠（.foldToggle，插在 .bubble 之后）
-     · appendTurnUsage   —— 用量行（.turnUsage，挂 .msg 底部）
+     · appendTurnUsage   —— 【#807 已删】用量行不再画（no-op 桩，见函数本体注释）
      · actionsOf         —— 按钮容器（.msgActions，上面几个的宿主）
    scripts/check-log-no-manual-dom.mjs 以注释登记它们：白名单外的 attach 系
    函数一律算违规。下轮收编方向：按钮族改 React 渲染。
@@ -12845,7 +12845,9 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
             const _st = window.__logStore;
             if (_st && _st.setCompressing) {
               if (ev.type === 'compressing') _st.setCompressing(turnSession, true);
-              else if (ev.type === 'compressed' || ev.type === 'done' || ev.type === 'aborted' || ev.type === 'error') _st.setCompressing(turnSession, false);
+              /* 【#805 修·压缩灯】rate_limited 也灭灯：离屏时限流收尾不会再等一轮
+               * 的 done，灯若留着会误亮到下一轮（120s 保险前一直亮着假提示）。 */
+              else if (ev.type === 'compressed' || ev.type === 'done' || ev.type === 'aborted' || ev.type === 'error' || ev.type === 'rate_limited') _st.setCompressing(turnSession, false);
             }
           } catch (e) {}
           continue;
@@ -13160,7 +13162,7 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
           }
           if (ev.usage) {
             // 服务端会把这一轮真用的模型名一起送过来（不是主人起的外号），
-            // 算钱要用它去对价目表。存一份，appendTurnUsage 直接读。
+            // 算钱要用它去对价目表。存一份，会话总账直接读（#807 起不再画每轮用量行）。
             if (ev.model) lastTurnModel = String(ev.model);
             /**
              * 【2026-11-09 换框架】用量行改由 React 画。
@@ -13170,7 +13172,8 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
              * 谁在中间插一手，下一次重渲染就把它变成孤儿。
              *
              * 现在：这一轮落盘之后 finishTurn 会重拉历史，历史里每条 turn 都带着
-             * usage，React 渲染那条回复时把用量行挂上去（悬停才显示，样式不变）。
+             * usage。【#807】React 那条「挂用量行」的 effect 已摘（AssistantBubble），消息下方不再出现用量提示行；
+             * usage 数据本身照常落盘/透传（会话总账、模型标签都还用得到）。
              * 这里只留「模型名存一份」——算钱要用它去对价目表。
              */
             // 设置里那块「会话总账」要是开着，顺手刷新一下，别等下次打开面板
@@ -15922,14 +15925,30 @@ async function adminPaintInto(list) {
   card.append(main, sw);
   /* 【1.1.109 主人令】管理员权限是系统自带能力，归进「系统自带」组：
    * 列表里还没有组标题时，先插一个系统自带标题再放卡（幂等：页面重画时
-   * 旧卡先被摘掉、标题也跟着旧列表一起重建，不会叠两张）。 */
-  if (!list.querySelector('.featGroupHead') && list.children.length) {
+   * 旧卡先被摘掉、标题也跟着旧列表一起重建，不会叠两张）。
+   * 【#800 修·插入位】以往直接 append 到列表末尾：列表有「自己加的」组时
+   * 卡实际落在该组尾部，标题归属与主人看到的分组对不上。现插到「系统自带」
+   * 组标题之后该组最后一张卡之后（即下一个组标题之前）；找不到组标题
+   * （搜索态不分组 / 无标题）时回落 append 末尾，行为与以前一致。 */
+  const _sysHead = Array.prototype.find.call(
+    list.querySelectorAll('.featGroupHead'),
+    (h) => h.textContent.trim() === '系统自带',
+  );
+  if (!_sysHead && !list.querySelector('.featGroupHead') && list.children.length) {
     const h = document.createElement('div');
     h.className = 'featGroupHead';
     h.textContent = '系统自带';
     list.appendChild(h);
+    list.appendChild(card);
+  } else if (_sysHead) {
+    let _anchor = _sysHead;
+    for (let _n = _sysHead.nextElementSibling; _n && !_n.classList.contains('featGroupHead'); _n = _n.nextElementSibling) {
+      _anchor = _n;
+    }
+    _sysHead.parentNode.insertBefore(card, _anchor.nextElementSibling);
+  } else {
+    list.appendChild(card);
   }
-  list.appendChild(card);
 }
 
 /**
@@ -21369,202 +21388,16 @@ function appendCtxUsagePct(row, model, used) {
   }).catch(() => {});
 }
 
-function appendTurnUsage(u, at, modelOverride, host, underMsg, replyChars, userChars) {
-  // 历史里的老轮次没有用量记录：也画一行，明说「没记」，不装作没有。
-  // （这个功能是后加的，早于它的对话谁也没存，只能如实标出来。）
-  //
-  // 分支按钮不画在这里了 —— 它已经挪到每条消息气泡上（跟「编辑」并排）。
-  // 这里只负责「这一轮花了多少 token」。
-  //
-  // underMsg = true：这行挂在她说的话后面（CSS 里 .turnUsage 默认透明，
-  // 鼠标悬停那句话才淡出来 —— 这是主人要的「悬停才显示」）。
-  const cls = underMsg ? 'turnUsage underMsg' : 'turnUsage';
-
-  /**
-   * 【一道兜住了事的保险】
-   *
-   * 实测主人这边一个会话里有 4 处「同一块下面挤了两行」：
-   * 一行「这一轮没记用量」、一行真数字，并排挂着 —— 看着就矛盾。
-   *
-   * 为什么按 turn id 去重没治住：补画历史、实时那一轮的 done、末尾兜底，
-   * 三条路各自拿到的是不同的对象，谁也不知道别人画过。
-   * 所以在真正落笔这一处拦：宿主里已经有一行用量了，直接不画。
-   *
-   * 注意「宿主」可能是 log 本身（实时那一轮没有气泡可挂）。
-   * 那种情况不能一刀切 —— log 里本来就该有多行。只拦「带气泡的宿主」。
-   */
-  const hostEl = host || null;
-  if (hostEl && hostEl !== log) {
-    try {
-      if (hostEl.querySelector(':scope > .turnUsage')) return;
-    } catch {}
-  }
-
-  /**
-   * 【C · 接口没报用量怎么办】2026-10-27 主人定：别空着，本地估一个，标「估」。
-   *
-   * 估算口径（粗，只求量级对）：
-   *   输出 = 回答字数 ÷ 1.5（中文大约 1.5 字一个 token）
-   *   输入 = (主人那句话 + 这一串回答) ÷ 1.5 × 1.5，再按这一轮假设问了 2 次算
-   * v1 不想做得更细：拿不准就写「估」，让主人心里有个数，不去装准。
-   */
-  /* 【2026-11-05 加】最近一次拿到的真实总量 —— 给下面估算当基数。
-   * 中断时估算之所以特别小，是因为原来只算「这一句话 + 这段回答 + 600」，
-   * 而真实请求里带着整份历史（动辄几万 token）。有基数就按基数往上加。 */
-  if (typeof window.__xyLastRealTotal === 'undefined') window.__xyLastRealTotal = 0;
-
-  /**
-   * 【2026-11-05 修·还没回就开始显示「用量」】
-   *
-   * 主人报：「发出一条消息、她还没回，切走再切回来，最左下角冒出个错误的用量，
-   * 等她回完才消失」。
-   *
-   * 原因：切回来会重画历史，这时那一轮的 _usage 还不存在（她还没跑完），
-   * 于是走进下面的估算分支，拿「他发的那句话」估了个数出来 ——
-   * 一个凭空的数字挂在还没回的消息底下，当然不对。
-   *
-   * 判据用 replyChars：她一个字都还没说，就说明这一轮还没结束，现在估一定是错的。
-   * 正常跑完的轮次一定有回复文字；真出现「她说空话」的极端情况，
-   * 顶多少一个估算值，比显示一个错数字强。
-   */
-  const _notDoneYet = !u && !(Number(replyChars) > 0);
-  if (_notDoneYet) {
-    /* 她还没说话，分两种情况：
-     *   · 这一轮正在跑（busy）→ 什么都不画，等它跑完自然会有真实用量；
-     *   · 已经结束了却没用量（被打断 / 被关掉）→ 放行，交给下面那段「没记到用量」
-     *     的说明去解释，别让主人对着空地方瞎猜。 */
-    if (typeof busy !== 'undefined' && busy) return;
-  }
-
-  if (!u && (Number(replyChars) > 0 || Number(userChars) > 0)) {
-    const rc = Number(replyChars) || 0;
-    const uc = Number(userChars) || 0;
-    // 中文约 1.5 字 / token；英文更省，这里一律按中文算（偏保守，宁多不少）
-    const outEst = Math.max(1, Math.round(rc / 1.5));
-    /* 输入估算。
-     * 有上一轮真实总量时：在它的基础上加上这一轮多出来的字 —— 这才是真实量级。
-     * 没有（第一轮就断了）：退回老口径，但把 600 提到 1500，
-     * 因为系统提示 + 工具清单本身就不止 600 token。 */
-    const base = Number(window.__xyLastRealTotal) || 0;
-    const delta = Math.round((uc + rc) / 1.5);
-    const inEst = base > 0 ? base + delta : Math.max(1, delta + 1500);
-    u = {
-      prompt_tokens: inEst,
-      completion_tokens: outEst,
-      total_tokens: inEst + outEst,
-      context_tokens: inEst,
-      _estimated: true,
-    };
-    // 别让下一次判断「有没有 u」又被绕回来
-    // （这里就是靠 u 重新赋值往下走的）
-  }
-  if (!u) {
-    if (!Number.isFinite(Number(at))) return;
-    const gone = document.createElement('div');
-    gone.className = cls;
-    /**
-     * 分两种说清楚，别让人对着「没记用量」瞎猜：
-     *   一、这一轮被程序关掉打断过（草稿接回来的那种）—— 话都没说完，当然没用量；
-     *   二、真什么都没有（「记录用量」是后加的功能，更早的对话压根没存过）。
-     */
-    const hinted = String((host && host.textContent) || '').includes('说到这儿断了一下')
-      || String((typeof bubble !== 'undefined' && bubble && bubble.textContent) || '').includes('说到这儿断了一下');
-    gone.title = hinted
-      ? '这一轮说到一半程序被关掉了，没跑完，所以没有用量记录'
-      : '这一轮是在「记录用量」功能加上之前跑的，当时没有存下来，所以只能空着';
-    const sp = document.createElement('span');
-    sp.className = 'na';
-    sp.textContent = hinted ? '这一轮被打断了 · 没用量' : '这一轮没记用量';
-    gone.appendChild(sp);
-    (host || log).appendChild(gone);
-    if (!host) noteNewContent();
-    return;
-  }
-  const pin = Number(u.prompt_tokens ?? 0);
-  const pout = Number(u.completion_tokens ?? 0);
-  const total = Number(u.total_tokens ?? (pin + pout));
-  /* 【2026-11-05 加】真实值到了就记一笔，下次估算拿它当基数。
-   * 只认非估算的、而且比现有基数大的，避免被小样本拉低。 */
-  try {
-    if (!u._estimated && Number.isFinite(total) && total > (Number(window.__xyLastRealTotal) || 0)) {
-      window.__xyLastRealTotal = total;
-    }
-  } catch (e) {}
-  if (!pin && !pout && !total) return; // 全 0 就别占地方
-
-  const row = document.createElement('div');
-  row.className = cls;
-
-  const mk = (txt, cls) => {
-    const sp = document.createElement('span');
-    if (cls) sp.className = cls;
-    sp.textContent = txt;
-    return sp;
-  };
-  /**
-   * 两个数必须分开写，别挤在一个名字下。
-   *
-   * 以前只写「↑输入」，看了都以为是「这一轮上下文有多大」。
-   * 可实际上那是累加值 —— 一轮里调十几次模型，每次都背着全部历史，
-   * 加起来几百上千万是正常的，可跟「上下文」一对就像出了错。
-   *
-   * 所以：上下文 = 最后一次请求的 prompt_tokens；
-   *       ↑↓ = 这一轮所有请求加起来（真实流量）。
-   *
-   * 老数据没有 context_tokens，就不画那一截 —— 不胡编。
-   */
-  /*
-   * 【2026-11-03 主人：「tokens 消耗显示放在哪里，怎么计算，参考一下以前的版本，比如 0.9.26」】
-   *
-   * 查了 0.9.1（fd603e4，这套显示最早成形的那版）的老口径，就一句：
-   *     ↑输入 · ↓输出 · N tokens · ≈x 元（谷）
-   * 中间那版把「上下文 N」也塞进来了，行就长了 —— 一条消息底下根本放不下，
-   * 横向溢出到消息外面去。主人要的是老样子，所以现在回到老口径：
-   *   · 上下文最后一次多大 —— 挪进悬停提示里说（那是解释用的，不该占正文），
-   *     平时看不见，鼠标停上去就有。
-   *   数字上万折成「万」（见 fmtTok），一行再也不会爆。
-   */
-  const segs = [];
-  segs.push(mk('↑' + fmtTok(pin) + ' 输入'), mk('·', 'sep'));
-  segs.push(mk('↓' + fmtTok(pout) + ' 输出'), mk('·', 'sep'));
-  /**
-   * 【2026-11-07 主人：把「（估）」字、虚线、悬停解释都删掉】
-   * 接口没回用量时，下面几个数仍是本地按字数粗估的，但界面上不再打任何标记、
-   * 也不再挂悬停说明 —— 主人要的就是一个干净的数字。真要核对就翻服务端日志。
-   */
-  segs.push(mk(fmtTok(total) + ' tokens', 'tt'));
-
-  /**
-   * 【2026-11-22 主人】「末尾那串 ↑输入 · ↓输出 · N tokens · ≈￥x · ▓ 0% 只留前三项」
-   *
-   * 删掉两段：
-   *  · 价格（≈￥0.0036 / （谷）/（×倍率））—— 主人不想在气泡底下看见钱；
-   *  · 上下文百分比（▓ 0%）—— 同理，那是个诊断数字，不是聊天该看的东西。
-   * 两个都还能在别处查：价目表在模型面板，用量在服务端日志。
-   * 注意 costOf / appendCtxUsagePct 函数本体**留着**，别的地方还在用。
-   */
-
-  /* 【2026-11-05 加·这一轮跑了多久】主人要的：token 数后面显示本轮耗时。
-   * 数据来自后端 usage._ms —— 在 runWithToolContext 那个统一出口补的，
-   * 跟着 usage 一起落盘，所以重绘历史、切走再回来都还在。
-   * 旧消息没有这个字段，就不显示（不拿「现在 - 创建时间」瞎凑）。 */
-  try {
-    const ms = Number(u && u._ms);
-    if (Number.isFinite(ms) && ms > 0) {
-      const dur = document.createElement('span');
-      dur.className = 'usageMs';
-      dur.textContent = ' · ' + turnElapsedText(ms);
-      dur.title = '这一轮从开口到说完，一共 ' + (ms >= 60000 ? Math.round(ms / 1000) + ' 秒' : ms + ' 毫秒');
-      segs.push(dur);
-    }
-  } catch (e) {}
-
-  row.append(...segs);
-  // host 是「画进哪个容器」：实时那一轮不传，直接挂到 log 上；
-  // 回放历史时传 frag，否则 renderTurns 最后的 log.replaceChildren(frag) 会把它一起冲掉（真踩过）。
-  (host || log).appendChild(row);
-  if (!host) noteNewContent();
-}
+/* 【#807 删用量行·主人令】消息下方的用量提示行（形如「↑N 输入·↓N 输出·N tokens」）整行不再画。
+ * 原来这个函数往气泡里塞一行 .turnUsage 小字；主人明确说删了。删的只是给主人看的屏幕标注——
+ * 后端 usage 记账/落盘、设置里「会话总账」都不受影响（读的是 currentTurns[].usage，不经这里）。
+ * 函数名保留为 no-op 桩：index.html 白名单登记（check-log-no-manual-dom）与
+ * src-ui 的调用点都按「这个名字还在」在守，删名会连带红门禁；桩体不建任何 DOM 节点。
+ * 兼用核查（删前查过）：① settleLiveHistory 的 lastText 取自 store 的 live 条目 t
+ * （public/ui/chat.js:369），不读 .turnUsage 文本；② .msg 行高/按钮让位走 .msgActions
+ * 与 actionOwner 类，不靠这行；③ 消息 key 走 it.key，不靠这行。纯显示行，删之无副作用。
+ * 模型面实况（ctx-live 尾巴/电量段）与本行无关，未动。 */
+function appendTurnUsage(/* u, at, modelOverride, host, underMsg, replyChars, userChars */) { return; }
 
 // ---- 会话总账：这个会话到现在一共花了多少 ----
 /**

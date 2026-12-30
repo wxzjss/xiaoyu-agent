@@ -427,12 +427,23 @@ public final class ToolLoop {
                         if (used > 0) {
                             boolean known = com.xiaoyu.agent.mobile.ContextMeter.windowKnown(model);
                             int pct = (int) Math.round(used * 100.0 / win);
+                            /* 【#802·电量段】组装点在建 ToolLoop 前用 ContextMeter.setLiveBattery
+                             * 填了现算电量（ThreadLocal，按线程隔离）；这里读出来拼同一行尾巴。
+                             * 没填到（-1）标「电量未知」，绝不编数。 */
+                            String batSeg;
+                            try {
+                                batSeg = com.xiaoyu.agent.mobile.ContextMeter.batterySeg(
+                                        com.xiaoyu.agent.mobile.ContextMeter.liveBatteryPctForTail(),
+                                        com.xiaoyu.agent.mobile.ContextMeter.liveBatteryKindForTail());
+                            } catch (Exception ignored) {
+                                batSeg = "电量未知";
+                            }
                             ctxTail = "\n\n〔程序实况·工具后〕当前上下文约 "
                                     + com.xiaoyu.agent.mobile.ContextMeter.thousands(used) + " token"
                                     + (real ? "（真数：上次网关回执）" : "（本地估算）")
                                     + " / 模型窗口 " + com.xiaoyu.agent.mobile.ContextMeter.thousands(win) + " token"
                                     + (known ? "（官方标注）" : "（认不出，按兜底估，不是真值）")
-                                    + "，已用约 " + pct + "%。";
+                                    + "，已用约 " + pct + "%。 " + batSeg + "。";
                         }
                     }
                 } catch (Exception ignored) {

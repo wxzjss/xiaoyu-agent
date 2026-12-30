@@ -192,12 +192,16 @@ const { DEFAULT_SETTINGS } = await import('../src/settings.mjs');
  * 主人原话：「把小鱼Agent电脑版底线改为……然后将其发布」。
  * 第 1 条原样保留；第 2 条为建模默认口径（做建模有关任务时，若无其他
  * 特殊要求，默认使用Blender MCP及其skills进行建模有关操作）。
+ * 【2026-12-30 主人改版】第 2 条改为分流句（几何/工业零件→Sculta mcp，
+ * 其余→Blender MCP 及其 skills），下面断言同步；第 1 条不动。
  */
 t.ok('出厂底线就是主人重定的两条（当前 ' + DEFAULT_SETTINGS.bottomLines.length + ' 条）',
   DEFAULT_SETTINGS.bottomLines.length === 2
   && /泄露主人隐私/.test(String(DEFAULT_SETTINGS.bottomLines[0]))
   && /只认主人的命令/.test(String(DEFAULT_SETTINGS.bottomLines[0]))
-  && /做建模有关任务时/.test(String(DEFAULT_SETTINGS.bottomLines[1]))
+  && /做几何建模、工业零件有关建模任务时/.test(String(DEFAULT_SETTINGS.bottomLines[1]))
+  && /Sculta mcp/.test(String(DEFAULT_SETTINGS.bottomLines[1]))
+  && /做其他建模任务时/.test(String(DEFAULT_SETTINGS.bottomLines[1]))
   && /Blender MCP/.test(String(DEFAULT_SETTINGS.bottomLines[1]))
   && /skills/.test(String(DEFAULT_SETTINGS.bottomLines[1])),
   JSON.stringify(DEFAULT_SETTINGS.bottomLines));
@@ -227,5 +231,21 @@ t.ok('五条规矩没有混进 DEFAULT_SETTINGS.bottomLines',
   !DEFAULT_SETTINGS.bottomLines.some((x) => String(x).startsWith('工作前：')));
 t.ok('旧的两块状态说明不再出现在出厂提示词里',
   !prompt.includes('【闲聊状态：') && !prompt.includes('【工作状态】'));
+
+/* ── 9. 意图判定四层（#806 主人令：先判意图再决定查不查）──
+ * ①闲聊直接答不调工具（并入 OWNER_RULES「闲聊时」行，不拆清单）；
+ * ②真问题先自查掌握的信息是否真的全面、是否最新（独立一行紧跟闲聊行）；
+ * ③盘上先用工具查实、盘外联网搜（与下面 WEB_FIRST 联网段分工：盘上在 OWNER，
+ *    盘外在 WEB_FIRST），不许凭记忆编；
+ * ④查完仍不确定就明说不确定+已查到什么+还差什么（并入 WEB_FIRST「我查不到」行）。 */
+t.ok('意图判定·闲聊直接答不调工具不拆清单',
+  prompt.includes('先判意图：闲聊/陪聊/吐槽/确认收到→直接答')
+  && prompt.includes('按人设直接答，不调工具、不联网、不拆任务列清单'));
+t.ok('意图判定·真问题先自查是否真的全面',
+  prompt.includes('是否真的全面、是否最新，只记得大概就别硬答'));
+t.ok('意图判定·盘上先查实、盘外联网搜',
+  prompt.includes('盘上有的（文件/日志/会话/主人原话）先用工具查实再答，盘外的联网搜'));
+t.ok('意图判定·不确定别硬答（联网段兜底）',
+  prompt.includes('说清不确定+已查到什么+还差什么，不许装全面'));
 
 t.done();

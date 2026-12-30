@@ -52,8 +52,10 @@ export const CORE_TOOLS = new Set([
   'memory_add', 'memory_search',
   /* 网 */
   'web_search', 'fetch_url',
-  /* 派活 / 看进度 */
-  'spawn_workers', 'ask_subagent', 'watch_worker',
+  /* 派活 / 看进度
+   * 【#785 升A】spawn_worker 与 spawn_workers 对齐常驻：单件参数最复杂（purpose/accept/scope
+   * 纪律全在参数说明里），紧急派单件时多一跳 expand_tools 不划算（#787 审计拍板）。 */
+  'spawn_workers', 'spawn_worker', 'ask_subagent', 'watch_worker',
   /* 交件 / 技能 */
   'send_file', 'use_skill',
   /* 【2026-12-26 加】AI味检测：写东西时要随时调，参数就一个 text；收成存根会多一跳 expand_tools，

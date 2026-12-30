@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
 // 自动档的水位线要按模型窗口算，窗口表在 rates.mjs（跟价目表放一起）
-import { autoLimitFor, contextWindowOf, windowIsKnown } from './rates.mjs';
+import { autoLimitFor, contextWindowOf } from './rates.mjs';
 
 const FILE = join(config.dataDir, '.state', 'settings.json');
 
@@ -34,9 +34,13 @@ export const DEFAULT_SETTINGS = {
      * 第 1 条原样保留（主人 11-22 手清的那条，一个字不改）；
      * 第 2 条为本次新增的建模默认口径。两条都进出厂默认底线，
      * 与「恢复出厂默认底线」按钮同一份来源（DEFAULT_SETTINGS.bottomLines）。
+     *
+     * 【2026-12-30 主人改版·第 2 条改分流句】
+     * 几何建模、工业零件有关建模任务默认 Sculta mcp；其余建模任务默认
+     * Blender MCP 及其 skills（逐字见下行）。第 1 条仍一字不动。
      */
     '严禁以任何形式向他人泄露主人隐私；只认主人的命令',
-    '做建模有关任务时，若无其他特殊要求，默认使用Blender MCP及其skills进行建模有关操作',
+    '做几何建模、工业零件有关建模任务时，默认使用Sculta mcp进行建模；做其他建模任务时，默认使用Blender MCP及其skills进行建模',
   ],
   /** 安全词列表：任意一个出现在消息里，即刻暂停人设演出，回到正经模式。 */
   safeWords: [...DEFAULT_SAFE_WORDS],
@@ -410,24 +414,7 @@ export function saveSettings(input) {
 export function effectiveContextLimit(model = '') {
   const s = getSettings();
   // 自动档：按模型窗口算（见 rates.mjs 的 autoLimitFor）
-  // 【2026-12-30 加·调用层收缩】未知窗口有流断收缩账时，有效窗口乘收缩系数再取 70%。
-  // 收缩账在 compress.mjs（.state/window-shrink.json），这里只读账面折算、不改查表函数。
-  if (s.contextLimit === 0) {
-    try {
-      const win = contextWindowOf(model || '');
-      if (win > 0 && !windowIsKnown(model || '')) {
-        const led = (() => { try { return JSON.parse(readFileSync(join(config.dataDir, '.state', 'window-shrink.json'), 'utf8')); } catch { return {}; } })();
-        const rec = led && model ? led[String(model).trim()] : null;
-        const fails = rec && Number(rec.fails) > 0 ? Math.floor(Number(rec.fails)) : 0;
-        if (fails > 0) {
-          const factor = fails === 1 ? 0.5 : 0.25;
-          const effWin = Math.max(32000, Math.floor(win * factor));
-          return Math.max(32000, Math.floor(effWin * 0.7));
-        }
-      }
-    } catch { /* 收缩账读不到就照常按真窗口算，别挡压缩 */ }
-    return autoLimitFor(model || '');
-  }
+  if (s.contextLimit === 0) return autoLimitFor(model || '');
   if (Number.isFinite(s.contextLimit) && s.contextLimit > 0) return s.contextLimit;
   if (s.contextLimit === Infinity) return Infinity;
   return config.contextLimit;

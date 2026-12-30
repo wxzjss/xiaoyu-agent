@@ -328,6 +328,10 @@ async function finishTurn(id, snap) {
 }
 
 let settlingLive = null;
+/* 【#799】awaitingHistory 终态低频重试：单轮总时长封顶 10 分钟，成功/切屏即停 */
+const AWAITING_HISTORY_RETRY_MS = 10 * 60 * 1000;
+const AWAITING_HISTORY_RETRY_INTERVAL_MS = 2000;
+let awaitingHistoryRetry = null;
 
 export async function settleLiveHistory(id, snap = null) {
   if (!id || window.sessionId !== id || LOG_STATE.sid !== id) return false;
@@ -381,9 +385,17 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
       const assistant = history.filter((item) => item?.role === 'assistant' && !item.whale);
       const matching = turnId ? assistant.filter((item) => item.turn === turnId) : assistant;
       const hasLiveItems = Boolean(liveItems?.length);
-      const historyReady = lastText
+      /* 【#804】插话的 user 直播条（k:'user'）也必须已落进历史才算接住：
+       * 大轮末段若只有工具/子Agent事件、没有新正文，lastText 命中的是本轮早期一段，
+       * 光凭它就交接会把插话气泡连同 live 一起清掉（F5 才回来）。没插话时此项恒真。 */
+      const liveUserTexts = (Array.isArray(liveItems) ? liveItems : [])
+        .filter((item) => item?.k === 'user' && item.t)
+        .map((item) => normalize(item.t)).filter(Boolean);
+      const steerLanded = !liveUserTexts.length || liveUserTexts.every((t) =>
+        normalize(history.filter((item) => item?.role === 'user').map((item) => item.text).join('\n')).includes(t));
+      const historyReady = steerLanded && (lastText
         ? normalize(matching.map((item) => item.text).join('\n')).includes(lastText)
-        : hasLiveItems ? Boolean(turnId && matching.length) : history.length > 0;
+        : hasLiveItems ? Boolean(turnId && matching.length) : history.length > 0);
       if (historyReady) {
         readyHistory = history;
         break;
@@ -397,6 +409,7 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
     logSetLive(id, null);
   } else if (liveItems?.length) {
     // 已确认结束。历史没接住这一轮时，仍展示已经收到的回复。
+    console.warn('[live-settle-retry] awaitingHistory 进入终态，启动低频重试 turnId=' + String(turnId || '') + ' sid=' + String(id || ''));
     logSetLive(id, {
       ...ended,
       turnId,
@@ -404,12 +417,32 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
       items: liveItems,
       awaitingHistory: true,
     });
+    scheduleAwaitingHistoryRetry(id, turnId);
   } else {
     logSetLive(id, null);
     window.__logStore?.dropPendingForScreen?.();
   }
   renderLog({ force: true });
   return true;
+}
+
+/* 【#799】awaitingHistory 终态后低频重试拉历史：成功即止、10 分钟硬封顶、切屏即止 */
+function scheduleAwaitingHistoryRetry(id, turnId) {
+  const key = String(id || '') + '|' + String(turnId || '');
+  if (awaitingHistoryRetry && awaitingHistoryRetry.key === key && awaitingHistoryRetry.deadline > Date.now()) return;
+  if (awaitingHistoryRetry?.timer) clearTimeout(awaitingHistoryRetry.timer);
+  const entry = { key, id, turnId, deadline: Date.now() + AWAITING_HISTORY_RETRY_MS, timer: 0 };
+  awaitingHistoryRetry = entry;
+  const tick = async () => {
+    if (awaitingHistoryRetry !== entry) return;
+    if (Date.now() > entry.deadline) { awaitingHistoryRetry = null; return; }
+    if (window.sessionId !== id || LOG_STATE.sid !== id || LOG_STATE.live?.awaitingHistory !== true) { awaitingHistoryRetry = null; return; }
+    await settleLiveHistory(id);
+    if (awaitingHistoryRetry !== entry) return;
+    if (Date.now() > entry.deadline || LOG_STATE.live?.awaitingHistory !== true) { awaitingHistoryRetry = null; return; }
+    entry.timer = setTimeout(tick, AWAITING_HISTORY_RETRY_INTERVAL_MS);
+  };
+  entry.timer = setTimeout(tick, AWAITING_HISTORY_RETRY_INTERVAL_MS);
 }
 
 /**

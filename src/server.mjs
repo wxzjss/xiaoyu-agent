@@ -308,6 +308,10 @@ import {
   blenderStatus,
   ensureBlenderRegistered,
   runBlenderSetup,
+  /* 【#785】Sculta MCP（几何/工业零件建模）：登记 / 启停 / 状态（无项目页、无 Key） */
+  SCULTA_ID,
+  scultaStatus,
+  ensureScultaRegistered,
 } from './plugins.mjs';
 import { getTTSState, writeTTS, speak } from './tts.mjs';
 import { runtimeInfo, installRuntime, removeRuntime, readyPythons, readyFfmpeg, ensureVoiceRuntimeInBackground } from './voice-runtime.mjs';
@@ -6759,6 +6763,10 @@ const server = createServer(async (req, res) => {
       if (!m || m.context || m.role === 'system' || m.role === 'tool') continue;
       /* 【2026-12-30】停止注记（assistant + _sysNote）同 publicSession 口径不上屏 */
       if (m.role === 'assistant' && m._sysNote === true && m.note !== true) continue;
+      /* 【2026-12-30】量线提醒（user + _sysNote，每工具一记）同 #761 口径整条不上屏，
+       * 否则存档解锁走 user 束直交、前端按【主人】盖标——跟桌面主路 1080 透出 sysNote 后
+       * items.js:381 跳过同义；这里服务端直接挡死，与 assistant 那行同口径。note:true 免挡。 */
+      if (m.role === 'user' && m._sysNote === true && m.note !== true) continue;
       const ts = typeof m.at === 'number' ? m.at : (typeof m._at === 'number' ? m._at : 0);
       const base = { segId: seg, segLocal: k, msgAt: ts || undefined, archived: true, structured: r.structured };
       if (m.role === 'user') {
@@ -9941,6 +9949,15 @@ const server = createServer(async (req, res) => {
       } catch (err) {
         return json(res, 500, { ok: false, error: String(err?.message ?? err) });
       }
+    }
+    /* 【#785】Sculta MCP 两条接口（排在下面 /<id> 通配之前）：status → 登记/启用/沙箱三态；
+     * ensure → 只补登记（不覆盖已有项）。启停走通用 POST /api/plugins/sculta 开关。 */
+    if (req.method === 'GET' && url.pathname === '/api/plugins/' + SCULTA_ID + '/status') {
+      return json(res, 200, { ok: true, ...scultaStatus() });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/plugins/' + SCULTA_ID + '/ensure') {
+      const r = ensureScultaRegistered();
+      return json(res, 200, { ok: r, registered: r, ...scultaStatus() });
     }
     const _pm = url.pathname.match(/^\/api\/plugins\/([^/]+)(\/.*)?$/);
     if (req.method === 'GET' && url.pathname === '/api/plugins') {
@@ -17389,6 +17406,17 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       try { if (m && typeof m.ensureSelfbookCards === 'function') m.ensureSelfbookCards(); } catch {}
     }).catch(() => {});
   } catch {}
+  /* 【2026-12-30 加·#786 GitHub 更新检测】启动后异步只读查一次登记表（skills/_update-sources.json）：
+   * 不 await、不阻塞监听、失败静默只记状态；查到新版由 agent.mjs 既有 _sysNote 插入点
+   * 顺路递给运行中会话（不上屏冒充主人）。隔离测试实例跳过（XY_TEST_INSTANCE=1），
+   * 免得每跑一条检查就去打 GitHub 烧额度。 */
+  try {
+    if (process.env.XY_TEST_INSTANCE !== '1') {
+      import('./update-check.mjs').then((m) => {
+        try { m.kickoffUpdateCheck(); } catch {}
+      }).catch(() => {});
+    }
+  } catch {}
   const _bootT0 = Date.now();   /* 【2026-11-13】启动相位基准（boot-lag / boot-resume-sched 共用） */
 
   /* 【2026-11-13 修·重启慢（主人问「为什么重启很慢」）】
@@ -18301,6 +18329,8 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
       /* 【1.1.92】Blender MCP 开机自动补登记（只补缺、不覆盖已有项）——必须在
        * loadAndRegisterMcpTools 之前做，否则这轮的工具表里没有 blender。 */
       try { ensureBlenderRegistered(); } catch { /* 补登记失败不影响启动 */ }
+      /* 【#785】Sculta MCP 同口径开机补登记（只补缺）——必须在 loadAndRegisterMcpTools 之前。 */
+      try { ensureScultaRegistered(); } catch { /* 补登记失败不影响启动 */ }
       try {
         /* 【1.1.111】并行＋逐台即时登记：onServer 每台 connect 后立刻回——
          * 接上的那台当场登记（不等慢的那台）、打日志；没接上的那台状态留

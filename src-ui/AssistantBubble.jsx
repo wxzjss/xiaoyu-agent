@@ -195,18 +195,12 @@ export default function AssistantBubble({ it, ask, streaming, modelBadge }) {
     });
   }, [bubbles.join('\u0000')]);
 
-  /* 这一轮的用量（token / 花费）：原来由 index.html 直接往气泡里 append，
-   * 现在这里挂 —— 样式和「悬停才显示」的规则都由 appendTurnUsage 自己带。 */
-  useEffect(() => {
-    const w = wrap.current;
-    if (!w || !it.usageRow) return;
-    try {
-      if (w.querySelector(':scope > .turnUsage')) return;
-      if (typeof window.appendTurnUsage === 'function') {
-        window.appendTurnUsage(it.usage || null, it.rewindId, it.model || '', w, true, it.replyChars, it.userChars);
-      }
-    } catch (e) { /* 用量画不出来不影响正文 */ }
-  }, [it.usageRow, it.rewindId, it.usage, it.model, it.replyChars, it.userChars]);
+  /* 【#807 删用量行·主人令】原来这里挂「↑N 输入·↓N 输出·N tokens」一行小字（经
+   * index.html 的 appendTurnUsage 往气泡里塞 .turnUsage 节点）。主人说把消息下面
+   * 这种提示删了 —— 摘掉这个 effect：不再调用 appendTurnUsage、不再建 .turnUsage 节点。
+   * items.js 里的 usage/usageRow 字段照常搬（actionOwner 链尾归位、模型标签都还读
+   * it.model），只是没有任何渲染点再消费 usageRow —— 数据透传不删，显示行删除。
+   * index.html 里 appendTurnUsage 已成 no-op 桩（白名单登记保名），这里同步摘调用。 */
 
   /* 她发的文件（A2 收编）：不再走 attachFiles 往气泡上挂 ——
    * 文件在 items.js 里直出成独立条目，由 LogView → FileCard 画。 */

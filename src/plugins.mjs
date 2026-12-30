@@ -23,7 +23,7 @@
 import { readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, rmSync, cpSync, chmodSync } from 'node:fs';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { join, resolve, extname, basename, normalize } from 'node:path';
+import { join, resolve, extname, basename, normalize, dirname } from 'node:path';
 import { config } from './config.mjs';
 
 const PLUGINS_DIR = join(config.dataDir, 'plugins');
@@ -580,7 +580,23 @@ export function pluginsView() {
     project: true,
     enabled: studioTwinEnabled(),
   };
-  return [bl, st, ...disk];
+  const sc = {
+    id: SCULTA_ID,
+    type: 'feature',
+    name: 'Sculta MCP（几何/工业零件建模）',
+    version: '0.6.0',
+    description: '无头脚本3D建模（Sculta-Pipe）：文本脚本生成可校验的零件模型、预览图与 CAD 文件，四工具 eval/inspect/tx/export。几何/工业零件类任务默认走它（根目录锁定沙箱）；其余建模走 Blender。',
+    entry: '',
+    css: '',
+    preview: null,
+    wallpaper: null,
+    builtin: true,
+    mcp: true,
+    mcpUrl: SCULTA_REPO_URL,
+    project: false,
+    enabled: scultaEnabled(),
+  };
+  return [bl, st, sc, ...disk];
 }
 
 /** 前端加载插件文件用：校验路径别跑出插件目录 */
@@ -613,6 +629,83 @@ export function removePlugin(id) {
   return { ok: true };
 }
 
+/* 【1.1.13x·#785】Sculta MCP（几何/工业零件建模，wrong-nebula/sculta v0.6.0，MIT）
+ * 跟 Blender 同口径：程序登记进插件页，启停写 .state/mcp.json 里 sculta 那一项的
+ * enabled（mcp.mjs 认 enabled:false 跳过），不另存第二套状态；无项目页、无 Key。
+ * 命令走 npx 拉 sculta-mcp（--root 锁沙箱根目录=数据目录下 sculta-sandbox，读写不出沙箱）。
+ * Windows 注意：Node 子进程裸 spawn npx 会 ENOENT（只有 npx.cmd），故 Windows 时优先找
+ * 本机 Node 旁的 npx-cli.js（node + 绝对路径脚本，allowAnyCommand），找不到才退裸 npx.cmd。 */
+export const SCULTA_ID = 'sculta';
+export const SCULTA_REPO_URL = 'https://github.com/wrong-nebula/sculta';
+export const SCULTA_SERVE_CMD = ['-y', '-p', 'sculta-3d', 'sculta-mcp'];
+function scultaSandboxRoot() {
+  return join(config.dataDir, 'sculta-sandbox');
+}
+function scultaRow() {
+  const raw = readMcpRaw();
+  const list = Array.isArray(raw.servers) ? raw.servers : [];
+  return list.find((s) => s && s.id === SCULTA_ID) || null;
+}
+export function scultaEnabled() {
+  const row = scultaRow();
+  if (!row) return false;
+  return row.enabled !== false;
+}
+export function scultaStatus() {
+  const row = scultaRow();
+  return {
+    id: SCULTA_ID,
+    name: 'Sculta MCP',
+    registered: Boolean(row),
+    enabled: scultaEnabled(),
+    sandboxRoot: scultaSandboxRoot(),
+    repoUrl: SCULTA_REPO_URL,
+    serveCmd: SCULTA_SERVE_CMD.join(' '),
+    sandboxOk: existsSync(scultaSandboxRoot()),
+  };
+}
+function scultaNpxCli() {
+  if (process.platform !== 'win32') return '';
+  try {
+    const nodeDir = dirname(process.execPath);
+    const cand = join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js');
+    return existsSync(cand) ? cand : '';
+  } catch { return ''; }
+}
+/** mcp.json 里没有 sculta 项时补登记（只补缺、不覆盖已有项）。沙箱目录顺手建好——
+ * sculta-mcp 进不去不存在的 --root 会直接退出（实测 ERR: cannot enter --root）。 */
+export function ensureScultaRegistered() {
+  try { mkdirSync(scultaSandboxRoot(), { recursive: true }); } catch {}
+  const raw = readMcpRaw();
+  if (!Array.isArray(raw.servers)) raw.servers = [];
+  if (raw.enabled !== true) raw.enabled = true;
+  if (raw.servers.some((s) => s && s.id === SCULTA_ID)) return true;
+  const cli = scultaNpxCli();
+  const useNode = Boolean(cli);
+  raw.servers.push({
+    id: SCULTA_ID,
+    command: useNode ? process.execPath : (process.platform === 'win32' ? 'npx.cmd' : 'npx'),
+    ...(useNode ? { allowAnyCommand: true } : {}),
+    args: useNode
+      ? [cli, ...SCULTA_SERVE_CMD, '--root', scultaSandboxRoot()]
+      : [...SCULTA_SERVE_CMD, '--root', scultaSandboxRoot()],
+    timeoutMs: 120000,
+    description: 'Sculta MCP（wrong-nebula/sculta，四工具 eval/inspect/tx/export；几何/工业零件默认走它，根目录锁定数据目录下 sculta-sandbox 沙箱）',
+  });
+  try { writeMcpRaw(raw); return true; } catch { return false; }
+}
+/** 插件页开关：写 mcp.json 那一项的 enabled（删字段 = 开）。返回最新状态。 */
+export function setScultaEnabled(on) {
+  ensureScultaRegistered();
+  const raw = readMcpRaw();
+  const row = (Array.isArray(raw.servers) ? raw.servers : []).find((s) => s && s.id === SCULTA_ID);
+  if (!row) return { ok: false, error: 'Sculta 还没登记进 MCP 配置' };
+  if (on) delete row.enabled; else row.enabled = false;
+  raw.enabled = true;
+  try { writeMcpRaw(raw); } catch (e) { return { ok: false, error: '写不进 MCP 配置：' + String((e && e.message) || e) }; }
+  return { ok: true, enabled: scultaEnabled() };
+}
+
 export function togglePlugin(id, on) {
   /* 【1.1.92】StudioTwin 走 MCP 配置那套开关（mcp.json 的 enabled 字段），
    * 不走插件目录的 .state/plugins.json——两套各管各的，别混。 */
@@ -622,6 +715,10 @@ export function togglePlugin(id, on) {
   }
   if (id === BLENDER_ID) {
     const r = setBlenderEnabled(Boolean(on));
+    return r.ok ? { ok: true } : r;
+  }
+  if (id === SCULTA_ID) {
+    const r = setScultaEnabled(Boolean(on));
     return r.ok ? { ok: true } : r;
   }
   const all = listPlugins();

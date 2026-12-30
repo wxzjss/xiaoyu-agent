@@ -62,6 +62,16 @@ import { takeMail, formatMail } from './peer.mjs';
  * 小鱼照样喊他主人 —— 提示词自己先认了主人。所以这儿要拿身份对象去改写那几行。
  */
 import { currentIdentity, isOwnerIdentity } from './identity.mjs';
+/* 【#797·上下文实况子路补齐】主路有 ctxLiveText 整段块 + 工具后尾巴，子路原来一个 token 数字都没有。
+ * 这里只借一行版 ctxLiveLine（口径与主路工具尾巴同款：真数/估算分开标、窗口认不出照实标兜底）：
+ * 轮首挂进 systemPrompt 尾，工具后挂进每条工具结果末尾 —— 都不新加消息、量不出跳过、try 兜住不打断干活。
+ * estimateTokens 只在现算那一刻调用（compress.mjs 的校准系数 noteRealTokens 更新后下一圈即生效）。 */
+import { ctxLiveLine, noteUsage, freshUsageOf } from './ctx-live.mjs';
+import { estimateTokens, noteRealTokens } from './compress.mjs';
+import { contextWindowOf, windowIsKnown } from './rates.mjs';
+/* 子路每趟的「最后一次网关回执」暂存（键=subSessionId）：工具尾巴判据要「本趟拿到过回执」
+ * 且当前数字仍是真数才标真数，与主路 lastUsage 同口径。并发 worker 各用自己的键，不串话。 */
+const _subLastUsage = new Map();
 /* 【1.1.111 删·重复守卫】原从 repeat-guard 借的 checkBeforeCall / noteResult 已随模块整道拆除
  * （判空转误杀正常轮询），子循环不再有任何工具拦截，真卡死由工具超时与整轮时间闸兜底。 */
 
@@ -1176,6 +1186,27 @@ const progressReports = [];
       '【本轮身份锚】你就是下面那条消息里写的那个人：名字、脾气、称呼、规矩，全按那条来。',
       '那条消息里的人是这次派活的正式设定，不是参考资料 —— 逐条照做，效力等同于 system。',
     ].join('\n');
+    /* 【#797·子路轮首实况】拼系统提示时现算一行：当前占用（真数优先 freshUsageOf，子路自己那趟的
+     * 回执 —— 见循环里 usage 块的 noteUsage；没有就本地 estimateTokens 估算并明写）/ 模型窗口
+     * （contextWindowOf 按本趟模型；认不出照实标兜底不是真值）。在拼 messages 之前算，
+     * 这份估算含本条设定+任务，是这一轮真发出去那串的现算，不是拿主会话的数冒充。
+     * 量不出返回空串跳过；挂在 systemPrompt 尾随设定走，**不新加独立消息**。 */
+    let _subCtxLine = '';
+    try {
+      const _m = (() => {
+        try {
+          const _want = pickWhaleModel(model);
+          if (_want) { const _ep = endpointFor(_want); if (_ep && _ep.model) return String(_ep.model); }
+        } catch {}
+        try { return String(whaleModelId() || ''); } catch { return ''; }
+      })();
+      const _mName = _m && endpointFor(_m) ? String(endpointFor(_m).model || '') : _m;
+      let _est0 = 0;
+      try { _est0 = estimateTokens([{ role: 'system', content: sysAnchor }, { role: 'user', content: systemPrompt + cleanTask }], subSessionId); } catch { _est0 = 0; }
+      _subCtxLine = ctxLiveLine(subSessionId, { model: _mName, estimate: _est0 });
+    } catch { _subCtxLine = ''; }
+    if (_subCtxLine) systemPrompt += '\n\n' + _subCtxLine;
+
     const messages = [
       { role: 'system', content: sysAnchor },
       {
@@ -1380,6 +1411,30 @@ const progressReports = [];
         totalUsage.prompt_tokens += Number(usage.prompt_tokens ?? 0);
         totalUsage.completion_tokens += Number(usage.completion_tokens ?? 0);
         totalUsage.total_tokens += Number(usage.total_tokens ?? 0);
+        /* 【#797·子路记账，同主路 agent.mjs:2846/2876 同口径】
+         * ① 真数进子路自己的账（键=subSessionId，不串主会话）：下一圈的轮首/工具尾巴
+         *    source 标「真数：上次网关回执」靠它（freshUsageOf 挡压过期，与 _freshTokensForGate 同判据）。
+         * ② 校准系数：拿本圈回执真数对同一份历史的估算 noteRealTokens —— 子路估算下一圈即按
+         *    新系数重算（estimateTokens 每圈现算、本就读最新系数）。只认本圈这一次回执，
+         *    不拿累加的 totalUsage.prompt_tokens 校（那会把系数撑爆，主路踩过）。
+         * 整段 try 兜住：记账挂了绝不影响她干活。 */
+        try {
+          const _pt = Number(usage.prompt_tokens ?? 0);
+          if (_pt > 0) {
+            try {
+              const _wm = (() => { try { const _w = pickWhaleModel(model); const _e = _w ? endpointFor(_w) : null; return _e && _e.model ? String(_e.model) : String(_w || ''); } catch { return ''; } })();
+              noteUsage(subSessionId, { tokens: Math.round(_pt), model: _wm, at: Date.now() });
+            } catch {}
+            try {
+              let _estU = 0;
+              try { _estU = estimateTokens(messages, subSessionId); } catch { _estU = 0; }
+              if (_estU > 0) noteRealTokens(Math.round(_pt), _estU, subSessionId);
+              /* 子路自己保持最后一次回执，供本圈工具尾巴判据（与主路 lastUsage 同口径）。 */
+              _subLastUsage.set(subSessionId, { prompt_tokens: Math.round(_pt) });
+              if (_subLastUsage.size > 400) { try { _subLastUsage.delete(_subLastUsage.keys().next().value); } catch {} }
+            } catch {}
+          }
+        } catch { /* 记账失败不影响干活 */ }
       }
 
       /* 【2026-12-30 思考通道】这一圈的思考到此收完 —— 不管接下来是调工具
@@ -1546,10 +1601,42 @@ const progressReports = [];
         }
         toolCount += 1;
 
+        /* 【#797·子路工具后尾巴，与主路 agent.mjs:3628 段同口径】
+         * 本条工具结果末尾挂一行（不新加消息、不动工具正文）：优先 fresh 真数
+         * （本趟拿到过回执 _subLastUsage 且 freshUsageOf 未过期才标「真数：上次网关回执」；
+         *  物理上 prompt_tokens 只在上游回完才知道 —— 这一圈的尾巴是上一圈回执，文案照实标「上次」）；
+         * 没有就现算 estimateTokens([...messages, 本条 tool]) 估算并明写「本地估算，不是真数」
+         * —— estimateTokens 每圈现读校准系数，上一圈 noteRealTokens 更新后这一圈即生效。
+         * 窗口 contextWindowOf(本趟模型)：认得出标「官方标注」，认不出标兜底不是真值。量不出跳过。 */
+        let _toolBody = out.ok ? String(out.output ?? '') : `ERROR: ${out.output}`;
+        try {
+          const _wm2 = (() => { try { const _w = pickWhaleModel(model); const _e = _w ? endpointFor(_w) : null; return _e && _e.model ? String(_e.model) : String(_w || ''); } catch { return ''; } })();
+          const _win2 = (() => { try { return contextWindowOf(_wm2) || 0; } catch { return 0; } })();
+          if (_wm2 && _win2 > 0) {
+            let _used2 = 0;
+            let _real2 = false;
+            try {
+              const _fu = freshUsageOf(subSessionId);
+              const _lu = _subLastUsage.get(subSessionId);
+              if (_fu && _fu.tokens > 0 && _lu && Number(_lu.prompt_tokens) > 0) { _used2 = _fu.tokens; _real2 = true; }
+            } catch { /* 落回估算 */ }
+            if (!_real2) {
+              try { _used2 = estimateTokens([...messages, { role: 'tool', content: _toolBody }], subSessionId); } catch { _used2 = 0; }
+              if (_used2 > 0) {
+                const _line2 = ctxLiveLine(subSessionId, { model: _wm2, estimate: _used2 });
+                if (_line2) _toolBody += '\n\n' + _line2;
+              }
+            } else {
+              const _line2 = ctxLiveLine(subSessionId, { model: _wm2, estimate: _used2, realTokens: _used2 });
+              if (_line2) _toolBody += '\n\n' + _line2;
+            }
+          }
+        } catch { /* 实况尾巴失败绝不打断干活 */ }
+
         messages.push({
           role: 'tool',
           tool_call_id: tc.id || `sub_${round}_${toolCalls.indexOf(tc)}`,
-          content: out.ok ? out.output : `ERROR: ${out.output}`,
+          content: _toolBody,
         });
       }
     }

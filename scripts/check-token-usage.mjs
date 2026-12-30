@@ -68,12 +68,20 @@ const html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
     /extractInlineImages/.test(server) && /commitWireBack[\s\S]{0,4000}extractInlineImages/.test(server));
 }
 
-/* ── ⑥ 估算只在「接口真没回」时兜底，不覆盖真数 ── */
+/* ── ⑥ 估算只在「接口真没回」时兜底，不覆盖真数 ──
+ * 【#807 改口径·主人令删用量行】原来估算（_estimated 构造）在 appendTurnUsage 里，
+ * 那函数已整体删成 no-op 桩（消息下方不再画「↑输入·↓输出·tokens」行）。估算标记的
+ * 保留意义变成：会话总账 sessionUsageTotal 读 currentTurns[].usage 时仍按 _estimated
+ * 分行提示「估算」——所以 _estimated:true 必须还在（html 里 sessionUsageTotal/paintUsageBox
+ * 那段在用），但「在 appendTurnUsage 里构造」这条随删行一并作废，改钉桩体。 */
 {
-  t.ok('前端有 _estimated 标记区分估算/真数', /_estimated:\s*true/.test(html));
-  const estBlock = html.slice(html.indexOf('function appendTurnUsage'), html.indexOf('function appendTurnUsage') + 6000);
-  t.ok('估算只在 u 为空时构造，不覆盖真实 usage',
-    /if \(!u\)/.test(estBlock) && /_estimated:\s*true/.test(estBlock));
+  t.ok('前端有 _estimated 标记区分估算/真数（会话总账仍读它）', /_estimated/.test(html));
+  const _at = html.indexOf('function appendTurnUsage');
+  const stub = html.slice(_at, html.indexOf('\n', _at));
+  t.ok('#807 appendTurnUsage 已成 no-op 桩、不再构造用量行',
+    /function appendTurnUsage\([^)]*\)\s*\{\s*return;?\s*\}/.test(stub));
+  t.ok('#807 appendTurnUsage 函数体内不再有画行文案（↑输入/↓输出/tokens）',
+    !/'↑'/.test(stub) && !/'↓'/.test(stub) && !/tokens/.test(stub));
 }
 
 t.done();

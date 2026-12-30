@@ -1,5 +1,10 @@
 package com.xiaoyu.agent.mobile;
 
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.BatteryManager;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -16,6 +21,43 @@ import org.json.JSONObject;
 public final class ContextMeter {
 
     private ContextMeter() {
+    }
+
+    /** 本轮 liveBlock 用的电量（组装点在调用前用 readBatteryNow 现算填进来；
+     *  -1 = 未知时标「电量未知」）。ThreadLocal 防多会话并发串值。#802 */
+    private static final ThreadLocal<int[]> LIVE_BATTERY = new ThreadLocal<int[]>();
+
+    /** 组装点调用 liveBlock 前填：现算的 {pct, kind}，null = 未知。 */
+    public static void setLiveBattery(int[] b) {
+        try { LIVE_BATTERY.set(b); } catch (Exception ignored) { LIVE_BATTERY.remove(); }
+    }
+
+    private static int liveBlockBatteryPct() {
+        try {
+            int[] b = LIVE_BATTERY.get();
+            return b == null ? -1 : b[0];
+        } catch (Exception ignored) {
+            return -1;
+        }
+    }
+
+    private static int liveBlockBatteryKind() {
+        try {
+            int[] b = LIVE_BATTERY.get();
+            return b == null ? -1 : b[1];
+        } catch (Exception ignored) {
+            return -1;
+        }
+    }
+
+    /** ToolLoop 工具尾巴读电量的公开口（同 ThreadLocal 同一格，没填到 = -1）。#802 */
+    public static int liveBatteryPctForTail() {
+        return liveBlockBatteryPct();
+    }
+
+    /** ToolLoop 工具尾巴读电量状态的公开口。#802 */
+    public static int liveBatteryKindForTail() {
+        return liveBlockBatteryKind();
     }
 
     /** 认不出模型时的窗口（跟桌面端 FALLBACK_WINDOW 一致）：宁可保守，超了是真会 400 的 */
@@ -213,11 +255,99 @@ public final class ContextMeter {
                 c.get(java.util.Calendar.SECOND));
     }
 
+    /** 低电量阈值（%）：≤20 且放电时追加提醒（与桌面端 ctx-live.mjs #802 同口径）。 */
+    public static final int LOW_BATTERY_PCT = 20;
+
+    /* ════════════════════════════════════════════════════════
+     * 【#802·电量像时间一样实时同步给 AI】
+     * 取电量：用 ACTION_BATTERY_CHANGED 粘性广播现读 level/scale/plugged
+     * （registerReceiver(null, filter) 立刻拿到最近一次广播，不注册监听、不动态
+     *  注册、不需要任何权限）。每次组装实况那一刻现算，绝不缓存旧值：
+     *  level<0 或 scale<=0 → 读不到 → 返回 null，文案标「电量未知」，绝不编 0。
+     * 预计剩余分钟：Android 粘性广播没有这个字段，给不出就不写（不估算）。
+     * 注：本类原本是「纯 Java 零 android 依赖」以便离机测；这次破例引入 android
+     * 三件套（Context/Intent/BatteryManager），取数在 readBatteryNow(Context)，
+     * 文案拼装在 batterySeg(pct,kind) 纯函数（-1 = 未知）——纯函数那部分仍可离机测。
+     */
+    /** 充电状态：放电/充电/接电源。plugged 的取值见 BatteryManager。 */
+    public static final int BAT_DISCHARGING = 0;
+    public static final int BAT_CHARGING = 1;
+    public static final int BAT_ONLINE = 2;
+
+    /**
+     * 现算一次电量。@param ctx(null 时走未知）@return 长度 2 数组 {pct, kind} 或 null
+     */
+    public static int[] readBatteryNow(Context ctx) {
+        try {
+            if (ctx == null) return null;
+            IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            Intent batt = ctx.registerReceiver(null, filter);
+            if (batt == null) return null;
+            int level = batt.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = batt.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+            int plugged = batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            if (level < 0 || scale <= 0) return null;
+            int pct = (int) Math.round(level * 100.0 / scale);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            int status = batt.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            int kind;
+            if (status == BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == BatteryManager.BATTERY_STATUS_FULL) {
+                kind = BAT_CHARGING;
+            } else if (plugged != 0) {
+                kind = BAT_ONLINE;
+            } else {
+                kind = BAT_DISCHARGING;
+            }
+            return new int[]{pct, kind};
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * 电量段文案（≤80 字，与桌面端同口径）：「电量62%（充电中）」/
+     * 「电量18%（放电中）」/「电量未知」。pct<0 = 未知。
+     * 低电量阈值 ≤20% 且放电 → 追加「低电量，长任务先跟主人说一声」。
+     */
+    public static String batterySeg(int pct, int kind) {
+        try {
+            if (pct < 0) return "电量未知";
+            if (pct > 100) pct = 100;
+            StringBuilder sb = new StringBuilder("电量").append(pct).append("%");
+            if (kind == BAT_CHARGING) {
+                sb.append("（充电中）");
+            } else if (kind == BAT_DISCHARGING) {
+                sb.append("（放电中）");
+            } else if (kind == BAT_ONLINE) {
+                sb.append("（接着电）");
+            }
+            if (pct <= LOW_BATTERY_PCT && kind == BAT_DISCHARGING) {
+                sb.append("。低电量，长任务先跟主人说一声");
+            }
+            return sb.toString();
+        } catch (Exception ignored) {
+            return "电量未知";
+        }
+    }
+
+    /** Context 版：现算现拼，取不到标未知。 */
+    public static String batteryNow(Context ctx) {
+        try {
+            int[] b = readBatteryNow(ctx);
+            if (b == null) return "电量未知";
+            return batterySeg(b[0], b[1]);
+        } catch (Exception ignored) {
+            return "电量未知";
+        }
+    }
+
     /**
      * 拼「上下文实况」这一段（每轮自动刷新，塞进 systemContext 最末尾给 AI 自己看）。
      *
      * @param model          本会话当前模型名
-     * @param totalMessages  本会话真实落盘的消息总条数（session.messages.length）
+     * @param totalMessages  本会话真实落盘的消息总条数（session.messages.length)
      * @param sentMessages   这次请求实际带上的历史条数
      * @param digestCount    已压进摘要、不再逐条发送的条数
      * @param digestChars    压缩摘要的字数
@@ -258,7 +388,8 @@ public final class ContextMeter {
         long used = realPromptTokens > 0 ? realPromptTokens : est;
         int pct = win > 0 ? (int) Math.round(used * 100.0 / win) : 0;
         sb.append("· 已用占窗口：约 ").append(pct).append("%（已用 ").append(thousands(used))
-                .append(" / 总长 ").append(thousands(win)).append("）\n");
+                .append(" / 总长 ").append(thousands(win)).append("）。 ")
+                .append(batterySeg(liveBlockBatteryPct(), liveBlockBatteryKind())).append("\n");
         sb.append("· 这些数只给你自己判断用：平时别念出来，也别跟主人说「token」「上下文长度」这类词 —— ")
                 .append("只有真的快满了（比如已用超过 70%）才用大白话提一句（「我这边记忆快装满了」）。\n");
         return sb.toString();

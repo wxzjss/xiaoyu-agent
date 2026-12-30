@@ -1,0 +1,223 @@
+{
+  "_meta": {
+    "purpose": "自 GitHub 并入小鱼Agent的功能/工具的更新检测登记表（#786）。检测器 src/update-check.mjs 只读本表，只读 GitHub API 比对版本。",
+    "versionRule": "release tag 优先（有 tag 用 tag）；无 tag 用 commit 短 hash+日期；graphify 以 release v0.9.138 为准、tags v1.0.0 存疑并列登记。",
+    "dataSource": "D:/小鱼Agent/_tmp/gh18/dedup-791-report.md（22项真账）+ 各路回执；落点以 2026-12-30 盘上 skills/ 目录实存核对。",
+    "wbMerge117": "既往 WorkBuddy 融合 117 份（frontmatter source:workbuddy-merge）：逐份查 frontmatter 与 _skillhub_meta.json（42 份有 meta，字段只有 name/source:marketplace|skillhub/iconSource/skillId，无任何 repo/github 仓库字段），能溯 GitHub 的 0 份、来源不明跳过 117 份——不登记、不编仓库名（计数见门禁 scripts/check-update-sources.mjs 对账）。",
+    "agpl": "AGPL 四项只登记检测（borrow-only）：代码不直融，更新=机制借鉴层复核，不得下载替换代码。"
+  },
+  "sources": [
+    {
+      "slug": "game-anything",
+      "repo": "HKUDS/Game-Anything",
+      "version": "v0.1.4",
+      "versionKind": "tag",
+      "localPath": "skills/game-anything",
+      "license": "MIT"
+    },
+    {
+      "slug": "ga-game-design",
+      "repo": "HKUDS/Game-Anything",
+      "version": "v0.1.4",
+      "versionKind": "tag",
+      "localPath": "skills/ga-game-design",
+      "license": "MIT",
+      "note": "game-anything 的 40 份 ga-* 专科技能同上游同版本，只登记主罪名一处比对"
+    },
+    {
+      "slug": "filee",
+      "repo": "KnifeLemon/Filee",
+      "version": "v2.8.0",
+      "versionKind": "tag",
+      "localPath": "skills/filee",
+      "license": "MIT"
+    },
+    {
+      "slug": "openmaic",
+      "repo": "THU-MAIC/OpenMAIC",
+      "version": "v1.8.0",
+      "versionKind": "tag",
+      "localPath": "skills/openmaic",
+      "license": "MIT"
+    },
+    {
+      "slug": "dsh-go",
+      "repo": "ccch1mneyyy/dsh-Go",
+      "version": "v2.3.3",
+      "versionKind": "tag",
+      "localPath": "src/dsh-skills.mjs",
+      "license": "AGPL-3.0",
+      "mode": "borrow-only",
+      "note": "盘上只有 dsh 技能导入层（src/dsh-skills.mjs），无 Flutter 客户端本体；AGPL 不直融"
+    },
+    {
+      "slug": "sculta",
+      "repo": "wrong-nebula/sculta",
+      "version": "v0.6.0",
+      "versionKind": "tag",
+      "localPath": "skills/sculta",
+      "license": "MIT"
+    },
+    {
+      "slug": "career-ops",
+      "repo": "career-ops-hq/career-ops",
+      "version": "v2.0.0",
+      "versionKind": "tag",
+      "localPath": "skills/career-ops",
+      "license": "MIT",
+      "note": "上游 release tag 为 career-ops-v2.0.0（gh-analyst-2:16），比对时剥前缀 career-ops-"
+    },
+    {
+      "slug": "method-parallel-dispatch",
+      "repo": "stablyai/orca",
+      "version": "v1.4.327",
+      "versionKind": "tag",
+      "localPath": "skills/method-parallel-dispatch",
+      "license": "MIT",
+      "note": "orca 借鉴层落点（#785 融入的并行派活技能）；派活工具本体仓内自有，非 orca 代码"
+    },
+    {
+      "slug": "method-group-forecast",
+      "repo": "666ghj/MiroFish",
+      "version": "v0.1.2",
+      "versionKind": "tag",
+      "localPath": "skills/method-group-forecast",
+      "license": "AGPL-3.0",
+      "mode": "borrow-only",
+      "note": "盘上只有提示词级借鉴技能，AGPL 代码不直融"
+    },
+    {
+      "slug": "distilly",
+      "repo": "titanwings/distilly",
+      "version": "v0.01",
+      "versionKind": "tag",
+      "localPath": "skills/distilly",
+      "license": "MIT",
+      "note": "最高 tag v0.01、无 Release；比对优先 releases/latest，无则 tags 首项"
+    },
+    {
+      "slug": "nvwa",
+      "repo": "xmg2024/nvwa-skill",
+      "version": "commit:fdb181f@2026-04-10",
+      "versionKind": "commit",
+      "localPath": "skills/nvwa",
+      "license": "MIT",
+      "note": "无 tag/Release（gh-analyst-2:9）；15 份 nvwa-* 人物技能同上游，只登记主技能比对；commit 取 _tmp/gh18/nvwa 克隆 HEAD"
+    },
+    {
+      "slug": "cli-anything",
+      "repo": "HKUDS/CLI-Anything",
+      "version": "commit:unknown@main-snapshot",
+      "versionKind": "commit",
+      "localPath": "skills/cli-anything",
+      "license": "Apache-2.0",
+      "note": "无单一版本号（插件自称 v1.0，取 main 快照，gh-analyst-3:7）；_tmp 副本无 .git，基线 sha 未知——首查只记状态不判新版，人工补 sha 后转自动比对"
+    },
+    {
+      "slug": "humanizer",
+      "repo": "blader/humanizer",
+      "version": "v5.0.2",
+      "versionKind": "tag",
+      "localPath": "skills/humanizer",
+      "license": "MIT",
+      "note": "盘上为 workbuddy-merge 版（meta v2.1.1 是市场版次，与上游 v5.0.2 不同源口径）；改写侧同名不同物，更新检测指向 GitHub 上游，整合以对应技能形式替换时须比对本地落点"
+    },
+    {
+      "slug": "diagram-design",
+      "repo": "cathrynlavery/diagram-design",
+      "version": "v2.6.298",
+      "versionKind": "tag",
+      "localPath": "skills/diagram-design",
+      "license": "MIT"
+    },
+    {
+      "slug": "method-video-pipeline",
+      "repo": "calesthio/OpenMontage",
+      "version": "0.1.0",
+      "versionKind": "package",
+      "localPath": "skills/method-video-pipeline",
+      "license": "AGPLv3",
+      "mode": "borrow-only",
+      "note": "setup.py version=0.1.0、无 tag（gh-analyst-3:41）；AGPL 只借鉴结构/提示词"
+    },
+    {
+      "slug": "agent-reach",
+      "repo": "Panniantong/Agent-Reach",
+      "version": "v1.6.3",
+      "versionKind": "tag",
+      "localPath": "skills/agent-reach",
+      "license": "MIT"
+    },
+    {
+      "slug": "caveman",
+      "repo": "JuliusBrussee/caveman",
+      "version": "v5.1.0",
+      "versionKind": "tag",
+      "localPath": "skills/caveman",
+      "license": "Apache-2.0",
+      "note": "上游克隆 HEAD 95227c7(2026-12-22)；盘上 64 行 vs 上游 89 行（dedup-791:27），版次以 release tag 为准"
+    },
+    {
+      "slug": "graphify",
+      "repo": "Graphify-Labs/graphify",
+      "version": "v0.9.138",
+      "versionKind": "tag",
+      "localPath": "skills/graphify",
+      "license": "Apache-2.0",
+      "note": "以 release v0.9.138 为准（gh-analyst-4:20）；tags 首项 v1.0.0 存疑并列登记（见 suspectTags），比对不以 v1.0.0 为新版依据"
+    },
+    {
+      "slug": "superpowers-using-superpowers",
+      "repo": "obra/superpowers",
+      "version": "v7.1.0",
+      "versionKind": "tag",
+      "localPath": "skills/superpowers-using-superpowers",
+      "license": "MIT",
+      "note": "12 份 superpowers-* 同上游同版本，只登记总闸比对"
+    },
+    {
+      "slug": "ppt-master-pro",
+      "repo": "hugohe3/ppt-master",
+      "version": "v8.4.0",
+      "versionKind": "tag",
+      "localPath": "skills/ppt-master-pro",
+      "license": "MIT",
+      "note": "盘上 ppt-master 为同名不同物的 workbuddy-merge 版（市场版 1.1.0），上游能力借鉴落点 ppt-master-pro"
+    },
+    {
+      "slug": "hyperframes",
+      "repo": "heygen-com/hyperframes",
+      "version": "0.10.82",
+      "versionKind": "package",
+      "localPath": "skills/hyperframes",
+      "license": "Apache-2.0",
+      "note": "版本 @hyperframes/cli 0.10.82（packages_cli_package.json）；仓 release 口径未取证，比对走 tags 首项核数字"
+    },
+    {
+      "slug": "method-learn-harness",
+      "repo": "amosblomqvist/learnharness",
+      "version": "commit:c89952a@unknown",
+      "versionKind": "commit",
+      "localPath": "skills/method-learn-harness",
+      "license": "AGPL",
+      "mode": "borrow-only",
+      "note": "tarball 快照名 amosblomqvist-learnharness-c89952a，无版本号行（dedup-791:32）；AGPL 不直融"
+    },
+    {
+      "slug": "openui-increment",
+      "repo": "wandb/openui",
+      "version": "commit:42d7ab4@unknown",
+      "versionKind": "commit",
+      "localPath": "skills/openui-increment",
+      "license": "Apache-2.0",
+      "note": "仓快照 wandb-openui-42d7ab4（dedup-791:33），无版本号取证"
+    }
+  ],
+  "suspectTags": [
+    {
+      "repo": "Graphify-Labs/graphify",
+      "tag": "v1.0.0",
+      "status": "存疑：releases/latest=v0.9.138、tags 首项=v1.0.0、本地 pyproject 已 0.9.139（gh-analyst-4:20,27）；登记表以 v0.9.138 为准，此 tag 不单独作新版依据"
+    }
+  ]
+}

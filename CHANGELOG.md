@@ -1,5 +1,20 @@
 # 变更记录
 
+## 1.1.122（2026-12-30）
+
+双端同号 1.1.122（手机 versionCode 141）。积压收口 #785/#786 与本批 #792/#796/#797/#799/#800/#802/#804/#805/#806/#807。
+
+- **技能融合与更新检测积压（#785/#786）**：22 项技能融合进仓（skills/ 新增技能与 Sculta 登记、src/tool-deferral.mjs 工具延迟加载、caveman/humanizer 技能修订）；更新检测登记表 skills/_update-sources.json（23 条）与 src/update-check.mjs check_updates 工具进仓，.gitignore 只放行这一份登记表。
+- **压缩机制三项回滚（#792）**：轮首降级等三项改动忠实回滚（src/compress.mjs、src/agent.mjs、src/rates.mjs、src/settings.mjs），删 scripts/check-compress-turnstart.mjs，备份在 _tmp/rollback-792/ 不入仓。
+- **量线提醒不上屏（#796）**：量线系统提醒走存档路补闸，只给 AI 看、主人屏幕不画（src/agent.mjs、src/server.mjs），新增门禁 check-sysnote-archived。
+- **实况行子路补齐（#797）**：上下文长度如时间般实时注入子 Agent 链（src/ctx-live.mjs、src/subagent.mjs），新增门禁 check-ctx-live-realtime。
+- **收尾对账重试（#799/#804）**：chat.js 收尾对账耗尽加重试；子 Agent 干活时 steerLanded 补漏（public/ui/chat.js、src/subagent.mjs），新增门禁 check-live-settle-retry。
+- **管理员卡归组（#800）**：插件页管理员权限卡归入系统自带组（public/index.html adminPaintInto、src/plugins.mjs），新增门禁 check-plugin-admin-builtin。
+- **电量实时同步（#802）**：桌面 src/ctx-live.mjs、src/agent.mjs 与手机三件（ContextMeter.java、LocalChatActivity.java、net/ToolLoop.java）电量如时间实时同步，新增门禁 check-battery-live。
+- **压缩灯离屏灭灯（#805）**：压缩中灯补 rate_limited 灭灯（public/index.html），新增门禁 check-compress-screen。
+- **意图判定提示词（#806）**：出厂提示词加意图判定段（src/persona.mjs），快照 persona/FACTORY-PROMPT.md 10287 字随之刷新，check-prompt-facts/check-factory-prompt 同步。
+- **删消息下方用量行（#807）**：删每轮消息下方用量提示行（src-ui/AssistantBubble.jsx、src-ui/items.js、public/index.html 用量行桩、public/ui/log.bundle.js），用量数据照常落盘；check-token-usage 同步新口径，新增门禁 check-usage-line-removed。
+
 ## 1.1.121（2026-12-30）
 
 多协议双端版：一条模型可按 Chat Completions / Responses / Anthropic Messages 三套口径说话，主协议首字前不通自动切备用协议；接口地址统一在拼装层补 /v1。双端同号 1.1.121（手机 versionCode 140 真出新版包）。

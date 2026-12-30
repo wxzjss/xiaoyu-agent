@@ -496,14 +496,28 @@ export function noteWorkerProgress(sessionId, workerId, line, meta) {
   const key = String(workerId || '').trim();
   const body = String(line || '').trim();
   if (!key) return null;
+  /* 【#813·V5 delta/think 直落台账】kind 显式标步的种类（delta=过程正文 / think=思考）。
+   * 以前这两类只活在 live 事件流里，花名册台账只有 line+meta 纯文本/工具步，
+   * 历史快照要靠 server.mjs 收尾时从 liveLogs 补摘才看得见 —— 收尾摘漏了就只剩流水。
+   * 现在调用方在 meta.kind 里显式带 kind 时，台账记录直接带 `kind` 字段落盘，
+   * workersSnapshot 按它原样输出（见下面），收尾补摘退化成兜底不再是唯一来源。
+   * 只认 delta/think/step 三个值，其余一律当普通 step（老调用方零改动、零风险）。 */
+  const _kindRaw = meta && typeof meta === 'object' ? String(meta.kind || '') : '';
+  const _kind = (_kindRaw === 'delta' || _kindRaw === 'think' || _kindRaw === 'step') ? _kindRaw : '';
   /* 纯文本那一路要求真有字；结构化那一路 line 可能只是标题（甚至为空），
    * 只要 meta 里有东西就照收 —— 否则点开抽屉是空的。 */
-  if (!body && !(meta && typeof meta === 'object' && (meta.name || meta.output || meta.args))) return null;
+  if (!body && !(_kind === 'delta' || _kind === 'think') && !(meta && typeof meta === 'object' && (meta.name || meta.output || meta.args))) return null;
   const list = readWorkers(sid);
   const at = list.findIndex((w) => String(w.id) === key);
   if (at < 0) return null;
   const progress = Array.isArray(list[at].progress) ? list[at].progress.slice() : [];
-  const rec = { at: Date.now(), line: body.slice(0, 300) };
+  /* delta/think 的正文原样落盘（只封顶不截头：line 本来就被截到 300 会把正文砍没）。
+   * 上限与 server.mjs appendLiveItem 的 20000 同口径，超了带「已截断」标。 */
+  const _bodyText = (_kind === 'delta' || _kind === 'think')
+    ? (() => { const t = String(line || ''); return t.length > 20000 ? t.slice(0, 20000) + '\n…（已截断，原长 ' + t.length + ' 字）' : t; })()
+    : body.slice(0, 300);
+  const rec = { at: Date.now(), line: _bodyText };
+  if (_kind) rec.kind = _kind;
   if (meta && typeof meta === 'object') {
     const _clip = (v, n) => {
       const t = String(v == null ? '' : v);
@@ -671,6 +685,14 @@ export function workersSnapshot(sessionId) {
      */
     const steps = Array.isArray(w.progress)
       ? w.progress.slice(-PROGRESS_KEEP_HISTORY).map((x) => {
+        /* 【#813·V5】delta/think 步直接按台账 kind 输出（与 server.mjs appendLiveItem
+         * 落步同形状 kind/t/text/truncated），不再等收尾从 liveLogs 补摘。
+         * 老台账没有 kind 字段 → 照旧当 step。 */
+        const _k = x && typeof x === 'object' ? String(x.kind || '') : '';
+        if (_k === 'delta' || _k === 'think') {
+          const _raw = String((x && x.line) || '');
+          return { kind: _k, t: _raw, text: _raw, truncated: _raw.includes('…（已截断') };
+        }
         /* 【2026-11-26 改·带结构化数据】
          * 每步多带一份 meta（工具名 / 参数 / 完整输出 / 成败 / 耗时）。
          * 有 meta 的步在前端是可点开的抽屉；没有的（2026-11-26 之前的老台账）

@@ -42,11 +42,13 @@ const mobileCtx = read('mobile/app/src/main/java/com/xiaoyu/agent/mobile/Context
 const mobileMain = read('mobile/app/src/main/java/com/xiaoyu/agent/mobile/LocalChatActivity.java');
 
 /* 注入验证钩子：XY_CTX_INJECT_BREAK=1 时把 desktop 子路轮首那行抹掉（模拟摘注入），
- * 门禁必须因此变红 —— 证明断言真的指着那一行，而不是全文件搜个词就绿。 */
-const subForAssert = BREAK ? sub.replace(/_subCtxLine = ctxLiveLine\(subSessionId, \{ model: _mName, estimate: _est0 \}\);/, '')
+ * 门禁必须因此变红 —— 证明断言真的指着那一行，而不是全文件搜个词就绿。
+ * 【#813 C6 升级】子路轮首由一行版 ctxLiveLine 升级为整段 ctxLiveText（见断言[3]），
+ * 注入钩子同步指新行：抹掉整段注入行后断言必须变红。 */
+const subForAssert = BREAK ? sub.replace(/_subCtxText = ctxLiveText\(subSessionId, \{ model: _subModelName, estimate: _est0 \}\);/, '')
   : sub;
 ok('注入验证钩子自证（摘掉轮首注入后字符串确实不在）',
-  BREAK ? !/_subCtxLine = ctxLiveLine\(subSessionId/.test(subForAssert) : /_subCtxLine = ctxLiveLine\(subSessionId/.test(subForAssert));
+  BREAK ? !/_subCtxText = ctxLiveText\(subSessionId/.test(subForAssert) : /_subCtxText = ctxLiveText\(subSessionId/.test(subForAssert));
 
 console.log('[1] 主路轮首：ctxLive 整段块 + 现算 estimate 传入');
 ok('contextMessage 把 _ctxLive 拼进返回数组末尾',
@@ -78,10 +80,12 @@ ok('回执记账：noteUsage(sessionId,{tokens:prompt_tokens}) + noteRealTokens 
   /noteUsage\(sessionId, \{ tokens: Number\(usage\.prompt_tokens \?\? 0\)/.test(agent)
   && /noteRealTokens\(realPrompt, est, sessionId\)/.test(agent));
 
-console.log('[3] 子路 desktop：轮首一行 + 工具后尾巴 + usage 记账');
-ok('子路轮首现算并挂进 systemPrompt 尾（_subCtxLine → systemPrompt +=）',
-  /_subCtxLine = ctxLiveLine\(subSessionId, \{ model: _mName, estimate: _est0 \}\)/.test(subForAssert)
-  && /_subCtxLine\) systemPrompt \+=/.test(subForAssert));
+console.log('[3] 子路 desktop（#813 C6 轮首整段）：轮首整段 + 工具后尾巴 + usage 记账');
+/* 【#813 C6】子路轮首升级整段 ctxLiveText（同主路 _ctxLive 口径，含水位/压缩日志/卡住警告），
+ * 工具尾巴仍一行版 ctxLiveLine（见下「子路工具后尾巴」断言，不许被整段挤掉）。 */
+ok('子路轮首整段现算并挂进 systemPrompt 尾（_subCtxText → systemPrompt +=）',
+  /_subCtxText = ctxLiveText\(subSessionId, \{ model: _subModelName, estimate: _est0 \}\)/.test(subForAssert)
+  && /_subCtxText\) systemPrompt \+=/.test(subForAssert));
 ok('子路轮首估算现算（estimateTokens 含 sysAnchor+设定+任务，键 subSessionId）',
   /estimateTokens\(\[\{ role: 'system', content: sysAnchor \}, \{ role: 'user', content: systemPrompt \+ cleanTask \}\]/.test(subForAssert));
 ok('子路工具后尾巴：挂进 _toolBody 进 tool 消息（不新加消息）',

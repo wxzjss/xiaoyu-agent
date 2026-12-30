@@ -8071,6 +8071,10 @@
 
   // src-ui/items.js
   var WINDOW = 40;
+  var FIRST_HUBS = 8;
+  var FIRST_SOFT_CAP = 160;
+  var FIRST_HARD_CAP = 240;
+  var FIRST_USERS = 3;
   function trimTurnsForLive(turns, opts = {}) {
     if (!Array.isArray(turns) || !turns.length) return turns;
     const _byTurn = Number.isInteger(opts && opts.liveTurnIndex) ? opts.liveTurnIndex : -1;
@@ -8671,11 +8675,11 @@
         const _cur = all[_i];
         const _next = all[_i + 1];
         if (_cur && _cur.role === "assistant" && (!_next || _next.role !== "assistant")) _hubs += 1;
-        if (_hubs > 3) {
+        if (_hubs > FIRST_HUBS) {
           _i += 1;
           break;
         }
-        if (all.length - _i >= 80) break;
+        if (all.length - _i >= FIRST_SOFT_CAP) break;
       }
       const _hubStart = _i < 0 ? 0 : _i;
       let _uSeen = 0;
@@ -8684,14 +8688,14 @@
         const _t = all[_j];
         if (_t && _t.role === "user") {
           _uSeen += 1;
-          if (_uSeen >= 3) {
+          if (_uSeen >= FIRST_USERS) {
             _uStart = _j;
             break;
           }
         }
       }
       start = Math.max(0, Math.min(_hubStart, _uStart));
-      if (all.length - start > 120) start = all.length - 120;
+      if (all.length - start > FIRST_HARD_CAP) start = all.length - FIRST_HARD_CAP;
       let _csumIdx = -1;
       for (let _j = 0; _j < all.length; _j++) {
         if (all[_j] && all[_j].csum) {
@@ -8700,7 +8704,7 @@
         }
       }
       if (_csumIdx >= 0 && _csumIdx < start) {
-        start = Math.max(_csumIdx, all.length - 120, 0);
+        start = Math.max(_csumIdx, all.length - FIRST_HARD_CAP, 0);
       }
     }
     const items = [];
@@ -8861,16 +8865,21 @@
         break;
       }
     }
+    const _hiddenTurns = Math.max(0, start);
+    const _earlyHint = _hiddenTurns > 0 && !_archItems.length ? { kind: "note", key: "early-hint", earlyHint: true, text: "\u66F4\u65E9\u8FD8\u6709 " + _hiddenTurns + " \u6761\u5386\u53F2\u6CA1\u753B\u5B8C\uFF08\u5171 " + all.length + " \u6761\uFF09\uFF0C\u5F80\u4E0A\u6EDA\u52A0\u8F7D" } : null;
+    const _mergedItems = dedupeFileCards(_archItems.concat(_earlyHint ? [_earlyHint] : [], applySteerSplits(items), pend, live, noteItems));
     return {
       running,
       start,
       totalTurns: all.length,
+      hiddenTurns: _hiddenTurns,
       archSeg: _topArchSeg,
       archCount: _archItems.length,
       /* 【2026-11-11】历史这一份先过一道「插话劈段」：带 steerAt 的插话要把她那段话
        * 劈成两半、自己嵌在中间（见 applySteerSplits）。只对历史做 —— pend 是新发的
-       * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。 */
-      items: dedupeFileCards(_archItems.concat(applySteerSplits(items), pend, live, noteItems))
+       * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。
+       * 【#814】_mergedItems 已在上方拼好（含 early-hint 行），这里直接用它。 */
+      items: _mergedItems
     };
   }
 

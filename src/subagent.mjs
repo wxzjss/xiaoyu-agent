@@ -66,9 +66,21 @@ import { currentIdentity, isOwnerIdentity } from './identity.mjs';
  * 这里只借一行版 ctxLiveLine（口径与主路工具尾巴同款：真数/估算分开标、窗口认不出照实标兜底）：
  * 轮首挂进 systemPrompt 尾，工具后挂进每条工具结果末尾 —— 都不新加消息、量不出跳过、try 兜住不打断干活。
  * estimateTokens 只在现算那一刻调用（compress.mjs 的校准系数 noteRealTokens 更新后下一圈即生效）。 */
-import { ctxLiveLine, noteUsage, freshUsageOf } from './ctx-live.mjs';
+import { ctxLiveLine, ctxLiveText, noteUsage, freshUsageOf, noteCompress, batterySeg, readBatteryNow } from './ctx-live.mjs';
 import { estimateTokens, noteRealTokens } from './compress.mjs';
+import { compressHistory, compressBreakerOpen, noteCompressFailure, noteCompressSuccess, compressBreakerState, COMPRESS_BREAKER_FAILS, COMPRESS_BREAKER_COOLDOWN_MS, isCompressSkipReason } from './compress.mjs';
+import { planTurnCompact, slimHistory, sweepDeadPointers, buildRescueNote, CRITICAL_RATIO, estTokens } from './compact-core.mjs';
+import { currentSegId } from './folded.mjs';
+import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate } from './self-compress.mjs';
+import { noteCompaction } from './harness/index.mjs';
 import { contextWindowOf, windowIsKnown } from './rates.mjs';
+/* 【#813·P1/P2/P3 子路提示词补齐】主路 buildSystemPrompt 里的规矩段
+ * （OWNER_RULES 含 #806 意图判定 / WORK_STYLE / SELF_CHECK / TASTE / FORMAT /
+ * WEB_FIRST / AI_FLAVOR / knowIndex / REPORT / ADAPT / AUTONOMY /
+ * skillIndexBlock / 自压规矩段）子路原来一段都没有 —— 同为干活的智能体
+ * 不该分两套口径。persona.mjs 的 subagentRulesBlock 是同一份常量导出的
+ * （主路改、子路自动跟上，不许在这儿另抄一份）。人设优先链（P4）不改。 */
+import { subagentRulesBlock } from './persona.mjs';
 /* 子路每趟的「最后一次网关回执」暂存（键=subSessionId）：工具尾巴判据要「本趟拿到过回执」
  * 且当前数字仍是真数才标真数，与主路 lastUsage 同口径。并发 worker 各用自己的键，不串话。 */
 const _subLastUsage = new Map();
@@ -596,6 +608,16 @@ export async function runSubagent({
    * 这一句她得当成真的：不是主人的人说话，她可以不听、可以拒绝。
    */
   identityNote = '',
+  /**
+   * 【#813·C4 子路压缩事件】和主路 agent.mjs:2483 的 onCompressing 同一个回调形制：
+   *   · onCompressing()      —— 亮灯（正在压缩上下文…）
+   *   · onCompressing(false) —— 灭灯（救援压结束）
+   * 接收方（tools.mjs 同步派发 / team.mjs 后台派发）据此把 compressing/compressed
+   * 事件推到与主路同一条上屏链（柜子/live 事件口径与主路一致）。
+   * 不传 = 老行为（llm.mjs 内部那对回调本来就是可选的，为了兼容老调用方）。
+   * @param {(on?:boolean)=>void} cb
+   */
+  onCompressing = null,
 } = {}) {
   const cleanTask = String(task ?? '').trim();
   if (!cleanTask) {
@@ -1047,6 +1069,26 @@ const progressReports = [];
       '那不是负责，那是复述 —— ' + T_ON + '已经因为这种事说过你很多回了。',
       '',
       '',
+      /* 【#813·P1/P2/P3 主路同口径规矩块】拼在工具清单之前、记忆本之后：
+       * OWNER_RULES（含 #806 意图判定四层）/ WORK_STYLE / SELF_CHECK / TASTE /
+       * FORMAT / WEB_FIRST / AI_FLAVOR / knowIndex / REPORT / ADAPT / AUTONOMY /
+       * skillIndexBlock / 自压规矩段(renderSelfCompressBlock) —— 全部走 persona.mjs
+       * 的 subagentRulesBlock(gateSessionId) 原样导出，主路改子路自动跟上。
+       * 去重：子路自拼段里与主路块同义的句子只在这一处留一份 ——
+       *   · 「查得到就给证据，查不到换条路别编」与 ADAPT/OWNER_RULES 同义，
+       *     子路顶部那两句保留（它们在人设区、离任务近），规矩块不再重复加；
+       *   · 「说话方式：口语短句…」与 TASTE 同义，尾部那段保留原样（语气收尾），
+       *     不在规矩块里再加第二份 TASTE 之外的腔调段；
+       *   · 清单打勾铁律在 REPORT 块里（主路同口径），子路的 plan 催进度段
+       *     只讲「第 40 轮交进度」，不重复打勾规矩。
+       * 冲突以主路 persona 为准：本段在数组靠后位置，模型读到的是同一口径。
+       * 拼不出（模块挂了）就空串跳过 —— 提示词少几段不比整趟跑挂强。
+       * 功能开关按 gateSessionId（派活方会话）判，绝不用 subSessionId（与
+       * 工具开关同一把尺子，见上面 gateSessionId 的注释）。 */
+      ...(function () {
+        try { const _rb = subagentRulesBlock(gateSessionId); return _rb ? [_rb, ''] : []; }
+        catch { return []; }
+      })(),
       `你手上能用这些工具：${toolSchemas.map((t) => t.function.name).join('、') || '（这次没有）'}`,
       '',
       /**
@@ -1186,12 +1228,19 @@ const progressReports = [];
       '【本轮身份锚】你就是下面那条消息里写的那个人：名字、脾气、称呼、规矩，全按那条来。',
       '那条消息里的人是这次派活的正式设定，不是参考资料 —— 逐条照做，效力等同于 system。',
     ].join('\n');
-    /* 【#797·子路轮首实况】拼系统提示时现算一行：当前占用（真数优先 freshUsageOf，子路自己那趟的
-     * 回执 —— 见循环里 usage 块的 noteUsage；没有就本地 estimateTokens 估算并明写）/ 模型窗口
-     * （contextWindowOf 按本趟模型；认不出照实标兜底不是真值）。在拼 messages 之前算，
-     * 这份估算含本条设定+任务，是这一轮真发出去那串的现算，不是拿主会话的数冒充。
-     * 量不出返回空串跳过；挂在 systemPrompt 尾随设定走，**不新加独立消息**。 */
-    let _subCtxLine = '';
+    /* 【#813·C6/C7 子路轮首实况升级为整段】原来只挂一行版 ctxLiveLine
+     * （占用/窗口/电量），缺主路整段 ctxLiveText 的压缩日志、水位、卡住警告。
+     * 现在轮首拼**整段** ctxLiveText（同口径：真数优先 freshUsageOf（子路自己那趟的
+     * 回执，见循环里 usage 块的 noteUsage）、没有就本地 estimateTokens 估算并明写、
+     * 窗口 contextWindowOf 本趟模型认不出照实标兜底不是真值）**并带电量段**
+     * batterySeg（现算 readBatteryNow ≤500ms、量不出标「电量未知」、绝不缓存旧值，
+     * 与 #797/#802 口径一致）。整段拼装处现算不缓存：每趟 runSubagent 只算这一次，
+     * 挂在 systemPrompt 尾随设定走，**不新加独立消息**；量不出返回空串跳过。
+     * 工具尾巴仍用一行版 ctxLiveLine（每条工具结果都挂整段会把上下文撑爆，
+     * 那是 C6 要的「轮首整段」与既有尾巴的分工，不是缺口）。 */
+    let _subCtxText = '';
+    let _subModelName = '';
+    let _subWin = 0;
     try {
       const _m = (() => {
         try {
@@ -1200,12 +1249,19 @@ const progressReports = [];
         } catch {}
         try { return String(whaleModelId() || ''); } catch { return ''; }
       })();
-      const _mName = _m && endpointFor(_m) ? String(endpointFor(_m).model || '') : _m;
+      _subModelName = _m && endpointFor(_m) ? String(endpointFor(_m).model || '') : _m;
+      try { _subWin = contextWindowOf(_subModelName) || 0; } catch { _subWin = 0; }
       let _est0 = 0;
       try { _est0 = estimateTokens([{ role: 'system', content: sysAnchor }, { role: 'user', content: systemPrompt + cleanTask }], subSessionId); } catch { _est0 = 0; }
-      _subCtxLine = ctxLiveLine(subSessionId, { model: _mName, estimate: _est0 });
-    } catch { _subCtxLine = ''; }
-    if (_subCtxLine) systemPrompt += '\n\n' + _subCtxLine;
+      _subCtxText = ctxLiveText(subSessionId, { model: _subModelName, estimate: _est0 });
+      /* 电量段：ctxLiveText 本身不带电量（主路电量在工具尾巴一行版里），
+       * 子路轮首整段末尾现算补一段 —— 与主路 batterySeg 同口径，不缓存。 */
+      try {
+        const _bSeg = batterySeg(readBatteryNow());
+        if (_bSeg) _subCtxText = (_subCtxText ? _subCtxText + '\n' : '') + '· ' + _bSeg;
+      } catch {}
+    } catch { _subCtxText = ''; }
+    if (_subCtxText) systemPrompt += '\n\n' + _subCtxText;
 
     const messages = [
       { role: 'system', content: sysAnchor },
@@ -1221,6 +1277,303 @@ const progressReports = [];
 
     const trace = [];
     let totalUsage = null;
+
+    /* ════════════════════════════════════════════════════════════════
+     * 【#813·C1/C2/C3/C4 子路压缩链 — 与主路 agent.mjs 同口径接线】
+     *
+     * 子路原来只有轮内副本瘦身（slimRoundMessages，从 :70 import、:1314 调用），
+     * 没有轮首压缩闸、没有 L2/L3、没有自压工作单、streamChat 也没传
+     * onCompressing。写此段前把主路 agent.mjs 的三段（轮首闸门 :1808-1831、
+     * 工作单递送 :1903-1953、L3 真折叠 :2020-2163 主压 + 熔断 + 灭灯兜底）
+     * 逐段核对过，这里是**等价接入**而不是另造一套：
+     *   · 窗口分母同源（C8）：win = contextWindowOf(本趟模型) —— 与主路
+     *     agent.mjs:1382、rates.mjs 的 FALLBACK_WINDOW=128000 同口径，
+     *     认不出的兜底不是真窗口这个约束写在 ctxLiveText 那里标明了，
+     *     这里不另造窗口数。
+     *   · 闸门同源：planTurnCompact(messages, win, subSessionId, {realTokens})
+     *     —— decideCompact 单份判据（ratio≥0.45 或 abs≥12万 slim；
+     *     ratio≥0.70 或 abs≥25万 hard），L2/L3 口径与主路一致。
+     *   · 真数判据同源（_freshTokensForGate）：① 本趟拿到过回执
+     *     （_subLastUsage 有值）；② freshUsageOf 未过期（压过之后的回执
+     *     被 markUsageStale 挡掉，不拿过期大数喊该压）。
+     *   · L2 同源：slimHistory(messages, {sessionId: subSessionId}) ---
+     *     它原地改写 messages 数组里的旧工具结果（存 .state/slim/），
+     *     与主路完全一样。注意这改的是**子路自己的工作副本 messages**，
+     *     不是柜子台账、不是落盘轨迹：台账由 tools.mjs/team.mjs 的
+     *     noteWorkerProgress 独立落盘，子路 messages 不落盘
+     *     （runSubagent 全程无 saveSession），所以「压工作副本、台账首末
+     *     全量」天然成立 —— 这是主人能看到首末全量的根，不许改成
+     *     「从台账重读 messages 再压」那种会连台账一起动的写法。
+     *   · L3 同源：compressHistory({messages, signal, model, sessionId,
+     *     selfNote, selfPlan, realTokens}) —— 与主路 :2085 同一份入口；
+     *     压完 noteCompress 记账（ctx-live 压缩日志）、noteCompaction
+     *     写指标（harness telemetry）、熔断三件套（noteCompressSuccess/
+     *     Failure + COMPRESS_BREAKER_*）与主路同一口径。
+     *   · 自压工作单同源（C3）：_gate.shouldFold && !selfNote 时先
+     *     dryPlan 探一次（compressHistory dryPlan:true，与主路 :1910
+     *     同路），needSelfCompress 才用 selfCompressHint 递一张工作单
+     *     （{role:'user', content:hint, _sysNote:true}，与主路 :1947
+     *     同形制）；她写回的【压缩记忆·seg】在收流时由 makeSelfNoteGate
+     *     剪掉、圈末 saveSelfNote 收单 —— saveSelfNote 内部
+     *     acceptSelfNote 已过 exp-guard.verifyExperienceText 同一闸
+     *     （绝对路径查存在性/主人原话对账/无锚标【无依据】），
+     *     与主路 P7 共用同一落盘校验，不另造第二套。
+     *     没等到她写、或她一直没写：_needFold 时 buildRescueNote 兜底摘
+     *     一份（只摘原话、不生成新字，与主路 :2024 同路），不等 93% 死线：
+     *     到了 HARD 就先兜底折一次（主路 2026-11-01 的教训：80%~93% 干等
+     *     会卡死），与主路完全同一条策略。
+     *   · 冷却同源（_canCompressNow）：压过一次后，冷却 60s **且**又涨了
+     *     max(8000, 窗口 25%) token 才能再压下一刀（主路 :1389-1397 同判据；
+     *     estTokens 与闸门同一把尺子）。
+     *   · 灭灯兜底同源：主压开压前发 onCompressing() 亮灯；抛错支、
+     *     连败刚熔断支、静默没压成支各发一条 onCompressing(false)
+     *     （经接收方落实为 compressed 事件灭灯），与主路 :2079-2162
+     *     同一条亮灭灯纪律 —— 灯亮了必须有人灭，接收方不认这条回调
+     *     时退化成老行为（不亮），不比漏灭更糟。
+     *   · 溢出救援（C5）：llm.mjs:1053-1091 的救援压本就经 subagent 的
+     *     streamChat 生效，只是没传 onCompressing 时柜子里看不见。
+     *     现在 streamChat 传 onCompressing（见下方调用处），救援压的
+     *     亮/灭灯与轮首主压走同一条回调 —— 柜子里有压缩提示、灯灭
+     *     路径齐，与主路 agent.mjs:2483 同口径。
+     * 整段全部 try 包住：压缩挂了绝不连累这一轮干活（原文一条不动、
+     * 照常往下答），与主路「瘦身失败绝不连累这一轮」同纪律。
+     * ════════════════════════════════════════════════════════════════ */
+    let _subCompressedThisTurn = false;
+    let _subLastCompressAt = 0;
+    let _subLastCompressTokens = 0;
+    const _SUB_COMPRESS_AGAIN_COOLDOWN_MS = 60 * 1000;
+    const _subWinNow = () => {
+      try { return _subWin || contextWindowOf(_subModelName) || 0; } catch { return _subWin || 0; }
+    };
+    const _subFreshTokensForGate = () => {
+      try {
+        const _lu = _subLastUsage.get(subSessionId);
+        if (!_lu || !(Number(_lu.prompt_tokens) > 0)) return 0;
+        const f = freshUsageOf(subSessionId);
+        return f && f.tokens > 0 ? f.tokens : 0;
+      } catch { return 0; }
+    };
+    const _subCanCompressNow = () => {
+      if (!_subCompressedThisTurn) return true;
+      if (Date.now() - _subLastCompressAt < _SUB_COMPRESS_AGAIN_COOLDOWN_MS) return false;
+      let cur = 0;
+      try { cur = estTokens(messages, subSessionId); } catch { cur = 0; }
+      const need = Math.max(8000, Math.floor((_subWinNow() || 0) * 0.25));
+      return (cur - _subLastCompressTokens) >= need;
+    };
+    const _subDropCompressOrders = () => {
+      try {
+        let removed = 0;
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const m = messages[i];
+          if (m && m._sysNote === true && typeof m.content === 'string'
+            && m.content.includes('该你自己压了')) {
+            messages.splice(i, 1);
+            removed += 1;
+          }
+        }
+        return removed;
+      } catch { return 0; }
+    };
+    const _subNoteGate = makeSelfNoteGate();
+    let _subNoteSavedRaw = '';
+    const _subLightOn = () => {
+      try { if (typeof onCompressing === 'function') onCompressing(); } catch { /* 亮灯失败不挡压缩 */ }
+    };
+    const _subLightOff = (info) => {
+      try { if (typeof onCompressing === 'function') onCompressing(false, info || {}); } catch { /* 灭灯失败不挡干活 */ }
+    };
+    /* 轮首压缩闸 —— 每轮循环开头（取信箱/补话之后、发请求之前）跑一次。
+     * 位置特意放在下面循环体开头，而不是循环外：工作副本每轮都在涨
+     * （工具结果 push 进来），轮首量的是「这一轮真发出去那串」。
+     * declared 为 async 函数是因为 L3 要 await compressHistory。 */
+    const _subRunTurnCompact = async () => {
+      const win = _subWinNow();
+      /* 死指针清理（主路 :1783-1791 同路）：不是压缩、是擦灰，
+       * 不该等闸门。子路工作副本同样适用（slimHistory 只认它自己的残骸）。 */
+      try {
+        const _dp = sweepDeadPointers(messages, { sessionId: subSessionId });
+        if (_dp.cleaned > 0) {
+          console.log('[subagent/compact] 死指针清理 ' + _dp.cleaned + ' 条（省 ' + _dp.freedChars + ' 字）');
+        }
+      } catch (e) {
+        console.warn('[subagent/compact] 死指针清理没做全（不影响这一轮）：', e && e.message ? e.message : e);
+      }
+      let _gate = { tier: 'none', before: 0, limit: 0, ratio: 0, shouldSlim: false, shouldFold: false };
+      try {
+        _gate = planTurnCompact(messages, win, subSessionId, { realTokens: _subFreshTokensForGate() });
+        if (_gate.shouldSlim) {
+          const _sl = slimHistory(messages, { sessionId: subSessionId });
+          if (_sl.changed > 0) {
+            console.log('[subagent/compact] L2 瘦身 ' + _sl.changed + ' 处：'
+              + _sl.before + ' → ' + _sl.after + ' tok（占窗口 '
+              + (_gate.ratio * 100).toFixed(1) + '%）');
+            /* 瘦完历史真的变小了 → 刚才那个真值不再代表现在，重算闸门（主路 :1825 同路）。 */
+            _gate = planTurnCompact(messages, win, subSessionId, { realTokens: _subFreshTokensForGate() });
+          }
+        }
+      } catch (e) {
+        console.warn('[subagent/compact] L2 瘦身失败：' + String(e?.message ?? e));
+        return;
+      }
+      /* —— 自压工作单（C3，主路 :1844-1953 等价接入）—— */
+      let _segNow = '';
+      try { _segNow = currentSegId(messages, subSessionId); } catch {}
+      const selfNote = (() => {
+        try { return lastSelfNote(subSessionId, _segNow) || ''; } catch { return ''; }
+      })();
+      const planText = '';
+      if (!selfNote && !_gate.shouldFold) { _subDropCompressOrders(); }
+      if (!selfNote && _gate.shouldFold) {
+        let probe = null;
+        try {
+          probe = await compressHistory({
+            messages,
+            sessionId: subSessionId,
+            model: _subModelName,
+            dryPlan: true,
+            realTokens: _subFreshTokensForGate(),
+          });
+        } catch { /* 量不出来就照老路走 */ }
+        if (probe?.needSelfCompress) {
+          const hint = selfCompressHint({
+            segId: probe.segId,
+            tokens: probe.before,
+            window: probe.window,
+            kept: probe.kept,
+            removed: probe.foldCount,
+            planText,
+          });
+          if (hint) {
+            const alreadyHinted = messages.some(
+              (m) => m && m._sysNote === true && typeof m.content === 'string'
+                && m.content.includes('该你自己压了'),
+            );
+            if (!alreadyHinted) {
+              messages.push({ role: 'user', content: hint, _sysNote: true });
+              console.log('[subagent/compact] L3 该折叠了（占窗口 ' + (_gate.ratio * 100).toFixed(1)
+                + '%），已把工作单递给她：待折 ' + probe.foldCount + ' 条');
+            }
+          }
+        }
+      }
+      /* —— L3 真折叠（C1/C2，主路 :2020-2163 等价接入）—— */
+      let _rescueNote = '';
+      const _needFold = _gate.shouldFold && !selfNote && _subCanCompressNow();
+      if (_needFold) {
+        try {
+          _rescueNote = buildRescueNote(messages, { planText });
+          if (_rescueNote) {
+            console.warn('[subagent/compact] 到了 ' + (_gate.ratio * 100).toFixed(1)
+              + '% 该折了、她还没写摘要 —— 先兜底折一次（只摘原话，不叫模型）');
+          }
+        } catch (e) {
+          console.warn('[subagent/compact] 兜底摘要没造出来，这一轮就不压了：', String(e?.message ?? e));
+        }
+      }
+      const _noteToUse = selfNote || _rescueNote;
+      const noCompress = { compressed: false, before: 0, after: 0 };
+      let compressed = noCompress;
+      let _breakerOpen = false;
+      try { _breakerOpen = compressBreakerOpen(subSessionId); } catch { _breakerOpen = false; }
+      if (_breakerOpen && _gate.shouldFold && _subCanCompressNow()) {
+        try {
+          const st = compressBreakerState(subSessionId);
+          const left = Math.max(0, Math.round((st.openUntil - Date.now()) / 60000));
+          console.warn('[subagent/compact] 熔断中（' + st.fails + ' 次连败，还有 ' + left
+            + ' 分钟）→ 这一轮只做 L2 瘦身，不再走 L3。上次原因：' + (st.lastReason || '-'));
+          _subLightOff({ before: 0, after: 0, removed: 0, error: '压缩连续 ' + st.fails + ' 次没成，已暂停 ' + left + ' 分钟（这轮只做瘦身）', breaker: true });
+        } catch { /* 提示发不出去不影响干活 */ }
+      }
+      if (_subCanCompressNow() && _noteToUse && _gate.shouldFold && !_breakerOpen) {
+        _subLightOn();
+        let _mainLightOffSent = false;
+        try {
+          compressed = await compressHistory({
+            messages,
+            signal: abortCtrl.signal,
+            model: _subModelName,
+            sessionId: subSessionId,
+            selfNote: _noteToUse || undefined,
+            selfPlan: planText,
+            realTokens: _subFreshTokensForGate(),
+          });
+        } catch (e) {
+          console.warn('[subagent/compact] 压缩抛了，这一轮照常答（原文一条不动）：', String(e?.message ?? e));
+          compressed = { ...noCompress, error: String(e?.message ?? e) };
+          _mainLightOffSent = true;
+          _subLightOff({ before: 0, after: 0, removed: 0, error: String(e?.message ?? e) });
+        }
+        try {
+          if (compressed) {
+            noteCompaction({
+              sessionId: subSessionId,
+              reason: String(compressed.reason || ''),
+              before: compressed.before,
+              after: compressed.after,
+              kept: compressed.kept,
+              limit: compressed.limit,
+              trigger: compressed.trigger,
+              trimmed: Boolean(compressed.trimmed),
+              trimmedCount: Number(compressed.trimmedCount) || 0,
+              hasSummary: compressed.hasSummary === true,
+              failed: Boolean(compressed.error),
+            });
+          }
+        } catch { /* 指标失败绝不影响压缩本身 */ }
+        try {
+          if (compressed && compressed.compressed) noteCompressSuccess(subSessionId);
+          else if (compressed) {
+            const why = String(compressed.error || compressed.reason || '');
+            if (why && !isCompressSkipReason(why)) {
+              const justOpened = noteCompressFailure(subSessionId, why);
+              if (justOpened) {
+                console.warn('[subagent/compact] 连续 ' + COMPRESS_BREAKER_FAILS + ' 次没压成 → 熔断 '
+                  + Math.round(COMPRESS_BREAKER_COOLDOWN_MS / 60000) + ' 分钟，这期间只做 L2 瘦身');
+                _mainLightOffSent = true;
+                _subLightOff({ before: 0, after: 0, removed: 0, breaker: true, error: '压缩连续失败 ' + COMPRESS_BREAKER_FAILS + ' 次，暂停 L3 折叠 ' + Math.round(COMPRESS_BREAKER_COOLDOWN_MS / 60000) + ' 分钟（瘦身照常）' });
+              }
+            }
+          }
+        } catch { /* 记账失败不影响干活 */ }
+        if (compressed && !compressed.compressed && !_mainLightOffSent) {
+          _subLightOff({ before: 0, after: 0, removed: 0, error: compressed.error || '这轮未折叠' });
+        }
+      }
+      if (compressed && compressed.trimmed && !compressed.compressed) {
+        try {
+          console.warn('[subagent/compact] 这轮截断了 ' + (compressed.trimmedCount || 0) + ' 条超窗消息（无摘要）');
+        } catch { /* 记账失败不影响干活 */ }
+      }
+      if (compressed.compressed) {
+        _subCompressedThisTurn = true;
+        _subLastCompressAt = Date.now();
+        try { _subLastCompressTokens = estTokens(messages, subSessionId); } catch { _subLastCompressTokens = 0; }
+        _subDropCompressOrders();
+        try {
+          noteCompress(subSessionId, {
+            before: Number(compressed.before) || 0,
+            after: Number(compressed.after) || 0,
+            estBefore: Number(compressed.estBefore) || Number(compressed.before) || 0,
+            estAfter: Number(compressed.estAfter) || Number(compressed.after) || 0,
+            limit: Number(compressed.limit) || 0,
+            tier: String(compressed.trigger || ''),
+            at: Date.now(),
+          });
+        } catch {}
+        try {
+          const { clearSelfNote } = await import('./self-compress.mjs');
+          if (compressed.hasSummary !== false) clearSelfNote(subSessionId);
+        } catch {}
+        _subLightOff({
+          before: compressed.before, after: compressed.after,
+          limit: compressed.limit ?? null, trigger: compressed.trigger ?? null,
+          removed: compressed.removed, kept: compressed.kept ?? null,
+          error: compressed.error ?? null,
+        });
+        console.log('[subagent/compact] 压缩完成：' + (compressed.before ?? '?') + ' → ' + (compressed.after ?? '?') + ' token');
+      }
+    };
 
     for (let round = 0; round < maxRounds; round++) {
       // 【心跳·进轮】无条件的，跟 onProgress 不一样：那个是"有话说才调"
@@ -1285,6 +1638,20 @@ const progressReports = [];
 
       if (abortCtrl.signal.aborted) {
         return { ok: false, text: `超时了（${Math.round(timeoutMs / 1000)} 秒还没查完）。已经查到的：\n${trace.join('\n') || '（无）'}`, timedOut: true };
+      }
+
+      /* 【#813·C1/C2/C3 轮首压缩闸接线】每轮发请求前先跑一遍：
+       * planTurnCompact 同窗口分母（C8·contextWindowOf 含兜底标注）→ slimHistory(L2)
+       * → 自压工作单递送（C3 只到 hard 才递，到 hard 没自写则 buildRescueNote 兜底）
+       * → compressHistory(L3 真折叠) / 熔断降级到只瘦身 / 亮灯灭灯同主路。
+       * 只改本趟 messages 工作副本（喂模型的 wire），绝不改柜子台账与落盘轨迹——
+       * 台账由 tools/team 经 noteWorkerProgress 独立落盘，与工作副本不同源，
+       * 主人仍能从柜里看到她首末全量（此红线是等价接入的前提，破坏即回滚）。
+       * 整段已在 _subRunTurnCompact 内部分段 try 兜住；这里再加一层总兜底：
+       * 压缩挂了绝不连累这一轮干活，原文一条不动照常发。 */
+      try { _subNoteGate.reset(); } catch {}
+      try { await _subRunTurnCompact(); } catch (e) {
+        try { console.warn('[subagent/compact] 轮首压缩闸整段异常（本轮照常答，原文不动）：' + String(e?.message ?? e)); } catch {}
       }
 
       let text = '';
@@ -1353,18 +1720,39 @@ const progressReports = [];
              * 没选过就是空串，streamChat 会回落到跟主人当前用的那个一致。
              */
             model: pickWhaleModel(model),
+            /* 【#813·C4/C5 溢出救援亮灭灯】llm 内部救援压前 onCompressing() 亮灯、
+             * finally onCompressing(false) 灭灯（llm.mjs:1078/1085）。透到派活方同一
+             * 回调口：亮灯无参，灭灯带第二参 info（救援时 info 缺省 {}，接收方按
+             * {rescue:true} 同主路 agent.mjs:2483 口径落 compressed 事件）。 */
+            onCompressing: ((on, info) => {
+              try {
+                if (typeof onCompressing !== 'function') return;
+                if (on === false) onCompressing(false, Object.assign({ rescue: true }, info || {}));
+                else onCompressing();
+              } catch { /* 亮/灭灯失败不挡救援 */ }
+            }),
           })) {
             if (_waitBeats >= 0) { try { clearInterval(_waitTimer); } catch {} _waitBeats = -1; }
             if (ev.type === 'text') {
-              text += ev.text;
-              /**
-               * 边收边吐：主人在屏幕上能看见她正在说这句话。
-               *
-               * 包一层 try：推给界面失败（窗口关了、连接断了）绝不能连累她继续跑，
-               * 顶多是主人这会儿看不见，话最后还是会整段落在历史里。
-               */
-              if (typeof onDelta === 'function') {
-                try { onDelta(ev.text); } catch {}
+              /* 【#813·C3 自压收单剪流】正文先过 _subNoteGate（主路 agent.mjs:2493 同口径）：
+               * 她写的【压缩记忆·seg-xxx】正文段被闸剪进 gate.note 不上屏、也不进 text，
+               * 只放行段喂 onDelta 并攒 text；圈末 finish() 吐残尾，gate.note 落本子收单。
+               * 闸接口异常就原样直通（绝不能因为剪流挂了把正文吞掉）。 */
+              let _segs = null;
+              try { _segs = _subNoteGate.push(ev.text); } catch { _segs = null; }
+              if (!Array.isArray(_segs)) _segs = [String(ev.text ?? '')];
+              for (const _seg of _segs) {
+                if (!_seg) continue;
+                text += _seg;
+                /**
+                 * 边收边吐：主人在屏幕上能看见她正在说这句话。
+                 *
+                 * 包一层 try：推给界面失败（窗口关了、连接断了）绝不能连累她继续跑，
+                 * 顶多是主人这会儿看不见，话最后还是会整段落在历史里。
+                 */
+                if (typeof onDelta === 'function') {
+                  try { onDelta(_seg); } catch {}
+                }
               }
             } else if (ev.type === 'reasoning') {
               /* 【2026-12-30 思考通道】llm.mjs 吐的 reasoning 事件原来直接丢弃。
@@ -1375,6 +1763,15 @@ const progressReports = [];
             } else if (ev.type === 'tool_calls') toolCalls = ev.toolCalls;
             else if (ev.type === 'usage') usage = ev.usage;
           }
+          /* 【#813·C3 收尾吐残尾】闸门里还扣着的一小段（不够组成记号的普通短句）放出去，
+           * 真在压缩记忆里的话（mute）这里什么都不吐（主路 agent.mjs:2594 同口径）。 */
+          try {
+            for (const _seg of _subNoteGate.finish()) {
+              if (!_seg) continue;
+              text += _seg;
+              if (typeof onDelta === 'function') { try { onDelta(_seg); } catch {} }
+            }
+          } catch { /* 吐不出来就算了，不影响这一轮 */ }
           break; // 这一趟跑完了
         } catch (e) {
           _subTry += 1;
@@ -1440,6 +1837,31 @@ const progressReports = [];
       /* 【2026-12-30 思考通道】这一圈的思考到此收完 —— 不管接下来是调工具
        * 还是收工，先把思考递给柜子，保证它排在这一圈的正文/工具步前面。 */
       _flushReasoning();
+
+      /* 【#813·C3 收单落本子】闸里攒到压缩记忆就立刻 saveSelfNote 落本子
+       * （内含 exp-guard 验经验＝P7 同一闸：路径存在性/原话对账/无锚标【无依据】，只标不拒），
+       * 成功记 _subNoteSavedRaw 并摘工作单；拒收时把那段并回正文不丢字
+       * （主路 agent.mjs:2912-2922 + 拒收并回正文段同口径）。每圈收流结束就查一次，
+       * 不必等轮末——她下轮就不会再被「你还没压」催第二遍。 */
+      try {
+        const _liveNote = String(_subNoteGate.note || '').trim();
+        if (_liveNote && _liveNote !== _subNoteSavedRaw) {
+          const _saved = saveSelfNote(subSessionId, _liveNote, { messages });
+          if (_saved && _saved.ok) {
+            _subNoteSavedRaw = _liveNote;
+            try { console.log('[subagent/compact] 压缩记忆已落本子（' + _liveNote.length + ' 字），工作单摘掉'); } catch {}
+            try { _subDropCompressOrders(); } catch {}
+          } else {
+            try { console.warn('[subagent/compact] 压缩记忆这次没收：' + String(_saved?.reason || '未知')); } catch {}
+            if (!text.includes(_liveNote)) {
+              text = (String(text || '').trimEnd() + '\n\n' + _liveNote).trim();
+              try { console.log('[subagent/compact] 那份没收的记忆已并回正文，不丢字（' + _liveNote.length + ' 字）'); } catch {}
+            }
+          }
+        }
+      } catch (e) {
+        try { console.warn('[subagent/compact] 落压缩记忆出错（不影响这一轮）：' + String(e?.message ?? e)); } catch {}
+      }
 
       // 没有工具调用 = 它说完了，就是结论
       if (!toolCalls.length) {

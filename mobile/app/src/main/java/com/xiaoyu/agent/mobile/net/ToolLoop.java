@@ -703,6 +703,8 @@ public final class ToolLoop {
                 ApiProtocol.noteOk(breakerId(), proto);
                 return text;
             } catch (CancelledException | StreamDroppedException e) {
+                /* 【#815】读流时 progress 为 null 已在交付点守卫（非流式整包 / 流式各一处），
+                 * 子路传 null 不再 NPE 掐断整轮。 */
                 /* 取消照抛；断流（已吐字或首字前两种形态都在 readStream 里分流）：
                  * 首字前且未吐字的由 readStream 转成 HttpStatusException(0) 走切换分支，
                  * 到这里的一律是真断流——交给 run() 续写循环，绝不切协议。 */
@@ -835,7 +837,9 @@ public final class ToolLoop {
                     /* 非流式整包同样可能带 JSON null 字段——入 outCalls 前归一（1.1.71） */
                     if (c != null && normalizeCall(c)) outCalls.put(c);
                 }
-                if (!text.isEmpty()) progress.onText(text);
+                /* 【#815】progress 可为 null（子 Agent 老路传 null 只读末正文）；空守卫防该路 NPE 掐断整轮。
+                 * 主路传的 progress 非 null，行为不变。 */
+                if (!text.isEmpty() && progress != null) progress.onText(text);
                 return text;
             }
             return "";
@@ -870,7 +874,8 @@ public final class ToolLoop {
                                 String part = textOf(delta, "content");
                                 if (!part.isEmpty()) {
                                     content.append(part);
-                                    progress.onText(content);
+                                    /* 【#815】progress 可为 null 时只攒 content 不抛（见非流式整包处同段注释） */
+                                    if (progress != null) progress.onText(content);
                                 }
 
                                 JSONArray tc = delta == null ? null : delta.optJSONArray("tool_calls");

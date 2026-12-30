@@ -193,10 +193,15 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
      * 每段在 server 侧封顶 20000 字（见 server.mjs steps 段），超了带「已截断」标。
      * 【作用域】必须声明在 try 块外：收尾冲刷在 try/catch 之外调它，块内 const 出块不可见。 */
     let __saidBuf = '';
+    /* 【#813·V5 delta 直落台账】冲刷时除推 live 事件外，同段同口径写台账 kind:'delta'——
+     * 收尾补摘（server.mjs 从 liveLogs 摘）只作兜底，不再是唯一来源。 */
     const __flushSaid = () => {
       const __t = String(__saidBuf || '');
       __saidBuf = '';
-      if (__t.trim()) { try { pushEv('delta', __t); } catch {} }
+      if (__t.trim()) {
+        try { pushEv('delta', __t); } catch {}
+        try { noteWorkerProgress(sid, key, __t, { kind: 'delta' }); } catch {}
+      }
     };
     try {
       const { runSubagent } = await import('./subagent.mjs');
@@ -248,9 +253,33 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
           try { __flushSaid(); } catch {}
           try {
             const __r = String(chunk || '');
-            if (__r.trim()) pushEv('think', __r.length > 20000 ? __r.slice(0, 20000) + '\n…（思考已截断）' : __r);
+            if (__r.trim()) {
+              const __clipped = __r.length > 20000 ? __r.slice(0, 20000) + '\n…（思考已截断）' : __r;
+              pushEv('think', __clipped);
+              /* 【#813·V5 think 直落台账】与 delta 同口径，台账 kind:'think'。 */
+              try { noteWorkerProgress(sid, key, __clipped, { kind: 'think' }); } catch {}
+            }
           } catch {}
         },
+        /* 【#813·C4/C5 后台路压缩事件】子路轮首主压 / llm 溢出救援的亮灭灯透到柜子：
+         * 亮灯推 worker step「压缩中」，灭灯推带数字的 compressed 步。形制与主路
+         * agent.mjs:2483 同口径（亮灯无参 / 灭灯 false+info），落柜走 appendLiveItem
+         * 的 step 分支（kind:'step' 带 text），历史快照同源（收尾补摘不动）。 */
+        onCompressing: ((on, info) => {
+          try {
+            if (on === false) {
+              const _i = info && typeof info === 'object' ? info : {};
+              const _what = _i.breaker
+                ? '压缩熔断中：' + String(_i.error || '')
+                : _i.before != null && _i.after != null && Number(_i.before) > 0
+                  ? '压缩完：' + _i.before + ' → ' + _i.after + ' token' + (_i.error ? '（' + _i.error + '）' : '')
+                  : '压缩结束' + (_i.error ? '：' + _i.error : '');
+              pushEv('step', _what);
+            } else {
+              pushEv('step', '压缩上下文中…');
+            }
+          } catch {}
+        }),
         onProgress: (line) => {
           try { __flushSaid(); } catch {}
           pushEv('step', line);

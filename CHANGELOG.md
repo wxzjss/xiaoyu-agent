@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.123（2026-12-30）
+
+双端同号 1.1.123（手机 versionCode 142）。收口 #813/#814/#815；本版定性：V4 裁定——`ask_subagent` 直返不进柜子（保留现状，不补柜面渲染）。
+
+- **桌面·子 Agent 子路补齐（#813）**：轮首压缩补 `planTurnCompact` 闸+自压收单+`onCompressing` 透传、同步两路补 `onDelta`/`onReasoning` 事件透传、整段拼装展开 `subagentRulesBlock` 十常量块（由函数体内搬模块级，内容逐字不变）、实时 delta/think 直落 kind 台账+压缩步（`src/persona.mjs`、`src/subagent.mjs`、`src/tools.mjs`、`src/team.mjs`、`src/task-mode.mjs`），新增门禁 `check-subagent-parity`。`src/server.mjs`、`src/llm.mjs`、`src/ctx-live.mjs` 本单未改。
+- **桌面·运行层同步与首屏窗口（#814）**：`log.bundle.js` 双写 `code/`+`public/`（`scripts/sync-live.mjs`、`scripts/check-worker-visibility.mjs` ⑥层），主历史首屏 8 柜/160 软兜底/240 硬上限+提示行（`src-ui/items.js`），`public/ui/log.bundle.js` 随 build 重建。
+- **手机·柜子与子步可见（#815）**：新增 `net/SubSteps.java`，改 `SubAgentTool.java`/`LocalChatActivity.java`/`ToolLoop.java`；探针 `mobile/docs/offline-checks/check_ui815.py` 入仓（在 `mobile/docs/` 下，不进 APK 打包源集）。
+- **生效边界**：运行层已 sync-live；正式实例内存需托盘退出重开才生效。手机版需重装本版 APK 至 1.1.123。
+
 ## 1.1.122（2026-12-30）
 
 双端同号 1.1.122（手机 versionCode 141）。积压收口 #785/#786 与本批 #792/#796/#797/#799/#800/#802/#804/#805/#806/#807。

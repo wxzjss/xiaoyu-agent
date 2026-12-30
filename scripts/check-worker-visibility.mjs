@@ -20,6 +20,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { makeChecker } from './_harness_util.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -167,6 +168,60 @@ const live = (rel) => stripComments(read(rel));
     t.ok('整趟无 think → 数据层不塞假步（前端渲染层降级显示）',
       !steps2.some((s) => s.kind === 'think') && steps2.length === 2,
       'kinds=' + steps2.map((x) => x.kind).join(','));
+  }
+}
+
+/* ═══ ⑥ 【#814】运行层 bundle 断言层（源码绿 ≠ 正式实例可见）═════════
+ * 背景：#811 V1 实证——源码 bundle（429652B，含 TextStep/isToolStep/sawThink）
+ * 与运行层 code/public/ui/log.bundle.js（382907B 旧包，探针 0 命中）分家，
+ * 而本门禁此前只验 src/ 与 src-ui/，34/34 全过仍假绿。
+ *
+ * 正式口径（盘上实测，2026-12-30 #814）：服务端 readPublic 只读
+ * `data/public/ui/log.bundle.js`（PUBLIC_OVERRIDE，server.mjs:650）；
+ * `data/code/public/ui/log.bundle.js` 同样必须与源码一致（#814 修 sync-live
+ * 双写）。两处运行层都做探针 + 哈希断言；正式目录不存在时用 skip 明示，
+ * 绝不假绿（skip 不计数，但回执必须写明隔离降级口径）。 */
+{
+  const dataRoot = join(process.env.APPDATA || '', '小鱼Agent', 'data');
+  const layers = [
+    ['源码 bundle', join(ROOT, 'public', 'ui', 'log.bundle.js')],
+    /* 正式运行层（用户数据目录，真实 %APPDATA% 下） */
+    ['运行层 code bundle（data/code/public/ui）', join(dataRoot, 'code', 'public', 'ui', 'log.bundle.js')],
+    ['运行层 public bundle（data/public/ui·真·readPublic 口径）', join(dataRoot, 'public', 'ui', 'log.bundle.js')],
+  ];
+  const sha = (buf) => createHash('sha256').update(buf).digest('hex');
+  let srcBuf = null;
+  try { srcBuf = readFileSync(layers[0][1]); } catch { srcBuf = null; }
+  t.ok('源码 log.bundle.js 可读', Boolean(srcBuf), srcBuf ? srcBuf.length + 'B' : '读不到 ' + layers[0][1]);
+  if (srcBuf) {
+    const srcText = srcBuf.toString('utf8');
+    for (const needle of ['TextStep', 'isToolStep', 'sawThink']) {
+      t.ok('源码 bundle 含 ' + needle, srcText.includes(needle));
+    }
+    /* 【#814】esbuild 把提示文案转成 \uXXXX 转义（"更早还有"在 bundle 里是
+     * \u66F4\u65E9…），字面 includes 必假红——判 early-hint key + 转义片段双探针。 */
+    t.ok('源码 bundle 含 #814 首屏提示（early-hint + 转义文案）',
+      srcText.includes('early-hint') && srcText.includes('\\u66F4\\u65E9'));
+  }
+  for (const [name, p] of layers.slice(1)) {
+    if (!existsSync(p)) {
+      /* 正式目录不存在（别家机器/隔离CI）：skip 明示降级，不得假绿 */
+      t.skip(name + ' 断言（正式目录不存在，隔离降级）', p);
+      continue;
+    }
+    let buf = null;
+    try { buf = readFileSync(p); } catch { buf = null; }
+    t.ok(name + ' 可读', Boolean(buf), buf ? buf.length + 'B' : '读不到');
+    if (!buf) continue;
+    const txt = buf.toString('utf8');
+    for (const needle of ['TextStep', 'isToolStep', 'sawThink']) {
+      t.ok(name + ' 含探针 ' + needle + '（旧包必红）', txt.includes(needle));
+    }
+    if (srcBuf) {
+      t.ok(name + ' 与源码 bundle 逐字节一致（sha256）',
+        buf.equals(srcBuf),
+        'sha256 run=' + sha(buf).slice(0, 12) + ' src=' + sha(srcBuf).slice(0, 12) + ' bytes run=' + buf.length + ' src=' + srcBuf.length);
+    }
   }
 }
 

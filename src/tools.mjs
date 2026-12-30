@@ -3050,6 +3050,14 @@ export const tools = [
         console.warn('[ask_subagent] 我说的话没推到界面：', String(e?.message ?? e));
       }
 
+      /* 【#813·V4 裁定记录（有意保留直返、不进柜，留待主人裁定）】
+       * ask_subagent 是「小鲸直返」形态：结论只走 pushWhaleSays 信箱单播道上屏
+       * （:3091，注释钉死单播防双播）、对主智能体只回一句头不回正文防复读（:3118）。
+       * 若硬塞 worker 卡进柜，会出现「信箱气泡 + 柜卡」同一句话两份呈现，与单播道
+       * 防重口径（:3095-3105）冲突。故本轮按派工单允许的第二档：**直返形态不进柜**，
+       * 替代呈现＝信箱气泡（她的话）+ 上面「小鱼 → 小鲸」那条 whale 事件（派活原话）；
+       * 若主人要看她的过程 delta/think/toolstep，再单开一单建卡走 appendLiveItem 同链。
+       * 此处为显式保留、非静默跳过；新门禁 check-subagent-parity 钉此文案锚。 */
       const r = await runSubagent({
         task,
         name: nick,
@@ -3058,6 +3066,20 @@ export const tools = [
         allowWrite: allowWrite === true || allowWrite === 'true',
         // 主人要她像我一样：干多久干多久。这里不再写死 12 轮，用 subagent 的默认。
         maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
+        /* C4 压缩亮灭灯透传：直返形态无柜卡可落步，透到同轮 live 通道
+         * （亮灯 compressing / 灭灯 compressed，与主路 server.mjs:15179 同形状）。 */
+        onCompressing: ((on, info) => {
+          try {
+            const _push = ctxNow().pushEvent;
+            if (typeof _push !== 'function') return;
+            if (on === false) {
+              const _i = info && typeof info === 'object' ? info : {};
+              _push({ type: 'compressed', before: _i.before || 0, after: _i.after || 0, removed: _i.removed || 0, error: _i.error || undefined, rescue: _i.rescue === true });
+            } else {
+              _push({ type: 'compressing' });
+            }
+          } catch { /* 亮/灭灯失败不挡她干活 */ }
+        }),
       });
 
       /**
@@ -3553,6 +3575,48 @@ export const tools = [
           try { push(Object.assign({ type: 'worker', wid: __tid, name: nick, kind, text: String(text || '') }, extra || {})); } catch {}
         };
         __wPush('start', '开始干：' + body.slice(0, 120), { startedAt: Date.now() });
+        /* 【#813·V2/V5/K3 同步派发补正文/思考/压缩】与后台 team.mjs:231-253 同口径：
+         * onDelta 攒 800 字成段推 delta 事件 + noteWorkerProgress kind:'delta' 直落台账；
+         * onReasoning 推 think（封顶 20000）+ 台账 kind:'think'；onCompressing 亮灭灯落
+         * step（「压缩上下文中…」/「压缩完：before → after token」）。同步两路与后台
+         * 同源：delta/think 台账直落，server 收尾补摘只兜底。__flushSaid 在 runSubagent
+         * 返回后、finishWorker/end 之前冲刷；抛错支同样冲刷（见下方 catch）。 */
+        let __saidBuf = '';
+        const __flushSaid = () => {
+          const __t = String(__saidBuf || '');
+          __saidBuf = '';
+          if (__t.trim()) {
+            try { __wPush('delta', __t); } catch {}
+            try { noteWorkerProgress(sid, __tid, __t, { kind: 'delta' }); } catch {}
+          }
+        };
+        const __onReasoningSync = (chunk) => {
+          try { __flushSaid(); } catch {}
+          try {
+            const __r = String(chunk || '');
+            if (__r.trim()) {
+              const __clipped = __r.length > 20000 ? __r.slice(0, 20000) + '\n…（思考已截断）' : __r;
+              __wPush('think', __clipped);
+              try { noteWorkerProgress(sid, __tid, __clipped, { kind: 'think' }); } catch {}
+            }
+          } catch {}
+        };
+        const __onCompressingSync = (on, info) => {
+          try {
+            if (on === false) {
+              const _i = info && typeof info === 'object' ? info : {};
+              const _what = _i.breaker
+                ? '压缩熔断中：' + String(_i.error || '')
+                : _i.before != null && _i.after != null && Number(_i.before) > 0
+                  ? '压缩完：' + _i.before + ' → ' + _i.after + ' token' + (_i.error ? '（' + _i.error + '）' : '')
+                  : '压缩结束' + (_i.error ? '：' + _i.error : '');
+              __wPush('step', _what);
+            } else {
+              __wPush('step', '压缩上下文中…');
+            }
+          } catch {}
+        };
+        try {
         r = await __withFileScope(sid, String(scope || ''), __tid, ({ text }) => {
           try { if (text) __wPush('step', text); } catch {}
         }, async () => await runSubagent({
@@ -3586,7 +3650,20 @@ export const tools = [
               beatWorker(sid, __tid, { round: b.round, tool: b.tool, lastTool: b.tool, __inflight: b.__inflight, inflightSince: b.inflightSince });
             } catch {}
           },
+          onDelta: (chunk) => {
+            try {
+              __saidBuf += String(chunk || '');
+              if (__saidBuf.length >= 800) __flushSaid();
+            } catch {}
+          },
+          onReasoning: __onReasoningSync,
+          onCompressing: __onCompressingSync,
         }));
+        try { __flushSaid(); } catch {}
+        } catch (e) {
+          try { __flushSaid(); } catch {}
+          r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
+        }
       } catch (e) {
         r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
       }
@@ -3595,6 +3672,8 @@ export const tools = [
       finishWorker(sid, w.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
       try {
         if (typeof push === 'function') {
+          /* 【#813·K3 note 口径】end note 仍截 400 字、只作摘要；
+           * 过程正文由 delta 步（上文 onDelta 冲刷）承载，不靠这一截。 */
           push({ type: 'worker', wid: String(w.id), name: nick, kind: 'end', text: '', status: r?.ok ? 'ok' : 'err', note: text.slice(0, 400), endedAt: Date.now() });
         }
       } catch {}
@@ -3758,6 +3837,33 @@ export const tools = [
           if (typeof push !== 'function') return;
           try { push(Object.assign({ type: 'worker', wid: p.id, name: p.nick, kind, text: String(text || '') }, extra || {})); } catch {}
         };
+        /* 【#813·V3/V5/K3 批量同步补正文/思考/压缩】与 spawn_worker 同步款 + 后台
+         * team.mjs 同口径（见 spawn_worker 段注释）：delta/think 台账直落 kind，
+         * onCompressing 落压缩步；__flushSaid 在返回后冲刷、catch 支同样冲刷。 */
+        let __saidBuf = '';
+        const __flushSaid = () => {
+          const __t = String(__saidBuf || '');
+          __saidBuf = '';
+          if (__t.trim()) {
+            try { __wPush('delta', __t); } catch {}
+            try { noteWorkerProgress(sid, p.id, __t, { kind: 'delta' }); } catch {}
+          }
+        };
+        const __onCompressingSync = (on, info) => {
+          try {
+            if (on === false) {
+              const _i = info && typeof info === 'object' ? info : {};
+              const _what = _i.breaker
+                ? '压缩熔断中：' + String(_i.error || '')
+                : _i.before != null && _i.after != null && Number(_i.before) > 0
+                  ? '压缩完：' + _i.before + ' → ' + _i.after + ' token' + (_i.error ? '（' + _i.error + '）' : '')
+                  : '压缩结束' + (_i.error ? '：' + _i.error : '');
+              __wPush('step', _what);
+            } else {
+              __wPush('step', '压缩上下文中…');
+            }
+          } catch {}
+        };
         try {
           const { runSubagent } = await import('./subagent.mjs');
           __wPush('start', '开始干：' + String(p.brief || '').slice(0, 120), { startedAt: Date.now() });
@@ -3792,7 +3898,26 @@ export const tools = [
                 beatWorker(sid, p.id, { round: b.round, tool: b.tool, lastTool: b.tool, __inflight: b.__inflight, inflightSince: b.inflightSince });
               } catch {}
             },
+            onDelta: (chunk) => {
+              try {
+                __saidBuf += String(chunk || '');
+                if (__saidBuf.length >= 800) __flushSaid();
+              } catch {}
+            },
+            onReasoning: (chunk) => {
+              try { __flushSaid(); } catch {}
+              try {
+                const __r = String(chunk || '');
+                if (__r.trim()) {
+                  const __clipped = __r.length > 20000 ? __r.slice(0, 20000) + '\n…（思考已截断）' : __r;
+                  __wPush('think', __clipped);
+                  try { noteWorkerProgress(sid, p.id, __clipped, { kind: 'think' }); } catch {}
+                }
+              } catch {}
+            },
+            onCompressing: __onCompressingSync,
           }));
+          try { __flushSaid(); } catch {}
           const text = String(r?.text || '').trim();
           finishWorker(sid, p.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
           __wPush('end', '', { status: r?.ok ? 'ok' : 'err', note: text.slice(0, 400) });
@@ -3801,6 +3926,7 @@ export const tools = [
           }
           return { nick: p.nick, id: p.id, ok: !!r?.ok, text };
         } catch (e) {
+          try { __flushSaid(); } catch {}
           const msg = '子智能体没起来：' + String(e?.message ?? e);
           finishWorker(sid, p.id, { status: 'failed', said: msg });
           try { if (typeof push === 'function') push({ type: 'worker', wid: p.id, name: p.nick, kind: 'end', text: '', status: 'err', note: msg.slice(0, 400), endedAt: Date.now() }); } catch {}

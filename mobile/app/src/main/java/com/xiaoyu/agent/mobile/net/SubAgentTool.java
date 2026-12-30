@@ -21,8 +21,10 @@ import java.util.List;
  *   · 最多 {@link #MAX_PARALLEL} 个同时跑 —— 手机 CPU 和内存都不是桌面，
  *     四个线程一起爬网页会互相拖死，反而不如一个一个来；
  *   · 每个子 Agent 有自己的轮数上限（{@link ToolLoop#MAX_ROUNDS} 那套照样生效）；
- *   · 子 Agent 的正文**不流到界面**，只在完成时给一行摘要 ——
- *     界面上的气泡是"主人跟小鱼"的对话，不该被子 Agent 的碎碎念灌满。
+ *   · 【#815 改】子 Agent 的过程进**子 Agent 卡**（界面数据，不进主气泡正文）：
+ *     说的话 / 思考 / 工具调用三类步进实时追加到卡里，卡留在那一轮的存档里能回看；
+ *     但卡数据只进界面存档（parts[].subs），不进喂模型的历史——隔离的本意（不占主上下文）
+ *     一字没变，只是从「界面完全看不见」改成「看得见但不串进对话正文」。
  *
  * 为什么用 Thread 而不是 ExecutorService：这个类一次只服务一轮对话，
  * 并发数固定、生命周期跟随调用方（run() 里 join 完就结束）。
@@ -47,6 +49,28 @@ public final class SubAgentTool {
     private String protocol = "";
     private String fallbackProtocol = "";
     private String modelId = "";
+
+    /* 【#815】子 Agent 柜子的界面回调口（可选，不挂 = 老路：三路回调全空、只回末正文）。
+     * 组装点（LocalChatActivity 建本工具时）把当轮 Turn 的子卡台账挂进来；
+     * runJobs 的每个子线程各开一张卡，把子路三类增量实时喂给 onSubStep，
+     * 界面侧据此把卡追加到当前 Seg 并刷新。回调在子线程触发，实现方只能往线程安全
+     * 的数据结构写，不能直接碰 View（界面刷新走 postPump）。 */
+    public interface SubListener {
+        /** 一张子卡开了（job 已建好、线程还没跑）：界面先把卡挂上。 */
+        void onSubStart(String cardKey, SubSteps book);
+        /** 子路有新步进或状态变了（正文/思考/工具/轮次任何一路）。 */
+        void onSubStep(String cardKey, SubSteps book);
+        /** 子路跑完（done/failed/skipped 落定）。 */
+        void onSubDone(String cardKey, SubSteps book);
+    }
+
+    private SubListener subListener;
+
+    /** 挂界面回调（链式）。不挂时 runJobs 走老路（null 回调），行为与改前逐字一致。 */
+    public SubAgentTool subListener(SubListener listener) {
+        this.subListener = listener;
+        return this;
+    }
 
     /** 本轮用的协议（认不出落 chat）；在 asTool() 前链上。 */
     public SubAgentTool protocol(String value) {
@@ -137,6 +161,9 @@ public final class SubAgentTool {
         boolean skipped;
         String result = "";
         String error = "";
+        /* 【#815】本 job 的子卡台账（挂了 subListener 才建；没挂恒 null，老路不受影响） */
+        SubSteps book;
+        String cardKey = "";
 
         Job(String name, String task) {
             this.name = name;
@@ -154,6 +181,22 @@ public final class SubAgentTool {
         List<Thread> threads = new ArrayList<>();
         long deadline = System.currentTimeMillis() + TIMEOUT_MS;
 
+        /* 【#815】挂了界面回调就给每个 job 开一张子卡台账并先通知界面挂卡；
+         * 顺序与 jobs 原顺序一致（卡的先后就是任务先后，与结果拼装顺序同源）。 */
+        for (int i = 0; i < jobs.size(); i++) {
+            Job job = jobs.get(i);
+            if (subListener == null) continue;
+            job.book = new SubSteps(job.name);
+            job.cardKey = "call-" + System.currentTimeMillis() + "-" + i + "-" + job.name;
+            if (job.skipped) {
+                job.book.markSkipped();
+            }
+            try {
+                subListener.onSubStart(job.cardKey, job.book);
+            } catch (Throwable ignored) {
+            }
+        }
+
         for (Job job : jobs) {
             if (job.skipped) continue;
             Thread t = new Thread(() -> {
@@ -161,6 +204,16 @@ public final class SubAgentTool {
                     job.result = runOne(job, deadline);
                 } catch (Throwable e) {
                     job.error = brief(e);
+                } finally {
+                    /* 【#815】子线程收尾：把最终状态落进卡并通知界面刷新（挂了回调才有卡） */
+                    if (subListener != null && job.book != null) {
+                        if (!job.error.isEmpty()) job.book.fail();
+                        else if (SubSteps.ST_RUNNING.equals(job.book.status())) job.book.finish(SubSteps.ST_DONE);
+                        try {
+                            subListener.onSubDone(job.cardKey, job.book);
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 }
             }, "xiaoyu-sub-" + job.name);
             t.setDaemon(true);
@@ -205,15 +258,71 @@ public final class SubAgentTool {
         msgs.put(new JSONObject().put("role", "user").put("content", job.task));
 
         /**
-         * 子 Agent 的界面回调全部空实现 —— 这是「隔离」的关键一步。
-         * 不给 progress、不给 listener，它的流式正文就没地方流，
-         * 自然也不会串到主对话的气泡里。
+         * 【#815 改】子 Agent 的界面回调不再全 null——三路增量（正文/思考/工具）喂进本卡台账
+         * （job.book），界面侧把台账画成可展开子 Agent 卡。没挂 subListener（老调用方）
+         * 就回到改前老路：三路仍传 null，只取 run() 末正文，隔离语义不变。
+         * 隔离的另一半不变：子路调的工具里没有 spawn_agents（下面 registry.without），
+         * 且卡数据只进界面存档不进喂模型的历史（LocalChatActivity 组装请求只读 role+content）。
+         *
+         * 思考一类的已知卡点：ToolLoop.Thinking 只在上游流式帧里真带 reasoning_content
+         * 时才被调用（readStream 两处交付点）；上游不吐 reasoning 时 thinking 永远不响，
+         * 卡里一条 think 步都不会有——界面据 hasThink() 明说「本轮无思考内容」，
+         * 绝不拿 ToolLoop 回填模型的 reasoning_content（ToolLoop.java:377）冒充界面思考链。
          */
+        final SubSteps book = (subListener != null) ? job.book : null;
+        final ToolLoop.Progress subProgress = book == null ? null : text -> {
+            /* Progress 给的是累积全文；SubSteps 按轮基线切增量合并进 text 步 */
+            book.onTextCumulative(text);
+            notifySubStep(job);
+        };
+        final ToolLoop.Thinking subThinking = book == null ? null : delta -> {
+            book.onThinkDelta(delta);
+            notifySubStep(job);
+        };
+        final ToolLoop.Listener subListenerForLoop = book == null ? null : new ToolLoop.Listener() {
+            @Override
+            public void onTool(String name, String summary) {
+                /* 只占位不计数（计数在 onToolDetail 完成时做，防双路报两次数两遍） */
+                book.onToolStart(name, summary);
+                notifySubStep(job);
+            }
+
+            @Override
+            public void onToolResult(String name, String result) {
+                /* 老 result-only 回调兜底：主路只挂 onToolDetail 这一路，这里不会被单独调；
+                 * 万一哪天上游改走这路，参数留空、结果照样进卡（不丢步） */
+                book.onToolResult(name, "", "", result);
+                notifySubStep(job);
+            }
+
+            @Override
+            public void onToolDetail(String name, String summary, String args, String result) {
+                book.onToolResult(name, summary, args, result);
+                notifySubStep(job);
+            }
+
+            @Override
+            public void onRoundDone(int round) {
+                book.onRoundDone(round);
+                notifySubStep(job);
+            }
+
+            @Override
+            public void onRoundStart(int round) {
+                book.onRoundStart(round);
+                notifySubStep(job);
+            }
+
+            @Override
+            public void onSendFile(String path) {
+                /* 子路 send_file 的保存面板归主路界面管；子卡里不画文件导出，静默即可 */
+            }
+        };
         ToolLoop loop = new ToolLoop(url, key, msgs, registry != null, () -> {
             /* 只有超时算取消；主对话点「停止」不该连带掐掉子 Agent ——
              * 那些活儿可能已经快干完了，而且结果下次还能复用（文件已经写了）。 */
             return System.currentTimeMillis() > deadline;
-        }, null, null, null,
+        }, subProgress, subThinking, subListenerForLoop,
                 /* 【关键】去掉 spawn_agents 自己 —— 子 Agent 不许再派子 Agent，
                  * 否则递归下去没人拦（理由见 ToolRegistry.without 的注释）。 */
                 registry == null ? null : registry.without("spawn_agents"),
@@ -229,6 +338,15 @@ public final class SubAgentTool {
         String text = loop.run();
         if (text == null) return "";
         return text;
+    }
+
+    /** 子路有新步进时通知界面（挂了回调且有卡才发；实现方只许写线程安全数据结构）。 */
+    private void notifySubStep(Job job) {
+        if (subListener == null || job == null || job.book == null) return;
+        try {
+            subListener.onSubStep(job.cardKey, job.book);
+        } catch (Throwable ignored) {
+        }
     }
 
     /**

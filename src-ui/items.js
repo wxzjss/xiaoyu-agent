@@ -29,6 +29,22 @@ import { getWindowStart, isWindowTouched } from './store.js';
 export const WINDOW = 40;
 
 /**
+ * 【2026-12-30 #814·M3 首屏窗口口径】
+ * 原首屏 = 最近 3 柜（80 turn 软兜底 / 120 硬上限），注释自认只剩最近几柜
+ * 易被误读为「历史没了」。新口径：从没翻过时至少画最近 8 柜（软兜底
+ * 160 turn、硬上限 240 turn），并在窗口顶画一条显式提示行（见 buildMerged
+ * 末尾 early-hint）。取值理由：11-14 夜原为 8 柜/160 turn 时主人嫌
+ * 「密密麻麻堆屏」才收窄到 3 柜——当时没有「上面还有」提示，误读才是
+ * 真痛点；现在提示在场，8 柜不再显得像「历史被截」；240 turn 仍压在
+ * 虚拟化注释「300 轮卡数秒」安全线内。手动翻过的位置（isWindowTouched）
+ * 一律尊重，本口径只管首屏，csum 罩条硬钳同步放宽到 FIRST_HARD_CAP。
+ */
+export const FIRST_HUBS = 8;
+export const FIRST_SOFT_CAP = 160;
+export const FIRST_HARD_CAP = 240;
+export const FIRST_USERS = 3;
+
+/**
  * 历史边界：跑着的时候，历史只画到「最后一条主人说的话」为止 ——
  * 那之后的内容全归服务端的直播清单，这样同一段永远只有一份。
  *
@@ -1259,11 +1275,11 @@ export function buildMerged(snap) {
       const _next = all[_i + 1];
       // 倒着扫：当前是 assistant、而更靠后的那条不是 → 这是一段连续 assistant 的开头（一个柜子）
       if (_cur && _cur.role === 'assistant' && (!_next || _next.role !== 'assistant')) _hubs += 1;
-      /* 【2026-11-15 修·off-by-one】倒扫到第 4 个柜子才 break，此时 _i 正指着
-       * 第 4 柜的开头，直接拿它当 start 会多画一整柜（注释说 3 柜、实际 4 柜）。
-       * 往回挪一条，让 start 落在第 3 柜前面那条（通常是它的提问）。 */
-      if (_hubs > 3) { _i += 1; break; }
-      if (all.length - _i >= 80) break;
+      /* 【2026-11-15 修·off-by-one】倒扫到第 FIRST_HUBS+1 个柜子才 break，此时 _i 正指着
+       * 那个柜子的开头，直接拿它当 start 会多画一整柜（注释说 N 柜、实际 N+1 柜）。
+       * 往回挪一条，让 start 落在第 N 柜前面那条（通常是它的提问）。（#814 数字改常量） */
+      if (_hubs > FIRST_HUBS) { _i += 1; break; } /* #814: 首屏口径见文件头 FIRST_HUBS */
+      if (all.length - _i >= FIRST_SOFT_CAP) break; /* #814: 软兜底 160 turn */
     }
     /* 【2026-11-15 修·3柜口径被 WINDOW 粗算压掉】原来这里是
        start = Math.max(0, Math.min(start, _i)) —— 可上面第 684 行已经把 start
@@ -1279,11 +1295,11 @@ export function buildMerged(snap) {
       const _t = all[_j];
       if (_t && _t.role === 'user') {
         _uSeen += 1;
-        if (_uSeen >= 3) { _uStart = _j; break; }
+        if (_uSeen >= FIRST_USERS) { _uStart = _j; break; }
       }
     }
     start = Math.max(0, Math.min(_hubStart, _uStart));
-    if (all.length - start > 120) start = all.length - 120;
+    if (all.length - start > FIRST_HARD_CAP) start = all.length - FIRST_HARD_CAP; /* #814: 硬上限 240 */
     /* 【1.1.92 加·窗口必须罩住压缩摘要条】
      * csum 条在窗口外（下标 < start）时，画面顶部就看不到「这段对话已压缩」，
      * 滚轮到顶只剩摘要之后的尾巴——正是主人报的「翻不到以前消息」。
@@ -1294,7 +1310,7 @@ export function buildMerged(snap) {
       if (all[_j] && all[_j].csum) { _csumIdx = _j; break; }
     }
     if (_csumIdx >= 0 && _csumIdx < start) {
-      start = Math.max(_csumIdx, all.length - 120, 0);
+      start = Math.max(_csumIdx, all.length - FIRST_HARD_CAP, 0); /* #814: csum 罩条钳同步放宽 240 */
     }
   }
 
@@ -1652,15 +1668,35 @@ export function buildMerged(snap) {
     if (_it && _it.kind === 'csum' && _it.hasArchive && !_archSegsDone.has(String(_it.hasArchive))) { _topArchSeg = String(_it.hasArchive); break; }
   }
 
+  /**
+   * 【2026-12-30 #814·M3 首屏提示行】窗口顶（start>0）且还没触顶解锁的存档
+   * 已画在更上面时，不画这行；否则画一条 sysnote 告诉主人「上面还有更早的」，
+   * 杜绝「只剩最近几柜 = 历史没了」的误读。计数口径以真实 turns 为准：
+   * hiddenTurns = start（画不到的真历史条数），totalTurns = all.length。
+   * 行放在 _archItems 之后、items 之前（视觉上在窗口最顶），kind=note
+   * 走 SysNote 既有排版，不新增样式。翻过（touched）后 start 会变小，
+   * 同一条仍按真实 hidden 数更新，翻到 0 自动消失；csum 罩条仍在窗口内
+   * 时提示行的去向不变（csum 条不被这条遮挡——它只是一行灰字）。
+   * 注意：items 是从 start 开始画的，csum 条若在窗口内仍在 items 里。
+   */
+  const _hiddenTurns = Math.max(0, start);
+  const _earlyHint = (_hiddenTurns > 0 && !_archItems.length)
+    ? { kind: 'note', key: 'early-hint', earlyHint: true, text: '更早还有 ' + _hiddenTurns + ' 条历史没画完（共 ' + all.length + ' 条），往上滚加载' }
+    : null;
+
+  const _mergedItems = dedupeFileCards(_archItems.concat(_earlyHint ? [_earlyHint] : [], applySteerSplits(items), pend, live, noteItems));
+
   return {
     running,
     start,
     totalTurns: all.length,
+    hiddenTurns: _hiddenTurns,
     archSeg: _topArchSeg,
     archCount: _archItems.length,
     /* 【2026-11-11】历史这一份先过一道「插话劈段」：带 steerAt 的插话要把她那段话
      * 劈成两半、自己嵌在中间（见 applySteerSplits）。只对历史做 —— pend 是新发的
-     * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。 */
-    items: dedupeFileCards(_archItems.concat(applySteerSplits(items), pend, live, noteItems)),
+     * 那句（没有 steerAt），live 那边服务端已经按事件顺序排好了。
+     * 【#814】_mergedItems 已在上方拼好（含 early-hint 行），这里直接用它。 */
+    items: _mergedItems,
   };
 }

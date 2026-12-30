@@ -56,8 +56,12 @@ ok('注入验证钩子自证（摘掉轮首电量段后字符串确实不在）'
 console.log('[1] 桌面三处注入点带电量段');
 ok('① ctxLiveLine 轮首拼电量段（batterySeg(readBatteryNow()) 现算）',
   /' ' \+ batterySeg\(opts && opts\.battery !== undefined \? opts\.battery : readBatteryNow\(\)\)/.test(ctxForAssert));
-ok('②③ 子路轮首+工具尾巴都走 ctxLiveLine（电量自动带上）',
-  /_subCtxLine = ctxLiveLine\(subSessionId/.test(sub)
+/* 【#813 C6/C7】子路轮首升级整段 ctxLiveText 后不走 ctxLiveLine 自带电量，
+ * 改为整段末尾现算 batterySeg(readBatteryNow()) 拼入（同主路口径现算不缓存）；
+ * 工具尾巴仍走 ctxLiveLine 一行版（自带电量段）。两条都钉，缺一条即红。 */
+ok('②③ 子路轮首整段现算拼电量段 + 工具尾巴走 ctxLiveLine（电量自动带上）',
+  /batterySeg\(\s*readBatteryNow\(\)\s*\)/.test(sub)
+  && /_subCtxText = ctxLiveText\(subSessionId/.test(sub)
   && /const _line2 = ctxLiveLine\(subSessionId/.test(sub));
 ok('主路工具后尾巴拼 batterySeg(readBatteryNow())（agent.mjs）',
   /batterySeg\(readBatteryNow\(\)\)/.test(agent)

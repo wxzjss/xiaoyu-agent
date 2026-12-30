@@ -711,10 +711,40 @@ public class LocalChatActivity extends Activity {
     /** 【1.1.25 加】还没收到正文时的占位文案（新气泡一出现就把上一个气泡里的它清掉） */
     private static final String WAIT_TEXT = "\u6b63\u5728\u7b49\u5f85\u56de\u590d\u2026";
 
+    /**
+     * 【#815】一张活的子 Agent 卡（界面侧持有）：台账本体在子线程（SubSteps，线程安全），
+     * 界面侧只持「这张卡挂在哪段、画到第几步」的记账。live 子卡从 spawn_agents 工具行展开，
+     * 与主路工具卡（seg.tools）是两条独立的记录——主工具卡只记 spawn_agents 一步
+     * （name/summary/args/result 是整批结果），子卡记每个子 Agent 的三类步进全程。
+     * 卡视图/步进视图由 buildSubCardView / buildSubStepView 画（live 与历史共用行级组件）。
+     */
+    private static final class SubLive {
+        final String key;
+        final com.xiaoyu.agent.mobile.net.SubSteps book;
+        volatile Seg seg;
+        /** 界面线程记账：已画到的步数（同步到哪一步，防重复画） */
+        int drawnSteps = -1;
+        /** 界面线程：本卡根视图 + 步进容器 + 标题行 */
+        View cardRoot;
+        LinearLayout stepsBox;
+        TextView head;
+        /** 界面线程：每一步的视图（下标与 book 快照下标一致；toolstep 完成补结果时只刷那一行） */
+        final java.util.List<View> stepViews = new ArrayList<>();
+        final java.util.List<TextView> stepHeads = new ArrayList<>();
+
+        SubLive(String key, com.xiaoyu.agent.mobile.net.SubSteps book) {
+            this.key = key;
+            this.book = book;
+        }
+    }
+
     private static final class Seg {
         final StringBuilder reasoning = new StringBuilder();
         /** 这一段的正文（网络线程整体赋值，界面线程只读 —— 用 volatile String 避免读到写一半） */
         volatile String text = "";
+        /** 【#815】本段派出的子 Agent 活卡（子线程往台账写、界面线程画卡；线程安全） */
+        final java.util.concurrent.CopyOnWriteArrayList<SubLive> subLives =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
         /** 本次工具调用记录（{name, summary, args, result}），点击小灰字能看到全文 */
         final List<JSONObject> tools = new java.util.concurrent.CopyOnWriteArrayList<>();
         /** 【1.1.100 加】本段产出的图片/文件（干活中立刻画在当下位置 + 存进 parts 按段落位；线程安全同 tools） */
@@ -753,6 +783,11 @@ public class LocalChatActivity extends Activity {
         LinearLayout toolLine;
         int toolSynced = -1;
         String toolSyncedPending = null;
+        /** 【#815】本段子卡区（灰字工具卡之后、正文气泡之前）；null = 还没有子卡。
+         * 与 toolLine 同挂法（seg.bubbles[0] 的父容器 index 1），sync 时互不覆盖。 */
+        LinearLayout subLine;
+        /** 【#815】本段子卡已画过的活卡数（界面线程记账，防重复挂卡） */
+        int subSyncedCards = 0;
 
         Seg() {
         }
@@ -825,7 +860,10 @@ public class LocalChatActivity extends Activity {
                 String th = s.reasoning.toString();
                 boolean hasTools = !s.tools.isEmpty();
                 boolean hasArt = !s.images.isEmpty() || !s.files.isEmpty();
-                if (t.trim().isEmpty() && th.trim().isEmpty() && !hasTools && !hasArt) continue;
+                /* 【#815】子卡跟着段存：哪怕这段只有子卡没主正文（子路先开卡），part 也得留，
+                 * 否则派子 Agent 那一轮的卡在收尾存档时被整段跳过、回看不到。 */
+                boolean hasSubs = !s.subLives.isEmpty();
+                if (t.trim().isEmpty() && th.trim().isEmpty() && !hasTools && !hasArt && !hasSubs) continue;
                 try {
                     JSONObject p = new JSONObject();
                     p.put("text", t);
@@ -847,6 +885,41 @@ public class LocalChatActivity extends Activity {
                             for (JSONObject o : s.files) fa.put(o);
                             p.put("files", fa);
                         }
+                    }
+                    /* 【#815】子卡台账进 parts[].subs（只进界面存档、不进喂模型的历史，见组装请求处剥 parts）：
+                     * 每卡 {key,name,status,rounds,tools,capped,steps[{kind,text,name,summary,args,result}]}，
+                     * kind 与桌面 WorkerCard 对齐：text/think/toolstep。封顶的卡明写 capped=true。 */
+                    if (hasSubs) {
+                        JSONArray subs = new JSONArray();
+                        for (SubLive live : s.subLives) {
+                            if (live == null || live.book == null) continue;
+                            try {
+                                com.xiaoyu.agent.mobile.net.SubSteps b = live.book;
+                                JSONObject c = new JSONObject();
+                                c.put("key", live.key == null ? "" : live.key);
+                                c.put("name", b.name());
+                                c.put("status", b.status());
+                                c.put("rounds", b.rounds());
+                                c.put("tools", b.toolCalls());
+                                c.put("capped", b.capped() || b.stepCount() >= com.xiaoyu.agent.mobile.net.SubSteps.MAX_STEPS);
+                                c.put("hasThink", b.hasThink());
+                                JSONArray st = new JSONArray();
+                                for (com.xiaoyu.agent.mobile.net.SubSteps.Step sp : b.snapshot()) {
+                                    JSONObject so = new JSONObject();
+                                    so.put("kind", sp.kind);
+                                    if (sp.text != null && !sp.text.isEmpty()) so.put("text", sp.text);
+                                    if (sp.name != null && !sp.name.isEmpty()) so.put("name", sp.name);
+                                    if (sp.summary != null && !sp.summary.isEmpty()) so.put("summary", sp.summary);
+                                    if (sp.args != null && !sp.args.isEmpty()) so.put("args", sp.args);
+                                    if (sp.result != null && !sp.result.isEmpty()) so.put("result", sp.result);
+                                    st.put(so);
+                                }
+                                c.put("steps", st);
+                                subs.put(c);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        if (subs.length() > 0) p.put("subs", subs);
                     }
                     arr.put(p);
                 } catch (JSONException ignored) {
@@ -5047,6 +5120,23 @@ public class LocalChatActivity extends Activity {
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                     blp.bottomMargin = Ui.dp(this, 4);
                     parent.addView(box, Math.min(parent.getChildCount(), 1), blp);
+                }
+                /* 【#815】子卡柜子跟着段重放：挂在工具行容器之后（index 2 附近，与 live 同序），
+                 * 思考一条都没有时卡里明说「本轮无思考内容」。老存档没 subs 字段直接跳过。 */
+                JSONArray subs = part.optJSONArray("subs");
+                if (subs != null && subs.length() > 0) {
+                    LinearLayout sbox = new LinearLayout(this);
+                    sbox.setOrientation(LinearLayout.VERTICAL);
+                    for (int t = 0; t < subs.length(); t++) {
+                        JSONObject card = subs.optJSONObject(t);
+                        if (card == null) continue;
+                        View cv = buildSubCardFromJson(card);
+                        if (cv != null) sbox.addView(cv);
+                    }
+                    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    slp.bottomMargin = Ui.dp(this, 4);
+                    parent.addView(sbox, Math.min(parent.getChildCount(), 2), slp);
                 }
             } catch (Exception e) { /* 某段过程画不出就不画，不影响正文 */ }
             /* 【1.1.100】本段的图/文件画在本段正文之后（独立气泡，位置跟着产出段走） */
@@ -12824,14 +12914,44 @@ public class LocalChatActivity extends Activity {
          * 模型看不见这个工具，就不会尝试用一个注定失败的东西。
          */
         if (url != null && !url.isEmpty() && key != null && !key.isEmpty()) {
-            reg.add(new com.xiaoyu.agent.mobile.net.SubAgentTool(url, key, model, reg, extraBody)
-                    /* 【#802·电量现算】组装点现读粘性广播，链进子路轮首实况行 */
-                    .batteryNow(ContextMeter.readBatteryNow(this))
-                    /* 【#775】子 Agent 跟主对话同一套协议/备用协议与熔断键 */
-                    .protocol(liveTurn != null ? liveTurn.protocol : protocolFor())
-                    .fallbackProtocol(liveTurn != null ? liveTurn.fallbackProtocol : fallbackProtocolFor(activeSession))
-                    .modelId((url == null ? "" : url) + "|" + (model == null ? "" : model))
-                    .asTool());
+            com.xiaoyu.agent.mobile.net.SubAgentTool subTool =
+                    new com.xiaoyu.agent.mobile.net.SubAgentTool(url, key, model, reg, extraBody)
+                            /* 【#802·电量现算】组装点现读粘性广播，链进子路轮首实况行 */
+                            .batteryNow(ContextMeter.readBatteryNow(this))
+                            /* 【#775】子 Agent 跟主对话同一套协议/备用协议与熔断键 */
+                            .protocol(liveTurn != null ? liveTurn.protocol : protocolFor())
+                            .fallbackProtocol(liveTurn != null ? liveTurn.fallbackProtocol : fallbackProtocolFor(activeSession))
+                            .modelId((url == null ? "" : url) + "|" + (model == null ? "" : model));
+            /* 【#815】有在途回合才挂子卡回调（liveTurn 非空 = 主对话那一轮）：
+             * 子线程往当轮 Seg 的 subLives 写活卡，界面走 postPump 的 syncSubCards 画卡。
+             * 没在途回合（设置页建注册表等）不挂——老路：子路只回末正文，无卡可画。 */
+            if (liveTurn != null) {
+                final Turn _liveTurn = liveTurn;
+                subTool.subListener(new com.xiaoyu.agent.mobile.net.SubAgentTool.SubListener() {
+                    @Override
+                    public void onSubStart(String cardKey, com.xiaoyu.agent.mobile.net.SubSteps book) {
+                        if (cardKey == null || book == null) return;
+                        /* 卡挂在「派它那一刻的当前段」：子线程读 curSeg() 即可（CopyOnWrite 列表） */
+                        try { _liveTurn.curSeg().subLives.add(new SubLive(cardKey, book)); }
+                        catch (Exception ignored) {}
+                        postPump(_liveTurn);
+                    }
+
+                    @Override
+                    public void onSubStep(String cardKey, com.xiaoyu.agent.mobile.net.SubSteps book) {
+                        /* 台账本体已在子线程写好，这里只通知界面来同步（findLive 在 UI 线程找卡） */
+                        postPump(_liveTurn);
+                    }
+
+                    @Override
+                    public void onSubDone(String cardKey, com.xiaoyu.agent.mobile.net.SubSteps book) {
+                        postPump(_liveTurn);
+                        /* 收尾再写一遍草稿：子路跑完正好是主轮等结果的时候，草稿里带上子卡防被杀丢卡 */
+                        try { writeTurnDraft(_liveTurn); } catch (Throwable ignored) {}
+                    }
+                });
+            }
+            reg.add(subTool.asTool());
         }
         registry = reg;
         return reg;
@@ -13396,6 +13516,459 @@ public class LocalChatActivity extends Activity {
         }
     }
 
+    /* ─────────────── 【#815】子 Agent 卡（可展开柜子）───────────────
+     *
+     * 形态复用现有工具卡/气泡组件（Ui.roundStroke 白底描边框 + buildToolRow 同款展开详情框），
+     * 不新造 UI 框架。live 与历史共用两件：
+     *   · buildSubCardView(bookOrJson)：一张卡（标题行 + 步进容器），点标题展开/收起步进区；
+     *   · buildSubStepView(kind,...)：一步（text/think 一行灰字可展开全文；toolstep 复用 buildToolRow）。
+     * live 同步（syncSubCards，tickTurn 每拍调）：新卡挂上、步进只追加新步、
+     * 已画步的文本变化只刷那一行的 TextView（text/think 步是流式 append 合并，同一行变长）、
+     * toolstep 完成补结果时刷那一行标题——绝不整卡 setText 重画，防展开状态被冲掉。
+     * 历史回放走 renderPartsMessage 的 subs 分支（与 tools 同挂法：think 框之后、工具行之后）。
+     *
+     * 三类 kind 对照桌面 WorkerCard steps（kind 同名）：
+     *   text     = 她说的话（子路正文增量合并步）
+     *   think    = 她的思考（子路 reasoning 增量合并步；上游不吐就一条都没有，卡上明说无）
+     *   toolstep = 工具调用步（工具名+参数+结果，复用 buildToolRow）
+     * 卡标题口径（对齐桌面 WorkerCard，手机数据没有的字段不编）：
+     *   running：「子Agent·<名>（干活中 · 第N轮 · 已用M个工具）」
+     *   done：   「子Agent·<名>（已完成 · 第N轮 · M个工具）」
+     *   failed： 「子Agent·<名>（失败 · 第N轮 · M个工具）」
+     *   skipped：「子Agent·<名>（没跑成 · 这一批满了）」
+     * 思考无内容文案与桌面同口径：「本轮无思考内容」（上游没吐 reasoning 时卡里明说，
+     * 不拿给模型的回填字段冒充）。
+     * 步数封顶：MAX_STEPS=500（SubSteps），超限卡上明写「步数已封顶（留了 500 步）」，
+     * 工具步超限仍进、text/think 不再新起步——理由见 SubSteps.MAX_STEPS 注释。
+     */
+
+    /** 子卡标题（对齐桌面 WorkerCard：名/状态/轮数工具数；手机没有的字段不编）。 */
+    private static String subCardTitle(String name, String status, int rounds, int toolCalls, boolean capped) {
+        String nm = (name == null || name.isEmpty()) ? "子Agent" : name;
+        String st;
+        if (com.xiaoyu.agent.mobile.net.SubSteps.ST_DONE.equals(status)) st = "已完成";
+        else if (com.xiaoyu.agent.mobile.net.SubSteps.ST_FAILED.equals(status)) st = "失败";
+        else if (com.xiaoyu.agent.mobile.net.SubSteps.ST_SKIPPED.equals(status)) st = "没跑成";
+        else st = "干活中";
+        StringBuilder sb = new StringBuilder("子Agent·").append(nm)
+                .append("（").append(st);
+        if (!com.xiaoyu.agent.mobile.net.SubSteps.ST_SKIPPED.equals(status)) {
+            sb.append(" · 第").append(Math.max(0, rounds)).append("轮");
+            sb.append(" · ").append(Math.max(0, toolCalls)).append("个工具");
+        }
+        if (capped) sb.append(" · 步数已封顶（留了 ").append(com.xiaoyu.agent.mobile.net.SubSteps.MAX_STEPS).append(" 步）");
+        sb.append("）");
+        return sb.toString();
+    }
+
+    /** 一张子卡：标题行（点开展开步进区）+ 步进容器（默认收起，干活中已展开过的卡保持展开）。 */
+    private View buildSubCardView(final String title, final boolean expandedByDefault) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackground(Ui.roundStroke(Ui.PANEL, Ui.LINE, 12, this));
+        wrap.setPadding(Ui.dp(this, 11), Ui.dp(this, 7), Ui.dp(this, 11), Ui.dp(this, 7));
+        final TextView head = Ui.text(this, title + (expandedByDefault ? " ▾" : " ▸"), 12.5f, Ui.DIM, false);
+        head.setIncludeFontPadding(false);
+        head.setClickable(true);
+        head.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
+        head.setContentDescription("点一下展开这个子 Agent 的干活过程");
+        final LinearLayout stepsBox = new LinearLayout(this);
+        stepsBox.setOrientation(LinearLayout.VERTICAL);
+        stepsBox.setVisibility(expandedByDefault ? View.VISIBLE : View.GONE);
+        final boolean[] open = {expandedByDefault};
+        head.setOnClickListener(v -> {
+            open[0] = !open[0];
+            stepsBox.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+            /* 标题带状态尾巴：从 tag 里取当前标题（live 刷新会改 tag），箭头随状态翻 */
+            String cur = head.getTag() instanceof String ? (String) head.getTag() : title;
+            head.setText(cur + (open[0] ? " ▾" : " ▸"));
+            if (open[0]) revealExpanded(wrap);
+        });
+        head.setTag(title);
+        wrap.addView(head);
+        wrap.addView(stepsBox);
+        /* stepsBox 挂到 root 上方便 live 同步找到（getTag 同 TOOL_PENDING_TAG 套路） */
+        wrap.setTag(0x7f0b1b24, stepsBox);
+        return wrap;
+    }
+
+    private static LinearLayout subStepsBoxOf(View cardRoot) {
+        if (cardRoot == null) return null;
+        Object t = cardRoot.getTag(0x7f0b1b24);
+        return t instanceof LinearLayout ? (LinearLayout) t : null;
+    }
+
+    private static TextView subHeadOf(View cardRoot) {
+        if (cardRoot == null || !(cardRoot instanceof ViewGroup)) return null;
+        ViewGroup g = (ViewGroup) cardRoot;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View c = g.getChildAt(i);
+            if (c instanceof TextView) return (TextView) c;
+        }
+        return null;
+    }
+
+    /** live 卡是否处于展开态（标题箭头 ▾ = 展开；同步刷新标题时保留它）。 */
+    private static boolean subCardExpanded(View cardRoot) {
+        TextView h = subHeadOf(cardRoot);
+        if (h == null || h.getText() == null) return false;
+        return h.getText().toString().endsWith("▾");
+    }
+
+    /**
+     * 一步的视图（live 与历史共用）：
+     *   text/think：一行灰字（前 40 字预览，点开框内看全文限高滚动，样式同工具详情）；
+     *   toolstep：直接复用 buildToolRow（工具名/参数/结果三段详情）。
+     * live 流式 append 时同一行文本会变长：调用方拿着这一行的 TextView 只刷文本，不重建行。
+     */
+    private View buildSubStepView(final String kind, final String text,
+                                  final JSONObject toolRec, final boolean history) {
+        if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_TOOL.equals(kind) && toolRec != null) {
+            try {
+                return buildToolRow(toolRec, history);
+            } catch (Exception ignored) {
+            }
+        }
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        String t = text == null ? "" : text;
+        String headText = subStepPreview(kind, t);
+        final TextView head = Ui.text(this, headText + " ▸", 12.5f, Ui.DIM, false);
+        head.setIncludeFontPadding(false);
+        head.setClickable(true);
+        head.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
+        head.setContentDescription("点一下看这一步全文");
+        final TextView detail = Ui.selectable(this, "", 12f, Ui.DIM, false);
+        if (detail instanceof SelTextView) ((SelTextView) detail).innerMode = true;
+        detail.setLineSpacing(Ui.dp(this, 2), 1f);
+        detail.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
+        detail.setBackground(Ui.round(Ui.chipBg(), 8, this));
+        final int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.42f);
+        final ScrollView sc = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                super.onMeasure(widthSpec,
+                        View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+            }
+        };
+        sc.setVerticalScrollBarEnabled(true);
+        sc.setVisibility(View.GONE);
+        sc.setFillViewport(false);
+        sc.addView(detail, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        sc.setLayoutParams(scLp);
+        final boolean[] open = {false};
+        final boolean[] filled = {false};
+        final Runnable toggle = new Runnable() {
+            @Override
+            public void run() {
+                open[0] = !open[0];
+                if (open[0] && !filled[0]) {
+                    filled[0] = true;
+                    detail.setText(subStepDetail(kind, t));
+                }
+                /* 已展开过的行文本被 live 追加改长时，详情框跟着新全文走（再点开就是最新） */
+                if (open[0] && filled[0]) detail.setText(subStepDetail(kind, currentSubStepText(head)));
+                int top = open[0] ? 0 : viewportTopOf(wrap);
+                ViewGroup.LayoutParams lp = sc.getLayoutParams();
+                if (lp != null) {
+                    lp.height = open[0] ? ViewGroup.LayoutParams.WRAP_CONTENT : 0;
+                    sc.setLayoutParams(lp);
+                }
+                sc.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+                head.setText(subStepPreview(kind, currentSubStepText(head)) + (open[0] ? " ▾" : " ▸"));
+                if (open[0]) revealExpanded(wrap);
+                else keepAnchor(wrap, top);
+            }
+        };
+        head.setOnClickListener(v -> toggle.run());
+        /* 把全文暂存在 head 的 tag 里（live 追加时同步刷它，点开详情读最新全文） */
+        head.setTag(t);
+        detail.setContentDescription("点一下收起这一步");
+        onSingleTap(detail, () -> {
+            if (open[0]) toggle.run();
+        });
+        sc.setOnClickListener(v -> {
+            if (open[0]) toggle.run();
+        });
+        sc.setContentDescription("点一下收起这一步");
+        wrap.addView(head);
+        wrap.addView(sc);
+        return wrap;
+    }
+
+    /** head tag 里存的本步最新全文（live 追加时由 syncSubCards 刷新）。 */
+    private static String currentSubStepText(TextView head) {
+        if (head == null) return "";
+        Object t = head.getTag();
+        return t instanceof String ? (String) t : "";
+    }
+
+    /** 步预览行：text 给「她说：…」前 40 字；think 给「她想：…」前 40 字（整步全文点开看）。 */
+    private static String subStepPreview(String kind, String text) {
+        String t = text == null ? "" : text.replaceAll("\\s+", " ").trim();
+        String pre = "";
+        if (t.length() > 40) t = t.substring(0, 40) + "…";
+        if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_THINK.equals(kind)) pre = "她想：";
+        else if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_TEXT.equals(kind)) pre = "她说：";
+        return pre + t;
+    }
+
+    /** 步详情全文：think/text 整段原文（桌面口径：思考无内容明说，不编）。 */
+    private static String subStepDetail(String kind, String text) {
+        String t = text == null ? "" : text;
+        if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_THINK.equals(kind)) {
+            return t.trim().isEmpty() ? "本轮无思考内容" : t;
+        }
+        return t;
+    }
+
+    /** 把存档 subs 里一条 toolstep 步转成 buildToolRow 吃的 rec（{name,summary,args,result}）。 */
+    private static JSONObject subStepToolRec(JSONObject step) {
+        if (step == null) return null;
+        try {
+            JSONObject rec = new JSONObject();
+            rec.put("name", step.optString("name", ""));
+            rec.put("summary", step.optString("summary", ""));
+            rec.put("args", step.optString("args", ""));
+            rec.put("result", step.optString("result", ""));
+            return rec;
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    private static JSONObject subStepToolRec(com.xiaoyu.agent.mobile.net.SubSteps.Step sp) {
+        if (sp == null) return null;
+        try {
+            JSONObject rec = new JSONObject();
+            rec.put("name", sp.name == null ? "" : sp.name);
+            rec.put("summary", sp.summary == null ? "" : sp.summary);
+            rec.put("args", sp.args == null ? "" : sp.args);
+            rec.put("result", sp.result == null ? "" : sp.result);
+            return rec;
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * 历史回放一张子卡（renderPartsMessage 的 subs 分支调用）：标题 + 全部步进按序画，
+     * 默认收起（回看时点开）。思考一条都没有就明说「本轮无思考内容」一行置底，不合成假步。
+     */
+    private View buildSubCardFromJson(JSONObject card) {
+        try {
+            String name = card.optString("name", "");
+            String status = card.optString("status", com.xiaoyu.agent.mobile.net.SubSteps.ST_DONE);
+            int rounds = card.optInt("rounds", 0);
+            int tools = card.optInt("tools", 0);
+            boolean capped = card.optBoolean("capped", false);
+            String title = subCardTitle(name, status, rounds, tools, capped);
+            View root = buildSubCardView(title, false);
+            LinearLayout box = subStepsBoxOf(root);
+            if (box == null) return root;
+            JSONArray steps = card.optJSONArray("steps");
+            boolean hasThink = false;
+            if (steps != null) {
+                for (int i = 0; i < steps.length(); i++) {
+                    JSONObject sp = steps.optJSONObject(i);
+                    if (sp == null) continue;
+                    String kind = sp.optString("kind", "");
+                    if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_TOOL.equals(kind)) {
+                        JSONObject rec = subStepToolRec(sp);
+                        if (rec != null) box.addView(buildSubStepView(kind, "", rec, true));
+                    } else if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_TEXT.equals(kind)
+                            || com.xiaoyu.agent.mobile.net.SubSteps.KIND_THINK.equals(kind)) {
+                        String txt = sp.optString("text", "");
+                        if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_THINK.equals(kind)) hasThink = true;
+                        box.addView(buildSubStepView(kind, txt, null, true));
+                    }
+                }
+            }
+            if (!hasThink) {
+                TextView none = Ui.text(this, "本轮无思考内容", 12.5f, Ui.DIM, false);
+                none.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
+                box.addView(none);
+            }
+            return root;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** live 一张卡同步：新步追加、已画步只刷文本/标题、标题随状态刷新（保展开态）。 */
+    private boolean syncOneSubCard(SubLive live) {
+        boolean changed = false;
+        try {
+            if (live == null || live.book == null || live.cardRoot == null) return false;
+            LinearLayout box = subStepsBoxOf(live.cardRoot);
+            if (box == null) return false;
+            java.util.List<com.xiaoyu.agent.mobile.net.SubSteps.Step> snap = live.book.snapshot();
+            int drawn = live.drawnSteps;
+            /* 新步：只追加没画过的 */
+            for (int i = Math.max(0, drawn + 1); i < snap.size(); i++) {
+                com.xiaoyu.agent.mobile.net.SubSteps.Step sp = snap.get(i);
+                View row;
+                if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_TOOL.equals(sp.kind)) {
+                    row = buildSubStepView(sp.kind, "", subStepToolRec(sp), false);
+                } else {
+                    row = buildSubStepView(sp.kind, sp.text, null, false);
+                }
+                box.addView(row);
+                live.stepViews.add(row);
+                /* text/think 步的标题行在 row 子 0，toolstep 行在 buildToolRow 里（head 是子 0 的子）：
+                 * 统一把行首 TextView 记进 stepHeads（toolstep 的 head 取不到就记 null，只刷标题时跳过） */
+                TextView sh = null;
+                try {
+                    if (sh == null && row instanceof ViewGroup) {
+                        ViewGroup rg = (ViewGroup) row;
+                        for (int k = 0; k < rg.getChildCount(); k++) {
+                            if (rg.getChildAt(k) instanceof TextView) {
+                                sh = (TextView) rg.getChildAt(k);
+                                break;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+                live.stepHeads.add(sh);
+                changed = true;
+            }
+            live.drawnSteps = snap.size() - 1;
+            /* 已画步文本刷新：text/think 步是流式 append，同一行会变长——只刷那一行的 head 文本与 tag，
+             * 不重建行（展开状态不丢）。toolstep 完成时结果补齐也要刷：buildToolRow 的详情是懒填的，
+             * 已展开过的话详情文本已定格——这里把 row 换成新 rec 的行（位置不变，展开态默认关，
+             * 工具行展开是行内开关，换一行可接受；未展开的行换了也看不出来）。 */
+            for (int i = 0; i < snap.size() && i < live.stepViews.size(); i++) {
+                com.xiaoyu.agent.mobile.net.SubSteps.Step sp = snap.get(i);
+                View row = live.stepViews.get(i);
+                if (row == null) continue;
+                if (com.xiaoyu.agent.mobile.net.SubSteps.KIND_TOOL.equals(sp.kind)) {
+                    /* 结果从"进行中"变完整时刷这一行：用行 tag 记上次结果长度，变长了就换行 */
+                    Object lastLen = row.getTag(0x7f0b1c24);
+                    int curLen = sp.result == null ? 0 : sp.result.length();
+                    int prevLen = lastLen instanceof Integer ? (Integer) lastLen : -1;
+                    if (prevLen != curLen) {
+                        row.setTag(0x7f0b1c24, curLen);
+                        int idx = box.indexOfChild(row);
+                        View fresh = buildSubStepView(sp.kind, "", subStepToolRec(sp), false);
+                        fresh.setTag(0x7f0b1c24, curLen);
+                        if (idx >= 0) {
+                            box.removeViewAt(idx);
+                            box.addView(fresh, idx);
+                            live.stepViews.set(i, fresh);
+                            changed = true;
+                        }
+                    }
+                } else {
+                    TextView sh = i < live.stepHeads.size() ? live.stepHeads.get(i) : null;
+                    if (sh != null) {
+                        String curText = sp.text == null ? "" : sp.text;
+                        String prevText = currentSubStepText(sh);
+                        if (!curText.equals(prevText)) {
+                            sh.setTag(curText);
+                            boolean openStyle = sh.getText() != null
+                                    && sh.getText().toString().endsWith("▾");
+                            sh.setText(subStepPreview(sp.kind, curText) + (openStyle ? " ▾" : " ▸"));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            /* 无思考行：上游没吐过 reasoning（hasThink=false）且卡已收尾时，在步进区末尾明说一行。
+             * 运行中不贴（可能后面还会吐），收尾（done/failed）才贴；用 tag 防重复贴。 */
+            String st = live.book.status();
+            boolean finished = !com.xiaoyu.agent.mobile.net.SubSteps.ST_RUNNING.equals(st);
+            if (finished && !live.book.hasThink()) {
+                Object marked = live.cardRoot.getTag(0x7f0b1d24);
+                if (!Boolean.TRUE.equals(marked)) {
+                    live.cardRoot.setTag(0x7f0b1d24, Boolean.TRUE);
+                    TextView none = Ui.text(this, "本轮无思考内容", 12.5f, Ui.DIM, false);
+                    none.setPadding(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
+                    box.addView(none);
+                    changed = true;
+                }
+            }
+            /* 标题刷新（保展开箭头） */
+            TextView head = subHeadOf(live.cardRoot);
+            if (head != null) {
+                boolean capped = live.book.capped()
+                        || live.book.stepCount() >= com.xiaoyu.agent.mobile.net.SubSteps.MAX_STEPS;
+                String title = subCardTitle(live.book.name(), st,
+                        live.book.rounds(), live.book.toolCalls(), capped);
+                boolean wasOpen = subCardExpanded(live.cardRoot);
+                String want = title + (wasOpen ? " ▾" : " ▸");
+                if (!want.equals(head.getText() == null ? "" : head.getText().toString())) {
+                    head.setTag(title);
+                    head.setText(want);
+                    changed = true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return changed;
+    }
+
+    /**
+     * 把某段（uiSeg）的子卡区对齐到 seg.subLives：新卡挂上、每张卡同步步进。
+     * 挂法与 syncToolLines 同源：seg.bubbles[0] 的父容器里、toolLine 之后（index 1）。
+     * @return 界面是否有变化
+     */
+    private boolean syncSubCards(Turn turn) {
+        if (turn == null || turn.uiSeg < 0 || turn.uiSeg >= turn.segs.size()) return false;
+        Seg seg = turn.segs.get(turn.uiSeg);
+        if (seg == null || seg.bubbles.isEmpty() || seg.subLives.isEmpty()) return false;
+        boolean changed = false;
+        try {
+            if (seg.subLine == null) {
+                LinearLayout box = (LinearLayout) seg.bubbles.get(0).getParent();
+                seg.subLine = new LinearLayout(this);
+                seg.subLine.setOrientation(LinearLayout.VERTICAL);
+                /* 挂在 toolLine 之后：容器子顺序是 [thinkBox, bubble, toolLine...]，
+                 * 新容器插到 index = toolLine 的位置+1（toolLine 还没建就贴着 bubble 后插） */
+                int at = Math.min(box.getChildCount(), 1);
+                try {
+                    if (seg.toolLine != null) {
+                        int ti = box.indexOfChild(seg.toolLine);
+                        if (ti >= 0) at = ti + 1;
+                    }
+                } catch (Exception ignored) {}
+                box.addView(seg.subLine, Math.min(at, box.getChildCount()));
+                changed = true;
+            }
+            /* 新卡：按 subLives 顺序追加（与 jobs 原顺序一致） */
+            java.util.List<SubLive> lives = new java.util.ArrayList<>(seg.subLives);
+            for (int i = seg.subSyncedCards; i < lives.size(); i++) {
+                SubLive live = lives.get(i);
+                if (live == null || live.book == null) continue;
+                boolean capped = live.book.capped()
+                        || live.book.stepCount() >= com.xiaoyu.agent.mobile.net.SubSteps.MAX_STEPS;
+                String title = subCardTitle(live.book.name(), live.book.status(),
+                        live.book.rounds(), live.book.toolCalls(), capped);
+                /* 干活中默认展开让主人看见实时步进；收尾 _sync 时标题状态变 done 再点收起不强制 */
+                boolean running = com.xiaoyu.agent.mobile.net.SubSteps.ST_RUNNING.equals(live.book.status());
+                View card = buildSubCardView(title, running);
+                live.cardRoot = card;
+                seg.subLine.addView(card);
+                live.drawnSteps = -1;
+                changed = true;
+            }
+            seg.subSyncedCards = lives.size();
+            /* 已挂的卡逐张同步 */
+            for (SubLive live : lives) {
+                if (live == null || live.cardRoot == null) continue;
+                if (syncOneSubCard(live)) changed = true;
+            }
+            if (seg.subLine.getChildCount() > 0
+                    && seg.subLine.getVisibility() != View.VISIBLE) {
+                seg.subLine.setVisibility(View.VISIBLE);
+            }
+        } catch (Exception ignored) {
+        }
+        return changed;
+    }
+
     /**
      * 【2026-11-23 新·吐字动画的心脏】
      *
@@ -13526,6 +14099,9 @@ public class LocalChatActivity extends Activity {
 
         /* 工具行跟着当前段刷新（点了展开/新完成一个都靠它对齐） */
         if (syncToolLines(turn)) changed = true;
+        /* 【#815】子卡跟着当前段刷新：新步骤追加/标题状态变就靠它对齐；
+         * 没开过子卡的段 syncSubCards 直接返回 false，不进任何视图操作。 */
+        if (syncSubCards(turn)) changed = true;
 
         /* 【1.1.100】本段已产出的图/文件立刻画在段末（不等整轮收尾）：
          * 她在思考链里说「发你了」就真能立刻看见，不用等一轮结束整列重画才冒出来 */
@@ -13613,6 +14189,19 @@ public class LocalChatActivity extends Activity {
         seg.toolLine = null;
         seg.toolSynced = -1;
         seg.toolSyncedPending = null;
+        /* 【#815】新段立子卡区记账清零：subLives 是网络侧先攒的（子线程先开卡），
+         * 界面切到本段时从头画——已建卡的 cardRoot 指向旧视图树会被整列重画摘掉，
+         * 这里把本段所有活卡的 cardRoot/drawnSteps 清回未画，syncSubCards 重新挂。 */
+        seg.subLine = null;
+        seg.subSyncedCards = 0;
+        for (SubLive _sl : seg.subLives) {
+            if (_sl != null) {
+                _sl.cardRoot = null;
+                _sl.drawnSteps = -1;
+                _sl.stepViews.clear();
+                _sl.stepHeads.clear();
+            }
+        }
         turn.shownReply = 0;
         turn.shownThink = 0;
         turn.thinkClosed = false;

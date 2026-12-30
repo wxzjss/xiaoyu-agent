@@ -289,7 +289,27 @@ for (const rel of targets) {
    * 主进程是「壳」，换个版本本来就该跟着安装包走；让它能被热更改写，
    * 等于把「起不来」这件事装进了更新里。所以这里把 electron/ 明确排除。
    */
-  if (!/^(src|persona|skills|assets|scripts|vendor|package\.json)/.test(rel)) continue;
+  /**
+   * 【2026-12-30 #814 修·漏同步构建产物 log.bundle.js】
+   *
+   * 原正则故意把 public/ 排除在 code/ 外，理由是「主进程壳不能被热更改写」——
+   * 那是针对 electron/ 的。public/ui/log.bundle.js 是 esbuild 构建产物（前端
+   * bundle），不在这条理由射程里；但它被 Electron 打包进 asar 时落在
+   * `public/ui/`，安装后又被 updater/code 层拷进 `data/code/public/ui/`。
+   * 过去 sync-live 只把 public/ 写到 `data/public/`（[2/2] 段），code/ 里那份
+   * 一直停在11-24旧包（382907B、无 TextStep）——正式实例的 readPublic
+   * （server.mjs:650）只读 `data/public/`，所以平时看不出事；可一旦版本判定
+   * 等路径读到 code/ 那份，就会拿到旧界面。更要紧的是门禁只验源码、假绿。
+   *
+   * 修法：只开一个口子 —— `public/ui/log.bundle.js`（唯一需要 code/ 副本
+   * 的构建产物）双写 code/；其余 public/** 仍只进 data/public/，index.html、
+   * chat.js 等 #799/#804 已落段不回灌 code（后端子路缺口在 #813 另行处理）。
+   * 否决「改 codeDirUsable 判定回落 asar」：判定在 electron/main.cjs（#813
+   * 射程、版本口径动不得），且 asar 里那份同样可能是旧的，回落并不能保证新。
+   * 同步双写是唯一能保证「运行层 = 源码」逐字节一致的落点。
+   */
+  if (!/^(src|persona|skills|assets|scripts|vendor|package\.json)/.test(rel)
+    && rel !== 'public/ui/log.bundle.js') continue;
   syncTo(CODE, rel);
 }
 

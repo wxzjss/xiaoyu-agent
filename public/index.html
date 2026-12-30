@@ -21938,8 +21938,8 @@ function paintTopCfg() {
   topModel.classList.toggle('custom', Boolean(cfgState.isModelCustom));
   topThink.classList.toggle('custom', Boolean(cfgState.isLevelCustom));
   topModel.title = cfgState.isModelCustom
-    ? `这个会话临时用了「${cfgState.modelName}」（点一下换）`
-    : `跟右上角一致：${cfgState.modelName}（点一下换，只影响这个会话）`;
+    ? `这个会话用的模型是「${cfgState.modelName}」（点一下换，只影响这个会话）`
+    : `这个会话用的模型是「${cfgState.modelName}」（点一下换，只影响这个会话）`;
   topThink.title = cfgState.isLevelCustom
     ? `这个会话临时用了「${cfgState.levelName}」（点一下换）`
     : '点一下切换思考强度，只影响这个会话';
@@ -22038,7 +22038,9 @@ function openCfgMenu(which) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'cfgMenuItem';
-      const on = cfgState.isModelCustom ? cfgState.modelId === m.id : !cfgState.isModelCustom && m.active;
+      /* 【2026-12-30 主人钦定】打勾只认这个会话自己钉的模型，不再认全局默认那条：
+       * 模型页的「正在用」只是新建会话的默认，老会话跟它没关系，认它会误导成「跟着变了」。 */
+      const on = cfgState.isModelCustom ? cfgState.modelId === m.id : false;
       b.innerHTML = '<span class="ck">' + (on ? '✓' : '') + '</span>';
       const nm = document.createElement('span');
       nm.textContent = m.name + (m.kind === 'image' ? '（生图）' : m.kind === 'video' ? '（生视频）' : '');
@@ -22046,9 +22048,9 @@ function openCfgMenu(which) {
       nm.style.textOverflow = 'ellipsis';
       b.appendChild(nm);
       b.onclick = () => {
-        /* 已自定义到它 → 再点一下回默认；没自定义且点的就是当前默认模型 → 关掉菜单就行（不改配置） */
-        if (cfgState.isModelCustom) setSessionCfg({ modelId: m.id === cfgState.modelId ? '' : m.id });
-        else if (m.active) closeCfgMenu();
+        /* 【2026-12-30 主人钦定】每个会话都钉着自己的模型：点哪条就把哪条钉给这个会话，
+         * 不再存在「点一下回默认 → 从此跟着全局漂」这条路。点中已钉的那条 = 不动配置关菜单。 */
+        if (cfgState.isModelCustom && cfgState.modelId === m.id) closeCfgMenu();
         else setSessionCfg({ modelId: m.id });
       };
       cfgMenuList.appendChild(b);
@@ -24552,7 +24554,9 @@ function paintModels() {
   for (const m of mdlState.models) {
     const row = document.createElement('div');
     row.className = 'mdlRow' + (m.id === mdlState.activeId ? ' current' : '');
-    row.title = m.id === mdlState.activeId ? '正在用这一条' : '点一下切到这一条';
+    /* 【2026-12-30 主人钦定】这页切的只是「新建会话默认用哪条」，已有会话不跟着变（它们只认左上角）。
+     * 文案说清，免得主人以为点一下全会话都换了。 */
+    row.title = m.id === mdlState.activeId ? '新建会话默认用这一条（已有会话不受影响，只认左上角）' : '设为新建会话默认（已有会话不受影响，只认左上角）';
 
     const main = document.createElement('div');
     main.className = 'mdlMain';
@@ -24562,7 +24566,7 @@ function paintModels() {
     if (m.id === mdlState.activeId) {
       const b = document.createElement('span');
       b.className = 'badge';
-      b.textContent = '正在用';
+      b.textContent = '新建默认';
       nameLine.appendChild(b);
     }
     if (m.source === 'env') {

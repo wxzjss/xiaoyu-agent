@@ -81,14 +81,38 @@ const stripLocal = (x) => {
      * 换台机器装的不一样、字数自然不同 —— 跟开场白、会话知识库同一个性质，
      * 不该要求逐字节相等。整段跳过，到下一个「【」开头的块为止。 */
     if (/^【你还会这些/.test(line)) { mode = 3; continue; }
-    if (mode === 3) { if (/^【/.test(line)) mode = 0; else continue; }
-    /* mode 4 = 记忆本子整块。它内部的句子**不以 · 开头**（是正常句子），
-     * 所以不能借用 mode 2 的「非 · 就收手」判据 —— 一进第一句就被判结束了。
-     * 这里一直跳到下一个「【」开头的块为止，跟 mode 3 同一套收手方式。 */
-    if (mode === 4) { if (/^【/.test(line)) mode = 0; else continue; }
-    /* mode 5 = 人设正文整块。人设里没有空行分隔，句子也不是「· 」开头，
-     * 所以收手判据跟 mode 3/4 一样：遇到下一个「【」块就恢复。 */
-    if (mode === 5) { if (/^【/.test(line)) mode = 0; else continue; }
+    /* 【2026-12-30 修·收手判据从「下一个【开头」改认「下一已知块头」】
+     * mode 3/4/5 原来都以「行首【」为收手，于是块内任何以【开头的行都会把
+     * 跳过提前终止、把本机数据漏进 norm 比对。盘上实测两处真触发：
+     *   · mode 4（工作本块）：块内「【优先级·2026-12-30 根治】…」一行以【开头，
+     *     后面紧跟「工作本随时按当前情况改…」「它不是别人发给你的资料…」、
+     *     「# 会话记忆」/「## 固定记忆」/滚动摘要行等本机内容 —— 旧判据在
+     *     优先级行就复位，整段漏进比对（norm_lengths 8928 vs 8371）。
+     *     工作本块在 live 里的真结构：【工作本】头 → 说明三行 → 本机记忆体
+     *     （含标题组与 R0001 摘要行）→ 下一块恰是【你还会这些…】。
+     *     fresh 里没有这块，生成到【你还会这些…】才进 mode 3。
+     *   · mode 5（人设正文块）：persona/xiaoyu.md 只有【PERSONA_LOAD】头、
+     *     正文两段 prose（不以【开头），块后紧跟的是出厂块【思考语言】——
+     *     按真结构认这个确切块头收手，人设两段仍整段跳过、不放宽。
+     *   · mode 3（技能索引块）：块内有【Blender 专科带路】【WorkBuddy 融合
+     *     技能带路】两行以【开头，但同属技能索引内部、紧跟其后还有技能条目行，
+     *     旧判据在第一行带路就复位、把后面技能描述行漏进比对（见下「找几个
+     *     脑子一起看」长短版之争）。块尾真结构是下一块【上下文太长的时候…】。
+     * 改后收手只认各自确切的下一块头，且命中后该行照常进 out（不 skip）；
+     * 块内其它以【开头的行一律继续跳过，不碰出厂正文。
+     *
+     * 【「找几个脑子一起看」描述行 live 长版 vs fresh 短版的归属（2026-12-30 核清）】
+     * 该行在技能索引块（mode 3）内，是 jury 技能的 description。它落在
+     * data/skills/<id>/SKILL.md frontmatter 的 description 字段，live 读正式
+     * 数据目录的 data/skills、fresh 读临时空目录的随包 skills/ —— 两处
+     * jury/SKILL.md 第 3 行 description 文本不同（live 版更长、带「最多四轮」）。
+     * 属本机技能数据差（live 的 data/skills 比仓库 skills/jury 旧），不是出厂
+     * 正文漂移、也不是 norm 删行正则吃掉。改后 mode 3 整段跳过（含该行），
+     * 这条差不再进比对；技能文件本身不改、不凑绿。
+     */
+    if (mode === 3) { if (/^【上下文太长的时候/.test(line)) { mode = 0; out.push(line); } continue; }
+    if (mode === 4) { if (/^【你还会这些/.test(line)) { mode = 0; out.push(line); } continue; }
+    if (mode === 5) { if (/^【思考语言】/.test(line)) { mode = 0; out.push(line); } continue; }
     if (mode === 1 && /^(?:## |【)/.test(line)) mode = 0;
     else if (mode === 2 && !/^[ \t]*· /.test(line)) mode = 0;
     if (mode === 0) out.push(line);

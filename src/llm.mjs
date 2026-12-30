@@ -4,7 +4,7 @@ import { activeEndpoint } from './models.mjs';
 import { levelFor, resolveLevel, withEffort, isThinkingUnsupported, isEffortValueRejected, EFFORT_ORDER_PUBLIC, contextOverflowSize } from './thinking.mjs';
 import { compressHistory, noteRealTokens } from './compress.mjs';
 import { endpointFor } from './models.mjs';
-import { getOverride } from './session-overrides.mjs';
+import { getOverride, setOverride } from './session-overrides.mjs';
 import { withTimeout, stallGuard, guardedStream, LLM_IDLE_MS } from './deadline.mjs';
 import { join } from 'node:path';
 import { appendFileSync, mkdirSync, existsSync } from 'node:fs';
@@ -362,7 +362,19 @@ export function hasSessionModel(sessionId) {
 function endpointForForSession(sessionId) {
   if (!sessionId) return null;
   const ov = getOverride(sessionId);
-  if (!ov.modelId) return null;
+  if (!ov.modelId) {
+    /* 【2026-12-30 主人钦定·已有会话的模型只由左上角决定】
+     * 老会话出生时只记了思考档位没记模型，一路「没选就跟全局默认漂」——
+     * 模型页切个全局默认，所有没在左上角单独选过的会话跟着一起变。
+     * 现在第一次解析时就把当下生效的那条钉进会话覆盖里（只钉一次，之后
+     * 左上角选什么就是什么；模型页切全局默认再也够不着这个会话）。
+     * 钉不上（没配任何模型 / 只有 .env 那条）就照旧回落，绝不抛错连累本轮。 */
+    try {
+      const _act = activeEndpoint();
+      if (_act && _act.id && _act.source === 'user') setOverride(sessionId, { modelId: _act.id });
+    } catch {}
+    return null;
+  }
   const ep = endpointFor(ov.modelId);
   /**
    * 【2026-11-05 加·别再悄悄换模型】

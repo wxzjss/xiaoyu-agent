@@ -10952,8 +10952,20 @@ const server = createServer(async (req, res) => {
      * 右上角「模型」面板里给这个模型设的那一档一个字都不动，老会话也都不受影响；
      * 只有从此以后新建出来的会话，左上角一开是「低」（12-26 起；见 NEW_SESSION_DEFAULT_LEVEL）。
      * 主人当然还能在左上角随手换，换了就按他选的记（下次打开还是他选的那档）。 */
-    try { setOverride(id, { level: NEW_SESSION_DEFAULT_LEVEL }); } catch (e) {
-      console.warn('[override] 新会话默认思考强度没设上（不影响使用）：', String(e?.message ?? e));
+    {
+      const _ov0 = { level: NEW_SESSION_DEFAULT_LEVEL };
+      /* 【2026-12-30 主人钦定·模型页切换只定新建、已有会话只认左上角】
+       * 出生这刻把当时生效的默认聊天模型一并钉进会话覆盖：从此这个会话用哪个
+       * 模型只由左上角决定，模型页后来切全局默认再也够不着它。钉不下
+       * （只有 .env 那条 / 一条都没配）就不写，后面真配上第一条聊天模型时
+       * 由 llm 的「第一次解析时钉一次」/ 启动迁移补上；写失败只警告不连累建会话。 */
+      try {
+        const _act = activeEndpoint();
+        if (_act && _act.id && _act.source === 'user') _ov0.modelId = _act.id;
+      } catch {}
+      try { setOverride(id, _ov0); } catch (e) {
+        console.warn('[override] 新会话默认思考强度没设上（不影响使用）：', String(e?.message ?? e));
+      }
     }
     // 新会话当场就有一份自己的记忆本子（骨架），不用等到第一次开口才建
     try {
@@ -11095,7 +11107,21 @@ const server = createServer(async (req, res) => {
       saveSession(_ns);
       sessions.set(_newId, _ns);
       try { copyMemory(id, _newId); } catch (err) { console.warn('[memory] 分支记忆没继承成：', String(err?.message ?? err)); }
-      try { const _ov = getOverride(id); setOverride(_newId, _ov.level ? { level: _ov.level } : { level: NEW_SESSION_DEFAULT_LEVEL }); } catch {}
+      /* 【2026-12-30】分支除了思考强度，模型也跟着原会话走（原来只拷 level、漏了 modelId，
+       * 原会话在左上角选过的模型在分支上会悄悄漂回全局默认）。原会话还没钉过模型时
+       * 这里先钉上当下生效的默认，再拷给分支——语义和「继承原会话当前生效模型」一致。 */
+      try {
+        const _ov = getOverride(id);
+        const _patch = { level: _ov.level ? _ov.level : NEW_SESSION_DEFAULT_LEVEL };
+        if (_ov.modelId) _patch.modelId = _ov.modelId;
+        else {
+          try {
+            const _act = activeEndpoint();
+            if (_act && _act.id && _act.source === 'user') { _patch.modelId = _act.id; setOverride(id, { modelId: _act.id }); }
+          } catch {}
+        }
+        setOverride(_newId, _patch);
+      } catch {}
       setLastSessionId(_newId);
       return json(res, 200, { session: publicSession(_ns), from: id, at: _loc, segId: String(segId) });
     }
@@ -11146,10 +11172,19 @@ const server = createServer(async (req, res) => {
     } catch (err) {
       console.warn('[memory] 分支记忆没继承成：', String(err?.message ?? err));
     }
-    /* 分支 = 这一段对话接着往下长，思考强度也跟着原会话走（没记过就按新会话默认「低」） */
+    /* 分支 = 这一段对话接着往下长，思考强度也跟着原会话走（没记过就按新会话默认「低」）。
+     * 【2026-12-30】模型同理跟着走：原来只拷 level 漏了 modelId，分支会漂回全局默认。 */
     try {
       const _ov = getOverride(id);
-      setOverride(newId, _ov.level ? { level: _ov.level } : { level: NEW_SESSION_DEFAULT_LEVEL });
+      const _patch = { level: _ov.level ? _ov.level : NEW_SESSION_DEFAULT_LEVEL };
+      if (_ov.modelId) _patch.modelId = _ov.modelId;
+      else {
+        try {
+          const _act = activeEndpoint();
+          if (_act && _act.id && _act.source === 'user') { _patch.modelId = _act.id; setOverride(id, { modelId: _act.id }); }
+        } catch {}
+      }
+      setOverride(newId, _patch);
     } catch {}
     setLastSessionId(newId);
     return json(res, 200, { session: publicSession(session), from: id, at: end });
@@ -12692,6 +12727,14 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
     if (!drafts.length) return json(res, 400, { error: '里面没有能用的会话（要么没消息，要么格式不对）' });
     const made = importSessions(drafts);
     if (!made.length) return json(res, 500, { error: '写文件失败，一个都没导进来' });
+    /* 【2026-12-30 主人钦定·模型页只定新建】导入的会话和新建同待遇：出生当刻把生效的
+     * 默认聊天模型钉进它的覆盖，之后只认左上角。钉不上（只有 .env）就跳过。 */
+    try {
+      const _act = activeEndpoint();
+      if (_act && _act.id && _act.source === 'user') {
+        for (const _m of made) { try { setOverride(_m.id, { modelId: _act.id }); } catch {} }
+      }
+    } catch {}
     return json(res, 200, { ok: true, imported: made, count: made.length });
   }
 
@@ -17240,6 +17283,26 @@ export function startServer({ port = config.port, quiet = false, selfCheck = tru
    * 真卡死兜底不变：llm 空闲超时报错 → 错误驱动自动接回（scheduleStuckRetry 本体保留），
    * 单工具 30 分钟、整轮 3 小时时间闸照常。 */
 
+  /* 【2026-12-30 一次性迁移·存量会话模型钉死】
+   * 规则改口径前建的老会话大多没有 modelId，实际在跟全局默认漂。启动时给每个
+   * 存量会话把当下生效的默认聊天模型补钉上，等于把「现在这一刻它实际用的就是这条」
+   * 冻进盘里；从此模型页切全局默认不再波及任何老会话。
+   * 只补没有 modelId 的；已有覆盖一字不动；只有 .env / 一条都没配时整轮跳过
+   * （真配上第一条聊天模型后，llm 第一次解析时仍会补钉）。失败只警告不挡启动。 */
+  try {
+    const _act = activeEndpoint();
+    if (_act && _act.id && _act.source === 'user') {
+      let _pinned = 0;
+      for (const _s of listSessions()) {
+        const _sid = String(_s && _s.id || '');
+        if (!_sid) continue;
+        try {
+          if (!getOverride(_sid).modelId) { setOverride(_sid, { modelId: _act.id }); _pinned++; }
+        } catch {}
+      }
+      if (_pinned) console.log('[override] 启动迁移：给 ' + _pinned + ' 个还没钉过模型的存量会话补上了默认模型 ' + _act.id + '（之后只认左上角）');
+    }
+  } catch (e) { console.warn('[override] 存量会话模型迁移没跑成（不影响使用）：', String(e?.message ?? e)); }
   // 知识库首次初始化：cards.json 不存在时写入内置踩坑卡（2026-11-12 主人钦点）
   try { initKnowledge(); } catch (e) { console.warn('[knowledge] 初始化失败（不影响主流程）：', String(e?.message ?? e)); }
   /* 【1.1.111 自查书补齐】老机器 cards.json 已存在时 initKnowledge 会补缺的 kb-selfbook-* 章节

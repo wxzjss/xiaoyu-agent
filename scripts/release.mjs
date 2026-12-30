@@ -1,9 +1,10 @@
 // 发布 GitHub Release 并上传附件（桌面 exe ×2 + 手机 APK）
 // 用法：node scripts/release.mjs --commit <40 位 Git SHA> [--assets-dir <目录>] [--mobile-version <版本>] [--check]
-import { readFileSync, existsSync, createReadStream, statSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { readFileSync, existsSync, createReadStream, statSync, readdirSync } from 'node:fs';
+import { join, dirname, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = dirname(HERE);
@@ -1311,14 +1312,59 @@ imm32 脚本、ime:matchSystem 桥、功能开关、设置项全部删干净。
 }
 
 
+/* 手机 APK 内部版本号守卫（1.1.120 防更新死循环）：
+ * 发桌面新版 tag 时绝不许沿用旧版 APK 改个文件名顶上——手机端 Updater 以远端 tag_name
+ * 与本地 versionName 比对，装完内部版本号不变，下次仍判定「有新版本」，死循环。
+ * 本函数只读 APK 内部 package versionName（aapt2 dump badging），与本次发布版号不一致就抛错。
+ * 显式 --allow-mobile-version-mismatch-in-release 才放行沿用（回执必须写明沿用旧版）。
+ * export 供门禁 check-mobile-version-sync.mjs 直接调用做正反验证（不需要真发版）。 */
+export function findAapt2() {
+  const cands = [];
+  if (process.env.ANDROID_HOME) cands.push(join(process.env.ANDROID_HOME, 'build-tools'));
+  if (process.env.ANDROID_SDK_ROOT) cands.push(join(process.env.ANDROID_SDK_ROOT, 'build-tools'));
+  cands.push('D:\\AndroidSdk\\build-tools');
+  for (const base of cands) {
+    try {
+      const versions = readdirSync(base).filter((v) => /^\d+\.\d+/.test(v)).sort().reverse();
+      for (const v of versions) {
+        for (const exe of ['aapt2.exe', 'aapt2']) {
+          const p = join(base, v, exe);
+          if (existsSync(p)) return p;
+        }
+      }
+    } catch { /* 该 SDK 根目录不存在，试下一个 */ }
+  }
+  return null;
+}
+export function readApkVersionName(apkPath) {
+  const aapt2 = findAapt2();
+  if (!aapt2) throw new Error('找不到 aapt2（需要 Android build-tools），无法校验手机 APK 内部版本号');
+  const out = execFileSync(aapt2, ['dump', 'badging', apkPath], { encoding: 'utf8' });
+  const first = out.split('\n')[0] || '';
+  const m = first.match(/versionName='([^']+)'/);
+  if (!m) throw new Error('aapt2 badging 首行没有 versionName：' + first.slice(0, 160));
+  return m[1];
+}
+export function assertMobileApkVersion(absApkPath, expectVersion, allowMismatch) {
+  const inner = readApkVersionName(absApkPath);
+  if (inner !== expectVersion && !allowMismatch) {
+    throw new Error('手机 APK 内部版本号不一致，已拦截发版：附件 ' + basename(absApkPath) +
+      ' 的内部 versionName=' + inner + '，但本次发布版号=' + expectVersion +
+      '。请先把 mobile/app/build.gradle 的 versionName 同步到 ' + expectVersion +
+      ' 并重编 release APK；确需沿用旧包须显式传 --allow-mobile-version-mismatch-in-release 并在回执写明。');
+  }
+  return inner;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const options = {};
   const valueOptions = new Set(['--commit', '--assets-dir', '--mobile-version']);
+  const boolOptions = new Set(['--check', '--allow-mobile-version-mismatch-in-release']);
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     if (Object.hasOwn(options, flag)) throw new Error('重复参数：' + flag);
-    if (flag === '--check') {
+    if (boolOptions.has(flag)) {
       options[flag] = true;
       continue;
     }
@@ -1333,6 +1379,15 @@ async function main() {
     throw new Error('请用 --commit 指定完整 Git 提交 SHA');
   }
   const mobileVersion = options['--mobile-version'] ?? VERSION;
+  if (mobileVersion !== VERSION) {
+    /* 桌面与手机同版号同步递增：发桌面新版号时手机版号必须跟上，不许桌面发新版号、手机沿用旧版顶新版
+     * （那会让手机端「装完仍报有新版」死循环）。确需双号分离必须显式传 --allow-mobile-version-mismatch-in-release。 */
+    if (!options['--allow-mobile-version-mismatch-in-release']) {
+      throw new Error('桌面版号 ' + VERSION + ' 与手机版号 ' + mobileVersion +
+        ' 不一致，已拦截：桌面与手机须同版号同步递增，请先把 mobile/app/build.gradle 同步到 ' + VERSION +
+        ' 并重编 APK；确需分离双号须显式传 --allow-mobile-version-mismatch-in-release 并在回执写明。');
+    }
+  }
   if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(mobileVersion)) {
     throw new Error('无效的 Android 版本号');
   }
@@ -1348,6 +1403,13 @@ async function main() {
     if (!info.isFile() || info.size === 0) throw new Error('发布附件不是有效文件：' + abs);
     return { abs, size: info.size, name };
   });
+  /* 手机 APK 内部版本号硬守卫：文件名改成 <mobileVersion> 没用，必须内部 versionName 也等于本次版号。
+   * --check 模式同样跑（只读本地文件、不碰网络），门禁与发版共用这条口。 */
+  const mobileApk = files.find((f) => f.name.endsWith('-Mobile.apk'));
+  if (mobileApk) {
+    const inner = assertMobileApkVersion(mobileApk.abs, mobileVersion, !!options['--allow-mobile-version-mismatch-in-release']);
+    console.log(`mobile APK 内部版本号校验：${mobileApk.name} versionName=${inner}（本次版号 ${mobileVersion}）`);
+  }
   if (checkOnly) {
     for (const { name, size } of files) console.log(`${name} (${size} bytes)`);
     return;
@@ -1475,7 +1537,11 @@ async function main() {
   console.log('done: https://github.com/' + REPO + '/releases/tag/' + TAG);
 }
 
-main().catch((e) => {
-  console.error('FAILED: ' + (e && e.message));
-  process.exit(1);
-});
+/* 被门禁 import 时不要自动跑发版（只借 assertMobileApkVersion 等导出函数）；直接 node 运行时才跑 main。 */
+const _isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (_isMain) {
+  main().catch((e) => {
+    console.error('FAILED: ' + (e && e.message));
+    process.exit(1);
+  });
+}

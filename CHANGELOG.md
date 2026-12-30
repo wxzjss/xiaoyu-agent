@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.120（2026-12-30）
+
+三摊收口：模型页测连通改测表单里填的值、丸子中转预设改对域名、手机版版本号守卫断掉「装完新版还报有新版」的更新循环。双端同号 1.1.120（手机 versionCode 139 真出新版包，不再沿用旧版）。
+
+- **桌面·模型页测连通测表单值、保存即启用（#768）**：在模型页编辑框里改了地址/模型/密钥再点「测试连接」，以前测的可能是当前启用那条的旧值（编辑存量条目、Key 框空着时后端静默去别的条目借 key），改成一律以表单里填的为准；编辑已有条目测连通时前端带上该条 id，Key 框空着只补这一条已存的密钥。保存时编辑与新建都会把条目写成当前启用，存完不用再手动切。改 `src/models.mjs`、`public/index.html`，新增门禁 `check-model-edit-test` 26/26。
+- **桌面·丸子中转预设改对域名（#771）**：内置丸子中转预设地址由已死的 `https://napi.wanzij.cn/v1` 改为实测通的 `https://wanzij.cc/v1`（`public/index.html` 预设行 + `scripts/check-model-providers.mjs` 断言同步，新增门禁 `check-wanzij-preset`）。正式数据里已存的丸子旧条目仍指向死址，本版不改盘，需主人在模型页手动改址或删后重加。
+- **手机·版本守卫断更新循环（#769）**：手机版升到 1.1.120 / versionCode 139 真出带版本 APK；发布脚本加硬守卫——发版时桌面版号与手机版号必须同号递增，且逐个读 APK 内部 versionName 核对，不一致直接拦截，杜绝「附件改个新名、内部还是旧版、手机装完仍报有新版」的死循环（`scripts/release.mjs` 守卫三导出 + 硬守卫，新增门禁 `check-mobile-version-sync` 19/19，并正反验证：期望错号必拦、显式沿用才放行）。
+- **门禁**：`check-model-edit-test` 26/26、`check-wanzij-preset` 全过、`check-model-providers` 10/10、`check-mobile-version-sync` 19/19、`check-mobile-perm-ask` 50/0、`check-mobile-toolloop-null` 11/0、`check-model-page-isolation` 20/0、`check-prompt-facts` 66/66、`check-live-sync` 4/4（build:ui 后 sync-live：1 个写入、2100 个本来就一致）。红项定性：`check-factory-prompt` 18/19 经 stash 基线对照改前同为 18/19，属登记在册基线旧账非本批引入；`check-mobile-loop-guard` 57/16、`check-live-items-parity` 5 挂、`check-session-model` 11/12、`check-copy-quality` 15/1 同为既有基线红，本轮不扩围。
+- **生效边界**：运行层已 sync-live；正式实例内存需托盘退出重开才生效。手机版需重装本版 APK 至 1.1.120。
+
 ## 1.1.119（2026-12-30）
 
 桌面三摊收口：柜子三类内容可展开、手动停止提示只给 AI 看不上屏、压缩撞墙与未知窗口三项根治。手机版本批无改动，Release 附件沿用 1.1.118 APK 拷改名（`XiaoyuAgent-1.1.119-Mobile.apk`，与上版同字节，沿用先例明写）。

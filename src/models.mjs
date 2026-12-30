@@ -468,8 +468,11 @@ export function saveModel(input = {}) {
       priceCurrency: input.priceCurrency !== undefined ? normPriceCurrency(input.priceCurrency) : normPriceCurrency(prev.priceCurrency),
       updatedAt: now,
     };
-    // 不擅自改用户正在用的那颗；只在压根没有指向时才补一个
-    if (!data.activeId && !envModel()) data.activeId = id;
+    /* 【2026-12-30 主人钦定·保存即启用】编辑保存成功就把这条设为新建会话默认，
+     * 不用主人再回列表点一行。只动 activeId（新建默认），已钉 modelId 的老会话
+     * 由会话覆盖（endpointForForSession）解析，不受影响。生图/生视频不能当默认聊天模型。 */
+    if (normKind(data.models[i].kind) === KIND_CHAT) data.activeId = id;
+    else if (!data.activeId && !envModel()) data.activeId = id;
     writeRaw(data);
     return publicView(data.models[i]);
   }
@@ -477,9 +480,10 @@ export function saveModel(input = {}) {
   if (!fields.apiKey) throw Object.assign(new Error('API Key 不能为空'), { status: 400 });
   const item = { id: newId(), ...fields, kind: normKind(input.kind), createdAt: now, updatedAt: now };
   data.models.push(item);
-  // 一句都没有可用的时候才自动选中新的；.env 能用的场合不偷偷切走用户正在用的那颗。
-  // 生图那条永远不自动选中 —— 它说不了话，选中了下一句就发不出去。
-  if (item.kind === KIND_CHAT && !data.activeId && !envModel()) data.activeId = item.id;
+  /* 【2026-12-30 主人钦定·保存即启用】新建聊天条目保存成功即设为新建会话默认（「新建默认」徽章随之转移）；
+   * 生图那条永远不自动选中 —— 它说不了话，选中了下一句就发不出去。
+   * 已在会话里钉了 modelId 的老会话不受 activeId 变化影响（走会话覆盖解析）。 */
+  if (item.kind === KIND_CHAT) data.activeId = item.id;
   writeRaw(data);
   return publicView(item);
 }
@@ -530,7 +534,8 @@ export function selectModel(id) {
 }
 
 /**
- * 试一下能不能连通：拿给的表单值优先，没填的用已存的；都不填就用当前生效的那套。
+ * 试一下能不能连通：拿给的表单值优先，缺的字段才回退到「表单带了 id 时那条已存的」。
+ * 两样都拿不到就报错——绝不静默改测 activeId 那条（指针会测到错误对象）。
  * 只发一次极短的请求，不落盘、不影响正在用的模型。
  *
  * 两条路分开走（2026-11 加）：
@@ -554,44 +559,32 @@ export async function testModel(input = {}) {
     const stored = readRaw().models.find((x) => x && x.id === id);
     kind = normKind(stored?.kind);
   }
+  /* 【2026-12-30 主人钦定·测连通只测表单当前值】字段级回退：表单没带（undefined）的
+   * model/baseURL 才按 id 查盘补齐；表单显式带了值就以表单为准（含未保存的修改）。
+   * apiKey 例外：前端编辑已有条目时 Key 框留空 = 没带（不提交该字段），那才沿用已存 key；
+   * 但**按 baseURL 跨条目找 key 已删**——那会静默测到另一条的通道。 */
+  const _has = (k) => Object.prototype.hasOwnProperty.call(input, k) && input[k] !== undefined && input[k] !== null;
+  let _stored = null;
+  if (id && id !== ENV_ID) _stored = readRaw().models.find((x) => x && x.id === id) || null;
+  if (id && id !== ENV_ID && !_stored) throw Object.assign(new Error('这条模型不存在'), { status: 404 });
+  const _model = _has('model') ? typed.model : (_stored?.model || '');
+  const _base = _has('baseURL') || _has('base') ? trimSlash(_has('baseURL') ? input.baseURL : input.base) : (_stored?.baseURL || '');
+  /* key 留空（前端编辑时不提交该字段）= 沿用**这一条**已存的 key，与保存口径一致；
+   * 填了就以表单为准。绝不按 baseURL 去别的条目借 key（那是静默测到别的通道）。 */
+  let _key = typed.apiKey;
+  if (!_key && _stored) _key = _stored.apiKey || '';
+  if (!_key && id === ENV_ID) _key = config.apiKey;
   let ep;
-  if (typed.model && typed.baseURL) {
-    // 表单里填了新的：优先测表单，key 留空就沿用那条已存的
-    let apiKey = typed.apiKey;
-    if (!apiKey && id && id !== ENV_ID) {
-      const stored = readRaw().models.find((x) => x && x.id === id);
-      apiKey = stored?.apiKey || '';
-    }
-    /**
-     * 【2026-11-10 加·新增模型时 key 留空就测不了】
-     *
-     * 前端编辑已有模型时 Key 框是空的（后端只回 hasKey/keyHint，这是对的），
-     * 原来只有「带 id」才沿用已存的 key。而主人点「选一个」测连通时
-     * 多半是在**新增**表单里（没有 id）→ apiKey 空 → 直接 400「API Key 不能为空」
-     * → 界面上就是「测连通不通过」，可 key 明明早就存过了。
-     *
-     * 现在补一条：按 baseURL 归一化去已存列表里找同地址的那条，
-     * 用它的 key。找不到才真的报「key 不能为空」。
-     */
-    if (!apiKey) {
-      try {
-        const _norm = (u) => String(u || '').trim().replace(/\/+$/, '').replace(/\/v1$/i, '').toLowerCase();
-        const _want = _norm(typed.baseURL);
-        const _hit = readRaw().models.find((x) => x && x.apiKey && _norm(x.baseURL) === _want);
-        if (_hit) apiKey = _hit.apiKey;
-      } catch { /* 读不到就按空处理，下面的校验会给出人话 */ }
-    }
-    if (!apiKey && id === ENV_ID) apiKey = config.apiKey;
-    ep = { baseURL: typed.baseURL, apiKey, model: typed.model };
-  } else if (id === ENV_ID) {
+  if (_model && _base) {
+    ep = { baseURL: _base, apiKey: _key, model: _model };
+  } else if (id === ENV_ID && !_key) {
     ep = { baseURL: config.baseURL, apiKey: config.apiKey, model: config.model };
-  } else if (id) {
-    const m = readRaw().models.find((x) => x && x.id === id);
-    if (!m) throw Object.assign(new Error('这条模型不存在'), { status: 404 });
-    ep = { baseURL: m.baseURL, apiKey: m.apiKey, model: m.model };
+  } else if (id === ENV_ID) {
+    ep = { baseURL: _base || config.baseURL, apiKey: _key, model: _model || config.model };
+  } else if (id && _stored && !_has('model') && !_has('baseURL') && !_has('base')) {
+    ep = { baseURL: _stored.baseURL, apiKey: _stored.apiKey || '', model: _stored.model };
   } else {
-    ep = activeEndpoint();
-    kind = KIND_CHAT;
+    throw Object.assign(new Error('地址和模型名都要填（测连通测的是当前表单里的值）'), { status: 400 });
   }
 
   if (!ep.baseURL || !ep.model) throw Object.assign(new Error('地址和模型名都要填'), { status: 400 });

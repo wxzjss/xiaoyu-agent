@@ -45,7 +45,7 @@ ok('预设 base 不重复', new Set(bases).size === bases.length, bases.length +
 
 /* 丸子那条不能被挤掉（相邻、同类中转预设） */
 const wanzi = entries.find((e) => e.key === 'wanzi');
-ok('丸子中转 还在（没被误伤）', Boolean(wanzi) && wanzi.base === 'https://napi.wanzij.cn/v1');
+ok('丸子中转 还在（没被误伤）', Boolean(wanzi) && wanzi.base === 'https://wanzij.cc/v1');
 
 console.log(`\n模型页预设表：${pass} 过 / ${fail} 挂`);
 process.exit(fail ? 1 : 0);

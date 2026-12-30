@@ -23702,7 +23702,7 @@ const PROVIDERS = [
     hint: '',
   },
   {
-    key: 'wanzi', name: '丸子中转', base: 'https://napi.wanzij.cn/v1',
+    key: 'wanzi', name: '丸子中转', base: 'https://wanzij.cc/v1',
     match: /wanzij/i,
     models: ['deepseek-v4.1-flash', 'deepseek-v4.1', 'gpt-4o-mini'],
     hint: '整合站，一个 key 走很多家。',
@@ -24273,6 +24273,8 @@ window.__mdlQuietProbe = async (model) => {
     try {
       const body = { baseURL: base, model };
       if (key) body.apiKey = key;
+      /* 编辑已有条目时带上 id：Key 框空着时后端按**这一条**已存的补，不许静默去别的条目借 key */
+      try { if (typeof mdlEditing !== 'undefined' && mdlEditing) body.id = mdlEditing; } catch {}
       const r = await fetch('/api/models/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

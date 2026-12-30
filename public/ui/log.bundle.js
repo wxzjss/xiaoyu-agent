@@ -8166,6 +8166,7 @@
       return out;
     }
     if (turn.archived) {
+      if (turn.role === "assistant" && turn.sysNote) return out;
       const akey = "a-" + String(turn.segId || "x") + "-" + Number(turn.segLocal);
       const _common = {
         archived: true,
@@ -9935,6 +9936,25 @@
   function isToolStep(s) {
     return Boolean(s && typeof s === "object" && s.tool);
   }
+  function isTextStep(s) {
+    return Boolean(s && typeof s === "object" && (s.kind === "delta" || s.kind === "think") && (s.text != null || s.t));
+  }
+  var TEXT_STEP_TITLE = { delta: "\u5979\u8BF4\u7684\u8BDD", think: "\u5979\u7684\u601D\u8003", note: "\u5979\u6700\u540E\u7684\u6C47\u62A5" };
+  function TextStep({ s, idx, uid }) {
+    const kind = String(s && s.kind || "delta");
+    const key = "wt-" + uid + "-" + idx + "-" + kind;
+    const [open, onToggle] = useOpen(key, false);
+    const body = String(s && (s.text != null ? s.text : s.t) || "");
+    const trunc = Boolean(s && s.truncated);
+    const title = TEXT_STEP_TITLE[kind] || "\u5185\u5BB9";
+    return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("details", { className: "wstep wtext", open, onToggle, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("summary", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "wsname", children: title }),
+        trunc ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { className: "wsstat err", children: "\u5DF2\u622A\u65AD" }) : null
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { children: body })
+    ] });
+  }
   function StepCard({ s, idx, uid }) {
     const key = "ws-" + uid + "-" + idx;
     const [open, onToggle] = useOpen(key, false);
@@ -10001,7 +10021,9 @@
       return lines.join("\n");
     }, [steps, it.note]);
     const toolSteps = (0, import_react10.useMemo)(() => steps.filter(isToolStep), [steps]);
-    const useDrawers = toolSteps.length > 0;
+    const textSteps = (0, import_react10.useMemo)(() => steps.filter(isTextStep), [steps]);
+    const useDrawers = toolSteps.length > 0 || textSteps.length > 0;
+    const sawThink = steps.some((s) => s && s.kind === "think");
     const dur = it.startedAt ? fmtDur((it.endedAt || (running ? Date.now() : 0)) - it.startedAt) : "";
     const cnt = (steps.length ? " \xB7 " + steps.length + " \u6B65" : "") + (Number(it.rounds) || Number(it.tools) ? " \xB7 " + (it.rounds || 0) + "\u8F6E/" + (it.tools || 0) + "\u6B21\u5DE5\u5177" : "") + (dur ? " \xB7 " + dur : "");
     const name = "#" + it.id + " " + String(it.name || "");
@@ -10174,8 +10196,13 @@
               /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { type: "button", className: "wcardDrawerClose", onClick: closeDrawer, title: "\u5173\u95ED\uFF08Esc \u4E5F\u884C\uFF09", children: "\u2715" })
             ] }),
             useDrawers ? /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "wsteps", children: [
-              steps.map((s, i) => isToolStep(s) ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(StepCard, { s, idx: i, uid: String(it.key || it.id || "") }, i) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: ((PREFIX[s && s.kind] || "  \xB7 ") + String(s && s.t || "")).trim() }, i)),
-              it.note ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: "  \u21E2 " + String(it.note).replace(/\n/g, " ") }) : null
+              steps.map((s, i) => {
+                if (isToolStep(s)) return /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(StepCard, { s, idx: i, uid: String(it.key || it.id || "") }, i);
+                if (isTextStep(s)) return /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(TextStep, { s, idx: i, uid: String(it.key || it.id || "") }, i);
+                return /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: ((PREFIX[s && s.kind] || "  \xB7 ") + String(s && s.t || "")).trim() }, i);
+              }),
+              !sawThink ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wline", children: "  \u25D4 \u672C\u8F6E\u65E0\u601D\u8003\u5185\u5BB9" }) : null,
+              it.note ? /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(TextStep, { s: { kind: "note", text: String(it.note), truncated: false }, idx: steps.length, uid: String(it.key || it.id || "") }) : null
             ] }) : /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("pre", { className: "wplain", children: body || "  \uFF08\u8FD8\u6CA1\u8F93\u51FA\u4EFB\u4F55\u8FDB\u5EA6\uFF1A\u5979\u53EF\u80FD\u521A\u8D77\u8DD1\uFF09" })
           ] })
         ] }),

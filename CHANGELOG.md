@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.1.119（2026-12-30）
+
+桌面三摊收口：柜子三类内容可展开、手动停止提示只给 AI 看不上屏、压缩撞墙与未知窗口三项根治。手机版本批无改动，Release 附件沿用 1.1.118 APK 拷改名（`XiaoyuAgent-1.1.119-Mobile.apk`，与上版同字节，沿用先例明写）。
+
+- **桌面·柜子三类内容都能展开（#760）**：子 Agent 柜子里三类都有抽屉——工具调用参数/输出、她过程中的正文（「她说的话」）、她的思考（「她的思考」，默认收起）。直播路与历史快照两条路同口径填步，段长封顶带「已截断」标；上游根本不吐思考时前端渲染层现算「本轮无思考内容」，数据层不塞假步。改 `src/subagent.mjs`、`src/team.mjs`、`src/server.mjs`（worker 段）、`src-ui/WorkerCard.jsx`，新增门禁 `check-worker-visibility` 34/34。
+- **桌面·手动停止提示不上屏（#761）**：点停止时补的收口条「（主人把这一轮停掉了，活停在这儿，没做完。）」是给会话 AI 的账（防误称「主人按了停止」），不是她对主人说的话——服务端 `publicSession` 与存档轮次各加一闸整条不交前端，前端 archived 分支再加一层防御；盘上落盘与模型上下文一字不动。改 `src/server.mjs`、`src-ui/items.js`，新增门禁 `check-stop-note-hidden`（源码+真行为两层 7/0，③隔离真接口需隔离环境跑）。
+- **桌面·压缩撞墙与未知窗口三项根治（#764）**：①轮首降级切点对齐当前轮硬底线，不再一压就吞当前轮；②未知窗口模型流断时按 effective 窗自适应收缩记账落盘，闸门/量线按有效窗算，真窗口标注出现即清账；③自动档窗口折算 effectiveContextLimit，schema 固定开销传进压缩判 overweight 不再静默吞。改 `src/compress.mjs`、`src/rates.mjs`、`src/settings.mjs`、`src/agent.mjs`（有效窗取数/断流记账/真窗口清账/schema 传参），新增门禁 `check-compress-turnstart` 34 条。
+- **门禁**：`check-worker-visibility` 34/34、`check-stop-note-hidden` ①② 7/0（③ SKIP 明示）、`check-compress-turnstart` 34/0、`check-compress-nostale` 18/0、`check-compress-verbatim` 27/27、`check-compress-budget` 44/44、`check-prompt-facts` 66/66、`check-live-sync` 4/4（sync-live：4 写入、2097 一致）。红项定性：`check-factory-prompt` 18/19，经 stash 基线对照改前同为 18/19，属基线旧账非本批引入；`check-live-items-parity` 5 挂、`check-mobile-loop-guard` 57/16 同为登记在册基线红，本轮不扩围。
+- **生效边界**：运行层已 sync-live；正式实例内存需托盘退出重开才生效。手机版沿用 1.1.118 APK。
+
 ## 1.1.118（2026-12-30）
 
 双端一起升：桌面端提示词修稿与工具后实况尾巴、手机端应用工具/系统权限入口/看屏说明/进程防杀加固，手机版本版真出包（APK 随 Release 附件，文件名 `XiaoyuAgent-1.1.118-Mobile.apk`，不再沿用旧版）。

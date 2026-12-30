@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
 // 自动档的水位线要按模型窗口算，窗口表在 rates.mjs（跟价目表放一起）
-import { autoLimitFor, contextWindowOf } from './rates.mjs';
+import { autoLimitFor, contextWindowOf, windowIsKnown } from './rates.mjs';
 
 const FILE = join(config.dataDir, '.state', 'settings.json');
 
@@ -410,7 +410,24 @@ export function saveSettings(input) {
 export function effectiveContextLimit(model = '') {
   const s = getSettings();
   // 自动档：按模型窗口算（见 rates.mjs 的 autoLimitFor）
-  if (s.contextLimit === 0) return autoLimitFor(model || '');
+  // 【2026-12-30 加·调用层收缩】未知窗口有流断收缩账时，有效窗口乘收缩系数再取 70%。
+  // 收缩账在 compress.mjs（.state/window-shrink.json），这里只读账面折算、不改查表函数。
+  if (s.contextLimit === 0) {
+    try {
+      const win = contextWindowOf(model || '');
+      if (win > 0 && !windowIsKnown(model || '')) {
+        const led = (() => { try { return JSON.parse(readFileSync(join(config.dataDir, '.state', 'window-shrink.json'), 'utf8')); } catch { return {}; } })();
+        const rec = led && model ? led[String(model).trim()] : null;
+        const fails = rec && Number(rec.fails) > 0 ? Math.floor(Number(rec.fails)) : 0;
+        if (fails > 0) {
+          const factor = fails === 1 ? 0.5 : 0.25;
+          const effWin = Math.max(32000, Math.floor(win * factor));
+          return Math.max(32000, Math.floor(effWin * 0.7));
+        }
+      }
+    } catch { /* 收缩账读不到就照常按真窗口算，别挡压缩 */ }
+    return autoLimitFor(model || '');
+  }
   if (Number.isFinite(s.contextLimit) && s.contextLimit > 0) return s.contextLimit;
   if (s.contextLimit === Infinity) return Infinity;
   return config.contextLimit;

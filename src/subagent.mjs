@@ -529,6 +529,19 @@ export async function runSubagent({
    * 两条并行，谁都不破坏谁。 */
   onToolStep = null,
   /**
+   * 【2026-12-30 柜子三类内容·补思考通道】
+   *
+   * llm.mjs 吐的 reasoning 事件（delta.reasoning_content / delta.reasoning）
+   * 原来在这里和 text / tool_calls / usage 并排时被直接丢掉 —— 子Agent 的
+   * 思考在柜子里根本不存在（主Agent 有 think 条，子Agent 没有这条通道）。
+   * 现在攒成「每圈一段」，到圈末（要调工具了 / 说完了）一次性递出去。
+   * 上游不吐 reasoning 就永远不调 —— 接收方据此如实显示「本轮无思考内容」，
+   * 调这条通道的回调失败也不许影响她干活（全包 try）。
+   *
+   * @param {string} chunk 这一圈的思考全文（已 trim）
+   */
+  onReasoning = null,
+  /**
    * 【2026-11-16 心跳】每跑完一个工具、每进一轮都调一次（只管「还活着」，不传内容）。
    *
    * 为什么跟 onProgress 分开：onProgress 是「有话说才调」，一个连着想好几轮的
@@ -1246,6 +1259,16 @@ const progressReports = [];
       let text = '';
       let toolCalls = [];
       let usage = null;
+      /* 【2026-12-30 思考通道】这一圈攒着的思考原文；圈末统一递给 onReasoning。
+       * 攒着而不是逐字推：逐字 chunk 会把接收方的事件流/台账刷爆。一圈一段、按段落盘。 */
+      let reasoningBuf = '';
+      const _flushReasoning = () => {
+        const __r = String(reasoningBuf || '').trim();
+        reasoningBuf = '';
+        if (__r && typeof onReasoning === 'function') {
+          try { onReasoning(__r); } catch {}
+        }
+      };
 
       /**
        * 发出去之前先瘦一遍。
@@ -1312,6 +1335,12 @@ const progressReports = [];
               if (typeof onDelta === 'function') {
                 try { onDelta(ev.text); } catch {}
               }
+            } else if (ev.type === 'reasoning') {
+              /* 【2026-12-30 思考通道】llm.mjs 吐的 reasoning 事件原来直接丢弃。
+               * 只攒不推：圈末由 _flushReasoning 一次性递给 onReasoning（一圈一段）。 */
+              reasoningBuf += String(ev.text || '');
+              /* 兜底防爆：单圈思考超 64K 字先切一段出去，前面的照样在柜子里 */
+              if (reasoningBuf.length > 65536) _flushReasoning();
             } else if (ev.type === 'tool_calls') toolCalls = ev.toolCalls;
             else if (ev.type === 'usage') usage = ev.usage;
           }
@@ -1352,6 +1381,10 @@ const progressReports = [];
         totalUsage.completion_tokens += Number(usage.completion_tokens ?? 0);
         totalUsage.total_tokens += Number(usage.total_tokens ?? 0);
       }
+
+      /* 【2026-12-30 思考通道】这一圈的思考到此收完 —— 不管接下来是调工具
+       * 还是收工，先把思考递给柜子，保证它排在这一圈的正文/工具步前面。 */
+      _flushReasoning();
 
       // 没有工具调用 = 它说完了，就是结论
       if (!toolCalls.length) {

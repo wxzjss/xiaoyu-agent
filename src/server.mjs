@@ -957,6 +957,15 @@ function publicSession(session) {
       continue;
     }
     if (!m || m.context) continue;
+    /* 【2026-12-30 主人令·手动停止注记只给 AI 看、不渲染给主人】
+     * /api/stop 在尾巴是 tool/tool_calls 时补的收口条
+     * 「（主人把这一轮停掉了，活停在这儿，没做完。）」带 _sysNote:true ——
+     * 它是给会话 AI 的账（防误称「主人按了停止」），不是她对主人说的话。
+     * 原来只有 user 的 _sysNote 在 user turn 上透出 sysNote 字段让前端跳过，
+     * assistant 这条没有通道：不带 context（要进模型上下文）却有正文，
+     * 于是被画成她的正文气泡。这里整条不交给前端（盘上/上下文不动）；
+     * note:true 的持久提示条是另一回事（本就该上屏），不在此列。 */
+    if (m.role === 'assistant' && m._sysNote === true && m.note !== true) continue;
     /* ══ 【2026-11-15 主人钦点·程序代递的消息一个字都不许上屏】══
      *
      * 主人原话：「不要在我的屏幕上显示【你派出去的 xxx 回来了】的子Agent回来时的
@@ -3608,19 +3617,51 @@ function appendLiveItem(items, ev) {
      */
     if (ev.kind === 'toolstep' && ev.meta && typeof ev.meta === 'object') {
       const m = ev.meta;
+      /* 【2026-12-30 柜子三类内容·①封顶】参数/输出按 task-mode 台账口径截断
+       * （args 4000 / output 20000），超了带「已截断，原长 N 字」标 —— 直播路
+       * 事件本身没人截（调用方直接塞），不封顶会把一条事件撑到几 MB。 */
+      const _clipW = (v, n) => {
+        const __t = String(v == null ? '' : v);
+        return __t.length > n ? __t.slice(0, n) + '\n…（已截断，原长 ' + __t.length + ' 字）' : __t;
+      };
       it.steps.push({
         kind: 'toolstep',
         t: String(m.title || m.name || ''),
         tool: String(m.name || ''),
         title: String(m.title || ''),
-        args: String(m.args || ''),
-        output: String(m.output || ''),
+        args: _clipW(m.args, 4000),
+        output: _clipW(m.output, 20000),
         ok: m.ok !== false,
         ms: Number(m.ms) || 0,
         round: Number(m.round) || 0,
       });
       if (it.steps.length > 2000) it.steps.splice(0, it.steps.length - 2000);
     }
+    /**
+     * 【2026-12-30 柜子三类内容·②过程正文 + ③思考链】
+     *
+     * delta（她过程中的正文）与 think（她的思考）都是「一圈一段」的结构化步，
+     * 跟 toolstep 同级落进 steps：前端按 kind 画可展开抽屉（delta 标题「她说的话」、
+     * think 标题「她的思考」默认收起）。段长封顶 20000，超了带「已截断」标 ——
+     * 长汇报别把会话撑爆，跟 task-mode 里输出 20000 同一条线。
+     * 形状（kind/t/text/truncated）与历史快照补齐段（_workers）逐字一致，两条路不分家。
+     */
+    if ((ev.kind === 'delta' || ev.kind === 'think') && _st) {
+      const _raw = String(ev.text || '');
+      const _trunc = _raw.length > 20000;
+      it.steps.push({
+        kind: String(ev.kind),
+        t: _raw.slice(0, 20000) + (_trunc ? '\n…（已截断，原长 ' + _raw.length + ' 字）' : ''),
+        text: _trunc ? _raw.slice(0, 20000) + '\n…（已截断，原长 ' + _raw.length + ' 字）' : _raw,
+        truncated: _trunc,
+      });
+      if (it.steps.length > 2000) it.steps.splice(0, it.steps.length - 2000);
+    }
+    /* 【2026-12-30 思考链·无思考补句改前端渲染层】
+     * 整趟没收到 think（上游不吐 reasoning）时，不在这里往 steps 里塞一步 ——
+     * 那会污染 steps 计数（check-live-items-parity 钉死「步数=事件文本步数」，
+     * end 本来不产生步）。补句改在前端 WorkerCard 渲染时按「无 think 步」现算显示，
+     * 数据层零污染、文案不编造。见 WorkerCard.jsx 的「本轮无思考内容」。 */
   }
   /* 【2026-11-10 D7·file/sentfile 合成】由上面「收编（A2）」那个分支承担
    * （sentfile / files → k:'file'，字段 fkey/name/size/kind/path/dir，
@@ -6716,6 +6757,8 @@ const server = createServer(async (req, res) => {
     for (let k = 0; k < r.messages.length; k++) {
       const m = r.messages[k];
       if (!m || m.context || m.role === 'system' || m.role === 'tool') continue;
+      /* 【2026-12-30】停止注记（assistant + _sysNote）同 publicSession 口径不上屏 */
+      if (m.role === 'assistant' && m._sysNote === true && m.note !== true) continue;
       const ts = typeof m.at === 'number' ? m.at : (typeof m._at === 'number' ? m._at : 0);
       const base = { segId: seg, segLocal: k, msgAt: ts || undefined, archived: true, structured: r.structured };
       if (m.role === 'user') {
@@ -15963,6 +16006,40 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
             }
             if (_target < 0) continue;
             const _m = session.messages[_target];
+            /**
+             * 【2026-12-30 柜子三类内容·历史路补齐】
+             *
+             * workersSnapshot（task-mode）里存的 steps 只有纯文本 + toolstep meta，
+             * 没有过程正文（delta）与思考（think）—— 那两类只活在 live 事件流里，
+             * 主轮收尾时若不从 liveLogs 摘一份，刷新/换会话读历史就又只剩纯文本流水。
+             * 这里在快照落盘前，把本轮 liveLogs 里同 wid 的 delta/think 事件按
+             * appendLiveItem 落步的同款形状摘进 _w.steps（已在里的不重复加），
+             * 整趟没 think 则如实补「本轮无思考内容」。不改 task-mode（禁改清单外）。
+             */
+            try {
+              const _lw = liveLogs.get(sessionId);
+              const _levs = _lw && Array.isArray(_lw.events) ? _lw.events : [];
+              const _have = Array.isArray(_w.steps) ? _w.steps : (_w.steps = []);
+              const _seen = new Set(_have.map((s) => String((s && (s.kind || '')) + '|' + (s && (s.text != null ? s.text : s.t)) || '')));
+              let _sawThink = _have.some((s) => s && s.kind === 'think');
+              for (const _ev of _levs) {
+                if (!_ev || _ev.type !== 'worker' || String(_ev.wid) !== String(_w.id)) continue;
+                if (_ev.kind !== 'delta' && _ev.kind !== 'think') continue;
+                const _raw = String(_ev.text || '');
+                if (!_raw.trim()) continue;
+                const _trunc = _raw.length > 20000;
+                const _txt = _raw.slice(0, 20000) + (_trunc ? '\n…（已截断，原长 ' + _raw.length + ' 字）' : '');
+                const _key = String(_ev.kind) + '|' + _txt;
+                if (_seen.has(_key)) continue;
+                _seen.add(_key);
+                _have.push({ kind: String(_ev.kind), t: _txt, text: _txt, truncated: _trunc });
+                if (_ev.kind === 'think') _sawThink = true;
+              }
+              /* 无 think 不在这里补步（同 appendLiveItem 口径，steps 计数不被污染）；
+               * 「本轮无思考内容」由前端渲染层现算。_sawThink 只用于这里的可读性保留。 */
+              void _sawThink;
+              if (_have.length > 2000) _w.steps = _have.slice(-2000);
+            } catch {}
             if (!Array.isArray(_m._workers)) _m._workers = [];
             _m._workers.push(_w);
           }

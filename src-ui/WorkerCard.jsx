@@ -51,6 +51,42 @@ function isToolStep(s) {
 }
 
 /**
+ * 【2026-12-30 柜子三类内容·②③】过程正文（delta）与思考（think）步：
+ *   · delta —— 她干活过程中的正文（原样整段，点开看全文，不再只剩收尾 400 字注记）
+ *   · think —— 她的思考链（默认收起，点开看；整趟没收到思考时显示「本轮无思考内容」）
+ * 形状跟 server 落步一致（kind/t/text/truncated）；老数据没有这两种 kind，不受影响。
+ */
+function isTextStep(s) {
+  return Boolean(s && typeof s === 'object' && (s.kind === 'delta' || s.kind === 'think')
+    && (s.text != null || s.t));
+}
+
+const TEXT_STEP_TITLE = { delta: '她说的话', think: '她的思考', note: '她最后的汇报' };
+
+/**
+ * 一段话 / 一段思考的抽屉：标题一行 + 可展开正文（全文，不截断显示）。
+ * 跟 StepCard 同一套 useOpen 开合账本，重挂载不丢开合状态；
+ * truncated=true（服务端已按 20000 字封顶并截断）时标题右侧标「已截断」。
+ */
+function TextStep({ s, idx, uid }) {
+  const kind = String((s && s.kind) || 'delta');
+  const key = 'wt-' + uid + '-' + idx + '-' + kind;
+  const [open, onToggle] = useOpen(key, false);
+  const body = String((s && (s.text != null ? s.text : s.t)) || '');
+  const trunc = Boolean(s && s.truncated);
+  const title = TEXT_STEP_TITLE[kind] || '内容';
+  return (
+    <details className="wstep wtext" open={open} onToggle={onToggle}>
+      <summary>
+        <span className="wsname">{title}</span>
+        {trunc ? <span className="wsstat err">已截断</span> : null}
+      </summary>
+      <pre>{body}</pre>
+    </details>
+  );
+}
+
+/**
  * 一个抽屉：一行「工具名 · 完成 · 1.2秒」，点开看参数 + 完整输出。
  *
  * 用 useOpen 而不是 `<details>` 自己管开合 —— 跟主智能体的工具卡同一套：
@@ -131,9 +167,14 @@ export default function WorkerCard({ it, onStop }) {
   }, [steps, it.note]);
 
   /* 【2026-11-26】这里面已经有多少步是「能点开的」（2026-11-26 之后记的）。
-   * 有就走抽屉画法；一个都没有 = 老数据，原样退回纯文本流水。 */
+   * 有就走抽屉画法；一个都没有 = 老数据，原样退回纯文本流水。
+   * 【2026-12-30】过程正文（delta）/ 思考（think）步也算可展开，同路画抽屉。 */
   const toolSteps = useMemo(() => steps.filter(isToolStep), [steps]);
-  const useDrawers = toolSteps.length > 0;
+  const textSteps = useMemo(() => steps.filter(isTextStep), [steps]);
+  const useDrawers = toolSteps.length > 0 || textSteps.length > 0;
+  /* 【2026-12-30 思考链降级】抽屉里没有任何 think 步（上游本轮没吐 reasoning）→
+   * 如实显示「本轮无思考内容」，数据层不塞假步（steps 计数不被污染）。 */
+  const sawThink = steps.some((s) => s && s.kind === 'think');
 
   const dur = it.startedAt
     ? fmtDur((it.endedAt || (running ? Date.now() : 0)) - it.startedAt)
@@ -315,10 +356,16 @@ export default function WorkerCard({ it, onStop }) {
             </div>
             {useDrawers ? (
               <div className="wsteps">
-                {steps.map((s, i) => (isToolStep(s)
-                  ? <StepCard key={i} s={s} idx={i} uid={String(it.key || it.id || '')} />
-                  : <pre key={i} className="wline">{((PREFIX[s && s.kind] || '  · ') + String((s && s.t) || '')).trim()}</pre>))}
-                {it.note ? <pre className="wline">{'  ⇢ ' + String(it.note).replace(/\n/g, ' ')}</pre> : null}
+                {steps.map((s, i) => {
+                  if (isToolStep(s)) return <StepCard key={i} s={s} idx={i} uid={String(it.key || it.id || '')} />;
+                  if (isTextStep(s)) return <TextStep key={i} s={s} idx={i} uid={String(it.key || it.id || '')} />;
+                  return <pre key={i} className="wline">{((PREFIX[s && s.kind] || '  · ') + String((s && s.t) || '')).trim()}</pre>;
+                })}
+                {/* 【2026-12-30】无 think 步时如实降级显示（不编造思考） */}
+                {!sawThink ? <pre className="wline">{'  ◔ 本轮无思考内容'}</pre> : null}
+                {/* 【2026-12-30】末注不再只是 400 字小字：过程正文已在 delta 步里看全文，
+                    这里的 note（收尾汇报头 400 字）做成可展开抽屉，点开看完整段（未截断不标）。 */}
+                {it.note ? <TextStep s={{ kind: 'note', text: String(it.note), truncated: false }} idx={steps.length} uid={String(it.key || it.id || '')} /> : null}
               </div>
             ) : (
               <pre className="wplain">{body || '  （还没输出任何进度：她可能刚起跑）'}</pre>

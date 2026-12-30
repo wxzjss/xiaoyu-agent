@@ -88,6 +88,7 @@ import {
   compressHistory, estimateTokens, noteRealTokens,
   compressBreakerOpen, noteCompressFailure, noteCompressSuccess, compressBreakerState,
   COMPRESS_BREAKER_FAILS, COMPRESS_BREAKER_COOLDOWN_MS, isCompressSkipReason,
+  noteStreamDropForModel, clearWindowShrink, effectiveWindowOf,
 } from './compress.mjs';
 // 压缩要我亲手挑重点（2026-10-30 主人原话：不许外包给模型）。
 import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate, clearSelfNote } from './self-compress.mjs';
@@ -100,6 +101,7 @@ import { effectiveContextLimit } from './settings.mjs';
 // 老的那套 `thinHistory`（trim-tools.mjs）不再用了 —— 它只在「这一轮的工具过程」里擦，
 // 历史里几百条旧工具结果碰都不碰，而后者才是大头。slimHistory 是它的超集。
 import { planTurnCompact, slimHistory, sweepDeadPointers, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages, decideCompact } from './compact-core.mjs';
+import { contextOverflowSize } from './thinking.mjs';
 import { currentSegId } from './folded.mjs';
 import { projectDocsBlock } from './harness/project-docs.mjs';
 // 清单：压缩记忆里要带「做到第几步」，所以得把清单读进来。
@@ -1377,6 +1379,14 @@ const _truncIds = new Map();
    */
   let win = 0;
   try { win = contextWindowOf(turnModel) || 0; } catch { win = 0; }
+  // 【2026-12-30 加·调用层叠加收缩】未知窗口有流断收缩账时，闸门/量线按有效窗口算；
+  // 已知真窗口（windowIsKnown）直接原样——收缩账在真标注出现时已被清掉（见 compress.mjs）。
+  try {
+    if (win > 0 && turnModel && !windowIsKnown(turnModel)) {
+      const ew = effectiveWindowOf(turnModel);
+      if (ew > 0) win = ew;
+    }
+  } catch { /* 收缩取不到就用真窗口查表值，别挡干活 */ }
 
   /**
    * 这一圈还能不能再走 L3 折叠（规则见上面 compressedThisTurn 那段）。
@@ -1917,6 +1927,8 @@ for (let round = 0; round < config.maxRounds; round++) {
           dryPlan: true,
           /* 【2026-12-07】跟闸门/量线用同一个数，免得「喊该压、压不动」。 */
           realTokens: _freshTokensForGate(),
+          /* 【2026-12-30】schema 固定开销传进去：占比判 overweight 时报出来，别静默吞 */
+          schemaTokens: (() => { try { return roughSchemaTokens(toolsForTurn(sessionId)); } catch { return 0; } })(),
         });
       } catch { /* 量不出来就照老路走，别卡住 */ }
       if (probe?.needSelfCompress) {
@@ -2069,6 +2081,8 @@ for (let round = 0; round < config.maxRounds; round++) {
           selfPlan: planText,
           /* 【2026-12-07】同上：到线判断用真数，压完算 after 仍然按真实消息量。 */
           realTokens: _freshTokensForGate(),
+          /* 【2026-12-30】schema 固定开销：占比判 overweight 时报出来，别静默吞 */
+          schemaTokens: (() => { try { return roughSchemaTokens(toolsForTurn(sessionId)); } catch { return 0; } })(),
         });
       } catch (e) {
         console.warn('[compress] 压缩抛了，这一轮照常答（原文一条不动）：', String(e?.message ?? e));
@@ -2579,6 +2593,12 @@ for (let round = 0; round < config.maxRounds; round++) {
 
         const status = Number(err?.status ?? 0);
         const text_ = String(err?.text ?? err?.message ?? '');
+        // 【2026-12-30 加·真窗口出现即清收缩账】上游 400 回执给出真实上限（WIN_NEAR
+        // 解析口径在 thinking.mjs contextOverflowSize）→ 以真值为准，清掉该 model 的收缩账。
+        try {
+          const _trueWin = contextOverflowSize(status, text_ || String(err?.cause?.message || ''));
+          if (_trueWin && _trueWin >= 4096) clearWindowShrink(turnModel);
+        } catch { /* 清账失败不影响主流程 */ }
         // 诊断：把断流/重试的真实错误原样打到 stderr，别只靠消息文字猜。
         // 2026-10-26 连着几轮都报「连接一直断」，只看聚合消息分不清是网关掐的、
         // 超时了、还是我们自己 abort 的。这行留着一阵，等确认稳了再摘。
@@ -2663,6 +2683,12 @@ for (let round = 0; round < config.maxRounds; round++) {
         if (isStreamDropped(err)) {
           const partial = text.trim();
           const n = bumpStreak(sessionId + ':drop');
+          // 【2026-12-30 加·未知窗口自适应收缩记账】流被掐断按 model 记一笔账
+          // （落 .state/window-shrink.json，重启不丢）；已知真窗口的模型不记、还清旧账。
+          try {
+            const _w = noteStreamDropForModel(turnModel);
+            if (_w) console.warn('[window-shrink] 未知窗口流断记账：model=' + turnModel + ' fails=' + _w.fails + ' factor=' + _w.factor + ' effWin=' + _w.window);
+          } catch { /* 记账失败绝不挡断流续写 */ }
 
           /**
            * 【2026-11-17 主人要求·无论断多少次都要续上，且一个字都不能丢】

@@ -188,6 +188,16 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
      * 工具落地 onBeat({round, tool})、在飞 onBeat({round, __inflight:true})。
      * 长工具不会误杀挂在 subagent 的在飞跳上，判死豁免在 task-mode 的 inflight。 */
     const purposeNorm = ['research', 'verify'].includes(String(purpose || 'implement')) ? String(purpose) : 'implement';
+    /* 【2026-12-30 柜子三类内容】过程正文攒缓冲：onDelta 字被切成小片，
+     * 逐片 pushEv 会把事件流/台账刷爆；攒到 800 字或圈末（toolstep/think 冲刷）成一段。
+     * 每段在 server 侧封顶 20000 字（见 server.mjs steps 段），超了带「已截断」标。
+     * 【作用域】必须声明在 try 块外：收尾冲刷在 try/catch 之外调它，块内 const 出块不可见。 */
+    let __saidBuf = '';
+    const __flushSaid = () => {
+      const __t = String(__saidBuf || '');
+      __saidBuf = '';
+      if (__t.trim()) { try { pushEv('delta', __t); } catch {} }
+    };
     try {
       const { runSubagent } = await import('./subagent.mjs');
       pushEv('start', '开始干：' + String(brief || '').slice(0, 120), { startedAt: Date.now() });
@@ -214,7 +224,35 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
             beatWorker(sid, key, { round: p.round, tool: p.tool, lastTool: p.tool, __inflight: p.__inflight, inflightSince: p.inflightSince });
           } catch {}
         },
+        /* 【2026-12-30 柜子三类内容·①工具调用】后台派发原来没传 onToolStep ——
+         * 盘上 477 个 worker 步带 tool 字段的 0 个，柜子里只有纯文本流水点不开。
+         * 现在照同步等待款（tools.mjs）同款接线：结构化步推 toolstep 事件 +
+         * 落台账 meta（task-mode 里 args 4000 / output 20000 封顶，别把整包塞进台账）。 */
+        onToolStep: (st) => {
+          try { __flushSaid(); } catch {}
+          try { noteWorkerProgress(sid, key, String(st && st.title || ''), st); } catch {}
+          try { pushEv('toolstep', '', { meta: st }); } catch {}
+        },
+        /* 【2026-12-30 柜子三类内容·②说的话】过程正文逐字推流攒进柜子（缓冲在上面），
+         * 不再等收尾只剩 end 的 note 400 字。 */
+        onDelta: (chunk) => {
+          try {
+            __saidBuf += String(chunk || '');
+            if (__saidBuf.length >= 800) __flushSaid();
+          } catch {}
+        },
+        /* 【2026-12-30 柜子三类内容·③思考链】subagent 攒成一圈一段递来；
+         * 封顶 20000 字（server 侧同款 _clip 还会兜一层并标「已截断」），
+         * 没收到过 = 上游本轮没吐思考，柜子里如实显示「本轮无思考内容」，不编造。 */
+        onReasoning: (chunk) => {
+          try { __flushSaid(); } catch {}
+          try {
+            const __r = String(chunk || '');
+            if (__r.trim()) pushEv('think', __r.length > 20000 ? __r.slice(0, 20000) + '\n…（思考已截断）' : __r);
+          } catch {}
+        },
         onProgress: (line) => {
+          try { __flushSaid(); } catch {}
           pushEv('step', line);
           /* 每一行都进轨迹缓冲（封顶 800 行，防长活把内存吃光） */
           try { if (trace.length < 800) trace.push(String(line || '').slice(0, 300)); } catch {}
@@ -227,6 +265,9 @@ export function dispatchWorker({ sessionId, wid, name, brief, maxRounds, timeout
     } catch (e) {
       r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
     }
+    /* 【2026-12-30 柜子三类内容·②】正文缓冲在收尾前冲干净 —— 对方出错/超时
+     * 退出来时也一样，它说过的话一段不能丢（raw text 只活在子进程内存里）。 */
+    try { __flushSaid(); } catch {}
     /* 【落盘】轨迹无条件写一份，谁想复查都能查到它到底干了啥 */
     try { mkdirSync(workerTraceDir(sid), { recursive: true }); writeFileSync(traceFile, trace.join('\n'), 'utf8'); } catch {}
     let text = String((r && r.text) || '').trim();

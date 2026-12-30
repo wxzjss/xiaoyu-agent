@@ -64,6 +64,15 @@ try {
   ok(!kinds3.includes('csum') && (r3.items || []).every((x) => String(x.text || '').indexOf('同机伙伴') < 0
     || x.kind === 'note'), '_sysNote 仍不上屏（不冒充主人）', JSON.stringify(kinds3));
 
+  /* 【2026-12-30】存档路径防御层：万一 _sysNote assistant 混进 archived turn 交到前端，
+   * 画法分支也必须整条跳过（主闸在服务端 publicSession /api/csum-turns，这里是双保险） */
+  const r3b = itemsMod.buildMerged(snap([
+    { role: 'user', text: '存档里主人真话', archived: true, segId: 'seg-2-abcdef0123', segLocal: 0, rewindId: 9 },
+    { role: 'assistant', sysNote: true, text: '（主人把这一轮停掉了，活停在这儿，没做完。）', archived: true, segId: 'seg-2-abcdef0123', segLocal: 1, rewindId: 10 },
+  ]));
+  ok(!(r3b.items || []).some((x) => String(x.text || '').includes('主人把这一轮停掉了')),
+    '存档里的停止注记不上屏（archived 分支防御）', JSON.stringify((r3b.items || []).map((x) => x.kind)));
+
   /* 窗口钳位：长会话里 csum 在很前面、但总数在 120 上限内 → 起点必须拉到 csum */
   const many = [{ role: 'user', csum: true, seg: 'seg-2-abcdef0123', text: '【早期对话摘要】长会话摘要', rewindId: 1 }];
   for (let i = 0; i < 40; i++) {

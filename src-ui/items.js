@@ -324,6 +324,9 @@ function turnToItems(turn, abs, userChars) {
    * segId/segLocal/msgAt——按钮点击时走存档分支（见 index.html 的 attach*）。
    * abs 传 -1-segLocal 避开真下标空间，保证 key 不与真历史撞。 */
   if (turn.archived) {
+    /* 【2026-12-30】存档防御层：停止注记（assistant+sysNote）服务端本就不该交出来，
+     * 万一混进来也整条不上屏（跟普通历史/服务端同口径）。 */
+    if (turn.role === 'assistant' && turn.sysNote) return out;
     const akey = 'a-' + String(turn.segId || 'x') + '-' + Number(turn.segLocal);
     const _common = {
       archived: true,

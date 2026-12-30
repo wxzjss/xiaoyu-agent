@@ -4,7 +4,7 @@ import { streamChat, modelNameForSession, hasSessionModel, stripThinkTags } from
 // 这里漏了 import 整整一周没暴露（标识符自检是 569320e 才加上的，
 // 而这次是它第一次指出它），因为走的是「调一次不存在的函数就抛」那条路，
 // 抛出来又被上层的 try 当「这轮压缩算了」吞掉了 —— 见下面 537 行那段注释。
-import { contextWindowOf } from './rates.mjs';
+import { contextWindowOf, windowIsKnown } from './rates.mjs';
 // activeEndpoint / endpointFor：连不上模型时报错要说清是哪个地址，得能拿到当前生效的那套参数。
 import { activeEndpoint, endpointFor } from './models.mjs';
 // getOverride：会话里临时切过模型的话，报错要报那一套的地址，不是全局默认那套。
@@ -3599,6 +3599,39 @@ for (let round = 0; round < config.maxRounds; round++) {
           } catch { /* 压不动就用原样，别因为预算闸把这一轮搞挂 */ }
         }
       }
+      /* 【工具后上下文实况·主人要求每调用一次工具都知道】工具结果先原样成文，
+       * 随后在末尾挂一行程序尾巴（不新加消息、不动工具正文）：当前占用与模型窗口。
+       * 优先用本轮仍有效的网关真数；刚压过导致真值过期时改用本地估算并明写「估」，
+       * 绝不拿旧真值冒充当前值。量不出来跳过，绝不因这行尾巴打断干活。算它时本条
+       * tool 消息还没 push，先按现有历史+本条正文估，误差只是一行固定开销。 */
+      try {
+        const _ctxWin = (() => { try { return contextWindowOf(turnModel) || 0; } catch { return 0; } })();
+        if (_ctxWin > 0) {
+          let _ctxUsed = 0;
+          let _ctxReal = false;
+          try {
+            const _fu = freshUsageOf(sessionId);
+            if (_fu && _fu.tokens > 0 && lastUsage && Number(lastUsage.prompt_tokens) > 0) {
+              _ctxUsed = _fu.tokens; _ctxReal = true;
+            }
+          } catch { /* 落回估算 */ }
+          if (!_ctxReal) {
+            try { _ctxUsed = estimateTokens([...messages, { role: 'tool', content: toolContent }], sessionId); } catch { _ctxUsed = 0; }
+          }
+          if (_ctxUsed > 0) {
+            const _known = (() => { try { return windowIsKnown(turnModel); } catch { return false; } })();
+            const _fmt = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+            const _pct = Math.round((_ctxUsed / _ctxWin) * 100);
+            const _tail = '\n\n〔程序实况·工具后〕当前上下文约 ' + _fmt(_ctxUsed) + ' token'
+              + (_ctxReal ? '（真数：上次网关回执）' : '（本地估算）')
+              + ' / 模型窗口 ' + _fmt(_ctxWin) + ' token'
+              + (_known ? '（官方标注）' : '（认不出，按兜底估，不是真值）')
+              + '，已用约 ' + _pct + '%。';
+            if (typeof toolContent === 'string') toolContent += _tail;
+            else if (Array.isArray(toolContent)) toolContent.push({ type: 'text', text: _tail });
+          }
+        }
+      } catch { /* 实况尾巴失败不影响工具结果 */ }
       /* 【2026-11-27 恢复·工具耗时】起点在 tool_start 那一刻；这里算完就删账（别让它长）。 */
       const _durMs = Math.max(0, Date.now() - (toolStartedAt.get(call.id) || Date.now()));
       try { toolStartedAt.delete(call.id); } catch { /* 删不掉最多多留一条账 */ }

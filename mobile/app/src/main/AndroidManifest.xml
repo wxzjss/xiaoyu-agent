@@ -50,6 +50,19 @@
         Android 13+ 必须在 Manifest 声明 + 运行时弹窗申请，没这条连申请框都弹不出来。
     -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!--
+        【应用盘点】list_apps 列出手机上装了哪些应用要用。Android 11+ 不声明它，
+        PackageManager 只返回自己和少数系统应用，盘点就是瞎的。旁装自用可声明；
+        它只是「能看见列表」，打开应用仍走系统启动入口，静默操作桌面图标仍做不到。
+    -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!--
+        【悬浮窗】设置页「悬浮窗授权」跳系统页用（ACTION_MANAGE_OVERLAY_PERMISSION）。
+        声明只是让系统页认得这个应用；真正生效要在系统页手动打开，代码开不了。
+    -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 【防杀加固·开机自启】重启后拉起 TurnService 前台保活壳一次；Android 12+ 后台启前台服务可能被系统拒，拒了只记日志 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 【1.1.108 加·三档截屏】MediaProjection 前台服务类型（Android 10+ 必须单独声明） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!--
@@ -89,6 +102,22 @@
             只为把图片临时交给系统相机用。没有它，API 24+ 直接传 file:// 会
             抛 FileUriExposedException，一调相机就崩。
         -->
+        <!--
+            【无障碍服务·最小骨架】只做状态占位（canRetrieveWindowContent=false，不读窗口内容）。
+            主人手动在系统无障碍设置里开启，不静默开启、不代点。
+        -->
+        <service
+            android:name=".tools.XiaoyuAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
         <!-- 【1.1.13 加】回复期间的前台保活服务（只在这一轮进行中存在，不常驻） -->
         <service
             android:name=".net.TurnService"
@@ -100,6 +129,15 @@
             android:name=".net.ScreenCaptureService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <receiver
+            android:name=".tools.BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name=".LocalFileProvider"

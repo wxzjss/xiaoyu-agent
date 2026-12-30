@@ -1,5 +1,19 @@
 # 变更记录
 
+## 1.1.118（2026-12-30）
+
+双端一起升：桌面端提示词修稿与工具后实况尾巴、手机端应用工具/系统权限入口/看屏说明/进程防杀加固，手机版本版真出包（APK 随 Release 附件，文件名 `XiaoyuAgent-1.1.118-Mobile.apk`，不再沿用旧版）。
+
+- **桌面·出厂提示词修稿（#753）**：设置块头收成【底线】（`src/settings.mjs`）、人设多处改口径（`src/persona.mjs`）、自压信号块头（`src/self-compress.mjs:520`）；出厂提示词快照随之刷新为 10265 字（`persona/FACTORY-PROMPT.md`），预算同步为 10550。
+- **桌面·每调用一次工具后实时告知真实上下文与模型窗口（#747）**：工具结果正文不动，只在末尾挂一行程序尾巴——当前占用、模型窗口、已用百分比；优先用网关真数（上次回执），刚压缩导致真值过期时改用本地估算并明写「估」，窗口认不出时明说「按兜底估、不是真值」，绝不拿旧数冒充现值；量不出来就跳过，尾巴失败不打断干活（`src/agent.mjs`，依赖的 `windowIsKnown` 已在已提交的 `src/rates.mjs` 里）。
+- **手机·工具后实况尾巴（#747）**：手机端工具循环同样在每次工具调用后把真实上下文占用与模型窗口告诉模型（`net/ToolLoop.java`）。
+- **手机·应用盘点与桌面快捷方式工具（#746）**：新增应用工具三件（`tools/AppsTools.java` 等），能盘点已装应用、往桌面放快捷方式。
+- **手机·无障碍与悬浮窗等系统权限入口（#748）**：新增无障碍服务声明与实现（`tools/XiaoyuAccessibilityService.java`、`res/xml/accessibility_service_config.xml`、Manifest 与字符串补齐），设置里能引导去开系统权限并回读状态。
+- **手机·看屏说明与帧清单（#754）**：看屏能力补说明口径与帧清单（`net/ScreenCaptureService.java` 配套改动）。
+- **手机·进程防杀加固（#755）**：服务粘性（STICKY）+ 开机自启接收器（`tools/BootReceiver.java`）+ 设置页三按钮，尽量不死、死了自己爬回来；本批手机改动共 6 个已跟踪文件 + 4 个新增文件，debug 包已先行编译通过。
+- **门禁**：`check-factory-prompt` 19/19、`check-prompt-facts` 66/66、`check-compress-nostale` 18/0、`check-mobile-perm-ask` 50/0、`check-mobile-toolloop-null` 11/0、`node --check src/agent.mjs` 通过、`check-live-sync` 4/4 PASS（sync-live：1 个写入、2100 个本来就一致）。红项定性（stash 基线对照）：`check-factory-prompt` 改前 17/19、`check-prompt-facts` 改前 65/66，本批修绿，非本批引入；`check-mobile-loop-guard` 57 过/16 败为 #660 拆空转闸后门禁未同步的既有旧账，本轮不顺手改门禁凑绿（ToolLoop 三规则字段已删净）；`mobile/docs/offline-checks/run.sh` 的对象是 Pure.java 副本、与本批无关，本轮未跑。
+- **生效边界**：本批桌面只改 `src/` 与 `persona/`（无 `src-ui`/`public`/`electron` 改动，不需要 build:ui）；运行层已 sync-live，正式实例内存需托盘退出重开才生效。手机版需重装本版 APK。
+
 ## 1.1.117（2026-12-30）
 
 模型页切换不再污染已有会话（主人钦定：模型页只决定新建会话用什么模型，已有会话用什么由左上角决定）。

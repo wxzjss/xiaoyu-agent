@@ -382,10 +382,54 @@ public final class ToolLoop {
                 /* 【1.1.24 改】给界面带原始参数 + 结果（灰字点开能看内容；图结果只给预览口径） */
                 if (listener != null) listener.onToolDetail(name, summarize(name, rawArgs), rawArgs, shownResult);
 
+                /* 【工具后上下文实况·主人要求每次工具调用都知道】
+                 * 本条工具结果末尾挂一行程序尾巴（不新加消息）：当前占用 / 模型窗口。
+                 * 优先用上次请求已回来的真数 prompt_tokens；没有就用本地估算并明写「估」。
+                 * 算的时候本条 toolMsg 还没入 messages，先按现有历史算，再一次性拼上这条结果，
+                 * 误差只是一条固定开销，不影响判断。图片数组只往里加 text 段，不动图片段。 */
+                String ctxTail = "";
+                try {
+                    int win = com.xiaoyu.agent.mobile.ContextMeter.windowOf(model);
+                    if (win > 0) {
+                        int used;
+                        boolean real;
+                        if (lastPromptTokens > 0) {
+                            used = lastPromptTokens;
+                            real = true;
+                        } else {
+                            used = com.xiaoyu.agent.mobile.ContextMeter.estimateTokens(messages);
+                            real = false;
+                        }
+                        if (used > 0) {
+                            boolean known = com.xiaoyu.agent.mobile.ContextMeter.windowKnown(model);
+                            int pct = (int) Math.round(used * 100.0 / win);
+                            ctxTail = "\n\n〔程序实况·工具后〕当前上下文约 "
+                                    + com.xiaoyu.agent.mobile.ContextMeter.thousands(used) + " token"
+                                    + (real ? "（真数：上次网关回执）" : "（本地估算）")
+                                    + " / 模型窗口 " + com.xiaoyu.agent.mobile.ContextMeter.thousands(win) + " token"
+                                    + (known ? "（官方标注）" : "（认不出，按兜底估，不是真值）")
+                                    + "，已用约 " + pct + "%。";
+                        }
+                    }
+                } catch (Exception ignored) {
+                    ctxTail = "";
+                }
+                Object finalContent;
+                if (toolContent == null) {
+                    finalContent = result + ctxTail;
+                } else if (toolContent instanceof JSONArray) {
+                    try {
+                        ((JSONArray) toolContent).put(new JSONObject().put("type", "text").put("text", ctxTail));
+                    } catch (Exception ignored) {
+                    }
+                    finalContent = toolContent;
+                } else {
+                    finalContent = String.valueOf(toolContent) + ctxTail;
+                }
                 JSONObject toolMsg = new JSONObject()
                         .put("role", "tool")
                         .put("tool_call_id", id)
-                        .put("content", toolContent == null ? result : toolContent);
+                        .put("content", finalContent);
                 messages.put(toolMsg);
                 lastToolMsg = toolMsg;
             }

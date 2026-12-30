@@ -91,7 +91,8 @@ public class ScreenCaptureService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        return START_NOT_STICKY;
+        // START_STICKY：授权窗活着时被回收有机会自拉起（加固，不是永生）。
+        return START_STICKY;
     }
 
     private Notification buildNotification() {

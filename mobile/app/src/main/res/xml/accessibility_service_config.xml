@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    【无障碍服务配置·最小骨架】
+    canRetrieveWindowContent=false 是写死的底线：这项服务不读窗口内容、不看屏幕文字，
+    只留一个「已启用」状态位给设置页和状态工具回读。以后若要扩展，必须先过主会话复核。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:notificationTimeout="100"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/accessibility_service_desc" />

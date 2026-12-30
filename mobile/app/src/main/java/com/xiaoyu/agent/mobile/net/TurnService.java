@@ -90,7 +90,7 @@ public class TurnService extends Service {
             } catch (Throwable ignored) {
             }
             stopSelf();
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
         try {
             if (wake == null) {
@@ -103,7 +103,9 @@ public class TurnService extends Service {
             }
         } catch (Throwable ignored) {
         }
-        return START_NOT_STICKY;
+        // START_STICKY：被系统回收后有机会自拉起（加固，不是永生——强停/划卡仍能杀）。
+        // wanted=false 的自停分支上面已 stopSelf，这里正常保活轮次才回 STICKY。
+        return wanted ? START_STICKY : START_NOT_STICKY;
     }
 
     private Notification buildNotification() {

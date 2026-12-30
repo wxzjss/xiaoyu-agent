@@ -869,11 +869,15 @@ export function resetSafeWordsToFactory() {
   return { settings: normalize(raw), backup, changed: true, factory: true };
 }
 
-/** Render the 底线 + 安全词 blocks for the system prompt. */
+/**
+ * Render the 底线 + 安全词 blocks for the system prompt.
+ * 【2026-12-30 按主人《提示词修.txt》改名】块头由【说话规矩】改【底线】，与
+ * 设置页「底线」口径一致（主人澄清：底线就是这两条；工作规矩不在这里）。
+ */
 export function settingsPromptBlock(settings = getSettings()) {
   const lines = [];
   if (settings.bottomLines.length) {
-    lines.push('【说话规矩 · 任何时候都按这个来】');
+    lines.push('【底线 · 任何时候都按这个来】');
     /**
      * 【2026-11-15 晚·提示词里出现「- -不说做不到」】
      *

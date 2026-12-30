@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">小鱼Agent</string>
+    <string name="accessibility_service_desc">小鱼Agent 无障碍服务（仅状态占位，不读取窗口内容）</string>
 </resources>

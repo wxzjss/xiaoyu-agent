@@ -45,6 +45,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.xiaoyu.agent.mobile.net.ToolLoop;
+import com.xiaoyu.agent.mobile.tools.XiaoyuAccessibilityService;
 import com.xiaoyu.agent.mobile.ui.Ui;
 import com.xiaoyu.agent.mobile.ui.FlowRow;
 
@@ -5602,7 +5603,7 @@ public class LocalChatActivity extends Activity {
      * 由 startTurn 拼在 sys 前面，每次请求都带；contains 防重复。
      */
     private static final String AUTONOMY_RULE =
-            "【报错先查根因 · 缺东西自己找自己装】\n"
+            "【报错先查根因 · 缺东西自己想办法】\n"
             + "工具或连接报「连不上、没安装、找不到命令、缺依赖」时：不许只回一句「连不上/做不到」，也别看一眼就绕开——先用一两条命令查为什么（进程在不在、端口有没有在听、插件/配置在不在、日志怎么说）。\n"
             + "能自己修好的就修好再重试：启动服务、装依赖、补配置、放插件。\n"
             + "没有现成工具或 MCP 时：有联网搜索就先搜现成方案，能下载安装就自己装；实在没有，就用现有工具自己写个最小可用的替代（脚本、命令行、直连接口、自写 MCP）把事办完——「没有现成工具」不是「做不到」。\n"
@@ -7352,6 +7353,105 @@ public class LocalChatActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         chp.topMargin = Ui.dp(this, 4);
         chatPanel.addView(capHint, chp);
+        /**
+         * 【高权限引导】无障碍 + 悬浮窗：高权限一律主人手动在系统页开启，代码只负责跳转 + 回读确认，
+         * 未开状态就如实写「还没开」，绝不假装成功。回主界面时 onResume 会重画这两行状态
+         * （靠 permStatusRows 顺手刷新，见 onResume）。
+         */
+        final TextView permStatus = Ui.text(this, "", 11.5f, Ui.DIM, false);
+        permStatus.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams pslp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pslp.topMargin = Ui.dp(this, 10);
+        chatPanel.addView(permStatus, pslp);
+        linearPermRowsToRefresh.add(permStatus);
+        Button btnA11y = Ui.button(this, "去开无障碍（系统设置页）", false);
+        LinearLayout.LayoutParams balp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        balp.topMargin = Ui.dp(this, 6);
+        btnA11y.setLayoutParams(balp);
+        btnA11y.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (Exception e) {
+                Toast.makeText(this, "这台手机没有无障碍设置页，请到系统设置→无障碍里找小鱼Agent手动打开", Toast.LENGTH_LONG).show();
+            }
+        });
+        chatPanel.addView(btnA11y);
+        Button btnOverlay = Ui.button(this, "去开悬浮窗（系统设置页）", false);
+        LinearLayout.LayoutParams bolp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bolp.topMargin = Ui.dp(this, 6);
+        btnOverlay.setLayoutParams(bolp);
+        btnOverlay.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        android.net.Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                Toast.makeText(this, "这台手机没有悬浮窗授权页，请到系统设置→应用→小鱼Agent里找「悬浮窗」手动打开", Toast.LENGTH_LONG).show();
+            }
+        });
+        chatPanel.addView(btnOverlay);
+        TextView permHint = Ui.text(this,
+                "无障碍和悬浮窗都只能你自己在系统页面打开，小鱼不能静默代开。开关状态以系统回读为准——"
+                        + "上面这行显示「还没开」就是还没开，别指望她假装。",
+                11.5f, Ui.DIM, false);
+        permHint.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams php = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        php.topMargin = Ui.dp(this, 4);
+        chatPanel.addView(permHint, php);
+        /**
+         * 【防杀加固说明】电池豁免的首次引导在 maybeAskBatteryUnrestricted（已有，不重造）；
+         * 这里只加常驻说明行 + 两个跳转入口（电池不受限制复用既有引导逻辑、自启去应用详情页），
+         * 并把话说实：这是加固不是不死，系统回收/手动划卡/强停仍能杀。
+         */
+        Button btnBattery = Ui.button(this, "电池「不受限制」去设置", false);
+        LinearLayout.LayoutParams bbp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bbp.topMargin = Ui.dp(this, 6);
+        btnBattery.setLayoutParams(bbp);
+        btnBattery.setOnClickListener(v -> {
+            // 复用首次启动的同一套跳转（带 package 的豁免请求页，失败回退列表页），不另造一套
+            try {
+                Intent it = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        android.net.Uri.parse("package:" + getPackageName()));
+                startActivity(it);
+            } catch (Exception e) {
+                try {
+                    startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                } catch (Exception e2) {
+                    Toast.makeText(this, "这台手机没有对应的电池设置页，请到系统设置→电池里手动修改", Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        chatPanel.addView(btnBattery);
+        Button btnAppDetail = Ui.button(this, "去应用详情（自启/锁定看这里）", false);
+        LinearLayout.LayoutParams badp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        badp.topMargin = Ui.dp(this, 6);
+        btnAppDetail.setLayoutParams(badp);
+        btnAppDetail.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                Toast.makeText(this, "这台手机打不开应用详情页，请到系统设置→应用→小鱼Agent里找", Toast.LENGTH_LONG).show();
+            }
+        });
+        chatPanel.addView(btnAppDetail);
+        TextView keepHint = Ui.text(this,
+                "防杀三件（都得你自己在系统页开，小鱼开不了）：① 电池用量改「不受限制」（上面按钮）；"
+                        + "② 在厂商的「自启管理」里放行小鱼（应用详情页没有自启开关的，去手机管家/安全中心找）；"
+                        + "③ 最近任务列表里把小鱼卡片下拉锁定。说实话：这些只是加固、不是不死——"
+                        + "系统回收内存、手动划掉卡片、强制停止，照样能把小鱼杀掉。",
+                11.5f, Ui.DIM, false);
+        keepHint.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams khp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        khp.topMargin = Ui.dp(this, 4);
+        chatPanel.addView(keepHint, khp);
+        refreshPermStatusRows();
         TextView hint = Ui.text(this,
                 "地址填到 /v1 就行，程序自己补 /chat/completions。\n"
                         + "DeepSeek：https://api.deepseek.com/v1\ndeepseek-flash\n"
@@ -9700,6 +9800,63 @@ public class LocalChatActivity extends Activity {
     /** 【1.1.9 加】上一次 onResume 时有没有「所有文件访问权限」（从系统设置页回来时提示一下） */
     private Boolean lastAllFilesAccess;
 
+    /**
+     * 【高权限状态行】设置页里「无障碍 / 悬浮窗」当前状态文本，onResume 时顺手重画：
+     * 主人刚从系统页开完开关回来，这行要当场变成「已开」——靠系统回读，不靠猜。
+     * 多行同内容一起刷（设置页可能被重开），用列表攒着。
+     */
+    private final java.util.List<TextView> linearPermRowsToRefresh = new java.util.ArrayList<>();
+
+    /** 无障碍是否在系统里启用（查已启用的无障碍服务列表里有没有本应用的组件）。 */
+    private boolean isAccessibilityEnabled() {
+        try {
+            android.view.accessibility.AccessibilityManager am =
+                    (android.view.accessibility.AccessibilityManager)
+                            getSystemService(ACCESSIBILITY_SERVICE);
+            if (am == null) return false;
+            String flat = getPackageName() + "/" + XiaoyuAccessibilityService.class.getName();
+            java.util.List<android.accessibilityservice.AccessibilityServiceInfo> enabled =
+                    am.getEnabledAccessibilityServiceList(
+                            android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_GENERIC);
+            if (enabled != null) {
+                for (android.accessibilityservice.AccessibilityServiceInfo info : enabled) {
+                    try {
+                        String id = info.getId();
+                        if (id != null && (id.equals(flat)
+                                || id.contains(getPackageName()))) return true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+            // 已启用列表拿不全时再看连接位（服务真连上了也算启用）
+            return com.xiaoyu.agent.mobile.tools.XiaoyuAccessibilityService.isConnected();
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** 悬浮窗是否已授权（系统 API 回读）。 */
+    private boolean canDrawOverlayNow() {
+        try {
+            return Build.VERSION.SDK_INT < 23
+                    || android.provider.Settings.canDrawOverlays(this);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** 刷设置页那两行高权限状态（系统回读原文，没开就写「还没开」）。 */
+    private void refreshPermStatusRows() {
+        try {
+            boolean a11y = isAccessibilityEnabled();
+            boolean overlay = canDrawOverlayNow();
+            String txt = "无障碍：" + (a11y ? "已开（系统已启用小鱼的无障碍服务）" : "还没开（请点下面按钮去系统设置页手动打开）")
+                    + "\n悬浮窗：" + (overlay ? "已开（系统允许小鱼悬浮在其它应用上）" : "还没开（请点下面按钮去系统设置页手动打开）");
+            for (TextView tv : linearPermRowsToRefresh) {
+                try { tv.setText(txt); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -9711,6 +9868,8 @@ public class LocalChatActivity extends Activity {
             Toast.makeText(this, "权限到手了，小鱼现在能自由看手机里的文件了", Toast.LENGTH_SHORT).show();
         }
         lastAllFilesAccess = allAccessNow;
+        // 从系统无障碍/悬浮窗页回来：重画设置页那两行状态（系统回读为准）
+        refreshPermStatusRows();
         /* 【1.1.72 加】从系统「所有文件访问」页返回：放开正等着的工具线程，它当场接着干本次调用 */
         if ("files".equals(pendingPermKind)) releasePendingPerm("files");
         /**
@@ -10607,7 +10766,7 @@ public class LocalChatActivity extends Activity {
         if (!sys.contains("【思考语言】")) sys = REASONING_LANGUAGE_RULE + "\n\n" + sys;
         /* 【1.1.33 加·电脑版同款】「信息够了就立刻动手，别一直只读」：拼在人设前面，每次请求都带（见 WORK_PACE_RULE 注释）。 */
         if (!sys.contains("【干活的速度】")) sys = WORK_PACE_RULE + "\n\n" + sys;
-        /* 【1.1.65 加·主人要求·主观能动性（电脑版同款）】报错先查根因、缺东西自己找自己装：拼在人设前面，每次请求都带（见 AUTONOMY_RULE 注释）。 */
+        /* 【1.1.65 加·主人要求·主观能动性（电脑版同款）】报错先查根因、缺东西自己想办法：拼在人设前面，每次请求都带（见 AUTONOMY_RULE 注释）。桌面口径同步（#753 尾巴）。 */
         if (!sys.contains("【报错先查根因")) sys = AUTONOMY_RULE + "\n\n" + sys;
         /* 【1.1.75 加·话少模式（默认关，设置页开）】开了才拼；contains 防重复，和上面三条同一路。 */
         if (sp.getBoolean(K_TALKLESS, false) && !sys.contains("【话少模式】")) sys = TALKLESS_RULE + "\n\n" + sys;
@@ -10672,6 +10831,18 @@ public class LocalChatActivity extends Activity {
                     + "主人问「现在几点 / 今天天气 / 我在哪 / 附近有什么」先用这三个：问天气时直接 get_weather 且 city 留空按定位查，"
                     + "别自己猜城市名，也别只拿公网 IP 估的城市当准。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + lifeCap;
+            /**
+             * 【看屏陪主人】游戏/实时陪看一条链：screen_capture 反复调 live 连帧看画面 →
+             * 判断（打得怎么样、卡在哪）→ 用 send_notification 发通知跟主人说话。
+             * 不加新通道：就走现成的三档截屏（扫系统授权、带录屏图标明示）和现成的 send_notification（三道闸）。
+             * live 每轮只回第一帧图 + 文件名清单，其余帧用 look_at_image 逐张看，别编没看清的画面。
+             */
+            String watchCap = "看屏陪主人：主人打游戏或在看别的应用、让你边看边聊时，用 screen_capture 反复调 live 档连帧看画面怎么变"
+                    + "（每轮只回第一帧图 + 帧文件名清单，其余帧用 look_at_image 传文件名逐张看）；"
+                    + "只确认一瞬用 auto，只想截一张留底用 semi。截不到直说看不到，别瞎猜图里内容。"
+                    + "看屏→判断→用 send_notification 发通知跟主人说话，是一条链：看一步判断一步，该说就说，别等看完一长串才出声。"
+                    + "每次截屏都要过系统授权框、录屏图标常驻，这是安卓防偷看的设计，别想着静默看屏。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + watchCap;
             /**
              * 【1.1.11 加·输出格式规矩】发代码必须进 ``` 围栏，聊天里会画成能复制/放大/预览的代码框；
              * 长文本按类型：能进围栏的用围栏，太长或要保存的直接 send_file 发文件。
@@ -12284,6 +12455,49 @@ public class LocalChatActivity extends Activity {
         /* 【1.1.10 加】时间 / 天气 / 精确位置（get_location 授权走 askLocationAccess 弹窗） */
         reg.addAll(com.xiaoyu.agent.mobile.life.LifeTools.tools(this, this::askLocationAccessAndWait));
         /**
+         * 【应用盘点】list_apps / open_app / create_home_shortcut（写法对齐 LifeTools）。
+         * 桌面快捷方式靠系统确认框 + 回执广播，普通权限不能静默移动/隐藏已有桌面图标——
+         * 那要设备管理员或系统签名权限，工具说明里已写明，不假装能做。
+         */
+        reg.addAll(com.xiaoyu.agent.mobile.tools.AppsTools.tools(this));
+        /**
+         * 【只读·高权限状态】check_system_perms：回读无障碍 / 悬浮窗 / 电池不受限制 / 通知四项的
+         * 系统真实状态。未开就回人话引导去设置页开（或系统页），绝不假装已开；只读，不弹系统页、不代开。
+         */
+        reg.add(new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
+            @Override public String name() { return "check_system_perms"; }
+            @Override public org.json.JSONObject definition() {
+                return com.xiaoyu.agent.mobile.net.ToolRegistry.define("check_system_perms",
+                        "查一遍几项高权限现在开没开：无障碍、悬浮窗、电池「不受限制」、通知。"
+                                + "只读回真实状态，没开会写清去哪开。主人问「你现在能不能悬浮/无障碍开没开」时用它，别凭印象答。"
+                                + "这些权限都得主人在系统页面亲手开，代码静默开不了——没开就如实说还没开并引导，别假装已开。",
+                        com.xiaoyu.agent.mobile.net.ToolRegistry.props(),
+                        new String[0]);
+            }
+            @Override public String run(org.json.JSONObject args) {
+                StringBuilder sb = new StringBuilder("现在几项高权限的真实状态（系统回读）：\n");
+                boolean a11y = LocalChatActivity.this.isAccessibilityEnabled();
+                boolean overlay = LocalChatActivity.this.canDrawOverlayNow();
+                sb.append("· 无障碍：").append(a11y ? "已开" : "还没开——去设置页点「去开无障碍」到系统页里手动打开小鱼Agent。").append("\n");
+                sb.append("· 悬浮窗：").append(overlay ? "已开" : "还没开——去设置页点「去开悬浮窗」到系统页里手动打开。").append("\n");
+                boolean ignoring = false;
+                try {
+                    android.os.PowerManager pm = (android.os.PowerManager)
+                            LocalChatActivity.this.getSystemService(POWER_SERVICE);
+                    ignoring = pm != null && pm.isIgnoringBatteryOptimizations(LocalChatActivity.this.getPackageName());
+                } catch (Throwable ignored) {}
+                sb.append("· 电池不受限制：").append(ignoring ? "已设（不会因为省电被冻）"
+                        : "还没设——去设置页或系统电池设置里把小鱼改成「不受限制」。").append("\n");
+                boolean notif = LocalChatActivity.this.notifyEnabled()
+                        && com.xiaoyu.agent.mobile.net.TurnService.canNotify(LocalChatActivity.this);
+                sb.append("· 通知：").append(notif ? "能发（开关开着且系统允许）" : "发不出去（设置里通知开关或系统通知权限没开全）——去设置页开「通知」并在弹窗里允许。");
+                if (!a11y || !overlay) {
+                    sb.append("\n注意：以上没开的都得主人亲手去系统页开，我开不了也替不了，别当已开。");
+                }
+                return sb.toString();
+            }
+        });
+        /**
          * 【1.1.108 加·自定义通知工具】小鱼自己写标题+正文，通知栏立刻弹出来。
          * 三道闸：设置总开关（K_NOTIFY）→ 系统通知权限（13+ 当场问一次）→ TurnService.notifyCustom 真发。
          * 任何一道不过都回人话拒绝文案，不抛、不假装发过。
@@ -12335,7 +12549,11 @@ public class LocalChatActivity extends Activity {
                         + "live=必须实时看着，授权窗口内按间隔连截几帧（定帧序列，不是真视频流）。"
                         + "每次都必须先过系统授权框，系统录屏图标会常驻——这就是安卓防偷看的设计，绕不过去，别指望静默看。"
                         + "想看屏幕现状用 auto；想确认某种状态持续变没变用 live（间隔/帧数可调，有上限）；"
-                        + "只想截一张留底或不确定要不要打扰主人用 semi。截不到别瞎猜图里内容，直说看不到。",
+                        + "只想截一张留底或不确定要不要打扰主人用 semi。截不到别瞎猜图里内容，直说看不到。"
+                        + "【游戏/实时陪看】主人打游戏或在看别的应用时，反复调 live 连帧看画面怎么变"
+                        + "（live 只回第一帧图 + 帧文件名清单，其余帧用 look_at_image 传文件名逐张看）；"
+                        + "看屏是为了判断+跟主人说话，不是光截着玩——看一步判断一步，该夸该提醒就用 send_notification 发通知跟主人说话，"
+                        + "链条是「看屏→判断→发通知」，别等看完一长串才出声，也别在没看清时编画面。",
                         com.xiaoyu.agent.mobile.net.ToolRegistry.props(
                                 "mode", com.xiaoyu.agent.mobile.net.ToolRegistry.str("semi / auto / live（不填默认 auto）"),
                                 "frames", com.xiaoyu.agent.mobile.net.ToolRegistry.num("live 档连截几帧（可选，默认 6、上限 12）"),
@@ -15106,6 +15324,7 @@ public class LocalChatActivity extends Activity {
             String acc = null;
             int ok = 0;
             String lastErr = "";
+            StringBuilder frameFiles = new StringBuilder();
             for (int i = 0; i < frames; i++) {
                 String one = grabOneFrame("实时定帧 " + (i + 1) + "/" + frames);
                 if (one.startsWith(ToolLoop.IMG_RESULT_PREFIX)) {
@@ -15115,9 +15334,13 @@ public class LocalChatActivity extends Activity {
                     if (acc == null) {
                         acc = one;
                         ok = 1;
+                        String p1 = framePathOf(one);
+                        if (!p1.isEmpty()) frameFiles.append("第1帧 ").append(p1).append(";");
                     } else {
                         ok++;
                         lastErr = one;
+                        String pN = framePathOf(one);
+                        if (!pN.isEmpty()) frameFiles.append("第").append(i + 1).append("帧 ").append(pN).append(";");
                     }
                 } else {
                     lastErr = one;
@@ -15130,7 +15353,7 @@ public class LocalChatActivity extends Activity {
             if (acc == null) return lastErr.isEmpty()
                     ? "失败：实时定帧一张都没截到（授权窗可能刚失效，换 auto 档重授权再试）。"
                     : lastErr;
-            return acc + "\n\n（" + head.toString() + "本轮实际截到 " + ok + " 帧，文件都在 chat-images 里，需要细看第几帧用 look_at_image 传文件名再看。）";
+            return acc + "\n\n（" + head.toString() + "本轮实际截到 " + ok + " 帧。帧文件清单：" + frameFiles.toString() + "需要细看第几帧用 look_at_image 传对应文件名再看，别跳过清单去猜文件名。）";
         }
         String one = grabOneFrame("全自动截屏");
         if (one.startsWith(ToolLoop.IMG_RESULT_PREFIX)) return one;
@@ -15141,6 +15364,16 @@ public class LocalChatActivity extends Activity {
      * 抓一帧：等 ImageReader 出帧（最新一帧）→ Bitmap 缩到长边 1280 → 落 chat-images → IMG_RESULT_PREFIX 回填。
      * 拿不到帧（黑屏/刚切走）回人话失败，不抛。
      */
+    /** 从一帧回填串里抠落盘路径：首行 tab 后那段，没有就空串。 */
+    private static String framePathOf(String one) {
+        if (one == null) return "";
+        int nl = one.indexOf(10);
+        String first = nl >= 0 ? one.substring(0, nl) : one;
+        int tab = first.indexOf(9);
+        if (tab >= 0 && tab + 1 < first.length()) return first.substring(tab + 1).trim();
+        return "";
+    }
+
     private String grabOneFrame(String tag) {
         ScreenCap c = cap;
         if (c == null || c.reader == null || c.projection == null) {

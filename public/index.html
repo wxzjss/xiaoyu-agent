@@ -5957,6 +5957,29 @@
           <label>API Key</label>
           <input type="password" id="mdlKey" spellcheck="false" autocomplete="off" />
         </div>
+        <!-- 【2026-12-30 #775】API 协议三选：chat 缺省（存量条目没这个字段就按它走）；
+             备用协议 = 主协议在没吐字前失败（404/5xx/连不上/首字前断流）时自动切过去，
+             已经吐过字绝不切（防重复正文）。测连通按所选协议探测。 -->
+        <div class="row">
+          <div class="field">
+            <label>API 协议</label>
+            <select id="mdlProtocol" title="这条模型用哪套接口说话">
+              <option value="chat">Chat Completions（缺省）</option>
+              <option value="responses">Responses</option>
+              <option value="messages">Anthropic Messages</option>
+            </select>
+            <span class="hint" id="mdlProtocolHint"></span>
+          </div>
+          <div class="field">
+            <label>备用协议（主协议首字前失败时自动切）</label>
+            <select id="mdlFallbackProtocol" title="不选 = 不自动切换，按原来那样报错">
+              <option value="">不切换</option>
+              <option value="chat">Chat Completions</option>
+              <option value="responses">Responses</option>
+              <option value="messages">Anthropic Messages</option>
+            </select>
+          </div>
+        </div>
         <div class="mdlFoot">
           <span class="hint" id="mdlFormHint"></span>
           <button type="button" class="ghost" id="mdlTest">测连通</button>
@@ -23817,6 +23840,10 @@ const mdlKindChat = document.getElementById('mdlKindChat');
 const mdlKindImage = document.getElementById('mdlKindImage');
 const mdlKindVideo = document.getElementById('mdlKindVideo');
 const mdlKindHint = document.getElementById('mdlKindHint');
+/* 【2026-12-30 #775】协议二选下拉（元素缺席时全程空保护，老页面残件也不炸） */
+const mdlProtocol = document.getElementById('mdlProtocol');
+const mdlFallbackProtocol = document.getElementById('mdlFallbackProtocol');
+const mdlProtocolHint = document.getElementById('mdlProtocolHint');
 // 「这一条怎么算钱」那四个格 + 币种（2026-11-03）
 const mdlPriceCny = document.getElementById('mdlPriceCny');
 const mdlPriceUsd = document.getElementById('mdlPriceUsd');
@@ -24215,7 +24242,8 @@ window.__mdlRowTest = async (name) => {
     const r = await fetch('/api/models/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: model.id, name: model.name, model: model.model, baseURL: model.baseURL || model.base, apiKey: model.apiKey || model.key }),
+      /* 【#775】行测连通带这条已存 protocol（后端按所选协议探测）；其余字段口径不变 */
+      body: JSON.stringify({ id: model.id, name: model.name, model: model.model, baseURL: model.baseURL || model.base, apiKey: model.apiKey || model.key, protocol: model.protocol || 'chat' }),
     });
     return jsonOrError(r).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
   };
@@ -24421,6 +24449,9 @@ function openForm(model) {
   if (mdlKindChat) mdlKindChat.checked = kindOfForm === 'chat';
   if (mdlKindImage) mdlKindImage.checked = kindOfForm === 'image';
   if (mdlKindVideo) mdlKindVideo.checked = kindOfForm === 'video';
+  /* 【#775】协议下拉回填：存量条目没 protocol = chat 缺省；编辑不改就原样提交回去 */
+  if (mdlProtocol) mdlProtocol.value = (model && model.protocol) || 'chat';
+  if (mdlFallbackProtocol) mdlFallbackProtocol.value = (model && model.fallbackProtocol) || '';
 
   // 价目回填：填过的四格 + 当时用的哪种钱。没填过就全空（= 照官方价）
   {
@@ -24535,6 +24566,10 @@ function formPayload() {
   // 生图/生视频走各自的生成端点；不带着它，后端只能当聊天模型存，测连通也会问错地方
   payload.kind = (mdlKindVideo && mdlKindVideo.checked) ? 'video'
     : (mdlKindImage && mdlKindImage.checked) ? 'image' : 'chat';
+  /* 【2026-12-30 #775】协议跟着表单当前值走（测连通按它探测、保存写进条目）；
+   * 元素不在（老残件）就不带这个字段——后端按「没传保原值」处理，不冲掉已有协议。 */
+  if (mdlProtocol) payload.protocol = mdlProtocol.value || 'chat';
+  if (mdlFallbackProtocol) payload.fallbackProtocol = mdlFallbackProtocol.value || '';
   /* 【2026-11-22 主人】价格四格那栏已经整块删了（模型面板里不再填价），
    * 所以这里**不再提交 price / priceCurrency**：
    *  · 真传 null 会把老模型上已经填过的自定义价洗掉 —— 那才是坑；
@@ -24591,6 +24626,15 @@ function paintModels() {
       const b = document.createElement('span');
       b.className = 'badge vid';
       b.textContent = '生视频';
+      nameLine.appendChild(b);
+    }
+    /* 【#775】非缺省协议标出来（chat 缺省不标，存量条目列表不变）；配了备用协议一并标 */
+    if (!isMedia && m.protocol && m.protocol !== 'chat') {
+      const b = document.createElement('span');
+      b.className = 'badge';
+      b.textContent = m.protocol === 'responses' ? 'Responses' : 'Messages';
+      if (m.fallbackProtocol) b.textContent += '→' + (m.fallbackProtocol === 'chat' ? 'Chat' : m.fallbackProtocol === 'responses' ? 'Responses' : 'Messages');
+      b.title = '这条用 ' + m.protocol + ' 协议' + (m.fallbackProtocol ? '，首字前失败自动切到 ' + m.fallbackProtocol : '');
       nameLine.appendChild(b);
     }
     const sub = document.createElement('div');

@@ -6,6 +6,9 @@ import { config } from './config.mjs';
 /* 【2026-11-10 D2·原子写】models.json 坏一行，整个模型面板就空了 ——
  * 落盘统一走 sessions-core 的 writeFileAtomic（tmp+fsync+rename，进程被杀不留半截）。 */
 import { writeFileAtomic } from './sessions-core.mjs';
+/* 【2026-12-30 #775】协议字段的唯一归一口径在 api-protocol.mjs（缺省 chat）。
+ * 只 import 纯函数、不反向依赖 models，静态导入安全。 */
+import { normProtocol, defaultFallbackProtocol, endpointPath, protocolHeaders, toResponsesInput, toMessagesPayload, toResponsesTools, toMessagesTools, v1Base } from './api-protocol.mjs';
 
 const FILE = join(config.dataDir, '.state', 'models.json');
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -28,6 +31,28 @@ export const KIND_CHAT = 'chat';
 export const KIND_IMAGE = 'image';
 export const KIND_VIDEO = 'video';
 const normKind = (v) => (MODEL_KINDS.includes(String(v || '')) ? String(v) : KIND_CHAT);
+/**
+ * 【2026-12-30 #775】一条聊天模型的 API 协议：chat（OpenAI Chat Completions，
+ * 缺省——存量条目没这个字段就按它走，不迁移、不批量改盘）/ responses
+ * （OpenAI Responses）/ messages（Anthropic Messages）。fallbackProtocol 是
+ * 「首字前失败时切到哪个备用协议」；不填按 #778 缺省映射在读出层补（见下方 withDefaultFallback）。
+ * 归一判定复用 api-protocol 的 normProtocol，fallback 认不出来就清空（不猜）。
+ */
+const normFallbackProtocol = (v) => {
+  const s = String(v ?? '').trim().toLowerCase();
+  return ['chat', 'responses', 'messages'].includes(s) ? s : '';
+};
+/**
+ * 【2026-12-30 #778】读出层补缺省备用协议：条目盘上没显式填 fallbackProtocol
+ * （空/老条目没这字段）时，按主协议给缺省备用（chat→responses、responses→chat、
+ * messages→chat，映射在 api-protocol 的 defaultFallbackProtocol）。只补内存视图、
+ * 不回写盘；盘上已显式填的（含空串）照原样归一不被覆盖。理由一句话：仅首字前失败
+ * 才切、已吐字不切、400/401/403 不切，切了也不通时最终错误照常冒泡，最坏多一次请求。
+ */
+const withDefaultFallback = (protocol, fallbackRaw) => {
+  const fb = normFallbackProtocol(fallbackRaw);
+  return fb || defaultFallbackProtocol(protocol);
+};
 /**
  * 中转站倍率。
  *
@@ -162,6 +187,9 @@ export function envModel() {
     /** 界面别把它当只读：可以编辑（存成普通模型）/ 删除（隐藏） */
     readonly: false,
     fromEnv: true,
+    /* .env 那套没有协议字段，一律按 chat 缺省口径（#775）；备用按 #778 缺省映射补 */
+    protocol: 'chat',
+    fallbackProtocol: defaultFallbackProtocol('chat'),
   };
 }
 
@@ -178,6 +206,9 @@ function publicView(m) {
     readonly: false,
     /** chat = 说话用的，image = 出图用的（界面据此分组、测连通据此挑端点） */
     kind: normKind(m.kind),
+    /** API 协议：chat（缺省）/ responses / messages；fallbackProtocol = 首字前失败时的备用协议（#778 没填按主协议给缺省备用） */
+    protocol: normProtocol(m.protocol),
+    fallbackProtocol: withDefaultFallback(normProtocol(m.protocol), m.fallbackProtocol),
     /** 中转站倍率：1 = 照官方价，0.8 = 打八折。没填过就是 1 */
     markup: normMarkup(m.markup),
     /** 这一条自己填的价目（全空 = 照价目表 × 倍率算）；单位是「每百万 token」 */
@@ -241,6 +272,9 @@ export function activeEndpoint() {
        * 认得的四种取值见 thinking.mjs 的 THINKING_FORMATS；不写就按地址自动判断。 */
       thinkingFormat: String(pick.thinkingFormat ?? ''),
       thinkingLevels: pick.thinkingLevels,
+      /* 【#775/#778】协议与备用协议（存量没填 = chat 缺省；备用没填按缺省映射补，只在内存、 不回写盘） */
+      protocol: normProtocol(pick.protocol),
+      fallbackProtocol: withDefaultFallback(normProtocol(pick.protocol), pick.fallbackProtocol),
     };
   }
   // 选中的是 .env 那条、可 .env 里没有 key（装成 exe 之后根本没有 .env 文件），
@@ -248,16 +282,18 @@ export function activeEndpoint() {
   if (!config.apiKey || !pick) {
     const withKey = models.find((m) => m && m.baseURL && m.model && m.apiKey && normKind(m.kind) === KIND_CHAT);
     if (withKey) {
-      return {
-        id: withKey.id,
-        name: withKey.name || withKey.model,
-        model: withKey.model,
-        baseURL: trimSlash(withKey.baseURL),
-        apiKey: withKey.apiKey,
-        source: 'user',
-        thinkingFormat: String(withKey.thinkingFormat ?? ''),
-        thinkingLevels: withKey.thinkingLevels,
-      };
+        return {
+          id: withKey.id,
+          name: withKey.name || withKey.model,
+          model: withKey.model,
+          baseURL: trimSlash(withKey.baseURL),
+          apiKey: withKey.apiKey,
+          source: 'user',
+          thinkingFormat: String(withKey.thinkingFormat ?? ''),
+          thinkingLevels: withKey.thinkingLevels,
+          protocol: normProtocol(withKey.protocol),
+          fallbackProtocol: withDefaultFallback(normProtocol(withKey.protocol), withKey.fallbackProtocol),
+        };
     }
   }
   return {
@@ -267,6 +303,8 @@ export function activeEndpoint() {
     baseURL: config.baseURL,
     apiKey: config.apiKey,
     source: 'env',
+    protocol: 'chat',
+    fallbackProtocol: defaultFallbackProtocol('chat'),
   };
 }
 
@@ -336,6 +374,9 @@ export function endpointFor(id) {
     /* 见 activeEndpoint 里的说明：这一条说的是哪家的思考方言（可不填） */
     thinkingFormat: String(pick.thinkingFormat ?? ''),
     thinkingLevels: pick.thinkingLevels,
+    /* 【#775/#778】协议与备用协议（备用没填按主协议缺省映射补，只在内存） */
+    protocol: normProtocol(pick.protocol),
+    fallbackProtocol: withDefaultFallback(normProtocol(pick.protocol), pick.fallbackProtocol),
   };
 }
 
@@ -423,6 +464,11 @@ function normalizeInput(input = {}) {
   if (Array.isArray(input.thinkingLevels)) {
     out.thinkingLevels = input.thinkingLevels.filter((id) => ['auto', 'off', 'low', 'medium', 'high', 'xhigh', 'max'].includes(id));
   }
+  /* 【#775】协议字段：表单带了才写（chat/responses/messages），缺省不写进条目——
+   * 存量条目跟大多数老界面都没有这个字段，存量不迁移、不批量改盘；
+   * fallbackProtocol 带了（可为空串 = 主人明确不要备用）就写进来，认不出归一清空。 */
+  if (input.protocol !== undefined) out.protocol = normProtocol(input.protocol);
+  if (input.fallbackProtocol !== undefined) out.fallbackProtocol = normFallbackProtocol(input.fallbackProtocol);
   return out;
 }
 
@@ -466,6 +512,9 @@ export function saveModel(input = {}) {
       // 价目同理：老界面不会传这个字段，别把主人填好的四格冲成空
       price: input.price !== undefined ? normPrice(input.price) : normPrice(prev.price),
       priceCurrency: input.priceCurrency !== undefined ? normPriceCurrency(input.priceCurrency) : normPriceCurrency(prev.priceCurrency),
+      /* 【#775】协议字段同 price 口径：表单没带（老界面）保原值，别把填好的协议冲成 chat */
+      protocol: input.protocol !== undefined ? normProtocol(input.protocol) : normProtocol(prev.protocol),
+      fallbackProtocol: input.fallbackProtocol !== undefined ? normFallbackProtocol(input.fallbackProtocol) : normFallbackProtocol(prev.fallbackProtocol),
       updatedAt: now,
     };
     /* 【2026-12-30 主人钦定·保存即启用】编辑保存成功就把这条设为新建会话默认，
@@ -593,16 +642,28 @@ export async function testModel(input = {}) {
   if (kind === KIND_IMAGE) return await testImageModel(ep);
   if (kind === KIND_VIDEO) return await testVideoModel(ep);
 
+  /* 【2026-12-30 #775】测连通按所选协议探测：表单带了 protocol 就用它，没带才回落到
+   * 这一条已存的 protocol（同 kind 的回落口径）；都没有 = chat 缺省。
+   * endpointPath 统一补 /v1（拼装层纠正、存量条目缺 /v1 时测的也是纠正后的地址，
+   * 如 https://wanzij.cc → https://wanzij.cc/v1/chat/completions，盘上不改）。 */
+  const protocol = _has('protocol') ? normProtocol(input.protocol) : normProtocol(_stored?.protocol);
+  ep = { ...ep, protocol };
+  const pingBody = () => {
+    if (protocol === 'responses') return { model: ep.model, stream: true, max_output_tokens: 16, instructions: '', input: [{ role: 'user', content: 'ping' }] };
+    if (protocol === 'messages') return { model: ep.model, stream: true, max_tokens: 16, system: 'You are a probe.', messages: [{ role: 'user', content: 'ping' }] };
+    return { model: ep.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 };
+  };
+
   const started = Date.now();
   // 测连通：这家服务商响应飘得厉害（实测最慢飘到 9 秒以上），所以
   // (1)超时放宽到 45 秒，别卡 20 秒就判死
   // (2)失败自动重试一次，抖一下就报红太冤
   // (3)max_tokens 给 16，吐 1 个字反而容易卡住不出
   const tryOnce = async () => {
-    return await fetch(`${trimSlash(ep.baseURL)}/chat/completions`, {
+    return await fetch(endpointPath(protocol, ep.baseURL), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ep.apiKey}` },
-      body: JSON.stringify({ model: ep.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 }),
+      headers: protocolHeaders(protocol, ep),
+      body: JSON.stringify(pingBody()),
       signal: AbortSignal.timeout(45_000),
     });
   };
@@ -630,7 +691,7 @@ export async function testModel(input = {}) {
     throw Object.assign(new Error(humanTextOf(text, `接口回了 ${res.status}`)), { status: 502 });
   }
   await res.text().catch(() => '');
-  return { ok: true, kind: KIND_CHAT, ms, model: ep.model, baseURL: trimSlash(ep.baseURL) };
+  return { ok: true, kind: KIND_CHAT, ms, model: ep.model, baseURL: trimSlash(ep.baseURL), protocol };
 }
 
 /** 上游错误正文里那句人话（抠不出来就原样截一段）。 */
@@ -735,7 +796,9 @@ async function testVideoModel(ep) {
   const started = Date.now();
   let res;
   try {
-    res = await fetch(`${trimSlash(ep.baseURL)}/models`, {
+    /* 【#775】GET /models 同样过 /v1 规范化：条目存 https://wanzij.cc（无 /v1）时
+     * 拼装层纠正成 https://wanzij.cc/v1/models，不改盘上配置 */
+    res = await fetch(`${v1Base(ep.baseURL)}/models`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${ep.apiKey}` },
       signal: AbortSignal.timeout(30_000),

@@ -43,6 +43,29 @@ public final class SubAgentTool {
     private final ToolRegistry registry;
     private final JSONObject extraBody;
 
+    /* 【#775】协议/备用协议/熔断键：子 Agent 跟主对话同一套（缺省 chat、无备用） */
+    private String protocol = "";
+    private String fallbackProtocol = "";
+    private String modelId = "";
+
+    /** 本轮用的协议（认不出落 chat）；在 asTool() 前链上。 */
+    public SubAgentTool protocol(String value) {
+        this.protocol = ApiProtocol.norm(value);
+        return this;
+    }
+
+    /** 首字前失败的备用协议（空 = 不切换）。 */
+    public SubAgentTool fallbackProtocol(String value) {
+        this.fallbackProtocol = ApiProtocol.normFallback(value);
+        return this;
+    }
+
+    /** 熔断账键（不给回落 url+model，与 ToolLoop 同口径）。 */
+    public SubAgentTool modelId(String value) {
+        this.modelId = value == null ? "" : value;
+        return this;
+    }
+
     public SubAgentTool(String url, String key, String model,
                         ToolRegistry registry, JSONObject extraBody) {
         this.url = url;
@@ -197,6 +220,8 @@ public final class SubAgentTool {
                 extraBody);
         /* 模型名走 builder —— ToolLoop 里 model 是独立字段，不在构造参数里 */
         if (model != null && !model.isEmpty()) loop.model(model);
+        /* 【#775】协议、备用协议、熔断键跟主对话同一套 */
+        loop.protocol(protocol).fallbackProtocol(fallbackProtocol).modelId(modelId);
 
         String text = loop.run();
         if (text == null) return "";

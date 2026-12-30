@@ -101,6 +101,12 @@ public class LocalChatActivity extends Activity {
     private static final String K_KEY = "key";
     private static final String K_MODEL = "model";
     /**
+     * 【2026-12-30 #775】API 协议（chat 缺省 / responses / messages）+ 备用协议。
+     * 老配置没有这两个键 = chat 缺省、不切换（拼装层统一补 /v1，不改已存的地址）。
+     */
+    private static final String K_PROTOCOL = "protocol";
+    private static final String K_FALLBACK_PROTOCOL = "fallback_protocol";
+    /**
      * 【2026-12-23 加·手机版生图】
      *
      * 生图模型单独一组配置（地址 / 密钥 / 模型名），三项都留空时地址和密钥回落到
@@ -571,6 +577,9 @@ public class LocalChatActivity extends Activity {
          */
         String baseOverride = "";
         String keyOverride = "";
+        /* 【#775】按会话协议覆盖：空串 = 跟随设置页全局协议；填了只在本会话生效 */
+        String protocolOverride = "";
+        String fallbackProtocolOverride = "";
         /** 【1.1.25 加·上下文长度真数】上一次网关回执的真实 prompt_tokens（0 = 还没有） */
         int lastPromptTokens = 0;
         /** 【1.1.25 加】这个真数是什么时候拿到的（毫秒） */
@@ -756,6 +765,9 @@ public class LocalChatActivity extends Activity {
         final String sessionId;
         final String url;
         final String key;
+        /* 【#775】本轮用的协议与备用协议（startTurn 按设置填；缺省 chat/无备用） */
+        String protocol = "chat";
+        String fallbackProtocol = "";
         volatile HttpURLConnection connection;
         volatile boolean cancelled;
         /** 【1.1.24 加】按轮分的段；网络线程追加新的段，界面按最后一段同步显示 */
@@ -773,6 +785,10 @@ public class LocalChatActivity extends Activity {
         volatile byte[] payload;
         /** 【1.1.24 加】startTurn 拼好的请求体模板（重问时换掉 messages 重算 payload 用） */
         volatile JSONObject payloadBody;
+        /* 【#775】本轮接口地址（裸 base）：协议切换时按备用协议重新拼端点用 */
+        String baseUrl = "";
+        /* 【#775/#776】无工具路径断流时已收到的半截正文（失败收尾据它保留半截，不删气泡） */
+        volatile String partialText = "";
 
         /** 网络线程：新起一段（每轮模型请求一段）。 */
         Seg beginSeg() {
@@ -7260,6 +7276,44 @@ public class LocalChatActivity extends Activity {
         chatPanel.addView(eBase);
         chatPanel.addView(label("密钥"));
         chatPanel.addView(eKey);
+        /* 【#775】协议与备用协议（全局默认那份设置；按会话的覆盖在协议解析 protocolFor(Session) 处）。
+         * 做成「点一下循环切换」的行，不用系统 Spinner（样式跟整页不一致）。 */
+        final String[] protoOptions = {"chat", "responses", "messages"};
+        final String[] protoLabels = {"Chat（缺省，OpenAI 兼容）", "Responses", "Messages（Anthropic）"};
+        final int[] protoSel = {protoOptionIndex(protoOptions,
+                com.xiaoyu.agent.mobile.net.ApiProtocol.norm(sp.getString(K_PROTOCOL, "chat")))};
+        final TextView protoSelView = Ui.text(this, protoLabels[protoSel[0]] + "  ▾", 14f, Ui.TEXT, true);
+        protoSelView.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        protoSelView.setContentDescription("点一下换一个接口协议");
+        protoSelView.setOnClickListener(v -> {
+            protoSel[0] = (protoSel[0] + 1) % protoOptions.length;
+            protoSelView.setText(protoLabels[protoSel[0]] + "  ▾");
+        });
+        chatPanel.addView(label("API 协议"));
+        chatPanel.addView(protoSelView);
+        final String[] fbOptions = {"", "chat", "responses", "messages"};
+        final String[] fbLabels = {"不切换（备用协议）", "Chat", "Responses", "Messages"};
+        final int[] fbSel = {protoOptionIndex(fbOptions,
+                com.xiaoyu.agent.mobile.net.ApiProtocol.normFallback(sp.getString(K_FALLBACK_PROTOCOL, "")))};
+        final TextView fbSelView = Ui.text(this, fbLabels[fbSel[0]] + "  ▾", 14f, Ui.TEXT, true);
+        fbSelView.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
+        fbSelView.setContentDescription("点一下换一个备用协议");
+        fbSelView.setOnClickListener(v -> {
+            fbSel[0] = (fbSel[0] + 1) % fbOptions.length;
+            fbSelView.setText(fbLabels[fbSel[0]] + "  ▾");
+        });
+        chatPanel.addView(label("备用协议（主协议首字前不通才切）"));
+        chatPanel.addView(fbSelView);
+        TextView protoHint = Ui.text(this,
+                "主协议在还没吐第一个字之前就失败（连不上 / 404 / 5xx）时，自动换备用协议重发一次；"
+                        + "已经吐了字再断流绝不切换（防重复正文），半截会保留下来接着往下写。"
+                        + "接口地址填到 /v1 或裸域名都行，程序拼装时统一保证 /v1 前缀（不改已存的地址）。",
+                11.5f, Ui.DIM, false);
+        protoHint.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams php2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        php2.topMargin = Ui.dp(this, 4);
+        chatPanel.addView(protoHint, php2);
         /* 【1.1.106 加·拉一下】用当前表单这一把 Key 问服务商要真实模型列表，点选填入模型名。
          * 表单 key 留空时才回落到已保存的语言 Key，且只认地址对得上的那一把（见 pullModelList）。 */
         final TextView chatPullStatus = Ui.text(this, "", 12.5f, Ui.DIM, false);
@@ -7453,7 +7507,7 @@ public class LocalChatActivity extends Activity {
         chatPanel.addView(keepHint, khp);
         refreshPermStatusRows();
         TextView hint = Ui.text(this,
-                "地址填到 /v1 就行，程序自己补 /chat/completions。\n"
+                "地址填到 /v1 就行，程序按所选协议自己补端点路径（chat/responses/messages）。\n"
                         + "DeepSeek：https://api.deepseek.com/v1\ndeepseek-flash\n"
                         + "通义：https://dashscope.aliyuncs.com/compatible-mode/v1\nqwen-plus\n"
                         + "本地 Ollama：http://192.168.1.5:11434/v1\nqwen2.5",
@@ -7642,6 +7696,8 @@ public class LocalChatActivity extends Activity {
                     .putString(K_BASE, base)
                     .putString(K_KEY, eKey.getText().toString().trim())
                     .putString(K_MODEL, model)
+                    .putString(K_PROTOCOL, protoOptions[protoSel[0]])
+                    .putString(K_FALLBACK_PROTOCOL, fbOptions[fbSel[0]])
                     .putString(K_IMG_BASE, eImgBase.getText().toString().trim())
                     .putString(K_IMG_KEY, eImgKey.getText().toString().trim())
                     .putString(K_IMG_MODEL, eImgModel.getText().toString().trim())
@@ -10758,7 +10814,7 @@ public class LocalChatActivity extends Activity {
         }
         String key = keyFor(activeSession);
         String base = baseFor(activeSession);
-        String url = chatUrl(base);
+        String url = chatUrl(base, protocolFor(activeSession));
         /* 【2026-11-23 改·人设按会话】先看这个会话自己写没写，没写才回落到
          * 「手机全局那条（老版本的 K_SYS）」→ 再回落到内置人设。 */
         String sys = personaFor(activeSession);
@@ -11076,9 +11132,24 @@ public class LocalChatActivity extends Activity {
                     target.wsDirty = false;
                 }
             }
-            JSONObject body = new JSONObject().put("model", model)
-                    .put("messages", requestMessages).put("stream", true)
-                    .put("stream_options", new JSONObject().put("include_usage", true));
+            /* 【#775】请求体按本轮协议拼（chat 缺省逐字不变；responses/messages 走转换层） */
+            String proto = protocolFor(target);
+            JSONObject body;
+            if (com.xiaoyu.agent.mobile.net.ApiProtocol.RESPONSES.equals(proto)) {
+                body = new JSONObject().put("model", model)
+                        .put("input", com.xiaoyu.agent.mobile.net.ApiProtocol.toResponsesInput(requestMessages))
+                        .put("stream", true);
+            } else if (com.xiaoyu.agent.mobile.net.ApiProtocol.MESSAGES.equals(proto)) {
+                JSONObject mp = com.xiaoyu.agent.mobile.net.ApiProtocol.toMessagesPayload(requestMessages);
+                body = new JSONObject().put("model", model)
+                        .put("messages", mp.optJSONArray("messages")).put("stream", true)
+                        .put("max_tokens", 32768);
+                if (mp.has("system")) body.put("system", mp.optString("system", ""));
+            } else {
+                body = new JSONObject().put("model", model)
+                        .put("messages", requestMessages).put("stream", true)
+                        .put("stream_options", new JSONObject().put("include_usage", true));
+            }
             /* 【1.1.51 改】发动态表：存的档位不在现在这家支持的表里就落回默认、不发这个档位 */
             applyThinking(body, sendOpts, thinkingFor(target));
             /**
@@ -11095,11 +11166,16 @@ public class LocalChatActivity extends Activity {
             JSONObject extra = new JSONObject();
             applyThinking(extra, sendOpts, thinkingFor(target));
             turn = new Turn(target, url, key, body.toString().getBytes(StandardCharsets.UTF_8));
+            /* 【#775】本轮协议写进 turn：ToolLoop 与 askModel 据它拼端点/报文 */
+            turn.protocol = proto;
+            turn.fallbackProtocol = fallbackProtocolFor(target);
             turn.payloadBody = body;
             turn.lastUser = userText != null ? userText : lastUserPlainText(target);
             turn.messages = requestMessages;
             turn.extraBody = extra;
-        } catch (JSONException e) {
+            turn.baseUrl = base;
+        } catch (Exception e) {
+            /* 【#775】协议转换层（toResponsesInput/toMessagesPayload）声明宽异常，一并在此收口 */
             Toast.makeText(this, "无法组装聊天请求", Toast.LENGTH_LONG).show();
             return;
         }
@@ -12263,6 +12339,10 @@ public class LocalChatActivity extends Activity {
                                     turn.producedImages, turn))
                             .model(modelFor(turn.session))
                             .extra(turn.extraBody)
+                            /* 【#775】协议跟着本轮 turn 走（ToolLoop 内部按协议拼报文/端点/切换） */
+                            .protocol(turn.protocol)
+                            .fallbackProtocol(turn.fallbackProtocol)
+                            .modelId((turn.baseUrl == null ? "" : turn.baseUrl) + "|" + modelFor(turn.session))
                             /* 【1.1.90】主对话轮挂插话信箱：她每圈请求模型前先 drain，
                              * 主人中途插的话下一圈就进对话。不挂的那两条路（子 Agent、
                              * askModel 纯问答）不受影响——纯问答一轮就一句，没有「中途」。 */
@@ -12290,9 +12370,15 @@ public class LocalChatActivity extends Activity {
                 try {
                     turn.messages.put(new JSONObject().put("role", "user")
                             .put("content", ReplyGate.retryNote(turn.lastUser)));
-                    if (turn.payloadBody != null) {
-                        turn.payloadBody.put("messages", turn.messages);
-                        turn.payload = turn.payloadBody.toString().getBytes(StandardCharsets.UTF_8);
+                    /* 【#775】重问按本轮协议重建报文：responses/messages 下 payloadBody 里没有
+                     * messages 键、光把 messages 塞回去会发错协议的体；统一走 buildPayload。 */
+                    try {
+                        turn.payload = buildPayload(turn, turn.protocol);
+                    } catch (Exception ignored) {
+                        if (turn.payloadBody != null) {
+                            turn.payloadBody.put("messages", turn.messages);
+                            turn.payload = turn.payloadBody.toString().getBytes(StandardCharsets.UTF_8);
+                        }
                     }
                 } catch (JSONException ignored) {
                 }
@@ -12713,7 +12799,12 @@ public class LocalChatActivity extends Activity {
          * 模型看不见这个工具，就不会尝试用一个注定失败的东西。
          */
         if (url != null && !url.isEmpty() && key != null && !key.isEmpty()) {
-            reg.add(new com.xiaoyu.agent.mobile.net.SubAgentTool(url, key, model, reg, extraBody).asTool());
+            reg.add(new com.xiaoyu.agent.mobile.net.SubAgentTool(url, key, model, reg, extraBody)
+                    /* 【#775】子 Agent 跟主对话同一套协议/备用协议与熔断键 */
+                    .protocol(liveTurn != null ? liveTurn.protocol : protocolFor())
+                    .fallbackProtocol(liveTurn != null ? liveTurn.fallbackProtocol : fallbackProtocolFor(activeSession))
+                    .modelId((url == null ? "" : url) + "|" + (model == null ? "" : model))
+                    .asTool());
         }
         registry = reg;
         return reg;
@@ -13916,6 +14007,19 @@ public class LocalChatActivity extends Activity {
     /** 【1.1.13 抽】失败收尾：不进入历史，占位气泡换成错误气泡（没有气泡时直接出错误气泡）。 */
     private void finalizeFailedTurn(Turn turn, String error) {
         turn.finalError = error == null ? "未知错误" : error;
+        /* 【#775/#776·D】失败不删半截：已经吐出的正文先落进历史（界面气泡也留着），
+         * 只把错误说明挂在下面。没吐过字（连接就失败）才走原来的「删占位气泡」老路。 */
+        String half = turn.assembledText();
+        if (half.isEmpty() && turn.partialText != null && !turn.partialText.trim().isEmpty()) {
+            half = turn.partialText;
+        }
+        boolean keepHalf = !half.isEmpty() && !turn.replyAppended;
+        if (keepHalf) {
+            try {
+                appendAssistantReply(turn.session, turn, half);
+            } catch (JSONException ignored) {
+            }
+        }
         /* 【1.1.90】失败轮没有成功落盘路：本轮插话单独补写进历史并保存，
          * 不然主人插的话模型在请求里见过、历史里却没有，下一轮直接失忆。 */
         try {
@@ -13942,7 +14046,8 @@ public class LocalChatActivity extends Activity {
             return;
         }
         boolean atBottom = isNearBottom();
-        removeReplyBubble(turn);
+        /* 【#776·D】半截已落历史：正文气泡留着别摘（摘了就只剩错误气泡，像整句没说过） */
+        if (!keepHalf) removeReplyBubble(turn);
         /* 【1.1.98】失败收尾清等待字（removeReplyBubble 已摘正文行，这里补清占位尾巴） */
         hideWaitRow(turn);
         addErrorBubble("回复未完成：" + turn.finalError);
@@ -13984,129 +14089,357 @@ public class LocalChatActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    private static String askModel(Turn turn, Consumer<CharSequence> progress) throws Exception {
-        turn.throwIfCancelled();
-        HttpURLConnection c = (HttpURLConnection) new URL(turn.url).openConnection();
-        turn.connection = c;
-        try {
-            turn.throwIfCancelled();
-            c.setRequestMethod("POST");
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(180000);
-            c.setInstanceFollowRedirects(false);
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            c.setRequestProperty("Authorization", "Bearer " + turn.key);
-            c.setRequestProperty("Accept", "text/event-stream, application/json");
-            c.setFixedLengthStreamingMode(turn.payload.length);
-            turn.throwIfCancelled();
-            try (OutputStream os = c.getOutputStream()) {
-                turn.throwIfCancelled();
-                os.write(turn.payload);
-            }
+    /** 【#775】无工具路径的 HTTP 失败（带状态码）：供请求级重试与首字前切换判状态。 */
+    private static final class AskHttpException extends Exception {
+        final int status;
+        final long retryAfterMs;
 
-            turn.throwIfCancelled();
-            int code = c.getResponseCode();
-            turn.throwIfCancelled();
-            if (code < 200 || code >= 300) {
-                String brief = "";
-                InputStream err = c.getErrorStream();
-                if (err != null) {
-                    try (InputStreamReader reader = new InputStreamReader(err, StandardCharsets.UTF_8)) {
-                        char[] buffer = new char[300];
-                        int count = reader.read(buffer);
-                        if (count > 0) brief = new String(buffer, 0, count).replaceAll("\\s+", " ").trim();
-                    }
-                }
-                throw new IOException("接口返回 " + code + (brief.isEmpty() ? "" : "：" + brief));
-            }
-            try (InputStream in = c.getInputStream()) {
-                return readReply(turn, in, progress);
-            }
-        } finally {
-            c.disconnect();
-            turn.connection = null;
+        AskHttpException(int status, String message, long retryAfterMs) {
+            super(message);
+            this.status = status;
+            this.retryAfterMs = retryAfterMs;
         }
     }
 
+    /** 【#776】无工具路径断流（已吐字）：半截正文带走，失败收尾据它保留、不删气泡。 */
+    private static final class AskDroppedException extends Exception {
+        final String partialText;
+
+        AskDroppedException(String partialText) {
+            super("连接在回复结束前断开，已保留半截回复");
+            this.partialText = partialText == null ? "" : partialText;
+        }
+    }
+
+    /**
+     * 【#775/#776·E】无工具直连：与 ToolLoop.askOnce 同口径——
+     * 按 turn.protocol 拼端点与鉴权头（messages 走 x-api-key + anthropic-version）；
+     * 连接错误与 429/5xx 走指数退避重试（NET_RETRY_MAX，与切换共用一本账）；
+     * 首字前失败（连接失败/404/5xx/首字前 premature close）且配了备用协议时只切一次，
+     * 已吐字后的断流绝不切协议（防重复正文），半截经 AskDroppedException 交失败收尾保留。
+     */
+    private static String askModel(Turn turn, Consumer<CharSequence> progress) throws Exception {
+        String base = turn.baseUrl != null && !turn.baseUrl.isEmpty() ? turn.baseUrl : turn.url;
+        String mdl = turn.payloadBody == null ? "" : turn.payloadBody.optString("model", "");
+        String breakerId = base + "|" + mdl;
+        String proto = com.xiaoyu.agent.mobile.net.ApiProtocol.norm(turn.protocol);
+        String fb = com.xiaoyu.agent.mobile.net.ApiProtocol.normFallback(turn.fallbackProtocol);
+        /* 熔断降级：主协议本进程已连续失败到线、且配了备用 → 直接从备用协议起步 */
+        if (!fb.isEmpty() && !fb.equals(proto)
+                && com.xiaoyu.agent.mobile.net.ApiProtocol.degraded(breakerId, proto)) {
+            proto = fb;
+        }
+        boolean switched = false;
+        int retried = 0;
+        for (int attempt = 0; attempt <= com.xiaoyu.agent.mobile.net.ApiProtocol.NET_RETRY_MAX + 1; attempt++) {
+            turn.throwIfCancelled();
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(com.xiaoyu.agent.mobile.net.ApiProtocol.endpoint(proto, base)).openConnection();
+                turn.connection = c;
+                c.setRequestMethod("POST");
+                c.setConnectTimeout(20000);
+                c.setReadTimeout(180000);
+                c.setInstanceFollowRedirects(false);
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                if (com.xiaoyu.agent.mobile.net.ApiProtocol.MESSAGES.equals(proto)) {
+                    c.setRequestProperty("x-api-key", turn.key);
+                    c.setRequestProperty("anthropic-version", "2023-06-01");
+                } else {
+                    c.setRequestProperty("Authorization", "Bearer " + turn.key);
+                }
+                c.setRequestProperty("Accept", "text/event-stream, application/json");
+                byte[] payload = buildPayload(turn, proto);
+                c.setFixedLengthStreamingMode(payload.length);
+                try (OutputStream os = c.getOutputStream()) {
+                    turn.throwIfCancelled();
+                    os.write(payload);
+                }
+                turn.throwIfCancelled();
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    String brief = "";
+                    InputStream err = c.getErrorStream();
+                    if (err != null) {
+                        try (InputStreamReader reader = new InputStreamReader(err, StandardCharsets.UTF_8)) {
+                            char[] buffer = new char[300];
+                            int count = reader.read(buffer);
+                            if (count > 0) brief = new String(buffer, 0, count).replaceAll("\\s+", " ").trim();
+                        }
+                    }
+                    long raMs = -1;
+                    try {
+                        String ra = c.getHeaderField("Retry-After");
+                        if (ra != null) {
+                            long sec = Long.parseLong(ra.trim());
+                            if (sec > 0 && sec <= 120) raMs = sec * 1000L;
+                        }
+                    } catch (Exception ignored) { }
+                    throw new AskHttpException(code, "接口返回 " + code + (brief.isEmpty() ? "" : "：" + brief), raMs);
+                }
+                String text = readReply(turn, c.getInputStream(), progress);
+                com.xiaoyu.agent.mobile.net.ApiProtocol.noteOk(breakerId, proto);
+                return text;
+            } catch (AskDroppedException d) {
+                /* 已吐字后断流：绝不切协议（防重复正文），半截交给失败收尾保留进历史 */
+                turn.partialText = d.partialText;
+                throw d;
+            } catch (AskHttpException hs) {
+                /* 首字前失败：先试切备用协议（只许切一次），没切通才落请求级重试账 */
+                if (!switched && !fb.isEmpty() && !fb.equals(proto)
+                        && com.xiaoyu.agent.mobile.net.ApiProtocol.shouldSwitch(0, hs.status, false, false)) {
+                    int streak = com.xiaoyu.agent.mobile.net.ApiProtocol.noteFail(breakerId, proto);
+                    String from = proto;
+                    proto = fb;
+                    switched = true;
+                    android.util.Log.w("LocalChat", "协议切换：" + from + " 首字前 HTTP " + hs.status
+                            + " → 备用 " + proto + "（熔断计数 " + streak + "/"
+                            + com.xiaoyu.agent.mobile.net.ApiProtocol.FAIL_DEGRADE_AT + "）");
+                    continue;
+                }
+                if (hs.status == 0) throw new IOException(hs.getMessage());
+                if (com.xiaoyu.agent.mobile.net.ApiProtocol.isRetryableStatus(hs.status)
+                        && retried < com.xiaoyu.agent.mobile.net.ApiProtocol.NET_RETRY_MAX) {
+                    retried++;
+                    long waitMs = hs.retryAfterMs > 0 ? hs.retryAfterMs
+                            : com.xiaoyu.agent.mobile.net.ApiProtocol.retryBackoffMs(retried - 1);
+                    Thread.sleep(waitMs);
+                    continue;
+                }
+                throw new IOException(hs.getMessage());
+            } catch (IOException ioe) {
+                if (turn.cancelled) throw ioe;
+                /* 连接期失败 = 首字前失败：先试切备用协议，再落连接重试账（与 ToolLoop 同口径） */
+                if (!switched && !fb.isEmpty() && !fb.equals(proto)
+                        && com.xiaoyu.agent.mobile.net.ApiProtocol.shouldSwitch(0, 0, true, false)) {
+                    int streak = com.xiaoyu.agent.mobile.net.ApiProtocol.noteFail(breakerId, proto);
+                    String from = proto;
+                    proto = fb;
+                    switched = true;
+                    android.util.Log.w("LocalChat", "协议切换：" + from + " 连不上 → 备用 " + proto
+                            + "（熔断计数 " + streak + "/" + com.xiaoyu.agent.mobile.net.ApiProtocol.FAIL_DEGRADE_AT
+                            + "）：" + ioe.getMessage());
+                    continue;
+                }
+                if (retried < com.xiaoyu.agent.mobile.net.ApiProtocol.NET_RETRY_MAX
+                        && isRetryableConnectError(ioe)) {
+                    retried++;
+                    Thread.sleep(com.xiaoyu.agent.mobile.net.ApiProtocol.retryBackoffMs(retried - 1));
+                    continue;
+                }
+                throw ioe;
+            } finally {
+                if (c != null) c.disconnect();
+                turn.connection = null;
+            }
+        }
+        throw new IOException("请求重试次数用尽");
+    }
+
+    /** 连接错误是否值得重试（与 ToolLoop.isRetryableConnectError 同口径）。 */
+    private static boolean isRetryableConnectError(IOException e) {
+        if (e == null) return false;
+        if (e instanceof java.net.SocketTimeoutException || e instanceof java.net.ConnectException
+                || e instanceof java.net.UnknownHostException || e instanceof java.net.SocketException) return true;
+        String m = String.valueOf(e.getMessage());
+        return m.contains("timed out") || m.contains("failed to connect")
+                || m.contains("Unable to resolve host") || m.contains("Connection reset");
+    }
+
+    /**
+     * 【#775】按协议从 turn.messages（内部 Chat 形态）重建请求体：
+     * responses 无 temperature（extraBody 同名字段跳过）；messages 必填 max_tokens、system 走顶层。
+     * 敷衍重问改 messages 后也走这里，保证重问与首发同协议同报文形制。
+     */
+    private static byte[] buildPayload(Turn turn, String proto) throws Exception {
+        if (turn.messages == null) return turn.payload;
+        String p = com.xiaoyu.agent.mobile.net.ApiProtocol.norm(proto);
+        String mdl = turn.payloadBody == null ? "" : turn.payloadBody.optString("model", "");
+        JSONObject body;
+        if (com.xiaoyu.agent.mobile.net.ApiProtocol.RESPONSES.equals(p)) {
+            body = new JSONObject().put("model", mdl)
+                    .put("input", com.xiaoyu.agent.mobile.net.ApiProtocol.toResponsesInput(turn.messages))
+                    .put("stream", true);
+        } else if (com.xiaoyu.agent.mobile.net.ApiProtocol.MESSAGES.equals(p)) {
+            JSONObject mp = com.xiaoyu.agent.mobile.net.ApiProtocol.toMessagesPayload(turn.messages);
+            body = new JSONObject().put("model", mdl)
+                    .put("messages", mp.optJSONArray("messages"))
+                    .put("stream", true)
+                    .put("max_tokens", 32768);
+            if (mp.has("system")) body.put("system", mp.optString("system", ""));
+        } else {
+            body = new JSONObject().put("model", mdl)
+                    .put("messages", turn.messages)
+                    .put("stream", true)
+                    .put("stream_options", new JSONObject().put("include_usage", true));
+        }
+        if (turn.extraBody != null) {
+            java.util.Iterator<String> keys = turn.extraBody.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                if (com.xiaoyu.agent.mobile.net.ApiProtocol.RESPONSES.equals(p) && "temperature".equals(k)) continue;
+                if (com.xiaoyu.agent.mobile.net.ApiProtocol.MESSAGES.equals(p)
+                        && ("messages".equals(k) || "input".equals(k))) continue;
+                body.put(k, turn.extraBody.get(k));
+            }
+        }
+        return body.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * 【#775/#776·A/E】无工具路径读流：responses/messages 先过 StreamNorm 归一成 Chat delta
+     * 形状再走同一套交付；sawFinish 判定——没见过正规收尾（[DONE] / finish_reason /
+     * completed / message_stop）就关流 = 静默断流：已吐字抛 AskDropped（保半截），
+     * 一个字都没来抛 AskHttpException(0) 交 askModel 的首字前切换分支。
+     * 正文 → progress（气泡）；思考 → turn.reasoning（折叠框），两路分开（0.9.55 起的口径不变）。
+     */
     private static String readReply(Turn turn, InputStream in, Consumer<CharSequence> progress) throws Exception {
+        String proto = com.xiaoyu.agent.mobile.net.ApiProtocol.norm(turn.protocol);
+        boolean isChat = com.xiaoyu.agent.mobile.net.ApiProtocol.CHAT.equals(proto);
+        com.xiaoyu.agent.mobile.net.ApiProtocol.StreamNorm norm =
+                isChat ? null : new com.xiaoyu.agent.mobile.net.ApiProtocol.StreamNorm(proto);
         BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-        String line = readReplyLine(turn, reader);
+        StringBuilder content = new StringBuilder();
+        String line = readReplyLineOrDrop(turn, reader, content);
         if (line != null && line.startsWith("\uFEFF")) line = line.substring(1);
-        while (line != null && line.trim().isEmpty()) line = readReplyLine(turn, reader);
-        if (line == null) throw new IOException("接口没有返回内容");
+        while (line != null && line.trim().isEmpty()) line = readReplyLineOrDrop(turn, reader, content);
+        if (line == null) throw new AskHttpException(0, "接口没有返回内容", -1);
         if (line.trim().startsWith("{")) {
             StringBuilder json = new StringBuilder(line);
-            while ((line = readReplyLine(turn, reader)) != null) json.append('\n').append(line);
+            while ((line = readReplyLineOrDrop(turn, reader, content)) != null) json.append('\n').append(line);
             JSONObject whole = new JSONObject(json.toString());
+            if (!isChat) whole = com.xiaoyu.agent.mobile.net.ApiProtocol.normalizeWholeNonStream(whole, proto);
             reportUsageFrom(turn, whole);
             JSONObject choice = firstChoice(whole);
             JSONObject message = choice == null ? null : choice.optJSONObject("message");
-            String content = messageText(message, "content");
-            return requireReply(content.isEmpty() ? messageText(message, "reasoning_content") : content);
+            String c0 = messageText(message, "content");
+            return requireReply(c0.isEmpty() ? messageText(message, "reasoning_content") : c0);
         }
 
         StringBuilder data = new StringBuilder();
-        StringBuilder content = new StringBuilder();
-        /**
-         * 【0.9.55 改·思考链不再冒充正文】
-         *
-         * 老写法把 reasoning 直接喂给 progress，于是思考过程被当成回复画进气泡里 ——
-         * 主人看到的是「她在想什么」跟「她说什么」糊成一片，而且思考完正文开始后
-         * 前面那段思考就孤零零留在屏幕上，像说了一半的废话。
-         *
-         * 现在分成两路：
-         *  · 正文 → progress（→ 气泡）
-         *  · 思考 → turn.reasoning（→ 折叠框，DeepSeek 那种「已思考，点开看」）
-         * reasoning 也第一次真正进了存档（见 finishTurn），重开这个会话还看得见。
-         */
-        while (true) {
-            if (line == null || line.isEmpty()) {
+        boolean sawFinish = false;
+        boolean done = false;
+        while (!done) {
+            if (line == null) {
+                /* EOF：先把攒着的最后一帧处理掉，再按 sawFinish 判定（没收尾 = 静默断流） */
                 if (data.length() > 0) {
-                    if ("[DONE]".equals(data.toString().trim())) break;
-                    JSONObject evt = new JSONObject(data.toString());
-                    reportUsageFrom(turn, evt);
-                    JSONObject choice = firstChoice(evt);
-                    if (choice != null) {
-                        JSONObject delta = choice.optJSONObject("delta");
-                        String part = messageText(delta, "content");
-                        String thought = messageText(delta, "reasoning_content");
-                        if (!thought.isEmpty()) {
-                            turn.reasoning.append(thought);
-                            turn.curSeg().reasoning.append(thought);
-                            turn.reasoningDirty = true;
+                    String raw = data.toString().trim();
+                    data.setLength(0);
+                    if ("[DONE]".equals(raw)) {
+                        sawFinish = true;
+                    } else if (!raw.isEmpty()) {
+                        JSONObject evt = new JSONObject(raw);
+                        if (norm != null) {
+                            evt = norm.feed(evt);
+                            if (norm.sawFinish()) sawFinish = true;
                         }
-                        if (!part.isEmpty()) {
-                            content.append(part);
-                            progress.accept(content);
-                        } else {
-                            /* 【2026-11-23 改】只要这一帧**有动静**就踢一下 pump：
-                             *  · 想出了一段思考 → 思考链要跟着吐字
-                             *  · 或者刚收到 delta 但正文还没开始 → 让「思考中…」早一点露出来
-                             * 老写法只在「content 还是空的」时才踢，于是正文已经开始、
-                             * 思考还在零星追加的那种模型（部分中转站如此），思考链会卡住不动。
-                             * 这里放宽成「有思考就踢」，pump 自己会判断该刷哪条线。 */
-                            if (!thought.isEmpty() || content.length() == 0) {
-                                progress.accept(content);
+                        if (evt != null) {
+                            reportUsageFrom(turn, evt);
+                            JSONObject ch = firstChoice(evt);
+                            if (ch != null) {
+                                JSONObject delta = ch.optJSONObject("delta");
+                                String part = messageText(delta, "content");
+                                String thought = messageText(delta, "reasoning_content");
+                                if (!thought.isEmpty()) {
+                                    turn.reasoning.append(thought);
+                                    turn.curSeg().reasoning.append(thought);
+                                    turn.reasoningDirty = true;
+                                }
+                                if (!part.isEmpty()) {
+                                    content.append(part);
+                                    progress.accept(content);
+                                }
+                                if (!messageText(ch, "finish_reason").isEmpty()) sawFinish = true;
                             }
                         }
-                        if (!messageText(choice, "finish_reason").isEmpty()) break;
                     }
-                    data.setLength(0);
                 }
-                if (line == null) throw new IOException("连接在回复结束前断开，未保存这次回复");
+                break;
+            }
+            if (line.isEmpty()) {
+                if (data.length() > 0) {
+                    String raw = data.toString().trim();
+                    data.setLength(0);
+                    if ("[DONE]".equals(raw)) {
+                        sawFinish = true;
+                        done = true;
+                    } else if (!raw.isEmpty()) {
+                        JSONObject evt = new JSONObject(raw);
+                        if (norm != null) {
+                            evt = norm.feed(evt);
+                            if (norm.sawFinish()) sawFinish = true;
+                        }
+                        if (evt != null) {
+                            reportUsageFrom(turn, evt);
+                            JSONObject choice = firstChoice(evt);
+                            if (choice != null) {
+                                JSONObject delta = choice.optJSONObject("delta");
+                                String part = messageText(delta, "content");
+                                String thought = messageText(delta, "reasoning_content");
+                                if (!thought.isEmpty()) {
+                                    turn.reasoning.append(thought);
+                                    turn.curSeg().reasoning.append(thought);
+                                    turn.reasoningDirty = true;
+                                }
+                                if (!part.isEmpty()) {
+                                    content.append(part);
+                                    progress.accept(content);
+                                } else if (!thought.isEmpty() || content.length() == 0) {
+                                    /* 有动静就踢一下 pump（思考跟吐 / 等待字早露头），口径不变 */
+                                    progress.accept(content);
+                                }
+                                if (!messageText(choice, "finish_reason").isEmpty()) {
+                                    sawFinish = true;
+                                    done = true;
+                                }
+                            }
+                        }
+                        /* responses.completed / messages.message_stop 是终态帧，到了就收工别等 EOF */
+                        if (norm != null && norm.sawFinish()) {
+                            sawFinish = true;
+                            done = true;
+                        }
+                    }
+                }
             } else if (line.equals("data") || line.startsWith("data:")) {
                 String value = line.equals("data") ? "" : line.substring(5);
                 if (value.startsWith(" ")) value = value.substring(1);
                 data.append(value).append('\n');
             }
-            line = readReplyLine(turn, reader);
+            if (!done) line = readReplyLineOrDrop(turn, reader, content);
+        }
+        if (!sawFinish) {
+            /* 静默断流：没见过正规收尾就关流——已吐字保半截，没吐字交首字前切换分支 */
+            if (content.length() == 0 && turn.reasoning.length() == 0) {
+                throw new AskHttpException(0, "连接在回复结束前断开（没收到结束标记）", -1);
+            }
+            String half = content.length() > 0 ? content.toString() : turn.reasoning.toString();
+            turn.partialText = half;
+            throw new AskDroppedException(half);
         }
         /* 只剩思考、一个字正文都没有的模型（有些中转站如此），把思考当正文兜住，别让主人收到空气泡 */
         if (content.length() == 0 && turn.reasoning.length() > 0) {
             return requireReply(turn.reasoning.toString());
         }
         return requireReply(content.toString());
+    }
+
+    /** 读一行；读错按已吐字数分流：没吐字 → AskHttpException(0)（首字前，交切换）；吐过 → AskDropped（保半截）。 */
+    private static String readReplyLineOrDrop(Turn turn, BufferedReader reader, CharSequence partial) throws Exception {
+        try {
+            return readReplyLine(turn, reader);
+        } catch (IOException e) {
+            if (turn.cancelled) throw e;
+            String p = partial == null ? "" : partial.toString();
+            if (p.isEmpty() && turn.reasoning.length() == 0) {
+                throw new AskHttpException(0, "上游首字前断流"
+                        + (e.getMessage() != null ? "（" + e.getMessage() + "）" : ""), -1);
+            }
+            String half = p.isEmpty() ? turn.reasoning.toString() : p;
+            turn.partialText = half;
+            throw new AskDroppedException(half);
+        }
     }
 
     private static String readReplyLine(Turn turn, BufferedReader reader) throws IOException {
@@ -14120,6 +14453,7 @@ public class LocalChatActivity extends Activity {
         JSONObject usage = event.optJSONObject("usage");
         if (usage == null) return;
         int pt = usage.optInt("prompt_tokens", 0);
+        if (pt <= 0) pt = usage.optInt("input_tokens", 0); /* 【#775】Responses/Messages 的 usage 是 input_tokens */
         if (pt > 0) turn.usagePromptTokens = pt;
     }
 
@@ -14143,10 +14477,47 @@ public class LocalChatActivity extends Activity {
         return text;
     }
 
-    private static String chatUrl(String base) {
-        String url = base.trim();
-        while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
-        return url.endsWith("/chat/completions") ? url : url + "/chat/completions";
+    /**
+     * 【#775 按协议拼端点（与桌面端 net/ApiProtocol.endpoint 同口径）】
+     * chat → …/v1/chat/completions、responses → …/v1/responses、messages → …/v1/messages。
+     * 统一过 /v1 规范化（去尾斜杠、截掉已带端点、已有 /v1 不重复加）——只在拼装层纠正，
+     * 已存的地址一个字不动：如存 https://wanzij.cc（缺 /v1）时拼成 https://wanzij.cc/v1/…，
+     * 不再落到站点 SPA 首页去读 HTML。
+     */
+    private String chatUrl(String base) {
+        return chatUrl(base, protocolFor());
+    }
+
+    private static String chatUrl(String base, String protocol) {
+        return com.xiaoyu.agent.mobile.net.ApiProtocol.endpoint(protocol, base);
+    }
+
+    /** 当前协议（按会话覆盖优先、全局设置回落；认不出落 chat）。 */
+    private String protocolFor() {
+        return com.xiaoyu.agent.mobile.net.ApiProtocol.norm(sp.getString(K_PROTOCOL, "chat"));
+    }
+
+    private String protocolFor(Session session) {
+        if (session != null && session.protocolOverride != null && !session.protocolOverride.trim().isEmpty()) {
+            return com.xiaoyu.agent.mobile.net.ApiProtocol.norm(session.protocolOverride);
+        }
+        return protocolFor();
+    }
+
+    /** 备用协议：会话覆盖 → 全局设置 → #778 缺省映射（主协议决定）；显式值优先，认不出才回落缺省。 */
+    private String fallbackProtocolFor(Session session) {
+        if (session != null && session.fallbackProtocolOverride != null && !session.fallbackProtocolOverride.trim().isEmpty()) {
+            return com.xiaoyu.agent.mobile.net.ApiProtocol.normFallback(session.fallbackProtocolOverride);
+        }
+        String fb = com.xiaoyu.agent.mobile.net.ApiProtocol.normFallback(sp.getString(K_FALLBACK_PROTOCOL, ""));
+        if (!fb.isEmpty()) return fb;
+        return com.xiaoyu.agent.mobile.net.ApiProtocol.defaultFallback(protocolFor(session));
+    }
+
+    /** 设置页协议轮换行用：值在选项数组里的位置（找不到落 0）。 */
+    private static int protoOptionIndex(String[] options, String value) {
+        for (int i = 0; i < options.length; i++) if (options[i].equals(value)) return i;
+        return 0;
     }
 
     /**

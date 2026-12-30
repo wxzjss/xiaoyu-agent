@@ -4,6 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -297,7 +298,30 @@ public final class ToolLoop {
 
             JSONArray toolCalls = new JSONArray();
             StringBuilder thought = new StringBuilder();
-            String text = askOnce(round == 0, toolCalls, thought);
+            String text;
+            try {
+                text = askOnce(round == 0, toolCalls, thought);
+            } catch (StreamDroppedException drop) {
+                /* 【#776·断流续写（对齐桌面 agent.mjs:2683 起）】
+                 * 半截绝不丢：先把已收到的半截落进 messages，再追加一句一次性续写指令
+                 * 让模型接着往下写；只有主人取消才停（取消在循环顶判）。
+                 * 一个字节都没收到（noBytes）= 从没开始说话，续多少次都一样——
+                 * 不进续写，按原异常往上抛（上层按连接错误收尾，气泡有错误说明可重试）。 */
+                if (drop.noBytes || cancel.cancelled()) throw drop;
+                String partial = drop.partialText == null ? "" : drop.partialText;
+                if (!partial.trim().isEmpty()) {
+                    messages.put(new JSONObject().put("role", "assistant").put("content", partial));
+                }
+                messages.put(new JSONObject().put("role", "user")
+                        .put("content", "（上一个回复在中途断了，上面那句是已经写出的半截。不要重复已经写过的内容，从断开的地方接着往下写完。）"));
+                /* 半截 tool_calls：桌面口径是交出去让 agent 逐条试解析。手机这边参数可能半截、
+                 * 执行了会误事——不执行，只把「调用被掐断」记进历史让模型知情（正文半截已在上面保留）。 */
+                if (drop.partialCalls != null && drop.partialCalls.length() > 0) {
+                    messages.put(new JSONObject().put("role", "assistant")
+                            .put("content", "（刚才的工具调用在参数写完前被断流掐断了，这次不执行那几个工具，请重新发出需要的调用。）"));
+                }
+                text = askOnce(round == 0, toolCalls, thought);
+            }
 
             if (toolCalls.length() == 0) {
                 /* 没有工具调用 = 这轮就是结论。 */
@@ -554,81 +578,236 @@ public final class ToolLoop {
         return NetTools.toolDefinitions();
     }
 
-    /** 一次请求：连带工具定义发出去，解析 SSE，把工具调用攒进 outCalls。 */
-    private String askOnce(boolean firstRound, JSONArray outCalls, StringBuilder outThought) throws Exception {
-        JSONObject body = new JSONObject()
-                .put("model", model)
-                .put("messages", messages)
-                .put("stream", true)
-                .put("stream_options", new JSONObject().put("include_usage", true));
-        if (enableTools) body.put("tools", allTools());
+    /**
+     * 按当前协议拼请求体（内部 Chat 形态 → 目标协议）。
+     * chat 缺省与原样逐字一致（含 stream_options）；responses 无 stream_options 且
+     * 结构体无 temperature（带上会被硬拒，extraBody 里的同名字段在此跳过——与桌面端
+     * buildProtoBody 同口径）；messages 必填 max_tokens、system 走顶层字段。
+     * extraBody 的思考档位字段原样带上（仍由调用方算好，不在这里重判）。
+     */
+    private JSONObject buildBody(String proto) throws Exception {
+        String p = ApiProtocol.norm(proto);
+        JSONObject body;
+        if (ApiProtocol.RESPONSES.equals(p)) {
+            body = new JSONObject().put("model", model)
+                    .put("input", ApiProtocol.toResponsesInput(messages))
+                    .put("stream", true);
+            if (enableTools) body.put("tools", ApiProtocol.toResponsesTools(allTools()));
+        } else if (ApiProtocol.MESSAGES.equals(p)) {
+            JSONObject mp = ApiProtocol.toMessagesPayload(messages);
+            body = new JSONObject().put("model", model)
+                    .put("messages", mp.optJSONArray("messages"))
+                    .put("stream", true)
+                    .put("max_tokens", 32768);
+            if (mp.has("system")) body.put("system", mp.optString("system", ""));
+            if (enableTools) body.put("tools", ApiProtocol.toMessagesTools(allTools()));
+        } else {
+            body = new JSONObject()
+                    .put("model", model)
+                    .put("messages", messages)
+                    .put("stream", true)
+                    .put("stream_options", new JSONObject().put("include_usage", true));
+            if (enableTools) body.put("tools", allTools());
+        }
         if (extraBody != null) {
-            /* 调用方塞进来的额外字段（思考档位等）原样带上 —— 不在这里重新实现一遍，
-             * 免得两边对 thinking / reasoning_effort 的判断漂移。 */
             java.util.Iterator<String> keys = extraBody.keys();
             while (keys.hasNext()) {
                 String k = keys.next();
+                if (ApiProtocol.RESPONSES.equals(p) && "temperature".equals(k)) continue;
+                if (ApiProtocol.MESSAGES.equals(p) && ("messages".equals(k) || "input".equals(k))) continue;
                 body.put(k, extraBody.get(k));
             }
         }
-
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        connection = c;
-        try {
-            c.setRequestMethod("POST");
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(180000);
-            c.setInstanceFollowRedirects(false);
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            c.setRequestProperty("Authorization", "Bearer " + key);
-            c.setRequestProperty("Accept", "text/event-stream, application/json");
-
-            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-            c.setFixedLengthStreamingMode(payload.length);
-            try (OutputStream os = c.getOutputStream()) {
-                os.write(payload);
-            }
-
-            int code = c.getResponseCode();
-            if (code < 200 || code >= 300) {
-                String brief = "";
-                InputStream err = c.getErrorStream();
-                if (err != null) {
-                    try (InputStreamReader r = new InputStreamReader(err, StandardCharsets.UTF_8)) {
-                        char[] buf = new char[300];
-                        int n = r.read(buf);
-                        if (n > 0) brief = new String(buf, 0, n);
-                    }
-                }
-                throw new Exception("HTTP " + code + (brief.isEmpty() ? "" : "：" + brief.trim()));
-            }
-            return readStream(c.getInputStream(), outCalls, outThought);
-        } finally {
-            try {
-                c.disconnect();
-            } catch (Exception ignored) {
-            }
-            connection = null;
-        }
+        return body;
     }
 
-    private String readStream(InputStream in, JSONArray outCalls, StringBuilder outThought) throws Exception {
+    /**
+     * 一次请求（带请求级重试 + 首字前协议切换，与桌面端 llm.mjs 同口径）：
+     * 连带工具定义发出去，解析 SSE，把工具调用攒进 outCalls。
+     *
+     * 重试账：连接错误与 429/5xx 走指数退避最多 {@link ApiProtocol#NET_RETRY_MAX} 次
+     * （429 带 Retry-After 就听它的、封顶 2 分钟），与切换共用同一本账——
+     * 切换只许一次、不另叠无限循环。已吐字后的断流由 {@link StreamDroppedException}
+     * 交给 run() 的续写循环，绝不在这里切换协议（防重复正文）。
+     */
+    private String askOnce(boolean firstRound, JSONArray outCalls, StringBuilder outThought) throws Exception {
+        /* 熔断降级：本进程内主协议已连续失败到线、且配了备用 → 直接从备用协议起步 */
+        String proto = protocol;
+        if (fallbackProtocol != null && !fallbackProtocol.isEmpty()
+                && !fallbackProtocol.equals(proto)
+                && ApiProtocol.degraded(breakerId(), proto)) {
+            proto = fallbackProtocol;
+        }
+        boolean switched = false;
+        int retried = 0;
+        for (int attempt = 0; attempt <= ApiProtocol.NET_RETRY_MAX + 1; attempt++) {
+            if (cancel.cancelled()) throw new CancelledException();
+            JSONObject body = buildBody(proto);
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(ApiProtocol.endpoint(proto, url)).openConnection();
+                connection = c;
+                c.setRequestMethod("POST");
+                c.setConnectTimeout(20000);
+                c.setReadTimeout(180000);
+                c.setInstanceFollowRedirects(false);
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                if (ApiProtocol.MESSAGES.equals(proto)) {
+                    c.setRequestProperty("x-api-key", key);
+                    c.setRequestProperty("anthropic-version", "2023-06-01");
+                } else {
+                    c.setRequestProperty("Authorization", "Bearer " + key);
+                }
+                c.setRequestProperty("Accept", "text/event-stream, application/json");
+
+                byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+                c.setFixedLengthStreamingMode(payload.length);
+                try (OutputStream os = c.getOutputStream()) {
+                    os.write(payload);
+                }
+
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    String brief = "";
+                    InputStream err = c.getErrorStream();
+                    if (err != null) {
+                        try (InputStreamReader r = new InputStreamReader(err, StandardCharsets.UTF_8)) {
+                            char[] buf = new char[300];
+                            int n = r.read(buf);
+                            if (n > 0) brief = new String(buf, 0, n);
+                        }
+                    }
+                    long raMs = -1;
+                    try {
+                        String ra = c.getHeaderField("Retry-After");
+                        if (ra != null) {
+                            long sec = Long.parseLong(ra.trim());
+                            if (sec > 0 && sec <= 120) raMs = sec * 1000L;
+                        }
+                    } catch (Exception ignored) { }
+                    throw new HttpStatusException(code, brief, raMs);
+                }
+                String text = readStream(c.getInputStream(), outCalls, outThought, proto);
+                ApiProtocol.noteOk(breakerId(), proto);
+                return text;
+            } catch (CancelledException | StreamDroppedException e) {
+                /* 取消照抛；断流（已吐字或首字前两种形态都在 readStream 里分流）：
+                 * 首字前且未吐字的由 readStream 转成 HttpStatusException(0) 走切换分支，
+                 * 到这里的一律是真断流——交给 run() 续写循环，绝不切协议。 */
+                throw e;
+            } catch (HttpStatusException hs) {
+                /* 首字前失败：先看备用协议（只许切一次），切了就换口径重发；没切通才落重试账。 */
+                if (!switched && fallbackProtocol != null && !fallbackProtocol.isEmpty()
+                        && !fallbackProtocol.equals(proto)
+                        && ApiProtocol.shouldSwitch(0, hs.status, false, false)) {
+                    int streak = ApiProtocol.noteFail(breakerId(), proto);
+                    String from = proto;
+                    proto = fallbackProtocol;
+                    switched = true;
+                    android.util.Log.w("ToolLoop", "协议切换：" + from + " 首字前 HTTP " + hs.status
+                            + " → 备用 " + proto + "（熔断计数 " + streak + "/" + ApiProtocol.FAIL_DEGRADE_AT + "）");
+                    continue;
+                }
+                if (hs.status == 0) {
+                    /* readStream 首字前 premature close 转过来的 0 状态：语义同断流未吐字，
+                     * 走 shouldSwitch 的 prematureClose 分支在上面已经判过；到这里说明
+                     * 没配备用或已切过——包装成 StreamDropped 交 run()（noBytes=true 不续写）。 */
+                    throw new StreamDroppedException("", true, new JSONArray(), hs);
+                }
+                if (ApiProtocol.isRetryableStatus(hs.status) && retried < ApiProtocol.NET_RETRY_MAX) {
+                    retried++;
+                    long waitMs = hs.retryAfterMs > 0 ? hs.retryAfterMs : ApiProtocol.retryBackoffMs(retried - 1);
+                    android.util.Log.w("ToolLoop", "HTTP " + hs.status + "，重试等待后第 " + retried + " 次");
+                    Thread.sleep(waitMs);
+                    continue;
+                }
+                throw new Exception(hs.getMessage());
+            } catch (IOException ioe) {
+                if (cancel.cancelled()) throw new CancelledException();
+                /* 连接期失败 = 首字前失败：先试切备用协议，再落连接重试账。 */
+                if (!switched && fallbackProtocol != null && !fallbackProtocol.isEmpty()
+                        && !fallbackProtocol.equals(proto)
+                        && ApiProtocol.shouldSwitch(0, 0, true, false)) {
+                    int streak = ApiProtocol.noteFail(breakerId(), proto);
+                    String from = proto;
+                    proto = fallbackProtocol;
+                    switched = true;
+                    android.util.Log.w("ToolLoop", "协议切换：" + from + " 连不上 → 备用 " + proto
+                            + "（熔断计数 " + streak + "/" + ApiProtocol.FAIL_DEGRADE_AT + "）：" + ioe.getMessage());
+                    continue;
+                }
+                if (retried < ApiProtocol.NET_RETRY_MAX && isRetryableConnectError(ioe)) {
+                    retried++;
+                    Thread.sleep(ApiProtocol.retryBackoffMs(retried - 1));
+                    continue;
+                }
+                throw ioe;
+            } finally {
+                try {
+                    if (c != null) c.disconnect();
+                } catch (Exception ignored) {
+                }
+                connection = null;
+            }
+        }
+        throw new Exception("请求重试次数用尽");
+    }
+
+    /** 连接错误是否值得重试（与桌面 isRetryableConnectError 同口径：网络层错误类）。 */
+    private static boolean isRetryableConnectError(IOException e) {
+        if (e == null) return false;
+        if (e instanceof java.net.SocketTimeoutException || e instanceof java.net.ConnectException
+                || e instanceof java.net.UnknownHostException || e instanceof java.net.SocketException) return true;
+        String m = String.valueOf(e.getMessage());
+        return m.contains("timed out") || m.contains("failed to connect")
+                || m.contains("Unable to resolve host") || m.contains("Connection reset");
+    }
+
+    /**
+     * 读流并解析（chat 原路径不变；responses/messages 先过 {@link ApiProtocol.StreamNorm}
+     * 归一成 Chat delta 形状再走同一套交付管线）。
+     *
+     * 【#776】sawFinish 判定：没见过正规收尾（[DONE] / finish_reason / 对应协议的
+     * completed/message_stop）就关流 = 静默断流——不再把半截当完整收工：
+     *   · 一个字都没吐（content 与 calls 都空）→ HttpStatusException(0) 交 askOnce
+     *     的切换分支（首字前 premature close，与桌面端 trySwitchProtocol 同口径）；
+     *   · 已经吐过字 → {@link StreamDroppedException} 带半截正文交 run() 续写循环
+     *     （半截 tool_calls 一并带走，但 run() 不执行半截调用，只把「被打断」记进历史）。
+     * 读到一半抛 IOException 同理分流（socket 读错时 EOF 还没到）。
+     */
+    private String readStream(InputStream in, JSONArray outCalls, StringBuilder outThought, String proto) throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
         StringBuilder content = new StringBuilder();
         StringBuilder data = new StringBuilder();
+        boolean sawFinish = false;
+        boolean isChat = ApiProtocol.CHAT.equals(ApiProtocol.norm(proto));
+        ApiProtocol.StreamNorm norm = isChat ? null : new ApiProtocol.StreamNorm(proto);
 
         /* 工具调用的参数是**分片**来的：第一片带 id/name，后面几十片只有 arguments 片段。
          * 所以按 index 攒起来，等 finish_reason 到了再拼成完整 JSON。 */
         java.util.TreeMap<Integer, JSONObject> calls = new java.util.TreeMap<>();
 
-        String line = reader.readLine();
+        String line;
+        try {
+            line = reader.readLine();
+        } catch (IOException ioe) {
+            if (cancel.cancelled()) throw new CancelledException();
+            throw prematureDrop("", calls, ioe);
+        }
         if (line != null && line.startsWith("\uFEFF")) line = line.substring(1);
         if (line != null && line.trim().startsWith("{")) {
             /* 不支持 stream 的网关会把整个 JSON 一次吐回来 —— 走非流式那条路 */
             StringBuilder json = new StringBuilder(line);
-            while ((line = reader.readLine()) != null) json.append('\n').append(line);
+            try {
+                while ((line = reader.readLine()) != null) json.append('\n').append(line);
+            } catch (IOException ioe) {
+                if (cancel.cancelled()) throw new CancelledException();
+                throw prematureDrop("", calls, ioe);
+            }
             JSONObject whole = new JSONObject(json.toString());
+            /* 非流式整包：responses/messages 先归一成 Chat 形状再走下面同一段 */
+            if (!isChat) whole = ApiProtocol.normalizeWholeNonStream(whole, proto);
             reportUsage(whole);
             JSONObject choice = firstChoice(whole);
             if (choice != null) {
@@ -651,45 +830,64 @@ public final class ToolLoop {
             return "";
         }
 
-        while (line != null) {
-            if (cancel.cancelled()) throw new CancelledException();
-            if (line.isEmpty()) {
-                if (data.length() > 0) {
-                    String raw = data.toString().trim();
-                    data.setLength(0);
-                    if ("[DONE]".equals(raw)) break;
-                    JSONObject event = new JSONObject(raw);
-                    reportUsage(event);
-                    JSONObject choice = firstChoice(event);
-                    if (choice != null) {
-                        JSONObject delta = choice.optJSONObject("delta");
-                        String thought = textOf(delta, "reasoning_content");
-                        if (!thought.isEmpty()) {
-                            if (outThought != null) outThought.append(thought);
-                            if (thinking != null) thinking.onThought(thought);
+        try {
+            while (line != null) {
+                if (cancel.cancelled()) throw new CancelledException();
+                if (line.isEmpty()) {
+                    if (data.length() > 0) {
+                        String raw = data.toString().trim();
+                        data.setLength(0);
+                        if ("[DONE]".equals(raw)) { sawFinish = true; break; }
+                        JSONObject event = new JSONObject(raw);
+                        /* responses/messages：先归一成 Chat delta 形状（null = 本帧无可交付内容） */
+                        if (norm != null) {
+                            event = norm.feed(event);
+                            if (norm.sawFinish()) sawFinish = true;
+                            if (event == null) { /* 本帧无交付，继续读 */ }
                         }
+                        if (event != null) {
+                            reportUsage(event);
+                            JSONObject choice = firstChoice(event);
+                            if (choice != null) {
+                                JSONObject delta = choice.optJSONObject("delta");
+                                String thought = textOf(delta, "reasoning_content");
+                                if (!thought.isEmpty()) {
+                                    if (outThought != null) outThought.append(thought);
+                                    if (thinking != null) thinking.onThought(thought);
+                                }
 
-                        String part = textOf(delta, "content");
-                        if (!part.isEmpty()) {
-                            content.append(part);
-                            progress.onText(content);
+                                String part = textOf(delta, "content");
+                                if (!part.isEmpty()) {
+                                    content.append(part);
+                                    progress.onText(content);
+                                }
+
+                                JSONArray tc = delta == null ? null : delta.optJSONArray("tool_calls");
+                                if (tc != null) collectCalls(tc, calls);
+
+                                if (!textOf(choice, "finish_reason").isEmpty()) { sawFinish = true; break; }
+                            }
                         }
-
-                        JSONArray tc = delta == null ? null : delta.optJSONArray("tool_calls");
-                        if (tc != null) collectCalls(tc, calls);
-
-                        if (!textOf(choice, "finish_reason").isEmpty()) break;
                     }
+                } else if (line.startsWith("data:")) {
+                    String value = line.substring(5);
+                    if (value.startsWith(" ")) value = value.substring(1);
+                    data.append(value).append('\n');
+                } else if (line.equals("data")) {
+                    /* 有的网关把空 data 写成一个孤零零的 "data" */
+                    data.append('\n');
                 }
-            } else if (line.startsWith("data:")) {
-                String value = line.substring(5);
-                if (value.startsWith(" ")) value = value.substring(1);
-                data.append(value).append('\n');
-            } else if (line.equals("data")) {
-                /* 有的网关把空 data 写成一个孤零零的 "data" */
-                data.append('\n');
+                line = reader.readLine();
             }
-            line = reader.readLine();
+        } catch (IOException ioe) {
+            if (cancel.cancelled()) throw new CancelledException();
+            throw prematureDrop(content.toString(), calls, ioe);
+        }
+
+        if (!sawFinish) {
+            /* 静默断流（网关没发收尾就关了流）：半截绝不当完整收工（#776-A）。
+             * 已吐字 → StreamDropped 交 run() 续写；一个字都没来 → 0 状态交切换分支。 */
+            throw prematureDrop(content.toString(), calls, null);
         }
 
         /* 把分片拼回完整的 tool_calls：出门前统一 normalizeCall 归一
@@ -698,6 +896,26 @@ public final class ToolLoop {
             if (normalizeCall(call)) outCalls.put(call);
         }
         return content.toString();
+    }
+
+    /**
+     * 静默断流/读错的分流（与桌面端流收尾同口径）：
+     * 已吐字（正文或工具分片非空）→ {@link StreamDroppedException}（带半截，交 run() 续写）；
+     * 一个字都没来 → HttpStatusException(0)，由 askOnce 按「首字前 premature close」判切换。
+     */
+    private Exception prematureDrop(String partialText, java.util.TreeMap<Integer, JSONObject> calls, Throwable cause) throws Exception {
+        JSONArray partialCalls = new JSONArray();
+        for (JSONObject call : calls.values()) {
+            /* 半截调用照常归一带走（run() 只记「被打断」、不执行——参数可能半截） */
+            JSONObject copy = new JSONObject(call.toString());
+            if (normalizeCall(copy)) partialCalls.put(copy);
+        }
+        boolean emitted = (partialText != null && !partialText.isEmpty()) || partialCalls.length() > 0;
+        if (!emitted) {
+            return new HttpStatusException(0,
+                    "上游首字前断流" + (cause != null && cause.getMessage() != null ? "（" + cause.getMessage() + "）" : ""), -1);
+        }
+        return new StreamDroppedException(partialText, false, partialCalls, cause instanceof Exception ? (Exception) cause : null);
     }
 
     /**
@@ -1078,6 +1296,38 @@ public final class ToolLoop {
         }
     }
 
+    /**
+     * 【#775/#776·断流】流被上游掐断（premature close / socket 读错）时抛这个。
+     * 与桌面端 streamDropped 同口径：partialText 是已收到的半截正文（绝不丢），
+     * noBytes=true 表示一个字节都没收到（从没开始，不是断在半路）——
+     * run() 的续写循环据此决定「接着往下写一次」还是按连接错误处理；
+     * partialCalls 是同一轮已经攒齐的工具调用（可能半截，照桌面口径带截断标记交出）。
+     */
+    public static final class StreamDroppedException extends Exception {
+        public final String partialText;
+        public final boolean noBytes;
+        public final JSONArray partialCalls;
+
+        StreamDroppedException(String partialText, boolean noBytes, JSONArray partialCalls, Throwable cause) {
+            super("流被中途掐断" + (cause != null && cause.getMessage() != null ? "（" + cause.getMessage() + "）" : ""), cause);
+            this.partialText = partialText == null ? "" : partialText;
+            this.noBytes = noBytes;
+            this.partialCalls = partialCalls == null ? new JSONArray() : partialCalls;
+        }
+    }
+
+    /** 【#775】HTTP 层失败（带状态码）：供 askOnce 的请求级重试与协议切换判状态用。 */
+    private static final class HttpStatusException extends Exception {
+        final int status;
+        final long retryAfterMs;
+
+        HttpStatusException(int status, String body, long retryAfterMs) {
+            super("HTTP " + status + (body == null || body.isEmpty() ? "" : "：" + body.trim()));
+            this.status = status;
+            this.retryAfterMs = retryAfterMs;
+        }
+    }
+
     /* ─────────────── 可注入的字段 ─────────────── */
 
     private String model = "";
@@ -1092,6 +1342,39 @@ public final class ToolLoop {
     /** 额外请求字段（thinking / reasoning_effort），由调用方算好塞进来。 */
     public ToolLoop extra(JSONObject value) {
         this.extraBody = value;
+        return this;
+    }
+
+    /* ─────────────── 【#775】协议（与桌面端同口径：缺省 chat、备用协议可空） ─────────────── */
+
+    private String protocol = ApiProtocol.CHAT;
+    private String fallbackProtocol = "";
+
+    /** 这条模型用哪套 API 协议说话（chat/responses/messages，认不出落 chat）。 */
+    public ToolLoop protocol(String value) {
+        this.protocol = ApiProtocol.norm(value);
+        return this;
+    }
+
+    /** 首字前失败时自动切到的备用协议（空 = 不切换，按原样报错）。 */
+    public ToolLoop fallbackProtocol(String value) {
+        this.fallbackProtocol = ApiProtocol.normFallback(value);
+        return this;
+    }
+
+    public String protocol() { return protocol; }
+    public String fallbackProtocol() { return fallbackProtocol; }
+
+    /** 熔断账的键：优先模型配置 id（调用方给了就准），没有回落 url+model。 */
+    private String breakerId() {
+        return (modelId == null || modelId.isEmpty()) ? (url + "|" + model) : modelId;
+    }
+
+    private String modelId = "";
+
+    /** 模型的配置 id（熔断按条目记，不按模型名猜；不给也行，回落 url+model）。 */
+    public ToolLoop modelId(String value) {
+        this.modelId = value == null ? "" : value;
         return this;
     }
 

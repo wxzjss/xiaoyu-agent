@@ -18,6 +18,19 @@ import { config } from './config.mjs';
  * 「同一件事只许有一份实现」是本轮最大的教训。
  */
 import { __slimPolicy } from './compact-core.mjs';
+/**
+ * 【2026-12-30 #775·多协议适配层】内部 messages/tools 保持 Chat 形态不动，
+ * 本模块只做三件事（细节与实测矩阵见 api-protocol.mjs 头注）：
+ *   ① 按目标协议把请求体转成 Responses/Messages 报文、拼端点（统一 /v1 规范化）；
+ *   ② 上游流式 delta 归一化回现有事件形制 {text|reasoning|tool_calls|usage|truncated}；
+ *   ③ 首字前失败才切换备用协议的判据 + 同模型同协议连续失败的进程内熔断账。
+ * 没配 protocol 的存量条目一律走 chat 缺省路径（现有管线逐字不变）。
+ */
+import {
+  normProtocol, endpointPath, protocolHeaders, toResponsesInput, toMessagesPayload,
+  toResponsesTools, toMessagesTools, createProtocolStream, shouldSwitchProtocol,
+  noteProtocolFail, noteProtocolOk, protocolDegraded, PROTO_FAIL_DEGRADE_AT,
+} from './api-protocol.mjs';
 
 /**
  * 这个错误是不是「连接被中途掐断」。
@@ -830,15 +843,91 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
    * 写了 body = { ...body, messages }，const 一赋值就抛 TypeError，
    * 又被同一个 catch 吃掉，只留一行「压了也没成」的日志 ——
    * 于是超窗口这条命，一次都没救回来过。改成 let。 */
-  let body = {
-    model: ep.model,
-    // 只发模型该看的那几个字段（内部标记一律剥掉，见上方 wireMessage 的注释）
-    messages: wireMessages(messages),
-    stream: true,
-    stream_options: { include_usage: true },
+  /* 【#775】协议适配：内部仍是 Chat 形态 messages/tools，先剥内部标记（现有 wireMessages），
+   * 再按目标协议重组报文。chat 缺省路径与原样逐字一致（stream_options 照发）；
+   * responses/messages 走各自结构（Responses 无 stream_options、Messages 必填 max_tokens）。 */
+  const _wired = wireMessages(messages);
+  const buildProtoBody = (proto) => {
+    const p = normProtocol(proto);
+    if (p === 'responses') {
+      const b = { model: ep.model, input: toResponsesInput(_wired), stream: true };
+      if (tools?.length) b.tools = toResponsesTools(tools);
+      /* Responses 结构体无 temperature 字段（#777 查证），带上多数网关会硬拒——丢弃不发 */
+      return b;
+    }
+    if (p === 'messages') {
+      const mp = toMessagesPayload(_wired);
+      const b = { model: ep.model, messages: mp.messages, stream: true, max_tokens: 32768 };
+      if (mp.system) b.system = mp.system;
+      if (tools?.length) b.tools = toMessagesTools(tools);
+      if (temperature !== undefined) b.temperature = temperature;
+      return b;
+    }
+    const b = {
+      model: ep.model,
+      messages: _wired,
+      stream: true,
+      stream_options: { include_usage: true },
+    };
+    if (tools?.length) b.tools = tools;
+    if (temperature !== undefined) b.temperature = temperature;
+    return b;
   };
-  if (tools?.length) body.tools = tools;
-  if (temperature !== undefined) body.temperature = temperature;
+  let _proto = normProtocol(ep.protocol);
+  /* 熔断降级：本进程内该协议已连续失败 >= PROTO_FAIL_DEGRADE_AT 次、且条目配了备用协议，
+   * 这次直接从备用协议起步，不再每次先撞一遍死端点（重置靠成功一次，见流收尾处）。 */
+  if (ep.fallbackProtocol && normProtocol(ep.fallbackProtocol) !== _proto && protocolDegraded(ep, _proto)) {
+    console.warn('[llm·协议] ' + ep.name + ' 的 ' + _proto + ' 协议本进程内已连续失败到降级线，直接走备用协议 ' + ep.fallbackProtocol);
+    _proto = normProtocol(ep.fallbackProtocol);
+  }
+  let body = buildProtoBody(_proto);
+  /* 协议切换只许发生一次：切换后若备用协议也首字前失败，按现行报错路径抛（合并在
+   * 现有 NET_RETRY_MAX 请求级重试账里，不另叠一层无限循环）。 */
+  let _protoSwitched = false;
+  /* 【#775/#777】思考档位按当前协议翻译：withEffort 给的是接入点方言的 Chat 字段
+   * （thinking / reasoning_effort / enable_thinking 等）。直接摊进 Responses/Messages
+   * 报文会被硬拒——Responses 只认 reasoning:{effort,summary}、Messages 只认 thinking。
+   * chat 路径逐字不变；切协议后 level 已重置、这里按新 _proto 重新翻译（关档位不许丢）。 */
+  const protoEffortBody = (b, lv) => {
+    const eff = withEffort(b, lv, ep).body;
+    if (_proto === 'chat') return eff;
+    const extra = {};
+    for (const k of Object.keys(eff)) if (!(k in b)) extra[k] = eff[k];
+    const out = { ...b };
+    if (_proto === 'messages') {
+      if (extra.thinking) out.thinking = extra.thinking;
+      else if (extra.enable_thinking === false) out.thinking = { type: 'disabled' };
+      else if (extra.enable_thinking === true) out.thinking = { type: 'enabled' };
+      return out;
+    }
+    /* responses */
+    const offOrNone = extra.reasoning_effort === 'none' || extra.reasoning_effort === 'off'
+      || (extra.thinking && extra.thinking.type === 'disabled') || extra.enable_thinking === false;
+    const ev = extra.reasoning_effort;
+    if (offOrNone) out.reasoning = { effort: 'minimal', summary: 'none' };
+    else if (ev === 'minimal' || ev === 'low' || ev === 'medium' || ev === 'high' || ev === 'xhigh' || ev === 'max') {
+      out.reasoning = { effort: ev === 'xhigh' ? 'high' : ev, summary: 'auto' };
+    } else if (extra.thinking && extra.thinking.type === 'enabled') {
+      out.reasoning = { effort: 'medium', summary: 'auto' };
+    }
+    if ('temperature' in out) delete out.temperature;
+    return out;
+  };
+  const trySwitchProtocol = (info) => {
+    if (_protoSwitched) return false;
+    const fb = normProtocol(ep.fallbackProtocol || '');
+    if (!ep.fallbackProtocol || fb === _proto) return false;
+    if (!shouldSwitchProtocol(info)) return false;
+    _protoSwitched = true;
+    const from = _proto;
+    _proto = fb;
+    body = buildProtoBody(_proto);
+    /* 思考档位按新协议重新翻译：withEffort 的字段由 thinking.mjs 按接入点方言给，
+     * 换协议只改报文骨架，档位账仍走原 level（不偷偷改档）。 */
+    level = effort;
+    console.warn('[llm·协议切换] ' + ep.name + ' 的 ' + from + ' 在首字前失败，已自动切换备用协议 ' + fb + '（' + (info.connectFailed ? '连不上' : info.prematureClose ? '首字前断流' : 'HTTP ' + info.status) + '，熔断计数 ' + noteProtocolFail(ep, from) + '/' + PROTO_FAIL_DEGRADE_AT + '）');
+    return true;
+  };
 
   /**
    * 思考档位：模型自己的设置优先，否则用全局；「默认」(auto) 解析成 null = 一个思考字段都不发，
@@ -880,7 +969,7 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
   const NET_RETRY_MAX = 5;
   let netRetried = 0;
   for (let guard = 0; guard < 12; guard++) {
-    const payload = withEffort(body, level, ep).body;
+    const payload = protoEffortBody(body, level);
     /**
     /**
      * 【静默闸：建了连接却一个字节都不吐，不能永远等】
@@ -900,9 +989,11 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
     let r = null;
     try {
       r = await withTimeout(
-        fetch(ep.baseURL + '/chat/completions', {
+        /* 【#775】端点按当前协议拼装（统一 /v1 规范化：条目存 https://wanzij.cc
+         * 缺 /v1 时在这里纠正，盘上 models.json 一个字不动） */
+        fetch(endpointPath(_proto, ep.baseURL), {
           method: 'POST',
-          headers: headers(ep),
+          headers: _proto === 'chat' ? headers(ep) : protocolHeaders(_proto, ep),
           body: JSON.stringify(payload),
           signal,
         }),
@@ -911,6 +1002,9 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
       );
     } catch (e) {
       if (signal?.aborted || e?.name === 'AbortError') throw e;
+      /* 【#775】连接期直接抛 = 首字前失败：先看备用协议（只许切一次、切过不再切），
+       * 切了就换 `_proto` 继续走外层 guard 循环；没切通/没配才落原来的连接重试账。 */
+      if (trySwitchProtocol({ emitted: 0, connectFailed: true }) && _proto !== 'chat') { continue; }
       if (isRetryableConnectError(e) && netRetried < NET_RETRY_MAX) {
         netRetried++;
         const waitMs = retryBackoffMs(netRetried - 1);
@@ -925,6 +1019,10 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
       res = r;
       break;
     }
+    /* 【#775】HTTP 层失败且一个字都没吐：先尝试切备用协议（404/5xx/可重试状态才切，
+     * 400/401/403 不切——那是发错或 key 错，换协议多半一样错，别掩盖真错）。
+     * 判据全文只在 api-protocol 的 shouldSwitchProtocol 一处。 */
+    if (!signal?.aborted && trySwitchProtocol({ emitted: 0, status: r.status })) continue;
     lastStatus = r.status;
     lastText = await withTimeout(r.text().catch(() => ''), _idleCap, { what: '读上游的错误正文' });
     /**
@@ -1131,6 +1229,42 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
    * 已经交给调用方的内容（yield 出去的）不会重复——这里只把「还没读到的那部分」
    * 从断点继续读完。续的时候带着已收到的内容再去要一次，模型会把话写完。
    */
+  /* 【#775 协议切换续发】首字前 premature close 切到备用协议后要从头再发一次请求：
+   * 外层 `for(;;)` 只在「切协议分支」时真循环第二圈，其余情况第一圈走完即出
+   * （正常流走完自然 break）。与现有 NET_RETRY_MAX 请求级重试账合并，切换只许一次，
+   * 不新叠无限循环。 */
+  for (let _protoRound = 0; _protoRound < 2; _protoRound++) {
+    _needRefetch = false;
+    if (!res) {
+      /* 续发轮：重新发请求拿响应头（与上面 guard 循环同口径：连接错误走连接重试账最多 5 次） */
+      let _r2 = null;
+      for (let _a = 0; _a <= NET_RETRY_MAX; _a++) {
+        try {
+          _r2 = await withTimeout(fetch(endpointPath(_proto, ep.baseURL), {
+            method: 'POST',
+            headers: _proto === 'chat' ? headers(ep) : protocolHeaders(_proto, ep),
+            body: JSON.stringify(protoEffortBody(body, level)),
+            signal,
+          }), _idleCap, { what: '等上游开始回话（备用协议）' });
+          break;
+        } catch (e2) {
+          if (signal?.aborted || e2?.name === 'AbortError') throw e2;
+          if (_a < NET_RETRY_MAX && isRetryableConnectError(e2)) {
+            await new Promise((ok) => setTimeout(ok, retryBackoffMs(_a)));
+            continue;
+          }
+          throw e2;
+        }
+      }
+      if (!_r2 || !_r2.ok) {
+        const _st = _r2?.status || 0;
+        const _tx = _r2 ? await withTimeout(_r2.text().catch(() => ''), _idleCap, { what: '读上游的错误正文' }) : '';
+        noteUpstreamError(_st, _tx, ep);
+        if (_st === 400 || _st === 422) noteBadRequest(_st, body, ep);
+        throw new Error('LLM HTTP ' + _st + ': ' + humanErrorOfUpstream(_st, _tx).text);
+      }
+      res = _r2;
+    }
   try {
     /**
      * 【流到一半不动了，也得能认输】
@@ -1148,6 +1282,9 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
       what: '上游往这边吐字',
       limitMs: _idleCap,
     });
+    /* 【#775】协议切换续发旗：首字前断流切到备用协议时置真，外层 for 尾巴据它续发。
+     * 必须在 for(_protoRound) 之前声明（函数作用域），否则赋值即 ReferenceError。 */
+    var _needRefetch = false;
     /* 【2026-11-12 修·「说着说着突然断了，一个错都没有」】
      * 有的网关抽风时不发 finish_reason、不发 [DONE]，直接把 SSE 一关 ——
      * 流「正常结束」，agent 把半句话当成「说完了」落盘收工。
@@ -1155,6 +1292,10 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
      * 这里记一笔「上游正经收尾过没有」，流走完没见到就按断流抛 ——
      * agent 的 isStreamDropped 路径会保留半截话、让模型接着写（最多 30 次）。 */
     let sawFinish = false;
+    /* 【#775】非 chat 协议的流式状态机：事件先喂它归一化，再走下面与 chat 共用的一套
+     * think 剥离 / XML 守护 / tool_calls 交付管线（不新发明平行事件）。
+     * chat 仍走原 choices[].delta 解析，逐字不变。 */
+    const _pstream = _proto !== 'chat' ? createProtocolStream(_proto) : null;
     for await (const chunk of guardedStream(res.body, guard)) {
     buf += decoder.decode(chunk, { stream: true });
     let nl;
@@ -1190,6 +1331,35 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
       }
       let json;
       try { json = JSON.parse(payload); } catch { continue; }
+
+      /* 【#775】responses/messages：先喂协议状态机归一化，归一事件（text/reasoning/
+       * tool_calls/usage/truncated）翻译成与 chat delta 同一的下游处理：
+       * text 走 think-stripper + XML 守护（XML 形态工具调用兜底对跨协议同样生效），
+       * tool_calls 的 arguments 为字符串、与现有 acc 形态同构，直接合并交付。 */
+      if (_pstream) {
+        const evs = _pstream.feed(json);
+        for (const ev of evs) {
+          guard.beat('收到内容（' + _proto + '）');
+          if (ev.type === 'reasoning') yield { type: 'reasoning', text: ev.text };
+          else if (ev.type === 'text') {
+            const cleaned = _feedThink(ev.text);
+            if (cleaned) {
+              _xmlAcc += cleaned;
+              const show = _xmlGuard.feed(cleaned);
+              if (show) yield { type: 'text', text: show };
+            }
+          } else if (ev.type === 'tool_calls') {
+            try {
+              const _t0 = _xmlGuard.flush();
+              if (_t0) yield { type: 'text', text: _t0 };
+            } catch {}
+            yield { type: 'tool_calls', toolCalls: ev.toolCalls.map((t) => ({ id: t.id || '', name: t.name || '', arguments: typeof t.arguments === 'string' ? t.arguments : JSON.stringify(t.arguments ?? {}) })).filter((t) => t.name) };
+          } else if (ev.type === 'usage') yield { type: 'usage', usage: ev.usage };
+          else if (ev.type === 'truncated') { _lenCut = true; yield { type: 'truncated' }; }
+        }
+        if (_pstream.sawEnd()) sawFinish = true;
+        continue;
+      }
 
       if (json.usage) yield { type: 'usage', usage: json.usage };
       const _choice = json.choices?.[0];
@@ -1261,6 +1431,18 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
     }
     }
     if (!sawFinish) {
+      /* 【#775】首字前 premature close（流正常关掉但一个字没来）且没配/没切过备用协议：
+       * 已吐字数 = _xmlAcc 长度（经 think-stripper 与 XML 守护外的内容），0 才允许切；
+       * 吐过字绝不切（防重复正文），照原断流路径走 agent 续写账。 */
+      if (!signal?.aborted && _xmlAcc.length === 0 && trySwitchProtocol({ emitted: 0, prematureClose: true })) {
+        /* 切换成功但流已关：本轮 generator 尚未 yield 过任何内容（_xmlAcc 为空为证）。
+         * 不能只置旗还往下抛——catch 里那句已吐字断流错只对「真断在半截」成立；
+         * 这里直接走正常收尾（跳过下面的 XML 兜底解析：空流没有可解析的东西，
+         * 解析了也只会把空守护器尾巴当正文），外层 for 尾巴据 _needRefetch 续发。 */
+        _needRefetch = true;
+        /* 用一个哨兵错误把控制权送进 catch 的续发分支（不外抛） */
+        throw new Error('__PROTO_SWITCH_REFETCH__');
+      }
       throw new Error('上游把流提前关了（没发 finish_reason / [DONE] 就断开 —— premature close，stream terminated early）。已收到的字都保留，接着续写。');
     }
     /**
@@ -1321,7 +1503,16 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
     }
     // 看门狗取消流之后抛出来的错，语义就是「静了太久」，跟真断线一样走续读
     const stalled = err?.name === 'AbortError' || /cancel/i.test(String(err?.message ?? ''));
-    if (isStreamDropError(err) || stalled) {
+    /* 【#775】读取期抛错且未吐字（首字前断流）：抛错型 premature close 与正常关流型
+     * 同口径——没配备用/切过则落原路径，配了且一次没切过就切协议续发（_needRefetch），
+     * 吐过字绝不切。此处包在 catch 里、不能直接往外层 for 跳，只能在下方统一判。
+     * 哨兵错误（__PROTO_SWITCH_REFETCH__）已在 try 内切好协议，不重复调 trySwitchProtocol。 */
+    if (!signal?.aborted && _xmlAcc.length === 0 && String(err?.message || '') !== '__PROTO_SWITCH_REFETCH__') {
+      _needRefetch = trySwitchProtocol({ emitted: 0, prematureClose: true });
+    }
+    if (_needRefetch) {
+      /* 不往下抛：跳出 catch 后由外层 for 的下一圈续发（哨兵错误在此被接住，不外抛） */
+    } else if (String(err?.message || '') === '__PROTO_SWITCH_REFETCH__' || isStreamDropError(err) || stalled) {
       const e = new Error('流被中途掐断（' + (String(err.cause?.code ?? err.message ?? err)) + '）');
       e.streamDropped = true;
       e.received = buf.length;
@@ -1338,9 +1529,24 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
        */
       e.noBytes = buf.length === 0;
       throw e;
+    } else if (!_needRefetch) {
+      throw err;
     }
-    throw err;
   }
+  if (!_needRefetch) break; /* 正常读完第一圈即出（续发圈在顶部重置旗、切协议已改 _proto） */
+  res = null; /* 备用协议续发：丢弃已关的流，下一圈顶部重新取响应头 */
+  } /* 外层 for(_protoRound) 收口 */
+  if (_needRefetch) {
+    /* 切换后第二圈仍失败到要再切：_protoSwitched 已置真，只许切一次——
+     * 这里 generator 还没 yield 过内容，按普通断流错抛给 agent（保留半截为空）。 */
+    const e = new Error('流被中途掐断（备用协议 ' + _proto + ' 也在首字前断了）');
+    e.streamDropped = true;
+    e.received = 0;
+    e.noBytes = true;
+    throw e;
+  }
+  /* 【#775】这一轮真正读通了：清该协议的熔断计数（连续失败才降级，成功一次即重置） */
+  try { noteProtocolOk(ep, _proto); } catch {}
 }
 
 /**
@@ -1490,6 +1696,61 @@ export function parseXmlToolCalls(text, knownNames) {
 }
 
 /**
+ * 【#775】非流式整包归一（responses/messages）→ chat 最小子集：
+ * {choices:[{message:{content, tool_calls?}, finish_reason}], usage}。
+ * 只抠确定存在的结构，抠不到就回空 content（调用方按没回话降级），不猜字段。
+ */
+function normalizeNonStream(j, protocol) {
+  const p = normProtocol(protocol);
+  if (p === 'responses') {
+    const items = Array.isArray(j?.output) ? j.output : [];
+    let content = '';
+    const toolCalls = [];
+    for (const it of items) {
+      if (it?.type === 'message' && Array.isArray(it.content)) {
+        for (const c of it.content) if (c?.type === 'output_text' && typeof c.text === 'string') content += c.text;
+      } else if (it?.type === 'function_call') {
+        toolCalls.push({
+          id: it.call_id || it.id || '',
+          type: 'function',
+          function: { name: it.name || '', arguments: typeof it.arguments === 'string' ? it.arguments : JSON.stringify(it.arguments ?? {}) },
+        });
+      }
+    }
+    const u = j?.usage || {};
+    const pt = Number(u.input_tokens ?? u.prompt_tokens ?? 0) || 0;
+    const ct = Number(u.output_tokens ?? u.completion_tokens ?? 0) || 0;
+    return {
+      choices: [{ message: { role: 'assistant', content, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls.length ? 'tool_calls' : (j?.status === 'completed' ? 'stop' : null) }],
+      usage: pt || ct ? { prompt_tokens: pt, completion_tokens: ct, total_tokens: Number(u.total_tokens ?? pt + ct) || pt + ct } : undefined,
+    };
+  }
+  if (p === 'messages') {
+    const blocks = Array.isArray(j?.content) ? j.content : [];
+    let content = '';
+    const toolCalls = [];
+    for (const b of blocks) {
+      if (b?.type === 'text' && typeof b.text === 'string') content += b.text;
+      else if (b?.type === 'tool_use') {
+        toolCalls.push({
+          id: b.id || '',
+          type: 'function',
+          function: { name: b.name || '', arguments: JSON.stringify(b.input ?? {}) },
+        });
+      }
+    }
+    const u = j?.usage || {};
+    const pt = Number(u.input_tokens ?? 0) || 0;
+    const ct = Number(u.output_tokens ?? 0) || 0;
+    return {
+      choices: [{ message: { role: 'assistant', content, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, finish_reason: toolCalls.length ? 'tool_calls' : (j?.stop_reason || 'stop') }],
+      usage: pt || ct ? { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct } : undefined,
+    };
+  }
+  return j;
+}
+
+/**
  * Non-streaming helper used by the context summarizer and smoke checks.
  *
  * 【为什么要有 model 参数】
@@ -1502,8 +1763,49 @@ export function parseXmlToolCalls(text, knownNames) {
 export async function chat({ messages, tools, signal, sessionId = '', model }) {
   const _ovEp = endpointForForSession(sessionId) ?? activeEndpoint();
   const ep = epForModelArg(model, _ovEp);
-  const body = { model: ep.model, messages: wireMessages(messages) };
-  if (tools?.length) body.tools = tools;
+  /* 【#775】非流式口同步走同一套协议转换（摘要/探活都经这里）：
+   * responses/messages 按各自报文拼、响应正文从各自结构抠——抠不出来交空串，
+   * 由调用方按「没回话」降级，不在这里硬猜结构。chat 缺省逐字不变。 */
+  const _proto = normProtocol(ep.protocol);
+  /* 【#775/#777】同流式：档位字段按协议翻译（实现见 streamChat 的 protoEffortBody，口径一致） */
+  const protoEffortBody2 = (b, lv) => {
+    const eff = withEffort(b, lv, ep).body;
+    if (_proto === 'chat') return eff;
+    const extra = {};
+    for (const k of Object.keys(eff)) if (!(k in b)) extra[k] = eff[k];
+    const out = { ...b };
+    if (_proto === 'messages') {
+      if (extra.thinking) out.thinking = extra.thinking;
+      else if (extra.enable_thinking === false) out.thinking = { type: 'disabled' };
+      else if (extra.enable_thinking === true) out.thinking = { type: 'enabled' };
+      return out;
+    }
+    const offOrNone = extra.reasoning_effort === 'none' || extra.reasoning_effort === 'off'
+      || (extra.thinking && extra.thinking.type === 'disabled') || extra.enable_thinking === false;
+    const ev = extra.reasoning_effort;
+    if (offOrNone) out.reasoning = { effort: 'minimal', summary: 'none' };
+    else if (ev === 'minimal' || ev === 'low' || ev === 'medium' || ev === 'high' || ev === 'xhigh' || ev === 'max') {
+      out.reasoning = { effort: ev === 'xhigh' ? 'high' : ev, summary: 'auto' };
+    } else if (extra.thinking && extra.thinking.type === 'enabled') {
+      out.reasoning = { effort: 'medium', summary: 'auto' };
+    }
+    if ('temperature' in out) delete out.temperature;
+    return out;
+  };
+  const _wired2 = wireMessages(messages);
+  let body;
+  if (_proto === 'responses') {
+    body = { model: ep.model, input: toResponsesInput(_wired2), stream: false };
+    if (tools?.length) body.tools = toResponsesTools(tools);
+  } else if (_proto === 'messages') {
+    const mp2 = toMessagesPayload(_wired2);
+    body = { model: ep.model, messages: mp2.messages, stream: false, max_tokens: 32768 };
+    if (mp2.system) body.system = mp2.system;
+    if (tools?.length) body.tools = toMessagesTools(tools);
+  } else {
+    body = { model: ep.model, messages: _wired2 };
+    if (tools?.length) body.tools = tools;
+  }
 
   // chat 也要带档位（摘要、连通测试都走这里）；关档位同样显式发 disabled
   //
@@ -1518,14 +1820,20 @@ export async function chat({ messages, tools, signal, sessionId = '', model }) {
   let lastText = '';
   let level = effort;
   for (let guard = 0; guard < 8; guard++) {
-    const payload = withEffort(body, level, ep).body;
-    const res = await fetch(ep.baseURL + '/chat/completions', {
+    const payload = protoEffortBody2(body, level);
+    const res = await fetch(endpointPath(_proto, ep.baseURL), {
       method: 'POST',
-      headers: headers(ep),
+      headers: _proto === 'chat' ? headers(ep) : protocolHeaders(_proto, ep),
       body: JSON.stringify(payload),
       signal,
     });
-    if (res.ok) return res.json();
+    if (res.ok) {
+      const _j = await res.json();
+      if (_proto === 'chat') return _j;
+      /* 非流式响应归一成 chat 形状最小子集（choices[0].message.content/tool_calls + usage），
+       * 摘要/探活调用方只认这几个字段；抠不出来不硬猜。 */
+      return normalizeNonStream(_j, _proto);
+    }
     lastStatus = res.status;
     lastText = await res.text().catch(() => '');
     /* 【2026-11-17 同主路径】档位值不被认就降一档（xhigh 在官方 OpenAI 会 400）。

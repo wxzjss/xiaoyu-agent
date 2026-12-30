@@ -21,7 +21,7 @@
 import { readFileSync, readdirSync, statSync, existsSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
-import { verifyExperienceText } from './exp-guard.mjs';
+import { verifyExperienceText, recheckExperienceText } from './exp-guard.mjs';
 
 const MAX_BODY = 12000; // 单个 skill 正文最多读这么多字，防止一口气撑爆上下文
 
@@ -268,16 +268,32 @@ export function readSkill(name) {
     return { ok: false, error: '没有这个 skill：' + want + '。现有（前 30）：' + (names || '（一个都没有）') + more };
   }
   try {
-    const raw = readFileSync(join(hit.dir || skillsDir(), hit.dirName, 'SKILL.md'), 'utf8');
+    const skillPath = join(hit.dir || skillsDir(), hit.dirName, 'SKILL.md');
+    const raw = readFileSync(skillPath, 'utf8');
     const { body } = parseFrontmatter(raw);
     if (!body.trim()) return { ok: false, error: '这份 skill 正文是空的：' + hit.name };
-    const cut = body.length > MAX_BODY;
+    /* 【2026-12-30 读时复验】技能被 use_skill 读出来之前查过期路径：标【过期·路径不存在】。
+     * 只回写**用户目录**那份（随包出厂版的盘只读、也不该在用户机上被改）；
+     * 出厂版只在本次输出里标，不落盘——下次读还会再标一次，可接受（出厂技能过期由发版修）。
+     * 回写走 saveSkill 同名覆盖（frontmatter 用 hit 的元数据拼回，正文只追加标记）。 */
+    let bodyOut = body;
+    try {
+      const rc = recheckExperienceText(body);
+      if (rc.changed) {
+        bodyOut = rc.text;
+        const userDir = join(config.dataDir, 'skills', hit.dirName, 'SKILL.md');
+        if (skillPath === userDir) {
+          try { saveSkill({ name: hit.dirName, description: hit.description || hit.name, when: hit.when || '', body: bodyOut }); } catch {}
+        }
+      }
+    } catch { /* 复验失败不挡读技能 */ }
+    const cut = bodyOut.length > MAX_BODY;
     return {
       ok: true,
       name: hit.name,
-      text: body.slice(0, MAX_BODY),
+      text: bodyOut.slice(0, MAX_BODY),
       truncated: cut,
-      total: body.length,
+      total: bodyOut.length,
     };
   } catch (e) {
     return { ok: false, error: String(e?.message ?? e) };

@@ -46,7 +46,7 @@ import {
 import { join } from 'node:path';
 import { config } from './config.mjs';
 import { featureOnFor } from './features.mjs';
-import { verifyExperienceText } from './exp-guard.mjs';
+import { verifyExperienceText, recheckExperienceText } from './exp-guard.mjs';
 
 /* 【2026-11-07 修·BOM 根治】
  * 读文本一律走这里：带 BOM 就削掉开头那一个 U+FEFF。
@@ -1975,9 +1975,19 @@ export function memoryText(who = null, maxChars = MAX_CHARS, sessionId = '') {
    * 主路预算没变，行为逐字不变。
    */
   const _isPreview = _budget < MAX_CHARS || off;
-  const { text } = targetFile
+  const _comp = targetFile
     ? composeMemory(_budget, targetFile, { write: !_isPreview })
     : composeMemory(_budget, null, { write: !_isPreview });
+  /* 【2026-12-30 读时复验·主人追问「一开始对、后来过期会发现吗」】
+   * 注入文本递出去之前复验绝对路径——过期路径标【过期·路径不存在】。
+   * 只读预览不回写盘（那条路的规矩就是「一个字节都不落盘」，回写会破契约）；
+   * 只标当次输出。主路（!_isPreview）composeMemory 本就有写回逻辑，过期标记
+   * 随它写回本子，下轮不再装没事。off 时是只读模式，只标不写。 */
+  let text = _comp && typeof _comp.text === 'string' ? _comp.text : '';
+  try {
+    const rc = recheckExperienceText(text);
+    if (rc.changed) text = rc.text;
+  } catch { /* 复验失败不挡读记忆 */ }
   /**
    * 【自建身份的空本子要去把文件建出来】
    * 走 `memoryText()` 老路时 `composeMemory()` 内部有 `ensureFile()`；

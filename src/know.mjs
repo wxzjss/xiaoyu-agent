@@ -21,7 +21,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from '
 import { join } from 'node:path';
 import { config } from './config.mjs';
 import { appendKnowEvent } from './know-chronicle.mjs';
-import { verifyExperienceText } from './exp-guard.mjs';
+import { verifyExperienceText, recheckExperienceText } from './exp-guard.mjs';
 
 const KNOW_MAX = 50;
 const TRIGGER_MAX = 120;
@@ -173,7 +173,19 @@ export function knowSearch(query, limit = 3) {
     }
     writeAll(items);
   }
-  return top.map((x) => ({ id: x.id, trigger: x.trigger, steps: x.steps }));
+  /* 【2026-12-30 读时复验】手路被搜出来递给她之前查过期路径：标【过期·路径不存在】
+   * 并就地回写（knowAdd 同 trigger 覆盖，不丢 hits）。回写失败不挡搜。 */
+  return top.map((x) => {
+    let steps = x.steps;
+    try {
+      const rc = recheckExperienceText(steps);
+      if (rc.changed) {
+        steps = rc.text;
+        try { knowAdd({ trigger: x.trigger, steps, source: x.source }); } catch {}
+      }
+    } catch { /* 复验失败不挡搜 */ }
+    return { id: x.id, trigger: x.trigger, steps };
+  });
 }
 
 /** system 常驻索引：只回 trigger（轻），模型看到「这件事有手路」再搜详情。 */

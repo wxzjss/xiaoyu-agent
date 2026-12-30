@@ -18,7 +18,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { config } from './config.mjs';
-import { verifyExperienceText } from './exp-guard.mjs';
+import { verifyExperienceText, recheckExperienceText } from './exp-guard.mjs';
 
 const DIR = join(config.dataDir, '.state', 'knowledge');
 const FILE = join(DIR, 'cards.json');
@@ -575,7 +575,17 @@ export function digestForAgent(query, id, limit = 20) {
   if (id) {
     const c = getCard(id);
     if (!c) return '没有这张卡（id 不对，或者已经被删了）。先用不带 id 的方式列目录。';
-    return `【${c.title}】作者：${c.author}${(c.tags || []).length ? '｜标签：' + c.tags.join('、') : ''}\n——\n${c.content}`;
+    /* 【2026-12-30 读时复验】精读前查过期路径：标【过期·路径不存在】并就地回写盘上卡
+     * （saveCard 只改 content 走更新路，标题/作者/标签/order 不动）。回写失败不挡读。 */
+    let content = String(c.content || '');
+    try {
+      const rc = recheckExperienceText(content);
+      if (rc.changed) {
+        content = rc.text;
+        try { saveCard({ id: c.id, content }); } catch {}
+      }
+    } catch { /* 复验失败不挡读卡 */ }
+    return `【${c.title}】作者：${c.author}${(c.tags || []).length ? '｜标签：' + c.tags.join('、') : ''}\n——\n${content}`;
   }
   const cards = searchCards(query, limit);
   if (!cards.length) return '知识库还没建，或者没有命中的卡。用 knowledge_save 建一张吧。';

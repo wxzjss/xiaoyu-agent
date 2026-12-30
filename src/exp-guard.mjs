@@ -32,7 +32,7 @@ import { existsSync } from 'node:fs';
 const ANCHOR_RE = /([A-Za-z]:[\\/][^\s"'`，。、；：）)]{2,110}|\b[\w./\\-]+\.(?:mjs|js|ts|json|md|py|java|cjs)\s*:\s*\d+|\b[\w./\\-]+\.(?:mjs|js|ts|json|md|py|java|cjs)\b|exit\s*code|报错[：:「"”]|命令输出|输出[：:「]|实测|复跑|EXIT\s*=\s*\d+|\$\s|node\s+\S+|npm\s+run)/i;
 
 /** 已经标过的条目不再重复标（幂等：重复过闸不叠标记） */
-const MARKED_RE = /【(待核实·路径不存在|原话待核实|无依据·待复验|推测·未验证)[^】]*】/;
+const MARKED_RE = /【(待核实·路径不存在|原话待核实|无依据·待复验|推测·未验证|过期·路径不存在)[^】]*】/;
 
 /** 一行是不是「结论/教训」条目：决定、坑、不通、别再、禁止、必须、教训、结论、所以、因此 */
 const CONCLUSION_RE = /(决定|坑|不通|别再|禁止|必须|不许|教训|结论|所以|因此|证明|导致|根因|死路|不能这么|不许再|已修|已解决)/;
@@ -122,6 +122,33 @@ export function checkOwnerQuotes(quoteLines, messages) {
  * @param {boolean} [opts.quoteSection=true] 「主人原话」节的行做原话对账（在该节内才对）
  * @returns {{text: string, flags: {lines: number, badPaths: string[], badQuotes: string[], noAnchor: string[]}, changed: boolean}}
  */
+/**
+ * 【2026-12-30 读时复验·主人追问】
+ *
+ * 落盘时验过只保证「写进去那一刻是真的」——经验后来过期怎么办？
+ * 路径会被删/改名。只在落盘验、读出来不复验，等于门上了锁却没人看门：
+ * 过期经验照样原样递给她。
+ *
+ * 所以经验被**读出来递给她之前**再查一遍绝对路径：查不到 → 标【过期·路径不存在】，
+ * 并按调用方约定就地回写盘上那份（各面自己实现回写，本函数只管标）。
+ * 只查路径这一项（读面不查证据锚、不对原话账——那是落盘时验的，读面重验会把两件事混了）。
+ */
+export function recheckExperienceText(text) {
+  const src = String(text ?? '');
+  if (!src.trim()) return { text: src, flags: { badPaths: [] }, changed: false };
+  const badPaths = new Set();
+  let changed = false;
+  const out = src.split(/\r?\n/).map((line) => {
+    if (MARKED_RE.test(line)) return line;
+    const r = checkAbsPathsInLine(line);
+    if (!r.bad.length) return line;
+    r.bad.forEach((p) => badPaths.add(p));
+    changed = true;
+    return line + ' 【过期·路径不存在：' + r.bad.join('、') + '】';
+  });
+  return { text: out.join('\n'), flags: { badPaths: [...badPaths] }, changed };
+}
+
 export function verifyExperienceText(text, opts = {}) {
   const src = String(text ?? '');
   const checkPaths = opts.checkPaths !== false;

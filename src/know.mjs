@@ -21,6 +21,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from '
 import { join } from 'node:path';
 import { config } from './config.mjs';
 import { appendKnowEvent } from './know-chronicle.mjs';
+import { verifyExperienceText } from './exp-guard.mjs';
 
 const KNOW_MAX = 50;
 const TRIGGER_MAX = 120;
@@ -89,7 +90,16 @@ function tokenize(text) {
 export function knowAdd({ trigger, steps, source, by } = {}) {
   const tr = String(trigger || '').trim().slice(0, TRIGGER_MAX);
   if (!tr) return { ok: false, error: 'trigger 不能为空：写下「下次遇到什么任务该想起这条」' };
-  const st = String(steps || '').trim().slice(0, STEPS_MAX);
+  /* 【2026-12-30 经验闸·主人钦定】手路是经验落点（steps 全是怎么做事的教训）：
+   * 落盘前先验——假路径/无锚的坑就地标【待核实…】（只标不拒，exp-guard.mjs）。
+   * trigger 是索引标题不是正文，不验（只验 steps）。验失败不挡记手路，用原文。 */
+  let st = String(steps || '').trim().slice(0, STEPS_MAX);
+  try {
+    if (st) {
+      const v = verifyExperienceText(st, {});
+      if (v && typeof v.text === 'string') st = v.text.slice(0, STEPS_MAX);
+    }
+  } catch { /* 验经验失败不挡记手路 */ }
   if (!st) return { ok: false, error: 'steps 不能为空：手路本身（文件位置 / 步骤 / 命令 / 坑）' };
 
   const items = readAll();

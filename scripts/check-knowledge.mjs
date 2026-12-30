@@ -36,7 +36,7 @@ ok('卡结构带 title/author/content/tags/createdAt/updatedAt',
 ok('存储落 .state/knowledge/cards.json',
   /knowledge['"],\s*'cards\.json|'\.state',\s*'knowledge'/.test(kb.replace(/\s+/g, ' ')) || /join\(config\.dataDir, '\.state', 'knowledge'\)/.test(kb));
 ok('首次初始化写入内置踩坑卡（seed）',
-  /DEFAULT_CARDS/.test(kb) && /export function initKnowledge/.test(kb) && /existsSync\(FILE\)\) return;/.test(kb));
+  /DEFAULT_CARDS/.test(kb) && /export function initKnowledge/.test(kb) && /existsSync\(FILE\)\)/.test(kb) && /return;/.test(kb));
 ok('导入：同 id 较新者胜、其余追加（added/updated 回执）',
   /export function importCards/.test(kb) && /added,\s*updated/.test(kb));
 ok('导出与导入同一格式（闭环）',

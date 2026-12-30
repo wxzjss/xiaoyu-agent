@@ -21,6 +21,7 @@
 import { readFileSync, readdirSync, statSync, existsSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
+import { verifyExperienceText } from './exp-guard.mjs';
 
 const MAX_BODY = 12000; // 单个 skill 正文最多读这么多字，防止一口气撑爆上下文
 
@@ -346,11 +347,21 @@ export function saveSkill({ name, description, when, body } = {}) {
   if (!dirName) return { ok: false, error: '技能名不合法：只许字母开头、字母数字横线下划线，40 字以内 measured' };
   if (!String(description || '').trim()) return { ok: false, error: '缺 description（一句话说清这份手艺是干什么的）' };
   if (!String(body || '').trim()) return { ok: false, error: '正文是空的，不写空技能' };
+  /* 【2026-12-30 经验闸·主人钦定】技能正文也是经验落点：落盘前先验——正文里的假绝对
+   * 路径就地标【待核实·路径不存在】再写（只标不拒，理由见 exp-guard.mjs）。
+   * 只查路径、不查证据锚（requireAnchor 关）：技能正文满篇是操作步骤不是结论条目，
+   * 按结论行查锚会把整本手册标成【无依据】——查路径足够拦住编路径这一类真错。
+   * 调用时不验（每轮验调用太重；落盘验一次后安心用）——我自己定的，主人可翻案。 */
+  let _body = String(body).replace(/^\s+/, '');
+  try {
+    const v = verifyExperienceText(_body, { requireAnchor: false });
+    if (v && typeof v.text === 'string') _body = v.text;
+  } catch { /* 验经验失败不挡存技能 */ }
   const dir = join(config.dataDir, 'skills', dirName);
   try { mkdirSync(dir, { recursive: true }); } catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
   const fm = ['---', 'name: ' + dirName, 'description: ' + String(description).trim()];
   if (String(when || '').trim()) fm.push('when: ' + String(when).trim());
-  fm.push('---', '', String(body).replace(/^\s+/, ''));
+  fm.push('---', '', _body);
   try {
     writeFileSync(join(dir, 'SKILL.md'), fm.join('\n') + '\n', 'utf8');
   } catch (e) { return { ok: false, error: String(e?.message ?? e) }; }

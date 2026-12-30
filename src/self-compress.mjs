@@ -23,6 +23,7 @@ import { readMemory as readSessionMemory, appendDigest as appendSessionDigest, m
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.mjs';
+import { verifyExperienceText } from './exp-guard.mjs';
 
 /** 压缩记忆开头的记号，收的时候靠它认出「这是压缩写的」并取出存档编号。 */
 export const SELF_NOTE_TAG = '【压缩记忆';
@@ -215,7 +216,7 @@ export function makeSelfNoteGate() {
  * @param {string} raw 她这一轮的正文
  * @returns {{ok:boolean, text?:string, reason?:string}}
  */
-export function acceptSelfNote(raw) {
+export function acceptSelfNote(raw, opts = {}) {
   const s = String(raw ?? '').trim();
   if (!s) return { ok: false, reason: '空' };
   const at = s.indexOf(SELF_NOTE_TAG);
@@ -226,7 +227,21 @@ export function acceptSelfNote(raw) {
   // 全是工具流水/横杠，也算没写
   const solid = body.replace(/[\s\-*#>|`~·【】]/g, '');
   if (solid.length < 30) return { ok: false, reason: '没有实字' };
-  return { ok: true, text: body.slice(0, SELF_NOTE_MAX) };
+  /* 【2026-12-30 主人钦定·经验收单先验】
+   * 旧判据只看「像不像一份摘要」，不看「里面的经验是真是假」——错路径、抄错的原话、
+   * 无锚结论全能进记忆本，一轮轮加强（就是这次要治的病）。
+   * 现在过闸：绝对路径查存在性、主人原话拿历史对账、结论没锚标【无依据】。
+   * 只标不拒——拒收会让她反复重写卡死（2026-11 有前科）；标了她下一轮就知道哪条要复验。
+   * opts.messages 传历史才对原话账；没传就只验路径+证据锚。
+   * verifyExperienceText 在 exp-guard.mjs，四处经验落点共用同一口径。 */
+  let text = body;
+  let flags = null;
+  try {
+    const v = verifyExperienceText(body, { messages: opts.messages, quoteSection: true });
+    text = String(v.text || body).slice(0, SELF_NOTE_MAX);
+    flags = v.flags;
+  } catch { /* 验经验失败绝不连累收单——宁可收一份没验的，也不把整段压丢 */ }
+  return { ok: true, text, flags };
 }
 
 /**
@@ -339,8 +354,8 @@ export function lastSelfNote(sessionId, wantSegId) {
  *
  * @returns {{ok:boolean, text?:string, reason?:string, added?:boolean, skipped?:string}}
  */
-export function saveSelfNote(sessionId, raw) {
-  const got = acceptSelfNote(raw);
+export function saveSelfNote(sessionId, raw, opts = {}) {
+  const got = acceptSelfNote(raw, opts);
   if (!got.ok) return got;
   const sid = String(sessionId || '').trim();
   if (!sid) return { ok: false, reason: '没有会话 id，不知道该写进哪个本子' };
@@ -480,10 +495,11 @@ export function renderSelfCompressBlock(on = true) {
     '真压起来时程序会给你旧对话的原文存档编号，你亲手写一段压缩记忆。开头写「【压缩记忆·存档编号】」，正文最多 3000 字，按七块写，缺一块就算没写完；其余（工具流水、「我先看看」）一个字都不要：',
     '   · ## 目标 —— 这段活干什么、怎么算做完（接上全靠它）',
     '   · ## 清单 —— 打到第几步、哪几步打勾；做过的缩成一句、能删就删；未做的**照抄原文**别转述',
-    '   · ## 已定的决定 —— 走过的路、为什么；否掉的方案也写一句为什么否',
-    '   · ## 关键路径·命令·参数 —— 文件、命令原文、端口、会话 id；**照抄**，路径存疑标「待核实」别当事实',
-    '   · ## 坑 —— 卡在哪、什么被证明不通、哪条报错说明什么（比做过什么值钱，必须留）',
-    '   · ## 主人原话 —— 硬要求**单独抄一块、逐句照抄**，别揉进别处、别概括、别转述；最要紧那几句（三到八句）一句话一行，长的留头尾、中间「……」带过',
+    '   · ## 已定的决定 —— 走过的路、为什么；否掉的方案也写一句为什么否。每条结论必须带证据锚（文件:行 / 命令输出 / 报错原话），没锚的标「【无依据·待复验】」，别当事实往下推',
+    '   · ## 关键路径·命令·参数 —— 文件、命令原文、端口、会话 id；**照抄**，路径存疑标「待核实」别当事实；程序收单时会查绝对路径在不在，不在会被标「【待核实·路径不存在】」',
+    '   · ## 坑 —— 卡在哪、什么被证明不通、哪条报错说明什么（比做过什么值钱，必须留）。「被证明不通」必须带锚（报错原话/命令输出/文件:行），只是猜的标「【推测·未验证】」不许当结论；拿不准就写「没验过」别写「不通」',
+    '   · ## 主人原话 —— 硬要求**单独抄一块、逐句照抄**，别揉进别处、别概括、别转述；最要紧那几句（三到八句）一句话一行，长的留头尾、中间「……」带过。逐句照抄：程序会拿你写的和历史里主人真说过的逐字对账，对不上的会被标「【原话待核实】」',
+    '   · ## 分级总规矩 —— 硬事实（路径/命令/数字/原话）只许照抄；结论必须带证据锚；推测只许标「【推测】」进场。写错的结论一旦被标「无依据」，下一轮先复验再用，不许直接当真往下引用',
     '   · ## 现在断在哪 —— 最后一句是什么、下一步做什么；不许反问「要不要继续」',
     '【写完之后立刻接着干原来那件事，中间不许停】压完不算交差：不许说「压缩好了/先停在这/这一轮到此为止」，别把活留到下一轮。界面会显示【压缩中】工具条，你压完马上接着干。',
     '【压缩记忆是写给**你自己**看的】不许在回复里复述、贴、摘要、引用它；主人问「压了什么」只答「记住了」或一句概括，别把正文倒出来。',

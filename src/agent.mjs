@@ -2889,7 +2889,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       const _liveNote = String(_noteGate.note || '').trim();
       if (_liveNote && _liveNote !== _noteSavedRaw) {
         const _sidNow = sessionId || ctxNow()?.sessionId || '';
-        const _saved = saveSelfNote(_sidNow, _liveNote);
+        const _saved = saveSelfNote(_sidNow, _liveNote, { messages });
         if (_saved && _saved.ok) {
           _noteSavedRaw = _liveNote;
           try { console.log('[compress] 压缩记忆已落本子（' + _liveNote.length + ' 字），这一轮不用再写'); } catch {}
@@ -3155,7 +3155,7 @@ for (let round = 0; round < config.maxRounds; round++) {
          * 不比对的话同一份会被写第二遍，本子里一条摘要占两格。 */
         if (_noteRaw && _noteRaw !== _noteSavedRaw) {
           const sid = sessionId || ctxNow()?.sessionId || '';
-          const saved = saveSelfNote(sid, _noteRaw);
+          const saved = saveSelfNote(sid, _noteRaw, { messages });
           if (saved && saved.ok) _noteSavedRaw = _noteRaw;
           if (!saved?.ok && process.env.COMPRESS_DEBUG) {
             console.log('[compress] 这条压缩记忆没收：' + saved?.reason);

@@ -71,7 +71,7 @@ console.log('\n[接线] agent 侧');
   const src = readFileSync(join(ROOT, 'src', 'agent.mjs'), 'utf8');
   ok(/_noteGate\.push\(ev\.text\)/.test(src), '收流时走闸门（不是直接 text += ev.text）');
   ok(!/^\s*text \+= ev\.text;\s*$/m.test(src), '没有绕过闸门的旧写法残留');
-  ok(/_noteGate\.note/.test(src) && /saveSelfNote\(sid, _noteRaw\)/.test(src), 'saveSelfNote 从闸门取记忆正文');
+  ok(/_noteGate\.note/.test(src) && /saveSelfNote\(sid, _noteRaw, \{ messages \}\)/.test(src), 'saveSelfNote 从闸门取记忆正文（并传 messages 给经验闸对账，2026-12-30）');
   ok(/assistantMsg\.tool_calls\.length \|\| String\(assistantMsg\.content \|\| ''\)\.trim\(\)/.test(src),
     '空正文且无工具调用 → 不落历史（空壳气泡的根因）');
   /* 【2026-11-27 修·别罚引号风格】这条要防的是「不判空就把空消息塞进历史」，

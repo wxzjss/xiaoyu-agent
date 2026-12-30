@@ -18,6 +18,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { config } from './config.mjs';
+import { verifyExperienceText } from './exp-guard.mjs';
 
 const DIR = join(config.dataDir, '.state', 'knowledge');
 const FILE = join(DIR, 'cards.json');
@@ -467,6 +468,16 @@ export function getCard(id) {
 
 /** 新建/更新。带 id 且存在 → 更新（updatedAt 刷新）；否则新建。 */
 export function saveCard({ id, title, author, content, tags }) {
+  /* 【2026-12-30 经验闸·主人钦定】知识卡是经验落点：正文里假路径/无锚结论就地标
+   * 【待核实…】再落盘（只标不拒，理由见 exp-guard.mjs）。只改 content 入口一处：
+   * 新建和更新两条路都过这行——编辑已有卡时 content 未传（=undefined 走 ...old 兜底）
+   * 不验（老内容不因为「没传」被改字，只有她真提交的新正文才验）。 */
+  try {
+    if (typeof content === 'string' && content.trim()) {
+      const v = verifyExperienceText(content, {});
+      if (v && typeof v.text === 'string' && v.changed) content = v.text;
+    }
+  } catch { /* 验经验失败不挡存卡 */ }
   const cards = loadAll() || [];
   const now = Date.now();
   const nid = String(id ?? '').trim();

@@ -46,6 +46,7 @@ import {
 import { join } from 'node:path';
 import { config } from './config.mjs';
 import { featureOnFor } from './features.mjs';
+import { verifyExperienceText } from './exp-guard.mjs';
 
 /* 【2026-11-07 修·BOM 根治】
  * 读文本一律走这里：带 BOM 就削掉开头那一个 U+FEFF。
@@ -1684,7 +1685,15 @@ export function removeMemoryEntry({ id, find } = {}) {
 export function appendRolling(summary, extra = {}) {
   if (memoryOff()) throw new Error(OFF_HINT);
   ensureFile();
-  const clean = String(summary ?? '').trim();
+  /* 【2026-12-30 经验闸·主人钦定】长期记忆也是经验落点：落盘前程序先验一遍，
+   * 假路径/无锚结论就地标【待核实…】（只标不拒，理由见 exp-guard.mjs 文件头）。
+   * 没有历史可对账（这函数的调用方没带 messages），只验路径+证据锚。
+   * 验失败绝不连累落盘——try 包住，失败就用原文照常写。 */
+  let clean = String(summary ?? '').trim();
+  try {
+    const v = verifyExperienceText(clean, {});
+    if (v && typeof v.text === 'string') clean = v.text.trim();
+  } catch { /* 验经验失败不挡记记忆 */ }
   if (!clean) throw new Error('summary 是空的，没东西可记');
 
   const { fixed, roll, detail, archive } = parseMemory(readTextNoBom(activeFile()));
@@ -1819,7 +1828,11 @@ export function appendFixed(section, text) {
    */
   const stripOwnDate = (s) =>
     s.replace(/^\d{4}-\d{1,2}-\d{1,2}(\s+\d{1,2}:\d{2})?\s*/u, '').trim();
-  const clean = stripOwnDate(String(text ?? '').trim());
+  let clean = stripOwnDate(String(text ?? '').trim());
+  try {
+    const v = verifyExperienceText(clean, {});
+    if (v && typeof v.text === 'string') clean = v.text.trim();
+  } catch { /* 验经验失败不挡记记忆（2026-12-30 经验闸） */ }
   if (!clean) throw new Error('要记的内容是空的');
 
   let head = String(section ?? '').trim();
@@ -2066,7 +2079,11 @@ export function memoryExistsFor(who) {
 export function appendFixedFor(who, section, text) {
   const f = memoryFileOf(who);
   if (!f) throw new Error('没说是谁的本子');
-  const clean = String(text == null ? '' : text).trim();
+  let clean = String(text == null ? '' : text).trim();
+  try {
+    const v = verifyExperienceText(clean, {});
+    if (v && typeof v.text === 'string') clean = v.text.trim();
+  } catch { /* 验经验失败不挡记记忆（2026-12-30 经验闸） */ }
   if (!clean) throw new Error('text 是空的，没东西可记');
   let body = '';
   try { body = readTextNoBom(f); } catch { body = ''; }

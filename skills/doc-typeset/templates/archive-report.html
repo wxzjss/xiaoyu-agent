@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<!-- 归档报告参考样例：非固定骨架，章节与版式可按内容自由调整 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="docx-page-size" content="A4">
+  <title>{{report_title}}</title>
+  <style>
+  /* --- CSS @page：归档报告需核对完整性，页脚"第 X 页 / 共 Y 页" --- */
+  @page {
+    @bottom-center { content: "第 " counter(page) " 页 / 共 " counter(pages) " 页"; }
+  }
+
+  :root {
+    /* Typography（别名与 token 不同名，避免自引用） */
+    --fs-title: var(--typography-fontSize-title, 22pt);
+    --fs-h1: var(--typography-fontSize-h1, 15pt);
+    --fs-h2: var(--typography-fontSize-h2, 13pt);
+    --fs-body: var(--typography-fontSize-body, 12pt);
+    --fs-table: var(--typography-fontSize-table, 10pt);
+    --fs-small: var(--typography-fontSize-small, 9pt);
+    --fs-kpi-value: var(--typography-fontSize-kpiValue, 18pt);
+    --fs-kpi-label: var(--typography-fontSize-kpiLabel, 9pt);
+    --ff-heading: var(--typography-fontFamily-heading, "微软雅黑", "Microsoft YaHei", sans-serif);
+    --ff-body: var(--typography-fontFamily-body, "微软雅黑", "Microsoft YaHei", sans-serif);
+    --ff-code: var(--typography-fontFamily-code, Consolas, monospace);
+    --lh-body: var(--typography-lineHeight-body, 1.7);
+    --lh-heading: var(--typography-lineHeight-heading, 1.3);
+    --lh-compact: var(--typography-lineHeight-compact, 1.35);
+    --fw-bold: var(--typography-fontWeight-bold, 700);
+    /* Color（:root 直接声明值） */
+    --color-primary: #1F3A5F;
+    --color-secondary: #2E4A6B;
+    --color-text: #333333;
+    --color-muted: #7A8796;
+    --color-border: #D5DCE4;
+    --color-surface: #F1F4F8;
+    --color-bg: #FFFFFF;
+    --color-header-text: #FFFFFF;
+    --color-ok: #1E7B4A;
+    --color-warn: #B26A00;
+    --color-bad: #B3261E;
+    /* Spacing / Layout */
+    --spacing-paragraph: 0.4em;
+    --spacing-indent: 2em;
+    --spacing-section: 1.6em;
+    --spacing-block: 0.8em;
+    --spacing-cell: 0.35em;
+    --rule-width: 1.5px;
+    --accent-width: 4px;
+    --page-content-width: var(--layout-contentWidth, 16.6cm);
+  }
+
+  body {
+    max-width: var(--page-content-width);
+    margin-left: auto;
+    margin-right: auto;
+    font-family: var(--ff-body);
+    font-size: var(--fs-body);
+    line-height: var(--lh-body);
+    color: var(--color-text);
+    background: var(--color-bg);
+  }
+
+  /* 报告头：标题不占标题层级 */
+  .report-title { font-family: var(--ff-heading); font-size: var(--fs-title); font-weight: var(--fw-bold); color: var(--color-primary); text-align: left; line-height: var(--lh-heading); margin-bottom: var(--spacing-paragraph); }
+  .archive-meta { width: 100%; border-collapse: collapse; margin-bottom: var(--spacing-block); }
+  .archive-meta td { font-size: var(--fs-small); color: var(--color-text); padding: var(--spacing-cell) 0; border: none; }
+  .archive-meta td.meta-key { color: var(--color-muted); width: 15%; }
+
+  /* 章节 */
+  h1 { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: var(--fw-bold); color: var(--color-primary); line-height: var(--lh-heading); margin-top: var(--spacing-section); margin-bottom: var(--spacing-paragraph); padding-bottom: var(--spacing-cell); border-bottom: var(--rule-width) solid var(--color-primary); text-align: left; }
+  h2 { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: var(--fw-bold); color: var(--color-secondary); line-height: var(--lh-heading); margin-top: var(--spacing-block); margin-bottom: var(--spacing-paragraph); text-align: left; }
+  p { font-size: var(--fs-body); line-height: var(--lh-body); text-indent: var(--spacing-indent); text-align: justify; margin-bottom: var(--spacing-paragraph); }
+  li { font-size: var(--fs-body); line-height: var(--lh-body); margin-bottom: var(--spacing-paragraph); }
+  .table-note { font-size: var(--fs-small); color: var(--color-muted); text-indent: 0; text-align: left; }
+  code { font-family: var(--ff-code); font-size: var(--fs-table); }
+
+  /* 通用数据表 */
+  table.data-table { width: 100%; border-collapse: collapse; margin-top: var(--spacing-paragraph); margin-bottom: var(--spacing-block); }
+  table.data-table caption { font-family: var(--ff-heading); font-size: var(--fs-table); font-weight: var(--fw-bold); color: var(--color-secondary); text-align: left; padding-bottom: var(--spacing-cell); }
+  table.data-table th { font-family: var(--ff-heading); font-size: var(--fs-table); font-weight: var(--fw-bold); color: var(--color-header-text); background: var(--color-primary); border: 1px solid var(--color-primary); padding: var(--spacing-cell); text-align: left; line-height: var(--lh-compact); }
+  table.data-table td { font-size: var(--fs-table); color: var(--color-text); border: 1px solid var(--color-border); padding: var(--spacing-cell); text-align: left; vertical-align: top; line-height: var(--lh-compact); }
+  table.data-table th.num, table.data-table td.num { text-align: right; }
+  table.data-table tr.sum-row td { font-weight: var(--fw-bold); background: var(--color-surface); }
+
+  /* 结论摘要：指标卡 + 结论卡 */
+  .kpi-table { width: 100%; border-collapse: collapse; margin-top: var(--spacing-paragraph); margin-bottom: var(--spacing-block); }
+  .kpi-table td { border: 1px solid var(--color-border); padding: var(--spacing-block) var(--spacing-cell); text-align: center; vertical-align: middle; }
+  .kpi-value { font-family: var(--ff-heading); font-size: var(--fs-kpi-value); font-weight: var(--fw-bold); color: var(--color-primary); text-indent: 0; text-align: center; margin-bottom: 0; }
+  .kpi-label { font-size: var(--fs-kpi-label); color: var(--color-muted); text-indent: 0; text-align: center; margin-bottom: 0; }
+  .summary-card { width: 100%; border-collapse: collapse; margin-bottom: var(--spacing-block); }
+  .summary-card td { background: var(--color-surface); border-left: var(--accent-width) solid var(--color-primary); padding: var(--spacing-block); }
+  .summary-card td p { text-indent: 0; }
+
+  /* 状态色（只用 color，docx 可还原） */
+  .status-ok { color: var(--color-ok); font-weight: var(--fw-bold); }
+  .status-warn { color: var(--color-warn); font-weight: var(--fw-bold); }
+  .status-bad { color: var(--color-bad); font-weight: var(--fw-bold); }
+
+  /* 签核 */
+  .signoff-table { width: 100%; border-collapse: collapse; margin-top: var(--spacing-block); }
+  .signoff-table td { border: 1px solid var(--color-border); padding: var(--spacing-block) var(--spacing-cell); font-size: var(--fs-body); vertical-align: top; width: 33%; }
+  </style>
+</head>
+<body>
+  <!-- ===== 报告头 ===== -->
+  <p class="report-title">{{report_title}}</p>
+  <table class="archive-meta">
+    <tbody>
+      <tr><td class="meta-key">归档批次</td><td>{{batch_id}}</td><td class="meta-key">统计区间</td><td>{{period_start}} 至 {{period_end}}</td></tr>
+      <tr><td class="meta-key">数据来源</td><td>{{data_source}}</td><td class="meta-key">报告日期</td><td>{{report_date}}</td></tr>
+      <tr><td class="meta-key">整理人</td><td>{{preparer}}</td><td class="meta-key">报告版本</td><td>{{report_version}}</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 一、结论摘要 ===== -->
+  <h1 id="section-1">一、结论摘要</h1>
+  <table class="kpi-table">
+    <tbody>
+      <tr>
+        <!-- 4–6 个指标：原始记录数 / 去重后对象数 / 已归档数 / 完成率 / 待复核+异常数 / 已归档金额 -->
+        <td><p class="kpi-value">{{kpi_value}}</p><p class="kpi-label">{{kpi_label}}</p></td>
+      </tr>
+    </tbody>
+  </table>
+  <table class="summary-card">
+    <tbody>
+      <tr><td>
+        <p>{{summary_paragraph_1}}（处理总量、已归档量与金额、待复核与异常数量，状态词用 .status-ok / .status-warn / .status-bad 着色）</p>
+        <p>{{summary_paragraph_2}}（历史遗留处理结果、对账结论）</p>
+      </td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 二、资料范围与处理口径 ===== -->
+  <h1 id="section-2">二、资料范围与处理口径</h1>
+  <h2>（一）输入资料</h2>
+  <table class="data-table source-table">
+    <thead><tr><th>资料</th><th>文件 / 位置</th><th class="num">数量</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><td>{{source_name}}</td><td>{{source_path}}</td><td class="num">{{source_count}}</td><td>{{source_usage}}</td></tr>
+    </tbody>
+  </table>
+  <h2>（二）处理口径</h2>
+  <ul>
+    <li><strong>{{rule_name}}</strong>：{{rule_desc}}</li>
+  </ul>
+
+  <!-- ===== 三、处理过程 ===== -->
+  <h1 id="section-3">三、处理过程</h1>
+  <table class="data-table pipeline-table">
+    <thead><tr><th>步骤</th><th class="num">输入</th><th class="num">输出</th><th class="num">剔除</th><th>说明</th></tr></thead>
+    <tbody>
+      <!-- 每步：输入 − 剔除 = 输出；末步输出 = 已归档数 + 待复核 + 异常 -->
+      <tr><td>{{step_no}}. {{step_name}}</td><td class="num">{{step_in}}</td><td class="num">{{step_out}}</td><td class="num">{{step_drop}}</td><td>{{step_note}}</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 四、归档统计 ===== -->
+  <h1 id="section-4">四、归档统计</h1>
+  <h2>（一）按{{dimension_1}}</h2>
+  <table class="data-table stats-table">
+    <thead><tr><th>{{dimension_1}}</th><th class="num">数量</th><th class="num">金额（元）</th></tr></thead>
+    <tbody>
+      <tr><td>{{category}}</td><td class="num">{{category_count}}</td><td class="num">{{category_amount}}</td></tr>
+      <tr class="sum-row"><td>合计</td><td class="num">{{total_count}}</td><td class="num">{{total_amount}}</td></tr>
+    </tbody>
+  </table>
+  <h2>（二）按{{dimension_2}}</h2>
+  <table class="data-table stats-table">
+    <thead><tr><th>{{dimension_2}}</th><th class="num">数量</th><th class="num">金额（元）</th></tr></thead>
+    <tbody>
+      <tr><td>{{period}}</td><td class="num">{{period_count}}</td><td class="num">{{period_amount}}</td></tr>
+      <tr class="sum-row"><td>合计</td><td class="num">{{total_count}}</td><td class="num">{{total_amount}}</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 五、对账核查 ===== -->
+  <h1 id="section-5">五、对账核查</h1>
+  <p>{{reconcile_basis}}（以哪份清单为基准，与哪些来源逐条核对）</p>
+  <table class="data-table reconcile-table">
+    <thead><tr><th>来源</th><th class="num">条数</th><th class="num">与基准差异</th></tr></thead>
+    <tbody>
+      <tr><td>{{reconcile_source}}</td><td class="num">{{reconcile_count}}</td><td class="num">{{reconcile_diff}}</td></tr>
+    </tbody>
+  </table>
+  <table class="data-table reconcile-table">
+    <thead><tr><th>差异类型</th><th class="num">条数</th><th>原因</th><th>处理</th></tr></thead>
+    <tbody>
+      <tr><td>{{diff_type}}</td><td class="num">{{diff_count}}</td><td>{{diff_cause}}</td><td>{{diff_action}}</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 六、待复核与异常 ===== -->
+  <h1 id="section-6">六、待复核与异常</h1>
+  <h2>（一）待人工复核</h2>
+  <table class="data-table exception-table">
+    <thead><tr><th>原因</th><th class="num">数量</th><th>建议处理人</th></tr></thead>
+    <tbody>
+      <tr><td>{{review_reason}}</td><td class="num">{{review_count}}</td><td>{{review_owner}}</td></tr>
+      <tr class="sum-row"><td>合计</td><td class="num">{{review_total}}</td><td></td></tr>
+    </tbody>
+  </table>
+  <h2>（二）异常</h2>
+  <table class="data-table exception-table">
+    <thead><tr><th>原因</th><th class="num">数量</th><th>下一步</th></tr></thead>
+    <tbody>
+      <tr><td>{{error_reason}}</td><td class="num">{{error_count}}</td><td>{{error_next}}</td></tr>
+      <tr class="sum-row"><td>合计</td><td class="num">{{error_total}}</td><td></td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 七、历史遗留处理（资料含历史失败记录时） ===== -->
+  <h1 id="section-7">七、历史失败重跑</h1>
+  <p>{{retry_intro}}</p>
+  <table class="data-table retry-table">
+    <thead><tr><th>上次失败原因</th><th class="num">条数</th><th class="num">本次归档成功</th><th class="num">转人工复核</th><th class="num">仍失败</th></tr></thead>
+    <tbody>
+      <tr><td>{{retry_reason}}</td><td class="num">{{retry_count}}</td><td class="num">{{retry_ok}}</td><td class="num">{{retry_review}}</td><td class="num">{{retry_fail}}</td></tr>
+      <tr class="sum-row"><td>合计</td><td class="num">{{retry_total}}</td><td class="num">{{retry_ok_total}}</td><td class="num">{{retry_review_total}}</td><td class="num">{{retry_fail_total}}</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 八、备注处理情况（资料含运营 / 业务备注时） ===== -->
+  <h1 id="section-8">八、备注处理情况</h1>
+  <p>{{notes_intro}}（共几条，采纳 / 部分采纳 / 未采纳各几条；下表只列需要说明的条目）</p>
+  <table class="data-table notes-table">
+    <thead><tr><th>编号</th><th>备注内容</th><th>处理结果</th></tr></thead>
+    <tbody>
+      <tr><td>{{note_id}}</td><td>{{note_content}}</td><td><span class="status-ok">{{note_result}}</span></td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 九、归档明细（节选） ===== -->
+  <h1 id="section-9">九、归档明细（节选）</h1>
+  <p class="table-note">完整明细 {{detail_total}} 条见附件《{{detail_attachment}}》。</p>
+  <table class="data-table detail-table">
+    <thead><tr><th>归档编号</th><th>日期</th><th>类型</th><th>编号 / 号码</th><th>对方</th><th class="num">金额</th><th>状态</th></tr></thead>
+    <tbody>
+      <!-- 5–10 行，覆盖每种状态至少 1 行 -->
+      <tr><td>{{archive_no}}</td><td>{{date}}</td><td>{{type}}</td><td>{{doc_no}}</td><td>{{counterparty}}</td><td class="num">{{amount}}</td><td><span class="status-ok">{{status}}</span></td></tr>
+    </tbody>
+  </table>
+
+  <!-- ===== 十、风险与建议 ===== -->
+  <h1 id="section-10">十、风险与建议</h1>
+  <ul>
+    <li><strong>{{risk_topic}}</strong>：{{risk_desc}}建议{{suggestion}}。</li>
+  </ul>
+
+  <!-- ===== 附录（不编号） ===== -->
+  <h1 id="appendix">附录</h1>
+  <h2>A. 归档目录与命名规则</h2>
+  <p class="table-note">目录：<code>{{archive_dir_rule}}</code></p>
+  <p class="table-note">文件名：<code>{{file_name_rule}}</code>，例如 <code>{{file_name_example}}</code></p>
+  <h2>B. 签核</h2>
+  <table class="signoff-table">
+    <tbody>
+      <tr><td>整理人：</td><td>复核人：</td><td>{{approver_role}}：</td></tr>
+      <tr><td>日期：</td><td>日期：</td><td>日期：</td></tr>
+    </tbody>
+  </table>
+</body>
+</html>

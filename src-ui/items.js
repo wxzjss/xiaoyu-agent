@@ -1052,17 +1052,60 @@ function splitSteerAt(prev, steerItem, at) {
 /* 【2026-11-15 主人定】同一文件重复发送 → 界面上只留最新一张卡：
  * 从后往前扫，先见到的（=最新的）留下，前面同 fkey 的旧卡直接剔除。
  * 落盘侧（server.mjs 轮末合并）已同步清旧，这里是渲染侧兜底 ——
- * 历史卡是哪个轮落盘的都无所谓，屏幕上永远只剩最后一张。 */
+ * 历史卡是哪个轮落盘的都无所谓，屏幕上永远只剩最后一张。
+ *
+ * 【2026-12-30 收窄·主人报「我发送一个消息后，以前的图片全都跑最下面来了」】
+ * 根因：这函数**无条件全局**只留最后一张。于是「新一轮直播里又发了同一张老图」
+ * （鲸模鱼这种长任务常拿同一份参考图/缩图反复重发）→ 前端把**老轮那张**删掉，
+ * 只剩新轮最底下那张 —— 看着就是「发一条消息，以前的图全沉底」。
+ * 实测鲸模鱼会话：同一张缩图路径在盘上重复出现 50+ 次，旧卡全被这一刀删没。
+ *
+ * 收窄口径（保住同轮去重、放行跨轮）：
+ *   · 新旧两张不在同一轮（任一为历史卡、或 key 的轮次段不同）→ 两张都留。
+ *     历史卡（t- 开头）互不比较、也不跟直播卡比 —— 历史里同图挂在哪个轮位
+ *     就画在哪个轮位，发送新消息一根手指都不动它。
+ *   · 同一轮之内（历史↔直播同一轮交接、或同轮连发两份）→ 照旧只留最新一张。
+ * 同轮判据：key 轮次段相同（`t-<绝对下标>` / `l-…` 直播段互认）；历史卡两两
+ * 不算同轮（每张本来就是独立轮位，去重与否都改不了它的位置）。 */
 function dedupeFileCards(items) {
   const seen = new Set();
   const seenSig = new Set();
+  const _turnTag = (it) => {
+    const k = String((it && it.key) || '');
+    if (/^l-/i.test(k)) return 'live';
+    const m = /^t-(\d+)(?:-|$)/.exec(k);
+    return m ? 't-' + m[1] : '';
+  };
+  const _sameRound = (a, b) => {
+    const ta = _turnTag(a);
+    const tb = _turnTag(b);
+    if (!ta || !tb) return false;
+    if (ta === 'live' || tb === 'live') return false;  /* 历史↔直播不算同一轮：轮次交接由 trimTurnsForLive 按下标裁，dedupe 不许靠「谁新谁旧」删历史卡 */
+    return ta === tb;                                  /* 两张历史卡：只有同一消息下标才算同轮 */
+  };
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
     if (!it || it.kind !== 'file') continue;
     const fk = String(it.fkey || it.path || '');
     /* 【2026-12-25】同一张图换了路径再发一份（内容字节相同，fsig 相同）→ 也只留最新一张 */
     const fs = String(it.fsig || '');
-    if ((fk && seen.has(fk)) || (fs && seenSig.has(fs))) { items.splice(i, 1); continue; }
+    let dup = false;
+    if (fk) {
+      for (let j = i + 1; j < items.length; j++) {
+        const o = items[j];
+        if (!o || o.kind !== 'file') continue;
+        if (String(o.fkey || o.path || '') === fk && _sameRound(it, o)) { dup = true; break; }
+      }
+    }
+    if (!dup && fs) {
+      for (let j = i + 1; j < items.length; j++) {
+        const o = items[j];
+        if (!o || o.kind !== 'file') continue;
+        const os = String(o.fsig || '');
+        if (os && os === fs && _sameRound(it, o)) { dup = true; break; }
+      }
+    }
+    if (dup) { items.splice(i, 1); continue; }
     if (fk) seen.add(fk);
     if (fs) seenSig.add(fs);
   }

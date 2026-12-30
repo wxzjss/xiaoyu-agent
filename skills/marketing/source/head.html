@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="docx-page-size" content="A4">
+<title>{{TITLE}}</title>
+<style>
+:root {
+  --c-primary: {{PRIMARY}};
+  --c-secondary: {{SECONDARY}};
+  --c-accent: {{ACCENT}};
+  --c-on-primary: {{ON_PRIMARY}};
+  --c-on-secondary: {{ON_SECONDARY}};
+  --c-on-accent: {{ON_ACCENT}};
+  --c-soft: {{SOFT}};
+  --c-muted: #646A73;
+  --c-white: #FFFFFF;
+  --color-text: #1F2329;
+  --ff-body: 微软雅黑, "Microsoft YaHei", "PingFang SC", sans-serif;
+  --ff-heading: 微软雅黑, "Microsoft YaHei", "PingFang SC", sans-serif;
+  --fs-cover-title: 40pt;
+  --fs-cover-sub: 16pt;
+  --fs-cover-kicker: 12pt;
+  --fs-display: 30pt;
+  --fs-h1: 22pt;
+  --fs-h2: 16pt;
+  --fs-h3: 13pt;
+  --fs-lead: 13pt;
+  --fs-quote: 15pt;
+  --fs-stat: 30pt;
+  --fs-card-title: 14pt;
+  --fs-cta: 16pt;
+  --fs-body: 11pt;
+  --fs-small: 9pt;
+  --lh-body: 1.7;
+}
+@page {
+  margin: 2cm 2cm 2cm 2cm;
+  {{LOGO_BOX}}{{PAGE_BOXES}}
+}
+@page cover {
+  margin: 2cm 2.5cm 2cm 2.5cm;
+  @top-left { content: none; }
+  @top-center { content: none; }
+  @bottom-center { content: none; }
+}
+section[role="cover"] { page: cover; }
+
+p { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); color: var(--color-text); text-align: left; text-indent: 0; margin: 0 0 8pt 0; }
+h1 { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: 700; color: var(--c-primary); text-align: left; margin-top: 24pt; margin-bottom: 10pt; border-bottom: 2pt solid var(--c-primary); }
+h2 { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: 700; color: var(--c-secondary); text-align: left; margin-top: 16pt; margin-bottom: 6pt; }
+h3 { font-family: var(--ff-heading); font-size: var(--fs-h3); font-weight: 700; color: var(--color-text); text-align: left; margin-top: 10pt; margin-bottom: 4pt; }
+li { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); color: var(--color-text); }
+
+.mk-cover-img { text-align: center; margin: 0; }
+.mk-cover-kicker { font-size: var(--fs-cover-kicker); font-weight: 700; color: var(--c-white); text-align: left; margin-top: 200pt; margin-bottom: 8pt; }
+.mk-cover-title { font-family: var(--ff-heading); font-size: var(--fs-cover-title); font-weight: 800; line-height: 1.2; color: var(--c-white); text-align: left; margin-top: 12pt; margin-bottom: 12pt; }
+.mk-cover-first { margin-top: 220pt; }
+.mk-cover-sub { font-size: var(--fs-cover-sub); color: var(--c-white); text-align: left; margin-bottom: 0; }
+table.mk-cover-logo { border-collapse: collapse; border: none; margin-top: 0; margin-bottom: 0; }
+.mk-cover-logo td { background: var(--c-white); padding: 6pt 9pt; border: none; vertical-align: middle; }
+.mk-cover-logo td p { text-align: left; line-height: 1; margin: 0; }
+
+.mk-display { font-family: var(--ff-heading); font-size: var(--fs-display); font-weight: 800; line-height: 1.25; color: var(--c-primary); text-align: center; margin-top: 12pt; margin-bottom: 12pt; }
+.mk-lead { font-size: var(--fs-lead); color: var(--c-muted); text-align: left; margin-bottom: 12pt; }
+.mk-hero { text-align: center; margin-top: 6pt; margin-bottom: 10pt; }
+.mk-img { text-align: center; margin-top: 4pt; margin-bottom: 4pt; }
+.mk-quote { font-size: var(--fs-quote); font-weight: 700; color: var(--c-primary); background: var(--c-soft); text-align: center; padding: 12pt; margin-top: 10pt; margin-bottom: 10pt; }
+.mk-cta { font-size: var(--fs-cta); font-weight: 700; color: var(--c-on-primary); background: var(--c-primary); text-align: center; padding: 12pt; margin-top: 14pt; margin-bottom: 10pt; }
+.mk-note { font-size: var(--fs-small); color: var(--c-muted); text-align: center; margin-bottom: 6pt; }
+.mk-tag { font-weight: 700; color: var(--c-on-accent); background: var(--c-accent); }
+.mk-em { font-weight: 700; color: var(--c-primary); }
+
+table.mk-cards { width: 100%; border-collapse: collapse; border: none; margin-top: 8pt; margin-bottom: 8pt; }
+.mk-cards td { background: var(--c-primary); padding: 14pt; border: 4pt solid var(--c-white); vertical-align: top; }
+.mk-cards td p { color: var(--c-on-primary); }
+.mk-cards td.alt { background: var(--c-secondary); }
+.mk-cards td.alt p { color: var(--c-on-secondary); }
+.mk-cards td.soft { background: var(--c-soft); }
+.mk-cards td.soft p { color: var(--color-text); }
+.mk-card-title { font-size: var(--fs-card-title); font-weight: 700; margin-bottom: 4pt; }
+
+table.mk-split { width: 100%; border-collapse: collapse; border: none; margin-top: 8pt; margin-bottom: 8pt; }
+.mk-split td { border: none; padding: 6pt; vertical-align: top; }
+
+table.mk-stats { width: 100%; border-collapse: collapse; border: none; margin-top: 8pt; margin-bottom: 8pt; }
+.mk-stats td { border: none; padding: 8pt; vertical-align: top; }
+.mk-stat { font-family: var(--ff-heading); font-size: var(--fs-stat); font-weight: 800; line-height: 40pt; color: var(--c-primary); text-align: center; margin-bottom: 0; }
+.mk-stat-label { font-size: var(--fs-small); line-height: 14pt; color: var(--c-muted); text-align: center; }
+
+table.mk-table { width: 100%; border-collapse: collapse; margin-top: 8pt; margin-bottom: 8pt; }
+.mk-table th { background: var(--c-primary); color: var(--c-on-primary); font-weight: 700; padding: 6pt; border: 0.75pt solid var(--c-primary); }
+.mk-table td { padding: 6pt; border: 0.75pt solid var(--c-soft); }
+{{EXTRA_CSS}}
+</style>
+</head>
+<body>

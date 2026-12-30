@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "diagnostics": [
+    {"code": "CHART_E_TYPE", "action": "retry", "fix": "改用支持的type和stacking组合。"},
+    {"code": "CHART_E_JSON", "action": "retry", "fix": "将data-chart改为4KB内的合法JSON，仅保留允许字段且不重复键。"},
+    {"code": "CHART_E_COLORS", "action": "retry", "fix": "使用文体色板中1至12个六位十六进制颜色。"},
+    {"code": "CHART_E_ATTR", "action": "retry", "fix": "删除图表子树中不允许的属性，包括scope、class或style。"},
+    {"code": "CHART_E_STRUCTURE", "action": "retry", "fix": "补全figcaption、thead和tbody，使用等长的纯文本数据行。"},
+    {"code": "CHART_E_MERGED_CELL", "action": "retry", "fix": "移除rowspan和colspan，按原始类别与系列展开矩形表格。"},
+    {"code": "CHART_E_EMPTY_LABEL", "action": "retry", "fix": "从来源补回缺失的类别名或系列名，不编造标签。"},
+    {"code": "CHART_E_NUMBER", "action": "retry", "fix": "数值单元格仅写ASCII纯数字，移除单位、千分位和百分号。"},
+    {"code": "CHART_E_PRECISION", "action": "retry", "fix": "仅在来源允许时四舍五入到15位有效数字，否则保留原始表格。"},
+    {"code": "CHART_E_PIE_SERIES", "action": "table", "fix": "保留普通表格，或改用能完整表达原始数据的柱图。"},
+    {"code": "CHART_E_PERCENT_DATA", "action": "table", "fix": "保留普通表格，或改普通堆积或簇状图，不能修改原始值。"},
+    {"code": "CHART_E_STACK_DATA", "action": "table", "fix": "保留普通表格，或改簇状图，不能补零或丢系列。"},
+    {"code": "CHART_E_AXIS", "action": "retry", "fix": "修正primary或secondary轴配置，确保次轴同时存在主轴系列。"},
+    {"code": "CHART_E_LIMIT", "action": "table", "fix": "保留普通表格，或按来源拆图，单图不超过32系列、1000行和10000点。"},
+    {"code": "CHART_E_SCATTER_X", "action": "retry", "fix": "从来源恢复数值X，不用样本序号或类别标签代替。"}
+  ]
+}

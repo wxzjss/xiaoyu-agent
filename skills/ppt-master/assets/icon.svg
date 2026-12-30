@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1B1F26"/>
+      <stop offset="0.55" stop-color="#101318"/>
+      <stop offset="1" stop-color="#080A0C"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="272" y1="238" x2="368" y2="290" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF8A3D"/>
+      <stop offset="1" stop-color="#FF5C1A"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FF6B2C" stop-opacity="0.26"/>
+      <stop offset="0.55" stop-color="#FF6B2C" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#FF6B2C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="screen" x1="96" y1="160" x2="416" y2="350" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EDF1F6"/>
+    </linearGradient>
+    <clipPath id="screenClip">
+      <rect x="96" y="160" width="320" height="190" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <!-- 底板 -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="1" y="1" width="510" height="510" rx="111" stroke="#2A3038" stroke-width="2"/>
+
+  <!-- 右上橙色辉光 -->
+  <circle cx="384" cy="128" r="300" fill="url(#glow)"/>
+
+  <!-- 层叠的后页，暗示「多页 deck / 可翻页」 -->
+  <rect x="132" y="140" width="300" height="186" rx="16" fill="#151A20" stroke="#333B45" stroke-width="3"/>
+  <rect x="114" y="150" width="310" height="188" rx="17" fill="#1B212A" stroke="#414B57" stroke-width="3"/>
+
+  <!-- 主演示页 -->
+  <rect x="96" y="160" width="320" height="190" rx="18" fill="url(#screen)"/>
+
+  <g clip-path="url(#screenClip)">
+    <!-- 标题条 -->
+    <rect x="124" y="188" width="142" height="20" rx="6" fill="#FF5C1A"/>
+    <!-- 正文线 -->
+    <rect x="124" y="222" width="120" height="9" rx="4.5" fill="#C3CCD8"/>
+    <rect x="124" y="241" width="88" height="9" rx="4.5" fill="#DCE3EB"/>
+    <!-- 数据柱（专业感来自「有图表」，不是纯文字） -->
+    <rect x="272" y="252" width="26" height="38" rx="5" fill="#C3CCD8"/>
+    <rect x="306" y="224" width="26" height="66" rx="5" fill="url(#bar)"/>
+    <rect x="340" y="240" width="26" height="50" rx="5" fill="#FFB184"/>
+    <!-- 底部基线 -->
+    <rect x="124" y="298" width="242" height="4" rx="2" fill="#E3E9F0"/>
+  </g>
+
+  <!-- 翻页指示：当前位置是橙色 -->
+  <circle cx="238" cy="386" r="6" fill="#FF5C1A"/>
+  <circle cx="264" cy="386" r="6" fill="#4A535F"/>
+  <circle cx="290" cy="386" r="6" fill="#4A535F"/>
+
+  <!-- 右侧向右箭头，暗示「推进 / 翻页」 -->
+  <path d="M330 386 L346 386 M340 379 L347 386 L340 393" stroke="#6C7783" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

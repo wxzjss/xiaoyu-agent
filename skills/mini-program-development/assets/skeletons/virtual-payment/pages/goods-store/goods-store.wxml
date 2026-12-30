@@ -1,0 +1,27 @@
+<view class="store">
+    <view wx:if="{{viewState === 'loading'}}" class="store__state">加载中…</view>
+
+    <view wx:elif="{{viewState === 'error'}}" class="store__state">
+        <text>{{errorMessage}}</text>
+        <button class="store__retry" bindtap="onRetry">重试</button>
+    </view>
+
+    <view wx:elif="{{viewState === 'empty'}}" class="store__state">暂无可购买的道具</view>
+
+    <view wx:else class="store__list">
+        <view class="store__item" wx:for="{{goods}}" wx:key="id">
+            <view class="store__head">
+                <text class="store__name">{{item.name}}</text>
+                <text class="store__price">{{item.priceText}}</text>
+            </view>
+            <text class="store__desc" wx:if="{{item.description}}">{{item.description}}</text>
+            <button
+                class="store__buy"
+                data-id="{{item.id}}"
+                loading="{{buyingId === item.id}}"
+                disabled="{{!item.published || buyingId > 0}}"
+                bindtap="onBuy"
+            >{{!item.published ? '暂不可购买' : '购买'}}</button>
+        </view>
+    </view>
+</view>

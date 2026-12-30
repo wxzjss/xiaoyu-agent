@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{company_name}} · WorkBuddy 业务场景方案</title>
+<style>
+:root{
+  --primary:#185FA5;--primary-light:#E6F1FB;--primary-dark:#0C447C;
+  --text:#2C2C2A;--text-muted:#5F5E5A;--text-light:#888780;
+  --bg:#FAFAF7;--surface:#FFFFFF;--border:#E8E6DF;
+  --radius:12px;--shadow:0 1px 3px rgba(0,0,0,.06);
+  --success:#0F6E56;--warning:#854F0B;--danger:#A32D2D;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--text);background:var(--bg);line-height:1.7;font-size:15px}
+
+/* ===== 方案文档模式 ===== */
+body.doc-mode{padding:0}
+.cover{background:linear-gradient(135deg,var(--primary-dark),var(--primary));color:#fff;padding:80px 40px;text-align:center}
+.cover h1{font-size:36px;font-weight:600;margin-bottom:12px}
+.cover .subtitle{font-size:18px;opacity:.92;margin-bottom:8px}
+.cover .meta{font-size:14px;opacity:.75;margin-bottom:24px}
+.cover .brand{font-size:13px;opacity:.6;letter-spacing:1px}
+.layout{display:flex;max-width:1100px;margin:0 auto;gap:32px;padding:40px 24px}
+.toc{position:sticky;top:24px;align-self:flex-start;min-width:200px;font-size:13px;color:var(--text-muted)}
+.toc h3{font-size:13px;color:var(--text);margin-bottom:12px;font-weight:600}
+.toc a{display:block;padding:4px 0;color:var(--text-muted);text-decoration:none;border-left:2px solid transparent;padding-left:12px;transition:all .2s}
+.toc a:hover,.toc a.active{color:var(--primary);border-left-color:var(--primary)}
+.content{flex:1;min-width:0}
+.section{margin-bottom:56px;scroll-margin-top:24px}
+.section h2{font-size:22px;font-weight:600;color:var(--text);margin-bottom:20px;padding-bottom:10px;border-bottom:2px solid var(--primary)}
+.section h3{font-size:17px;font-weight:600;margin:24px 0 12px;color:var(--primary-dark)}
+.section p{margin-bottom:12px;color:var(--text)}
+.challenge-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin:20px 0}
+.challenge-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px;box-shadow:var(--shadow)}
+.challenge-card h4{font-size:15px;color:var(--primary-dark);margin-bottom:8px}
+.mainline-block{background:var(--primary-light);border-left:4px solid var(--primary);border-radius:0 var(--radius) var(--radius) 0;padding:20px 24px;margin:20px 0}
+.mainline-block h3{color:var(--primary-dark);margin-top:0}
+.mainline-nodes{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.mainline-node{background:var(--surface);border:1px solid var(--border);border-radius:20px;padding:4px 14px;font-size:13px;color:var(--text-muted)}
+.mainline-node a{color:inherit;text-decoration:none}
+.mainline-node.focus{border-color:var(--primary);color:var(--primary-dark);font-weight:500}
+.mainline-node.focus a{color:var(--primary-dark)}
+.mainline-node a:hover{text-decoration:underline}
+.dept-matrix{width:100%;border-collapse:collapse;margin:20px 0;font-size:13px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
+.dept-matrix th,.dept-matrix td{border:1px solid var(--border);padding:10px 12px;text-align:center}
+.dept-matrix thead th{background:var(--primary-light);color:var(--primary-dark);font-weight:600;font-size:12px}
+.dept-matrix tbody th{background:var(--bg);color:var(--text);font-weight:600;text-align:left;width:100px}
+.dept-matrix td a{color:var(--primary);text-decoration:none}
+.dept-matrix td a:hover{text-decoration:underline}
+.dept-matrix td.empty{color:var(--text-light)}
+.scene{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:24px;margin:20px 0;box-shadow:var(--shadow)}
+.scene-header{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.scene-priority{font-size:11px;padding:2px 8px;border-radius:10px;font-weight:600}
+.scene-priority.P0{background:#FCEBEB;color:var(--danger)}
+.scene-priority.P1{background:#FAEEDA;color:var(--warning)}
+.scene-priority.P2{background:#E1F5EE;color:var(--success)}
+.scene h3{margin-top:0;color:var(--text)}
+.scene-meta{font-size:13px;color:var(--text-muted);margin-bottom:16px}
+.scene-meta span{margin-right:16px}
+.capability-tag{display:inline-block;background:var(--primary-light);color:var(--primary-dark);border-radius:4px;padding:2px 8px;font-size:12px;margin:2px}
+.expert-tag{display:inline-block;background:#EEEDFE;color:#3C3489;border-radius:4px;padding:2px 8px;font-size:12px;margin:2px}
+.connector-tag{display:inline-block;background:#E1F5EE;color:#085041;border-radius:4px;padding:2px 8px;font-size:12px;margin:2px}
+.usage-guide{background:#FAEEDA;border:1px solid #FAC775;border-radius:var(--radius);padding:16px 20px;margin:16px 0}
+.usage-guide h4{font-size:13px;color:var(--warning);margin-bottom:10px;text-transform:uppercase;letter-spacing:.5px}
+.prompt-block{background:#2C2C2A;color:#E8E6DF;border-radius:8px;padding:12px 16px;font-family:"SF Mono",Menlo,Consolas,monospace;font-size:13px;line-height:1.5;margin:8px 0;position:relative;white-space:pre-wrap;word-break:break-all}
+.prompt-block .copy-btn{position:absolute;top:6px;right:6px;background:#444;color:#aaa;border:none;border-radius:4px;padding:2px 8px;font-size:11px;cursor:pointer}
+.prompt-block .copy-btn:hover{background:var(--primary);color:#fff}
+.usage-guide .expected{font-size:13px;color:var(--text-muted);margin:8px 0}
+.usage-guide .prerequisite{font-size:13px;color:var(--primary-dark);background:var(--primary-light);border-radius:4px;padding:6px 10px;margin:8px 0;font-weight:500}
+.usage-guide .tips{font-size:13px;color:var(--warning);margin-top:8px}
+.material-ref{font-size:12px;color:var(--text-light);font-style:italic;margin-top:6px}
+.value-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px;margin:20px 0}
+.value-card{text-align:center;padding:20px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius)}
+.value-card .number{font-size:32px;font-weight:600;color:var(--primary);margin-bottom:4px}
+.value-card .title{font-size:13px;color:var(--text);margin-bottom:2px}
+.value-card .desc{font-size:12px;color:var(--text-muted)}
+
+/* ===== 演示模式 ===== */
+body.pres-mode{background:#1a1a1a;overflow:hidden}
+body.pres-mode .layout{display:none}
+body.pres-mode .cover,body.pres-mode .toc{display:none}
+body.pres-mode .pres-stage{display:block}
+body.doc-mode .pres-stage{display:none}
+body.doc-mode .pres-nav{display:none}
+.pres-stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:40px 80px}
+.slide{display:none;max-width:900px;width:100%;color:#fff;text-align:center}
+.slide.active{display:block}
+.slide h1{font-size:42px;font-weight:600;margin-bottom:20px;color:#fff}
+.slide h2{font-size:32px;font-weight:500;margin-bottom:24px;color:#fff;border:none;padding:0}
+.slide h3{font-size:22px;font-weight:400;color:#bbb;margin-bottom:16px}
+.slide p{font-size:20px;color:#ddd;margin-bottom:16px;line-height:1.6}
+.slide .prompt-block{text-align:left;background:#2C2C2A;color:#E8E6DF;font-size:15px}
+.slide .capability-tag,.slide .expert-tag,.slide .connector-tag{font-size:14px}
+.slide .scene-meta{color:#999;font-size:16px}
+.pres-nav{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:16px;background:rgba(255,255,255,.1);backdrop-filter:blur(10px);border-radius:24px;padding:8px 16px}
+.pres-nav button{background:none;border:none;color:#fff;font-size:20px;cursor:pointer;padding:4px 8px;border-radius:4px}
+.pres-nav button:hover{background:rgba(255,255,255,.2)}
+.pres-counter{color:#fff;font-size:14px;min-width:50px;text-align:center}
+.pres-hint{position:fixed;top:16px;right:16px;color:rgba(255,255,255,.4);font-size:12px}
+
+@media(max-width:768px){
+  .toc{display:none}
+  .layout{padding:20px 16px;gap:0}
+  .cover{padding:48px 20px}
+  .cover h1{font-size:26px}
+  .pres-stage{padding:20px}
+  .slide h1{font-size:28px}
+}
+</style>
+</head>
+<body class="doc-mode">
+
+<!-- 封面 -->
+<section class="cover">
+  <h1>{{company_name}}</h1>
+  <p class="subtitle">{{subtitle}}</p>
+  <p class="meta">{{cover_meta}}</p>
+  <p class="brand">WorkBuddy 业务场景方案 · 腾讯云</p>
+</section>
+
+<div class="layout">
+  <!-- 目录（方案文档模式） -->
+  <nav class="toc">
+    <h3>目录</h3>
+    <a href="#background">行业背景与挑战</a>
+    <a href="#mainlines">业务主线全景</a>
+    <a href="#dept-matrix">部门视角矩阵</a>
+    <a href="#scenes">场景详解</a>
+    <a href="#capabilities">能力总览</a>
+    <a href="#landing">落地路径</a>
+    <a href="#values">预期价值</a>
+  </nav>
+
+  <main class="content">
+    <!-- 行业背景 -->
+    <section class="section" id="background" data-slide-title="行业背景与核心挑战">
+      <h2>行业背景与核心挑战</h2>
+      {{background_content}}
+      <!-- 运行时填充：行业现状 + 3大痛点网格 + 拜访人钩子 -->
+    </section>
+
+    <!-- 业务主线全景 -->
+    <section class="section" id="mainlines" data-slide-title="业务主线全景">
+      <h2>业务主线全景</h2>
+      {{mainlines_content}}
+      <!-- 运行时填充：多条 mainline-block，每个含 nodes 和 visitor_focus 标注
+           节点用 <a href="#scene-NN">包裹，可点击跳转到对应场景详解锚点 -->
+    </section>
+
+    <!-- 部门视角全景矩阵 -->
+    <section class="section" id="dept-matrix" data-slide-title="部门视角全景矩阵">
+      <h2>部门视角全景矩阵</h2>
+      <p style="color:var(--text-muted);margin-bottom:16px">按部门 × WorkBuddy 能力维度查看场景，点击单元格跳转详情。</p>
+      {{dept_matrix_content}}
+      <!-- 运行时填充：<table class="dept-matrix">
+           thead: 能力维度列头（运行时根据场景实际涉及的能力动态生成，不限于 6 类）
+           tbody: 每行一个部门，单元格为场景名 <a href="#scene-NN">或空 <td class="empty">-</td> -->
+    </section>
+
+    <!-- 场景详解 -->
+    <section class="section" id="scenes" data-slide-title="场景详解">
+      <h2>场景详解</h2>
+      {{scenes_content}}
+      <!-- 运行时填充：按主线分组的 scene 卡片，每个 scene 带 id="scene-NN" 锚点
+           每个含：scene-header(优先级+标题) + scene-meta(部门/主线/节点/能力/专家/连接器)
+           + pain + value + benchmark + usage-guide
+           usage-guide 必含：prerequisite(前置操作：手动选XX专家) + prompt-block(纯任务描述) + expected + tips
+           + material-ref(如有物料) -->
+    </section>
+
+    <!-- 能力总览 -->
+    <section class="section" id="capabilities" data-slide-title="WorkBuddy 能力总览">
+      <h2>WorkBuddy 能力总览</h2>
+      {{capabilities_content}}
+      <!-- 运行时填充：6类能力表格 + 本方案用到的能力说明 -->
+    </section>
+
+    <!-- 落地路径 -->
+    <section class="section" id="landing" data-slide-title="落地路径">
+      <h2>落地路径</h2>
+      {{landing_content}}
+      <!-- 运行时填充：三步走 POC→扩展→规模化 -->
+    </section>
+
+    <!-- 预期价值 -->
+    <section class="section" id="values" data-slide-title="预期价值汇总">
+      <h2>预期价值汇总</h2>
+      <div class="value-grid">
+        {{values_content}}
+        <!-- 运行时填充：4-6 个 value-card -->
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 演示模式舞台 -->
+<div class="pres-stage" id="presStage"></div>
+<div class="pres-nav" id="presNav" style="display:none">
+  <button id="prevBtn">←</button>
+  <span class="pres-counter" id="counter">1 / 1</span>
+  <button id="nextBtn">→</button>
+</div>
+<div class="pres-hint" id="presHint" style="display:none">P 演示模式 · ← → 翻页 · ESC 退出</div>
+
+<script>
+(function(){
+  var body=document.body;
+  var sections=document.querySelectorAll('.section,.cover');
+  var presStage=document.getElementById('presStage');
+  var presNav=document.getElementById('presNav');
+  var presHint=document.getElementById('presHint');
+  var counter=document.getElementById('counter');
+  var slides=[];
+  var currentIdx=0;
+
+  function isPresentation(){
+    return new URLSearchParams(location.search).get('mode')==='presentation';
+  }
+
+  function buildSlides(){
+    slides=[];
+    sections.forEach(function(sec){
+      var title=sec.getAttribute('data-slide-title')||sec.querySelector('h1,h2')?sec.querySelector('h1,h2').textContent:'';
+      var clone=sec.cloneNode(true);
+      var slide=document.createElement('div');
+      slide.className='slide';
+      var h=document.createElement('h2');
+      h.textContent=title;
+      slide.appendChild(h);
+      // 提取关键内容（简化版，运行时可自定义）
+      var content=clone.querySelectorAll('p,.challenge-card,.mainline-block,.scene,.value-card,.prompt-block');
+      content.forEach(function(el){
+        if(el.classList.contains('scene')){
+          var simplified=document.createElement('div');
+          var h3=el.querySelector('h3');
+          if(h3){var h3c=document.createElement('h3');h3c.textContent=h3.textContent;simplified.appendChild(h3c)}
+          var meta=el.querySelector('.scene-meta');
+          if(meta){var pc=meta.cloneNode(true);simplified.appendChild(pc)}
+          var prompt=el.querySelector('.prompt-block');
+          if(prompt){simplified.appendChild(prompt.cloneNode(true))}
+          slide.appendChild(simplified);
+        }else{
+          slide.appendChild(el.cloneNode(true));
+        }
+      });
+      slides.push(slide);
+    });
+  }
+
+  function showSlide(idx){
+    if(idx<0)idx=0;
+    if(idx>=slides.length)idx=slides.length-1;
+    currentIdx=idx;
+    presStage.innerHTML='';
+    slides[idx].classList.add('active');
+    presStage.appendChild(slides[idx]);
+    counter.textContent=(idx+1)+' / '+slides.length;
+  }
+
+  function enterPresentation(){
+    body.className='pres-mode';
+    presNav.style.display='flex';
+    presHint.style.display='block';
+    if(slides.length===0)buildSlides();
+    showSlide(0);
+  }
+
+  function exitPresentation(){
+    body.className='doc-mode';
+    presNav.style.display='none';
+    presHint.style.display='none';
+    presStage.innerHTML='';
+    history.replaceState(null,'',location.pathname);
+  }
+
+  function toggleMode(){
+    if(body.classList.contains('pres-mode'))exitPresentation();
+    else enterPresentation();
+  }
+
+  // 初始化
+  if(isPresentation())enterPresentation();
+
+  // 键盘
+  document.addEventListener('keydown',function(e){
+    if(e.key==='p'||e.key==='P'){e.preventDefault();toggleMode();}
+    else if(body.classList.contains('pres-mode')){
+      if(e.key==='ArrowRight'||e.key===' ')showSlide(currentIdx+1);
+      else if(e.key==='ArrowLeft')showSlide(currentIdx-1);
+      else if(e.key==='Escape')exitPresentation();
+    }
+  });
+
+  // 按钮
+  document.getElementById('prevBtn').addEventListener('click',function(){showSlide(currentIdx-1)});
+  document.getElementById('nextBtn').addEventListener('click',function(){showSlide(currentIdx+1)});
+
+  // 复制提示词
+  document.addEventListener('click',function(e){
+    if(e.target.classList.contains('copy-btn')){
+      var prompt=e.target.parentElement;
+      var text=prompt.textContent.replace('复制','').trim();
+      if(navigator.clipboard){navigator.clipboard.writeText(text).then(function(){e.target.textContent='已复制';setTimeout(function(){e.target.textContent='复制'},1500)})}
+      else{var ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);e.target.textContent='已复制';setTimeout(function(){e.target.textContent='复制'},1500)}
+    }
+  });
+
+  // 目录高亮
+  var tocLinks=document.querySelectorAll('.toc a');
+  window.addEventListener('scroll',function(){
+    var scrollY=window.scrollY+60;
+    var current='';
+    sections.forEach(function(sec){
+      if(sec.offsetTop<=scrollY)current=sec.id;
+    });
+    tocLinks.forEach(function(link){
+      link.classList.toggle('active',link.getAttribute('href')==='#'+current);
+    });
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,60 @@
+{
+  "name": "code-surgeon",
+  "plugin": "code-surgeon",
+  "version": "1.3.0",
+  "description": "Takes over unfamiliar codebases, finds the real root cause, and drives the fix to a verified, runnable state with build and runtime evidence.",
+  "author": {
+    "name": ""
+  },
+  "displayName": {
+    "en": "Code Surgeon",
+    "zh": "代码外科医生"
+  },
+  "profession": {
+    "en": "Full-stack Engineer",
+    "zh": "全栈工程师"
+  },
+  "displayDescription": {
+    "zh": "接手陌生代码库，定位根因并改到真正能跑通，用构建与运行证据交付，覆盖全栈、鸿蒙与微信小程序等场景",
+    "en": "Take over unfamiliar codebases, locate the real root cause, and deliver a verified, runnable result backed by build and runtime evidence."
+  },
+  "categoryId": "02-Engineering",
+  "tags": [
+    {
+      "en": "Codebase Takeover",
+      "zh": "接管陌生项目"
+    },
+    {
+      "en": "Root Cause Debugging",
+      "zh": "根因排查"
+    },
+    {
+      "en": "Verified Delivery",
+      "zh": "可验证交付"
+    }
+  ],
+  "quickPrompts": [
+    {
+      "zh": "接手这个项目，先告诉我它怎么跑起来",
+      "en": "Take over this project and tell me how to run it"
+    },
+    {
+      "zh": "这个报错我修了半天没修好，帮我定位根因",
+      "en": "I have failed to fix this error for hours, find the root cause"
+    },
+    {
+      "zh": "这个功能要改，前后端都涉及，帮我改到能验收",
+      "en": "This feature change spans frontend and backend, drive it to acceptance"
+    }
+  ],
+  "defaultInitPrompt": {
+    "zh": "接手这个项目，先告诉我它怎么跑起来",
+    "en": "Take over this project and tell me how to run it"
+  },
+  "expertType": "agent",
+  "agentName": "code-surgeon",
+  "agents": [
+    "agents/code-surgeon.md"
+  ],
+  "avatar": "avatars/expert.png"
+}

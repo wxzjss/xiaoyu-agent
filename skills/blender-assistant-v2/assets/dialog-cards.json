@@ -1,0 +1,113 @@
+{
+  "answer": {
+    "kind": "answer",
+    "title": "印刷为什么要留出血？",
+    "description": "出血是裁切线外预留的画面，用来避免成品边缘出现白边。\n\n背景图要延伸至出血边缘，文字和标志则留在安全区内。出血尺寸以印厂提供的刀版为准。"
+  },
+  "action_menu": {
+    "kind": "action_menu",
+    "title": "这次想先做哪一步？",
+    "options": [
+      "安排内容",
+      "撰写文案",
+      "校对初稿"
+    ]
+  },
+  "single_select": {
+    "kind": "single_select",
+    "title": "画册主要给谁看？",
+    "options": [
+      "首次到店的顾客",
+      "合作伙伴",
+      "媒体编辑"
+    ]
+  },
+  "multi_select": {
+    "kind": "multi_select",
+    "title": "哪些内容需要保留？",
+    "options": [
+      "品牌故事",
+      "产品系列",
+      "合作案例",
+      "联系方式"
+    ]
+  },
+  "form": {
+    "kind": "form",
+    "title": "确认画册用途",
+    "description": "选择使用场景，我会据此安排版式和文案。",
+    "fields": [
+      {
+        "id": "use",
+        "type": "radio",
+        "label": "使用场景",
+        "options": [
+          "现场派发",
+          "线上阅读"
+        ]
+      },
+      {
+        "type": "select",
+        "label": "成品规格",
+        "options_from": "use",
+        "options": {
+          "现场派发": [
+            "A4 竖版",
+            "A5 竖版"
+          ],
+          "线上阅读": [
+            "手机长页",
+            "横屏演示"
+          ]
+        }
+      },
+      {
+        "type": "number",
+        "label": "印刷份数",
+        "min": 1,
+        "show_if": {
+          "use": "现场派发"
+        }
+      },
+      {
+        "type": "textarea",
+        "label": "其他要求",
+        "required": false,
+        "placeholder": "可以写下希望保留的内容"
+      }
+    ]
+  },
+  "confirmation": {
+    "kind": "confirmation",
+    "title": "是否采用这份内容安排？",
+    "description": "先展示主打产品，再用真实案例说明应用场景，最后放合作方式。"
+  },
+  "progress": {
+    "kind": "progress",
+    "title": "校对进度",
+    "facts": {
+      "已检查": "第 1 至 3 页",
+      "待检查": "封底联系方式"
+    }
+  },
+  "result": {
+    "kind": "result",
+    "title": "校对结果",
+    "facts": {
+      "统一用词": "将三处“门市”统一为“门店”",
+      "保留原文": "品牌名称和产品型号"
+    }
+  },
+  "error": {
+    "kind": "error",
+    "title": "附件无法读取",
+    "description": "当前文件缺少最后一页。已整理的前三页仍可使用。"
+  },
+  "write": {
+    "kind": "write",
+    "title": "写下封面文案",
+    "description": "可以直接修改这份初稿，也可以换成自己的文字。",
+    "draft": "山风入室，松影落在茶席上。\n在山水之间，住进一段慢时光。",
+    "placeholder": "写下希望印在封面上的文字"
+  }
+}

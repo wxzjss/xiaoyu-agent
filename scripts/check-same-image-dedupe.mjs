@@ -130,27 +130,34 @@ try {
   assert.equal(reopened.filter((item) => item.kind === 'file').length, 1, '历史回读只有一张卡');
   console.log('通过：落盘与历史回读');
 
-  // ④ 前端合并兜底：历史旧卡（另一条路径/key，但 fsig 相同）与直播新卡同时在 → 只剩最新
+  // ④ 前端合并兜底：上一轮历史卡（另一条路径/key，但 fsig 相同）与新一轮直播卡同时在
+  //    【2026-12-30 收窄】跨轮同图两张都留 —— 老轮原位、新轮在底。
+  //    旧断言「只剩最新一张」正是主人报的发送后沉底元凶，已同步改口径。
   const snap = {
     sid: id,
-    turns: [{
-      key: 't-1', role: 'assistant', text: '画好了', out: [{
-        path: fileA, name: '图.png', size: SAME.length, kind: 'image', key: 'old-key-a', sig: 'sig-same',
-      }], at: 1,
-    }],
+    turns: [
+      { role: 'user', text: '上一轮问题', rewindId: 0 },
+      {
+        role: 'assistant', text: '画好了', rewindId: 1, out: [{
+          path: fileA, name: '图.png', size: SAME.length, kind: 'image', key: 'old-key-a', sig: 'sig-same',
+        }], at: 1,
+      },
+      { role: 'user', text: '下一轮问题', rewindId: 2 },
+    ],
     live: {
       running: true,
       startedAt: 2,
       items: [{ k: 'file', fkey: 'new-key-b', fsig: 'sig-same', name: '图-副本.png', size: SAME.length, kind: 'image', path: fileB, dir: 'out' }],
     },
-    pendingUser: null,
+    pendingUser: [{ id: 'p-same-img', text: '下一轮问题', pushLen: 3 }],
     notes: [],
     windowStart: 0,
   };
   const merged = buildMerged(snap).items.filter((item) => item.kind === 'file');
-  assert.equal(merged.length, 1, '历史与直播同内容卡只留一张');
-  assert.equal(merged[0].path, fileB, '留下的是最新那张');
-  console.log('通过：历史 + 直播同内容合并');
+  assert.equal(merged.length, 2, '跨轮同内容两张都留（老轮原位、新轮在底）');
+  assert.equal(merged[0].path, fileA, '老轮那张原位不动');
+  assert.equal(merged[1].path, fileB, '新轮那张是最新那张');
+  console.log('通过：历史 + 直播同内容合并（跨轮不藏）');
 } catch (error) {
   failure = true;
   console.error(error);

@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="docx-page-size" content="A4">
+<title>{{TITLE}}</title>
+<style>
+:root {
+  --fs-cover-title: 22pt;
+  --fs-cover-subject: 15pt;
+  --fs-cover-category: 10.5pt;
+  --fs-cover-org: 12pt;
+  --fs-cover-rating: 13pt;
+  --fs-section-header: 13pt;
+  --fs-h2: 11pt;
+  --fs-h3: 9.5pt;
+  --fs-body: 9pt;
+  --fs-small: 8pt;
+  --fs-tiny: 7pt;
+  --ff-heading: 黑体, SimHei, sans-serif;
+  --ff-body: 宋体, SimSun, serif;
+  --ff-mono: Arial, Helvetica, sans-serif;
+  --lh-body: 1.5;
+  --c-primary: {{PRIMARY}};
+  --c-secondary: {{SECONDARY}};
+  --c-soft: {{SOFT}};
+  --c-on-primary: {{ON_PRIMARY}};
+  --color-text: #1A1A1A;
+  --c-muted: #666666;
+  --c-border: #C9C9C9;
+  --c-white: #FFFFFF;
+  --c-up: {{UP}};
+  --c-down: {{DOWN}};
+  --c-rating-buy: #C62828;
+  --c-rating-hold: #B26A00;
+  --c-rating-neutral: #555555;
+  --c-rating-sell: #1E7B4A;
+  --page-content-width: 16.6cm;
+}
+@page {
+  margin: 2.2cm 2.2cm 2.0cm 2.2cm;{{PAGE_BOXES}}
+}
+@page cover {
+  margin: 2.2cm 2.2cm 2.0cm 2.2cm;
+  @top-center { content: none; }
+  @bottom-center { content: none; }
+}
+section[role="cover"] { page: cover; }
+body { max-width: var(--page-content-width); margin-left: auto; margin-right: auto; }
+
+p { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); color: var(--color-text); text-align: justify; text-indent: 0; margin: 0 0 6pt 0; }
+h1 { font-family: var(--ff-heading); font-size: var(--fs-section-header); font-weight: 700; text-align: left; text-indent: 0; margin-top: 16pt; margin-bottom: 8pt; }
+h2 { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: 700; color: var(--c-primary); text-align: left; text-indent: 0; margin-top: 10pt; margin-bottom: 5pt; }
+h3 { font-family: var(--ff-heading); font-size: var(--fs-h3); font-weight: 700; color: var(--color-text); text-align: left; text-indent: 0; margin-top: 8pt; margin-bottom: 4pt; }
+ul, ol { margin: 0 0 6pt 0; padding-left: 18pt; }
+li { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); color: var(--color-text); text-align: justify; margin-bottom: 3pt; }
+
+/* ── 封面：品牌区 → 核心区 → 数据区 → 元信息区 ── */
+.cover-brand { border-bottom: 1.5pt solid var(--c-primary); padding-bottom: 5pt; margin-top: 26pt; }
+.cover-org { font-family: var(--ff-heading); font-size: var(--fs-cover-org); font-weight: 700; color: var(--c-primary); text-align: left; text-indent: 0; letter-spacing: 1pt; margin-bottom: 2pt; }
+.cover-doctype { font-family: var(--ff-heading); font-size: var(--fs-small); font-weight: 700; color: var(--c-primary); text-align: left; text-indent: 0; letter-spacing: 3pt; margin-bottom: 0; }
+.cover-core { margin-top: 20pt; }
+.cover-category { font-family: var(--ff-heading); font-size: var(--fs-cover-category); color: var(--c-muted); text-align: left; text-indent: 0; margin-bottom: 6pt; }
+.cover-subject { font-family: var(--ff-heading); font-size: var(--fs-cover-subject); font-weight: 700; color: var(--color-text); text-align: left; text-indent: 0; margin-bottom: 4pt; }
+.cover-period { font-family: var(--ff-heading); font-size: var(--fs-cover-category); font-weight: 700; color: var(--c-secondary); text-align: left; text-indent: 0; margin-bottom: 4pt; }
+.cover-rating { font-family: var(--ff-heading); font-size: var(--fs-cover-rating); font-weight: 700; text-align: left; text-indent: 0; margin-bottom: 12pt; }
+.cover-title { font-family: var(--ff-heading); font-size: var(--fs-cover-title); font-weight: 700; line-height: 1.3; color: var(--c-primary); text-align: center; text-indent: 0; margin-top: 10pt; margin-bottom: 20pt; }
+.cover-data { margin-bottom: 8pt; }
+.cover-meta { border-top: 0.75pt solid var(--c-border); padding-top: 6pt; margin-top: 14pt; }
+.cover-meta p { font-size: var(--fs-small); color: var(--c-muted); text-align: left; text-indent: 0; margin-bottom: 2pt; }
+.cover-meta .cover-analyst { font-weight: 700; color: var(--color-text); }
+.cover-notice { font-size: var(--fs-tiny); color: var(--c-muted); text-align: left; text-indent: 0; margin-top: 6pt; }
+
+/* ── 评级语义色（A 股惯例：看好为红、看淡为绿；与涨跌色相互独立） ── */
+.rating-buy { color: var(--c-rating-buy); }
+.rating-hold { color: var(--c-rating-hold); }
+.rating-neutral { color: var(--c-rating-neutral); }
+.rating-sell { color: var(--c-rating-sell); }
+.stock-up { color: var(--c-up); font-weight: 700; }
+.stock-down { color: var(--c-down); font-weight: 700; }
+
+/* ── 目录 ── */
+.toc-title { font-family: var(--ff-heading); font-size: var(--fs-section-header); font-weight: 700; color: var(--c-primary); text-align: center; text-indent: 0; margin-top: 12pt; margin-bottom: 14pt; }
+.toc-list, .toc-list ol, .toc-list ul { list-style: none; padding-left: 0; margin: 0; }
+.toc-list li { font-family: var(--ff-body); font-size: var(--fs-body); text-align: left; margin-bottom: 4pt; }
+.toc-list ol li { font-size: var(--fs-small); padding-left: 16pt; margin-bottom: 2pt; }
+
+/* ── 正文 ── */
+.section-header { background: var(--c-primary); color: var(--c-on-primary); font-size: var(--fs-section-header); padding: 4pt 8pt; margin-top: 16pt; margin-bottom: 8pt; }
+
+/* ── 多段落底纹卡片（核心观点 / 风险提示）── */
+table.abstract-card { width: 100%; border-collapse: collapse; margin-top: 6pt; margin-bottom: 10pt; }
+.abstract-card td { background: var(--c-soft); border-left: 3pt solid var(--c-primary); padding: 8pt 10pt; }
+.abstract-card .card-title { font-family: var(--ff-heading); font-size: var(--fs-h3); font-weight: 700; color: var(--c-primary); text-align: left; text-indent: 0; margin-bottom: 5pt; }
+
+/* ── 三线表（表头上下线 + 末行下线，无竖线无斑马纹） ── */
+table.three-line-table { width: 100%; border-collapse: collapse; margin-top: 4pt; margin-bottom: 4pt; font-size: var(--fs-small); }
+.three-line-table th { font-family: var(--ff-heading); font-size: var(--fs-small); font-weight: 700; color: var(--color-text); text-align: center; padding: 3pt 4pt; border-top: 1.5pt solid var(--color-text); border-bottom: 0.75pt solid var(--color-text); }
+.three-line-table td { font-family: var(--ff-body); font-size: var(--fs-small); color: var(--color-text); text-align: center; padding: 2.5pt 4pt; border: none; }
+.three-line-table .td-num { text-align: right; font-family: var(--ff-mono); }
+.three-line-table .td-left { text-align: left; }
+.three-line-table .td-last { border-bottom: 1.5pt solid var(--color-text); }
+.three-line-table .estimated { font-style: italic; color: var(--c-muted); }
+.table-caption { font-family: var(--ff-heading); font-size: var(--fs-small); font-weight: 700; text-align: center; text-indent: 0; margin-top: 6pt; margin-bottom: 2pt; }
+.data-source { font-size: var(--fs-tiny); color: var(--c-muted); text-align: left; text-indent: 0; margin-top: 2pt; margin-bottom: 8pt; }
+
+/* ── 封面核心指标表 / 区间表现表（与三线表同风格） ── */
+table.metrics-table { width: 100%; border-collapse: collapse; font-size: var(--fs-small); margin-bottom: 8pt; }
+.metrics-table th { font-family: var(--ff-heading); font-size: var(--fs-small); font-weight: 700; text-align: left; padding: 3pt 4pt; border-top: 1.5pt solid var(--color-text); border-bottom: 0.75pt solid var(--color-text); }
+.metrics-table td { font-family: var(--ff-body); font-size: var(--fs-small); padding: 2.5pt 4pt; text-align: left; border: none; }
+.metrics-table .m-label { color: var(--c-muted); }
+.metrics-table .m-value { font-family: var(--ff-mono); font-weight: 700; }
+table.perf-table { width: 100%; border-collapse: collapse; font-size: var(--fs-small); }
+.perf-table th { font-family: var(--ff-heading); font-size: var(--fs-small); font-weight: 700; text-align: right; padding: 3pt 4pt; border-top: 1.5pt solid var(--color-text); border-bottom: 0.75pt solid var(--color-text); }
+.perf-table td { font-family: var(--ff-mono); font-size: var(--fs-small); text-align: right; padding: 2.5pt 4pt; border: none; }
+.perf-table th:first-child, .perf-table td:first-child { text-align: left; font-family: var(--ff-body); }
+.perf-table .td-last { border-bottom: 1.5pt solid var(--color-text); }
+
+/* ── 图 ── */
+.figure-img { text-align: center; text-indent: 0; margin-top: 6pt; margin-bottom: 2pt; }
+.figure-caption { font-family: var(--ff-heading); font-size: var(--fs-small); font-weight: 700; text-align: center; text-indent: 0; margin-bottom: 2pt; }
+.figure-note { font-size: var(--fs-tiny); color: var(--c-muted); text-align: left; text-indent: 0; margin-bottom: 8pt; }
+
+/* ── 法定要素：投资评级说明 / 免责声明（正文末尾，平铺块级元素收尾） ── */
+.rating-title { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: 700; color: var(--color-text); text-align: left; text-indent: 0; border-top: 0.75pt solid var(--c-border); padding-top: 6pt; margin-top: 14pt; margin-bottom: 4pt; }
+.rating-note { font-size: var(--fs-small); color: var(--c-muted); text-align: justify; margin-bottom: 4pt; }
+.disclaimer-title { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: 700; color: var(--color-text); text-align: left; text-indent: 0; border-top: 0.75pt solid var(--c-border); padding-top: 6pt; margin-top: 14pt; margin-bottom: 4pt; }
+.disclaimer { font-size: var(--fs-tiny); line-height: 1.4; color: var(--c-muted); text-align: justify; margin-bottom: 4pt; }
+{{EXTRA_CSS}}
+</style>
+</head>
+<body>

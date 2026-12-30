@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="docx-page-size" content="A4">
+<title>{{TITLE}}</title>
+<style>
+:root {
+  --fs-title: 18pt;
+  --fs-h1: 14pt;
+  --fs-h2: 12pt;
+  --fs-body: 12pt;
+  --fs-table: 10.5pt;
+  --fs-small: 10.5pt;
+  --ff-heading: 黑体, SimHei;
+  --ff-body: 宋体, SimSun;
+  --lh-body: 1.6;
+  --lh-title: 1.4;
+  --color-text: #000000;
+  --color-muted: #595959;
+  --color-shade: #F2F2F2;
+  --fw-bold: 700;
+  --fw-normal: 400;
+  --border-cell: 0.5pt solid var(--color-text);
+  --indent-first: 2em;
+  --page-content-width: 15.4cm;
+}
+@page {
+  margin: 2.54cm 2.8cm 2.54cm 2.8cm;
+  @bottom-center { content: "第 " counter(page) " 页 共 " counter(pages) " 页"; }
+}
+body { max-width: var(--page-content-width); margin-left: auto; margin-right: auto; color: var(--color-text); }
+
+p { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-indent: var(--indent-first); text-align: justify; margin: 0; color: var(--color-text); }
+h1 { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 14pt; margin-bottom: 6pt; color: var(--color-text); }
+h2 { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 10pt; margin-bottom: 4pt; color: var(--color-text); }
+h3 { font-family: var(--ff-body); font-size: var(--fs-body); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: var(--indent-first); margin-top: 6pt; margin-bottom: 0; color: var(--color-text); }
+
+ul, ol { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); margin-top: 0; margin-bottom: 0; padding-left: 3em; color: var(--color-text); }
+li { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: justify; color: var(--color-text); }
+
+table { width: 100%; border-collapse: collapse; margin-top: 6pt; margin-bottom: 6pt; }
+caption { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-bold); text-align: center; text-indent: 0; }
+th { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-bold); line-height: 1.5; text-align: center; text-indent: 0; border: var(--border-cell); background-color: var(--color-shade); }
+td { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-normal); line-height: 1.5; text-align: left; text-indent: 0; border: var(--border-cell); }
+
+/* 文头：会议名称 + 「会议纪要」 */
+.doc-head-title { font-family: var(--ff-heading); font-size: var(--fs-title); font-weight: var(--fw-bold); line-height: var(--lh-title); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 4pt; color: var(--color-text); }
+.doc-head-no { font-family: var(--ff-body); font-size: var(--fs-small); line-height: 1.5; text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 14pt; color: var(--color-muted); }
+
+/* 会议基本信息：两列布局表（标签列用 td，避免被当作缺表头的数据表） */
+.meeting-meta { width: 100%; border-collapse: collapse; margin-top: 0; margin-bottom: 12pt; }
+.meta-label { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-bold); line-height: 1.5; text-align: left; text-indent: 0; border: var(--border-cell); background-color: var(--color-shade); width: 18%; }
+.meta-value { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-normal); line-height: 1.5; text-align: left; text-indent: 0; border: var(--border-cell); }
+
+/* 出席人员 / 决议 / 待办：数据表 */
+.attendee-table { width: 100%; border-collapse: collapse; margin-top: 0; margin-bottom: 12pt; }
+.resolution-list { width: 100%; border-collapse: collapse; margin-top: 0; margin-bottom: 12pt; }
+.action-list { width: 100%; border-collapse: collapse; margin-top: 0; margin-bottom: 12pt; }
+
+/* 议题 */
+.agenda-item { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 14pt; margin-bottom: 6pt; color: var(--color-text); }
+
+/* 签署区：布局表，无框线 */
+.sign-info { width: 100%; border-collapse: collapse; margin-top: 24pt; margin-bottom: 0; }
+.sign-cell { border: none; vertical-align: top; width: 50%; }
+.sign-line { font-family: var(--ff-body); font-size: var(--fs-body); line-height: 2; text-align: left; text-indent: 0; margin: 0; }
+.doc-note { font-family: var(--ff-body); font-size: var(--fs-small); line-height: 1.5; text-align: left; text-indent: 0; margin-top: 12pt; margin-bottom: 0; color: var(--color-muted); }
+</style>
+</head>
+<body>

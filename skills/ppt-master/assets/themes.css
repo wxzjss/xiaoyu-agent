@@ -1,0 +1,260 @@
+/* ============================================================
+   PPT Master · 12 套视觉主题
+   用法：<html data-theme="风格id">，切换 id 即换肤
+   变量契约（缺一不可）：
+     --page-bg 舞台底色  --bg 画布底色  --surface 卡片底
+     --ink 主文字  --ink-2 正文  --ink-3 次要/注释
+     --accent 主强调  --accent-ink 强调色上的文字  --accent-soft 强调浅底
+     --line 分割线  --radius 卡片圆角  --radius-sm 条形圆角  --radius-pill 标签圆角
+     --dot-radius 列表点形状  --shadow 卡片阴影
+     --font-h 标题字体  --font-b 正文字体  --font-m 等宽  --font-n 数字字体
+     --h-weight 标题字重
+   ============================================================ */
+
+/* ---------- 通用字体栈 ---------- */
+:root{
+  --font-sans: "PingFang SC","HarmonyOS Sans SC","Microsoft YaHei","Source Han Sans SC","Noto Sans SC",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-serif:"Source Han Serif SC","Noto Serif SC","Songti SC",Georgia,"Times New Roman","SimSun",serif;
+  --font-mono:"JetBrains Mono","SF Mono","Cascadia Mono",Consolas,"Courier New",monospace;
+  --font-figure:"Bahnschrift","DIN Alternate","Inter","Helvetica Neue",Arial,sans-serif;
+}
+
+/* ============ 1. 瑞士极简 swiss-minimal ============
+   白底黑字一点红。栅格严谨，零圆角零阴影。最安全的汇报风。 */
+html[data-theme="swiss-minimal"]{
+  --page-bg:#e6e7e9; --bg:#ffffff; --surface:#fafafa;
+  --ink:#101010; --ink-2:#3c3c3c; --ink-3:#8c8c8c;
+  --accent:#e2231a; --accent-ink:#ffffff; --accent-soft:#fdecea;
+  --line:#e4e4e4; --radius:0px; --radius-sm:0px; --radius-pill:0px; --dot-radius:0px;
+  --shadow:none; --h-weight:700;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="swiss-minimal"] .slide::before{
+  content:"";position:absolute;top:0;left:0;width:calc(var(--sc)*150px);height:calc(var(--sc)*7px);background:var(--accent);
+}
+html[data-theme="swiss-minimal"] .layout-cover .cv-t{font-weight:800;letter-spacing:-.03em}
+
+/* ============ 2. 深空科技 deep-tech ============
+   深蓝黑 + 青蓝辉光。适合技术方案、产品发布。 */
+html[data-theme="deep-tech"]{
+  --page-bg:#05080f; --bg:#0a1020; --surface:#121a2e;
+  --ink:#f2f6ff; --ink-2:#a9b8d4; --ink-3:#64789b;
+  --accent:#38bdf8; --accent-ink:#04121f; --accent-soft:rgba(56,189,248,.13);
+  --line:rgba(120,160,220,.18); --radius:10px; --radius-sm:3px; --radius-pill:99px; --dot-radius:2px;
+  --shadow:0 2px 24px rgba(0,0,0,.36); --h-weight:700;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="deep-tech"] .slide::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:
+    radial-gradient(900px 520px at 88% 4%, rgba(56,189,248,.16), transparent 62%),
+    radial-gradient(700px 460px at 4% 96%, rgba(99,102,241,.16), transparent 60%),
+    linear-gradient(rgba(120,160,220,.055) 1px, transparent 1px) 0 0/calc(var(--sc)*64px) calc(var(--sc)*64px),
+    linear-gradient(90deg, rgba(120,160,220,.055) 1px, transparent 1px) 0 0/calc(var(--sc)*64px) calc(var(--sc)*64px);
+}
+html[data-theme="deep-tech"] .metric .n{text-shadow:0 0 calc(var(--sc)*26px) rgba(56,189,248,.45)}
+html[data-theme="deep-tech"] .card{border-color:rgba(120,160,220,.22)}
+
+/* ============ 3. 乔布斯黑 jobs-keynote ============
+   纯黑无边界，超大标题，极致留白。发布会/演讲专用。 */
+html[data-theme="jobs-keynote"]{
+  --page-bg:#000000; --bg:#000000; --surface:#131313;
+  --ink:#f5f5f7; --ink-2:#c7c7cc; --ink-3:#7d7d85;
+  --accent:#2997ff; --accent-ink:#ffffff; --accent-soft:rgba(41,151,255,.16);
+  --line:rgba(255,255,255,.13); --radius:14px; --radius-sm:99px; --radius-pill:99px; --dot-radius:50%;
+  --shadow:none; --h-weight:600;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="jobs-keynote"] .slide{padding:calc(var(--sc)*86px) calc(var(--sc)*112px)}
+html[data-theme="jobs-keynote"] .h1,
+html[data-theme="jobs-keynote"] .layout-cover .cv-t{font-size:calc(var(--sc)*92px);font-weight:600;letter-spacing:-.035em;line-height:1.06}
+html[data-theme="jobs-keynote"] .h2{font-size:calc(var(--sc)*52px);font-weight:600;letter-spacing:-.028em}
+html[data-theme="jobs-keynote"] .layout-statement .big{font-size:calc(var(--sc)*64px);font-weight:600;letter-spacing:-.03em}
+html[data-theme="jobs-keynote"] .kicker{letter-spacing:.28em;font-size:calc(var(--sc)*13px)}
+html[data-theme="jobs-keynote"] .card{background:#131313;border-color:rgba(255,255,255,.08)}
+html[data-theme="jobs-keynote"] .card.tint{background:rgba(41,151,255,.1)}
+
+/* ============ 4. 麦肯锡深蓝 consulting-navy ============
+   深蓝 + 金。信息密度高但层级分明，页眉细线是灵魂。 */
+html[data-theme="consulting-navy"]{
+  --page-bg:#dfe4ec; --bg:#ffffff; --surface:#f4f6fa;
+  --ink:#0b2545; --ink-2:#3a5273; --ink-3:#7d8ea8;
+  --accent:#1a3a6b; --accent-ink:#ffffff; --accent-soft:#eef2f8;
+  --line:#d9e1ec; --radius:4px; --radius-sm:2px; --radius-pill:3px; --dot-radius:1px;
+  --shadow:none; --h-weight:700;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="consulting-navy"] .slide::before{
+  content:"";position:absolute;left:var(--pad-x);right:var(--pad-x);top:calc(var(--sc)*34px);
+  height:calc(var(--sc)*3px);background:var(--ink);
+}
+html[data-theme="consulting-navy"] .slide::after{
+  content:"";position:absolute;left:var(--pad-x);top:calc(var(--sc)*34px);
+  width:calc(var(--sc)*86px);height:calc(var(--sc)*3px);background:#b8873b;
+}
+html[data-theme="consulting-navy"] .h2{color:var(--ink)}
+html[data-theme="consulting-navy"] .metric .n{color:var(--accent)}
+html[data-theme="consulting-navy"] .card{border-left:calc(var(--sc)*3px) solid var(--accent);border-radius:0}
+
+/* ============ 5. 北欧雾灰 nordic-calm ============
+   低饱和莫兰迪，大圆角浅阴影。久看不累，适合课件与内部宣讲。 */
+html[data-theme="nordic-calm"]{
+  --page-bg:#eceae5; --bg:#f9f8f5; --surface:#ffffff;
+  --ink:#2e3336; --ink-2:#565d61; --ink-3:#8d9397;
+  --accent:#7c8f86; --accent-ink:#ffffff; --accent-soft:#e9eeea;
+  --line:#e3e0d8; --radius:18px; --radius-sm:99px; --radius-pill:99px; --dot-radius:50%;
+  --shadow:0 2px 14px rgba(90,100,95,.07); --h-weight:600;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="nordic-calm"] .slide::before{
+  content:"";position:absolute;top:calc(var(--sc)*-140px);right:calc(var(--sc)*-120px);
+  width:calc(var(--sc)*440px);height:calc(var(--sc)*440px);border-radius:50%;
+  background:radial-gradient(circle,rgba(124,143,134,.14),transparent 68%);
+}
+html[data-theme="nordic-calm"] .card{border-color:transparent}
+html[data-theme="nordic-calm"] .kicker::before{width:calc(var(--sc)*18px);height:calc(var(--sc)*18px);border-radius:50%}
+
+/* ============ 6. 暖调杂志 warm-editorial ============
+   米色纸感 + 衬线标题 + 陶土橙。品牌/内容分享有质感。 */
+html[data-theme="warm-editorial"]{
+  --page-bg:#e3dbcd; --bg:#fbf7f0; --surface:#f4eee3;
+  --ink:#201c16; --ink-2:#4a423a; --ink-3:#8e8271;
+  --accent:#b4562f; --accent-ink:#ffffff; --accent-soft:#f3e3d8;
+  --line:#e2d8c8; --radius:2px; --radius-sm:1px; --radius-pill:2px; --dot-radius:50%;
+  --shadow:none; --h-weight:700;
+  --font-h:var(--font-serif); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="warm-editorial"] .h1,
+html[data-theme="warm-editorial"] .h2,
+html[data-theme="warm-editorial"] .h3{font-family:var(--font-serif);font-weight:700;letter-spacing:.005em}
+html[data-theme="warm-editorial"] .kicker{text-transform:none;letter-spacing:.2em;font-size:calc(var(--sc)*14px)}
+html[data-theme="warm-editorial"] .slide::before{
+  content:"";position:absolute;left:var(--pad-x);right:var(--pad-x);bottom:calc(var(--sc)*46px);
+  height:1px;background:var(--line);
+}
+
+/* ============ 7. 数据黑白 data-mono ============
+   等宽字、细线表格、零装饰。财务/数据复盘首选。 */
+html[data-theme="data-mono"]{
+  --page-bg:#dcdcdc; --bg:#ffffff; --surface:#f7f7f7;
+  --ink:#000000; --ink-2:#333333; --ink-3:#8a8a8a;
+  --accent:#1f6feb; --accent-ink:#ffffff; --accent-soft:#eaf1fd;
+  --line:#d0d0d0; --radius:0px; --radius-sm:0px; --radius-pill:0px; --dot-radius:0px;
+  --shadow:none; --h-weight:500;
+  --font-h:var(--font-mono); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-mono);
+}
+html[data-theme="data-mono"] .h1,
+html[data-theme="data-mono"] .h2{font-family:var(--font-sans);font-weight:700}
+html[data-theme="data-mono"] .kicker{text-transform:none;letter-spacing:.08em;font-family:var(--font-mono)}
+html[data-theme="data-mono"] .slide::before{
+  content:"";position:absolute;left:var(--pad-x);right:var(--pad-x);top:calc(var(--sc)*30px);height:1px;background:#000;
+}
+html[data-theme="data-mono"] .card{background:transparent;border:1px solid var(--line)}
+html[data-theme="data-mono"] .metric .n{font-feature-settings:"tnum"}
+
+/* ============ 8. 活力渐变 vibrant-pop ============
+   紫粉橙渐变、大圆角、柔和阴影。营销/招募/活动。 */
+html[data-theme="vibrant-pop"]{
+  --page-bg:#efeaf6; --bg:#ffffff; --surface:#faf8ff;
+  --ink:#1c1230; --ink-2:#4a3d63; --ink-3:#8b7fa3;
+  --accent:#6d28d9; --accent-ink:#ffffff; --accent-soft:#f1e9fe;
+  --line:#e8e0f5; --radius:22px; --radius-sm:99px; --radius-pill:99px; --dot-radius:50%;
+  --shadow:0 10px 34px rgba(109,40,217,.10); --h-weight:800;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="vibrant-pop"] .slide::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:
+    radial-gradient(680px 420px at 94% -8%, rgba(249,115,22,.20), transparent 62%),
+    radial-gradient(620px 400px at -6% 104%, rgba(168,85,247,.20), transparent 60%),
+    radial-gradient(520px 360px at 62% 108%, rgba(236,72,153,.13), transparent 62%);
+}
+html[data-theme="vibrant-pop"] .layout-cover .cv-t{
+  background:linear-gradient(96deg,#6d28d9 8%,#c026d3 52%,#f97316 96%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+html[data-theme="vibrant-pop"] .metric .n{
+  background:linear-gradient(100deg,#6d28d9,#f97316);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+
+/* ============ 9. 生态绿 eco-green ============
+   森林绿 + 米白。政策宣讲、可持续、农业、ESG。 */
+html[data-theme="eco-green"]{
+  --page-bg:#e2e9e0; --bg:#f5f8f3; --surface:#ffffff;
+  --ink:#17281d; --ink-2:#3d5445; --ink-3:#7c9284;
+  --accent:#2f6b46; --accent-ink:#ffffff; --accent-soft:#e2eee5;
+  --line:#d6e3d9; --radius:8px; --radius-sm:4px; --radius-pill:99px; --dot-radius:50%;
+  --shadow:0 2px 12px rgba(47,107,70,.07); --h-weight:700;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="eco-green"] .slide::before{
+  content:"";position:absolute;left:0;right:0;top:0;height:calc(var(--sc)*8px);
+  background:linear-gradient(90deg,#2f6b46 0%,#7aa886 62%,#cfe0ce 100%);
+}
+html[data-theme="eco-green"] .metric .n{color:var(--accent)}
+
+/* ============ 10. 学术蓝 academic-blue ============
+   白底蓝灰，层级规范，注释克制。论文答辩/公开课。 */
+html[data-theme="academic-blue"]{
+  --page-bg:#e4e9f0; --bg:#ffffff; --surface:#f6f9fc;
+  --ink:#12263f; --ink-2:#3d5b7c; --ink-3:#8395ab;
+  --accent:#1b5c9c; --accent-ink:#ffffff; --accent-soft:#e9f2fa;
+  --line:#dbe5ef; --radius:5px; --radius-sm:2px; --radius-pill:3px; --dot-radius:50%;
+  --shadow:none; --h-weight:700;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="academic-blue"] .slide::before{
+  content:"";position:absolute;left:var(--pad-x);right:var(--pad-x);top:0;height:calc(var(--sc)*5px);
+  background:linear-gradient(90deg,#1b5c9c,#4d90cc 70%,#dbe5ef 100%);
+}
+html[data-theme="academic-blue"] .card{border-top:calc(var(--sc)*3px) solid var(--accent);border-radius:0 0 5px 5px}
+
+/* ============ 11. 东方墨 ink-brush ============
+   宣纸底 + 墨黑 + 朱红，衬线标题。文化/中医药/国风。 */
+html[data-theme="ink-brush"]{
+  --page-bg:#ded5c2; --bg:#f7f3e9; --surface:#f0eade;
+  --ink:#1a1a18; --ink-2:#3f3d38; --ink-3:#8a8377;
+  --accent:#a33a2a; --accent-ink:#ffffff; --accent-soft:#f0e0da;
+  --line:#ddd3c0; --radius:0px; --radius-sm:0px; --radius-pill:0px; --dot-radius:0px;
+  --shadow:none; --h-weight:700;
+  --font-h:var(--font-serif); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-serif);
+}
+html[data-theme="ink-brush"] .h1,
+html[data-theme="ink-brush"] .h2,
+html[data-theme="ink-brush"] .layout-cover .cv-t{font-family:var(--font-serif);letter-spacing:.06em;line-height:1.3}
+html[data-theme="ink-brush"] .kicker{letter-spacing:.34em;font-family:var(--font-serif)}
+html[data-theme="ink-brush"] .slide::before{
+  content:"";position:absolute;inset:calc(var(--sc)*22px);border:1px solid rgba(26,26,24,.14);
+  pointer-events:none;
+}
+html[data-theme="ink-brush"] .slide::after{
+  content:"";position:absolute;right:calc(var(--sc)*22px);top:calc(var(--sc)*22px);
+  width:calc(var(--sc)*46px);height:calc(var(--sc)*46px);background:var(--accent);opacity:.9;
+}
+html[data-theme="ink-brush"] .card{border:1px solid rgba(26,26,24,.13);background:transparent}
+
+/* ============ 12. 机甲橙黑 mecha-orange ============
+   黑底荧光橙、斜切色块、粗黑标题。无人机/低空经济/工业/汽车。 */
+html[data-theme="mecha-orange"]{
+  --page-bg:#08080a; --bg:#0d0d10; --surface:#16161a;
+  --ink:#f7f7f8; --ink-2:#b6b6bd; --ink-3:#71717a;
+  --accent:#ff6a00; --accent-ink:#0d0d10; --accent-soft:rgba(255,106,0,.14);
+  --line:rgba(255,255,255,.14); --radius:2px; --radius-sm:0px; --radius-pill:2px; --dot-radius:0px;
+  --shadow:none; --h-weight:800;
+  --font-h:var(--font-sans); --font-b:var(--font-sans); --font-m:var(--font-mono); --font-n:var(--font-figure);
+}
+html[data-theme="mecha-orange"] .h1,
+html[data-theme="mecha-orange"] .h2{text-transform:none;letter-spacing:-.02em;font-weight:800}
+html[data-theme="mecha-orange"] .slide::before{
+  content:"";position:absolute;top:0;right:0;width:calc(var(--sc)*300px);height:calc(var(--sc)*180px);
+  background:linear-gradient(135deg,transparent 42%,var(--accent) 42%,var(--accent) 46%,transparent 46%);
+  opacity:.9;pointer-events:none;
+}
+html[data-theme="mecha-orange"] .slide::after{
+  content:"";position:absolute;left:0;bottom:0;width:calc(var(--sc)*180px);height:calc(var(--sc)*6px);
+  background:var(--accent);
+}
+html[data-theme="mecha-orange"] .metric .n{text-shadow:0 0 calc(var(--sc)*30px) rgba(255,106,0,.4)}
+html[data-theme="mecha-orange"] .card{border-left:calc(var(--sc)*3px) solid var(--accent);border-radius:0}
+html[data-theme="mecha-orange"] .kicker{letter-spacing:.22em}

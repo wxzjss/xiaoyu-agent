@@ -1,0 +1,24 @@
+{
+  "name": "skill-workbuddy-office-routing",
+  "version": "5.13.1-wb.46203104.g61cd03a9.h8967e7355108",
+  "description": "WorkBuddy bundled skill resource: workbuddy-office-routing.",
+  "author": {
+    "name": "WorkBuddy"
+  },
+  "category": "skill",
+  "keywords": [
+    "workbuddy",
+    "builtin-skill",
+    "workbuddy-office-routing"
+  ],
+  "workbuddy": {
+    "kind": "builtin-skill",
+    "legacyResourceName": "tencent-docs-routing",
+    "bundleSegments": [
+      "plugins",
+      "workbuddy-builtin",
+      "skills",
+      "workbuddy-office-routing"
+    ]
+  }
+}

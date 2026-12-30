@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="docx-page-size" content="A4">
+<title>{{TITLE}}</title>
+<style>
+:root {
+  --fs-issuer: 22pt;
+  --fs-title: 22pt;
+  --fs-h1: 16pt;
+  --fs-h2: 16pt;
+  --fs-h3: 16pt;
+  --fs-body: 16pt;
+  --fs-note: 14pt;
+  --fs-table: 14pt;
+  --ff-title: 方正小标宋简体, 小标宋, 宋体, SimSun;
+  --ff-h1: 黑体, SimHei;
+  --ff-h2: 楷体, KaiTi, KaiTi_GB2312;
+  --ff-body: 仿宋, FangSong, FangSong_GB2312;
+  --ff-number: Times New Roman, serif;
+  --lh-body: 1.75;
+  --lh-title: 1.5;
+  --color-text: #000000;
+  --color-gov-red: #CC0000;
+  --fw-bold: 700;
+  --fw-normal: 400;
+  --indent-first: 2em;
+  --page-content-width: 15.6cm;
+  --issuer-offset: 35mm;
+  --line-gap: 28pt;
+  --line-gap2: 56pt;
+  --border-cell: 0.5pt solid var(--color-text);
+  --border-record: 0.75pt solid var(--color-text);
+}
+@page {
+  margin: 3.7cm 2.6cm 3.5cm 2.8cm;
+  @bottom-center { content: "— " counter(page) " —"; }
+}
+body { max-width: var(--page-content-width); margin-left: auto; margin-right: auto; color: var(--color-text); }
+
+p { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-indent: var(--indent-first); text-align: justify; margin: 0; color: var(--color-text); }
+h1 { font-family: var(--ff-title); font-size: var(--fs-title); font-weight: var(--fw-bold); line-height: var(--lh-title); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 0; color: var(--color-text); }
+h2 { font-family: var(--ff-h1); font-size: var(--fs-h1); font-weight: var(--fw-normal); line-height: var(--lh-body); text-align: left; text-indent: var(--indent-first); margin-top: 0; margin-bottom: 0; color: var(--color-text); }
+h3 { font-family: var(--ff-h2); font-size: var(--fs-h2); font-weight: var(--fw-normal); line-height: var(--lh-body); text-align: left; text-indent: var(--indent-first); margin-top: 0; margin-bottom: 0; color: var(--color-text); }
+h4 { font-family: var(--ff-body); font-size: var(--fs-h3); font-weight: var(--fw-normal); line-height: var(--lh-body); text-align: left; text-indent: var(--indent-first); margin-top: 0; margin-bottom: 0; color: var(--color-text); }
+
+ul, ol { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); margin-top: 0; margin-bottom: 0; padding-left: 3em; color: var(--color-text); }
+li { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: justify; color: var(--color-text); }
+
+table { width: 100%; border-collapse: collapse; margin-top: 6pt; margin-bottom: 6pt; }
+caption { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-bold); text-align: center; text-indent: 0; }
+th { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-bold); line-height: 1.5; text-align: center; text-indent: 0; border: var(--border-cell); }
+td { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-normal); line-height: 1.5; text-align: left; text-indent: 0; border: var(--border-cell); }
+
+/* 版头（GB/T 9704 7.2）：份号 / 密级 / 紧急程度 顶格，发文机关标志居中红色 */
+.doc-serial { font-family: var(--ff-h1); font-size: var(--fs-body); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 0; margin-bottom: 0; }
+.doc-secrecy { font-family: var(--ff-h1); font-size: var(--fs-body); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 0; margin-bottom: 0; }
+.doc-urgency { font-family: var(--ff-h1); font-size: var(--fs-body); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 0; margin-bottom: 0; }
+.doc-issuer { font-family: var(--ff-title); font-size: var(--fs-issuer); font-weight: var(--fw-bold); line-height: var(--lh-title); text-align: center; text-indent: 0; color: var(--color-gov-red); margin-top: var(--issuer-offset); margin-bottom: 0; }
+.doc-number { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: center; text-indent: 0; margin-top: var(--line-gap2); margin-bottom: 0; }
+.doc-number-row { width: 100%; border-collapse: collapse; margin-top: var(--line-gap2); margin-bottom: 0; }
+.doc-number-cell { border: none; vertical-align: bottom; }
+.doc-number-text { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: left; text-indent: 1em; margin: 0; }
+.doc-signer-text { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: right; text-indent: 0; margin: 0; padding-right: 1em; }
+hr.doc-redline { border: none; border-top: 1.5pt solid var(--color-gov-red); margin-top: 4mm; margin-bottom: 0; }
+
+/* 标题 / 主送机关 / 正文 */
+.gov-doc-title { margin-top: var(--line-gap2); margin-bottom: 0; }
+.doc-recipient { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: var(--line-gap); margin-bottom: 0; }
+.doc-attach { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: left; text-indent: var(--indent-first); margin-top: var(--line-gap); margin-bottom: 0; }
+
+/* 发文机关署名与成文日期（GB/T 9704 7.3.5，不加盖印章式） */
+.doc-footer-sign { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: right; text-indent: 0; margin-top: var(--line-gap); margin-bottom: 0; }
+.issuer-sign { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: right; text-indent: 0; margin-top: var(--line-gap); margin-bottom: 0; padding-right: 4em; }
+.doc-date { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: right; text-indent: 0; margin-top: 0; margin-bottom: 0; padding-right: 2em; }
+
+/* 附件（GB/T 9704 7.5）：序号顶格黑体，标题居中 */
+.annex-no { font-family: var(--ff-h1); font-size: var(--fs-body); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 0; margin-bottom: 0; }
+.annex-title { font-family: var(--ff-h1); font-size: var(--fs-body); font-weight: var(--fw-normal); line-height: var(--lh-body); text-align: center; text-indent: 0; margin-top: var(--line-gap); margin-bottom: var(--line-gap); color: var(--color-text); }
+
+/* 版记（GB/T 9704 7.4）：上下各一条分隔线，印发机关左空一字、印发日期右空一字 */
+hr.doc-record-line { border: none; border-top: var(--border-record); margin-top: var(--line-gap2); margin-bottom: 0; }
+.doc-copy-to { font-family: var(--ff-body); font-size: var(--fs-note); line-height: 1.5; text-align: left; text-indent: 0; margin-top: 6pt; margin-bottom: 6pt; }
+.doc-record { width: 100%; border-collapse: collapse; margin-top: 0; margin-bottom: 0; }
+.doc-record-cell { border: none; border-bottom: var(--border-record); vertical-align: bottom; }
+.doc-print-org { font-family: var(--ff-body); font-size: var(--fs-note); line-height: 1.5; text-align: left; text-indent: 1em; margin: 0; }
+.doc-print-date { font-family: var(--ff-body); font-size: var(--fs-note); line-height: 1.5; text-align: right; text-indent: 0; margin: 0; padding-right: 1em; }
+</style>
+</head>
+<body>

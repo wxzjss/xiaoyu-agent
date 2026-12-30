@@ -103,9 +103,12 @@ try {
 
     const turns = [...firstTurns, { role: 'user', text: '发两份报告，再重发第一份', turn: snapshot.turnId }];
     const merged = buildMerged({ sid: id, turns, live: snapshot }).items;
+    /* 【2026-12-30 收窄】跨轮同文件两张都留（主人报发送后老图沉底）：
+     * 第一轮那张历史卡原位不动，第二轮直播的两张照常只留最新位置的 ——
+     * 总共三张：[历史A, 直播B, 直播A]。同轮内去重一字没动。 */
     assert.deepEqual(merged.filter((item) => item.kind === 'file').map((item) => [item.path, item.isLive]), [
-      [fileB, true], [fileA, true],
-    ], '历史与直播都有该文件时，屏幕只留直播最新卡');
+      [fileA, false], [fileB, true], [fileA, true],
+    ], '跨轮同文件：历史卡原位、直播只留最新位置（各在自己轮位）');
     assert.ok(merged.some((item) => item.kind === 'assistant' && item.bubbles.includes('第一次交付')), '旧回复继续显示');
     console.log('通过：历史与直播合并');
   } finally {

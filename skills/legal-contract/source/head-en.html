@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="docx-page-size" content="A4">
+<title>{{TITLE}}</title>
+<style>
+:root {
+  --fs-title: 16pt;
+  --fs-h1: 12pt;
+  --fs-h2: 12pt;
+  --fs-body: 12pt;
+  --fs-table: 10.5pt;
+  --fs-small: 10.5pt;
+  --ff-heading: "Times New Roman", 宋体;
+  --ff-body: "Times New Roman", 宋体;
+  --lh-body: 1.3;
+  --lh-sign: 1.8;
+  --color-text: #000000;
+  --color-shade: #F2F2F2;
+  --fw-bold: 700;
+  --fw-normal: 400;
+  --border-cell: 0.5pt solid var(--color-text);
+  --indent-first: 2em;
+  --page-content-width: 15.92cm;
+  --fs-cover-title: 22pt;
+  --fs-cover-party: 14pt;
+  --fs-cover: 13pt;
+  --lh-cover: 1.6;
+  --border-blank: 0.75pt solid var(--color-text);
+}
+@page {
+  margin: 2.54cm 2.54cm 2.54cm 2.54cm;
+  @bottom-center { content: "Page " counter(page) " of " counter(pages); }
+}
+@page cover {
+  margin: 2.54cm 2.54cm 2.54cm 2.54cm;
+  @bottom-center { content: none; }
+}
+section[role="cover"] { page: cover; }
+body { max-width: var(--page-content-width); margin-left: auto; margin-right: auto; color: var(--color-text); }
+
+p { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-indent: 0; text-align: justify; margin-top: 0; margin-bottom: 6pt; color: var(--color-text); }
+h1 { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: center; text-indent: 0; margin-top: 12pt; margin-bottom: 6pt; color: var(--color-text); }
+h2 { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 9pt; margin-bottom: 3pt; color: var(--color-text); }
+h3 { font-family: var(--ff-body); font-size: var(--fs-body); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 3pt; margin-bottom: 3pt; color: var(--color-text); }
+
+.contract-title { font-family: var(--ff-heading); font-size: var(--fs-title); font-weight: var(--fw-bold); text-align: center; text-indent: 0; margin-top: 12pt; margin-bottom: 18pt; }
+.contract-meta { font-family: var(--ff-body); font-size: var(--fs-body); text-align: right; text-indent: 0; }
+.contract-intro { font-family: var(--ff-body); font-size: var(--fs-body); text-align: justify; text-indent: 0; margin-top: 6pt; }
+.party-info { margin-top: 6pt; margin-bottom: 6pt; }
+.party-name { font-family: var(--ff-body); font-size: var(--fs-body); font-weight: var(--fw-bold); text-align: left; text-indent: 0; margin-top: 6pt; margin-bottom: 0; }
+.party-field { font-family: var(--ff-body); font-size: var(--fs-body); text-align: left; text-indent: var(--indent-first); margin-bottom: 0; }
+.recital { margin-top: 12pt; margin-bottom: 6pt; }
+.sub { text-align: justify; text-indent: 0; }
+.no-more { font-family: var(--ff-body); font-size: var(--fs-body); text-align: justify; text-indent: 0; margin-top: 12pt; }
+
+.cover-logo { text-align: left; text-indent: 0; line-height: 1; margin-top: 0; margin-bottom: 0; }
+.cover-no { font-family: var(--ff-body); font-size: var(--fs-body); text-align: right; text-indent: 0; margin-top: 6pt; }
+.cover-blank { text-decoration: underline; }
+.cover-title { font-family: var(--ff-heading); font-size: var(--fs-cover-title); font-weight: var(--fw-bold); line-height: 1.3; text-align: center; text-indent: 0; margin-top: 120pt; margin-bottom: 30pt; }
+.cover-title-dense { margin-top: 72pt; }
+.cover-between { font-family: var(--ff-body); font-size: var(--fs-cover); text-align: center; text-indent: 0; margin-top: 12pt; margin-bottom: 12pt; }
+.cover-party { font-family: var(--ff-heading); font-size: var(--fs-cover-party); font-weight: var(--fw-bold); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 0; }
+.cover-role { font-family: var(--ff-body); font-size: var(--fs-cover); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 0; }
+.cover-gap { margin-bottom: 96pt; }
+.cover-gap-dense { margin-bottom: 48pt; }
+.cover-fields { width: 100%; border-collapse: collapse; }
+.cover-label { border: none; vertical-align: bottom; }
+.cover-value { border: none; border-bottom: var(--border-blank); vertical-align: bottom; }
+.cover-pad { border: none; }
+.cover-label-text { font-family: var(--ff-body); font-size: var(--fs-cover); line-height: var(--lh-cover); text-align: right; text-indent: 0; margin-top: 6pt; margin-bottom: 0; }
+.cover-value-text { font-family: var(--ff-body); font-size: var(--fs-cover); line-height: var(--lh-cover); text-align: center; text-indent: 0; margin-top: 6pt; margin-bottom: 0; }
+.cover-pad-text { font-family: var(--ff-body); font-size: var(--fs-cover); line-height: var(--lh-cover); text-align: left; text-indent: 0; margin-top: 6pt; margin-bottom: 0; }
+
+.signature-block { width: 100%; border-collapse: collapse; margin-top: 24pt; }
+.signature-party { vertical-align: top; width: 50%; border: none; }
+.sign-line { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-sign); text-align: left; text-indent: 0; margin-bottom: 0; }
+
+.annex-title { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: var(--fw-bold); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 12pt; }
+
+.contract-table { width: 100%; border-collapse: collapse; margin-top: 6pt; margin-bottom: 6pt; }
+.th-cell { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-bold); text-align: center; text-indent: 0; border: var(--border-cell); background-color: var(--color-shade); }
+.td-cell { font-family: var(--ff-body); font-size: var(--fs-table); text-align: left; text-indent: 0; border: var(--border-cell); }
+.td-num { font-family: var(--ff-body); font-size: var(--fs-table); text-align: right; text-indent: 0; border: var(--border-cell); }
+</style>
+</head>
+<body>

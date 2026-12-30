@@ -1,0 +1,278 @@
+{
+  "genre": "archive-report",
+  "theme_name": "archive-ledger",
+  "theme_file": "tokens/themes/archive-ledger.json",
+  "tokens": {
+    "$name": "archive-ledger",
+    "chart_palette": [
+      "#1F3A5F",
+      "#426486",
+      "#63809C",
+      "#849DB1",
+      "#A6BAC8",
+      "#8C8C8C"
+    ],
+    "$description": "归档台账主题。深海军蓝主色、冷灰辅色，表格密集、数字右对齐，状态用绿/橙/红三色区分，适合票据、邮件、档案等批次归档报告。",
+    "typography": {
+      "fontFamily": {
+        "heading": {
+          "$type": "fontFamily",
+          "$value": "微软雅黑, Microsoft YaHei, SimHei, sans-serif"
+        },
+        "body": {
+          "$type": "fontFamily",
+          "$value": "微软雅黑, Microsoft YaHei, SimSun, sans-serif"
+        },
+        "bodyLatin": {
+          "$type": "fontFamily",
+          "$value": "Calibri, Arial, sans-serif"
+        },
+        "data": {
+          "$type": "fontFamily",
+          "$value": "微软雅黑, Microsoft YaHei, Arial, sans-serif",
+          "$description": "数字与编号"
+        },
+        "code": {
+          "$type": "fontFamily",
+          "$value": "Consolas, Courier New, monospace",
+          "$description": "路径与命名规则"
+        }
+      },
+      "fontSize": {
+        "title": {
+          "$type": "dimension",
+          "$value": "22pt",
+          "$description": "报告标题（非标题元素）"
+        },
+        "h1": {
+          "$type": "dimension",
+          "$value": "15pt",
+          "$description": "章：一、二、三…"
+        },
+        "h2": {
+          "$type": "dimension",
+          "$value": "13pt",
+          "$description": "节：（一）（二）…"
+        },
+        "h3": {
+          "$type": "dimension",
+          "$value": "12pt"
+        },
+        "body": {
+          "$type": "dimension",
+          "$value": "12pt",
+          "$description": "正文小四"
+        },
+        "table": {
+          "$type": "dimension",
+          "$value": "10pt",
+          "$description": "表格正文"
+        },
+        "small": {
+          "$type": "dimension",
+          "$value": "9pt",
+          "$description": "元信息、注释"
+        },
+        "kpiValue": {
+          "$type": "dimension",
+          "$value": "18pt",
+          "$description": "指标卡数值"
+        },
+        "kpiLabel": {
+          "$type": "dimension",
+          "$value": "9pt",
+          "$description": "指标卡标签"
+        }
+      },
+      "lineHeight": {
+        "body": {
+          "$type": "number",
+          "$value": 1.7
+        },
+        "heading": {
+          "$type": "number",
+          "$value": 1.3
+        },
+        "compact": {
+          "$type": "number",
+          "$value": 1.35,
+          "$description": "表格行"
+        }
+      },
+      "fontWeight": {
+        "heading": {
+          "$type": "fontWeight",
+          "$value": "700"
+        },
+        "body": {
+          "$type": "fontWeight",
+          "$value": "400"
+        },
+        "bold": {
+          "$type": "fontWeight",
+          "$value": "700"
+        }
+      }
+    },
+    "color": {
+      "primary": {
+        "$type": "color",
+        "$value": "#1F3A5F",
+        "$description": "深海军蓝：标题、表头、章节线"
+      },
+      "secondary": {
+        "$type": "color",
+        "$value": "#2E4A6B",
+        "$description": "节标题"
+      },
+      "text": {
+        "$type": "color",
+        "$value": "#333333"
+      },
+      "textSecondary": {
+        "$type": "color",
+        "$value": "#7A8796",
+        "$description": "元信息、注释、指标标签"
+      },
+      "border": {
+        "$type": "color",
+        "$value": "#D5DCE4",
+        "$description": "表格边框"
+      },
+      "surface": {
+        "$type": "color",
+        "$value": "#F1F4F8",
+        "$description": "合计行、结论卡底色"
+      },
+      "background": {
+        "$type": "color",
+        "$value": "#FFFFFF"
+      },
+      "headerText": {
+        "$type": "color",
+        "$value": "#FFFFFF",
+        "$description": "表头文字"
+      },
+      "statusOk": {
+        "$type": "color",
+        "$value": "#1E7B4A",
+        "$description": "已归档 / 采纳"
+      },
+      "statusWarn": {
+        "$type": "color",
+        "$value": "#B26A00",
+        "$description": "待复核 / 部分采纳"
+      },
+      "statusBad": {
+        "$type": "color",
+        "$value": "#B3261E",
+        "$description": "异常 / 未采纳"
+      }
+    },
+    "spacing": {
+      "paragraph": {
+        "$type": "dimension",
+        "$value": "0.4em"
+      },
+      "indent": {
+        "$type": "dimension",
+        "$value": "2em"
+      },
+      "section": {
+        "$type": "dimension",
+        "$value": "1.6em",
+        "$description": "章前间距"
+      },
+      "block": {
+        "$type": "dimension",
+        "$value": "0.8em",
+        "$description": "表格、卡片前后间距"
+      },
+      "cell": {
+        "$type": "dimension",
+        "$value": "0.35em",
+        "$description": "单元格内边距"
+      }
+    },
+    "layout": {
+      "marginTop": {
+        "$type": "dimension",
+        "$value": "2.5cm"
+      },
+      "marginBottom": {
+        "$type": "dimension",
+        "$value": "2.0cm"
+      },
+      "marginLeft": {
+        "$type": "dimension",
+        "$value": "2.2cm"
+      },
+      "marginRight": {
+        "$type": "dimension",
+        "$value": "2.2cm"
+      },
+      "pageSize": {
+        "$type": "string",
+        "$value": "A4"
+      },
+      "contentWidth": {
+        "$type": "dimension",
+        "$value": "16.6cm",
+        "$description": "21cm - 左右各 2.2cm，宽表格优先"
+      }
+    }
+  },
+  "typography_rules": null,
+  "css_variables": {
+    "--typography-fontFamily-heading": "微软雅黑, Microsoft YaHei, SimHei, sans-serif",
+    "--typography-fontFamily-body": "微软雅黑, Microsoft YaHei, SimSun, sans-serif",
+    "--typography-fontFamily-bodyLatin": "Calibri, Arial, sans-serif",
+    "--typography-fontFamily-data": "微软雅黑, Microsoft YaHei, Arial, sans-serif",
+    "--typography-fontFamily-code": "Consolas, Courier New, monospace",
+    "--typography-fontSize-title": "22pt",
+    "--typography-fontSize-h1": "15pt",
+    "--typography-fontSize-h2": "13pt",
+    "--typography-fontSize-h3": "12pt",
+    "--typography-fontSize-body": "12pt",
+    "--typography-fontSize-table": "10pt",
+    "--typography-fontSize-small": "9pt",
+    "--typography-fontSize-kpiValue": "18pt",
+    "--typography-fontSize-kpiLabel": "9pt",
+    "--typography-lineHeight-body": "1.7",
+    "--typography-lineHeight-heading": "1.3",
+    "--typography-lineHeight-compact": "1.35",
+    "--typography-fontWeight-heading": "700",
+    "--typography-fontWeight-body": "400",
+    "--typography-fontWeight-bold": "700",
+    "--color-primary": "#1F3A5F",
+    "--color-secondary": "#2E4A6B",
+    "--color-text": "#333333",
+    "--color-textSecondary": "#7A8796",
+    "--color-border": "#D5DCE4",
+    "--color-surface": "#F1F4F8",
+    "--color-background": "#FFFFFF",
+    "--color-headerText": "#FFFFFF",
+    "--color-statusOk": "#1E7B4A",
+    "--color-statusWarn": "#B26A00",
+    "--color-statusBad": "#B3261E",
+    "--spacing-paragraph": "0.4em",
+    "--spacing-indent": "2em",
+    "--spacing-section": "1.6em",
+    "--spacing-block": "0.8em",
+    "--spacing-cell": "0.35em",
+    "--layout-marginTop": "2.5cm",
+    "--layout-marginBottom": "2.0cm",
+    "--layout-marginLeft": "2.2cm",
+    "--layout-marginRight": "2.2cm",
+    "--layout-pageSize": "A4",
+    "--layout-contentWidth": "16.6cm"
+  },
+  "chart_palette": [
+    "#1F3A5F",
+    "#426486",
+    "#63809C",
+    "#849DB1",
+    "#A6BAC8",
+    "#8C8C8C"
+  ]
+}

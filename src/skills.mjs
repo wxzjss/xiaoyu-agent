@@ -259,8 +259,12 @@ export function readSkill(name) {
   const all = listSkillsAll();
   const hit = all.find((s) => s.name === want || s.dirName === want);
   if (!hit) {
-    const names = all.map((s) => s.name).join('、') || '（一个都没有）';
-    return { ok: false, error: '没有这个 skill：' + want + '。现有：' + names };
+    /* 【1.1.115 修·报错名单上限】融合后全量 218 份，把名字全倒出来一次就是上千字，
+     * 一次报错能把上下文冲掉一截。现在只回前 30 个 + 总数，剩下的让她先读总指挥
+     * （blender-director / wb-skills-router）按分类查——这也是三档规范第一档的查法。 */
+    const names = all.slice(0, 30).map((s) => s.name).join('、');
+    const more = all.length > 30 ? ' 等共 ' + all.length + ' 份（全名单先读 blender-director / wb-skills-router 按分类查，别凭印象说没有）' : '';
+    return { ok: false, error: '没有这个 skill：' + want + '。现有（前 30）：' + (names || '（一个都没有）') + more };
   }
   try {
     const raw = readFileSync(join(hit.dir || skillsDir(), hit.dirName, 'SKILL.md'), 'utf8');
@@ -300,6 +304,7 @@ export function skillIndexBlock() {
     '【你还会这些（按需翻）】',
     '下面是「怎么做某件事」的手艺，不是工具。要用先 use_skill 把正文读进来，别凭名字猜。',
     '【Blender 专科带路】索引里只露 blender-director 总指挥一条；它路由的 90+ 份 Blender 专科（hard-surface/animation/character/creature/texturing/lighting/export 等，frontmatter 带 hidden:true，不进本索引）是真实存在的——按名 use_skill 直读即可（例：use_skill name=hard-surface），不要因为索引没列就说没有。Blender 任务先读 blender-director 再按它路由。',
+    '【WorkBuddy 融合技能带路】索引里只露 wb-skills-router 一条；它路由的 110+ 份融合技能（写作/代码/办公/搜索/媒体/Godot/建模等，hidden:true 不进本索引）是真实存在的——先读 wb-skills-router 看分类，再按名 use_skill 直读，不要因为索引没列就说没有。技能正文顶部的【运行前提】先自检，缺依赖就如实说明。18 份依赖 WorkBuddy 云服务/连接器的技能在卡点册子里，见 wb-skills-router 说明。',
     ...rows,
   ].join('\n');
 }

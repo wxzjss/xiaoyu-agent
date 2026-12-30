@@ -1,0 +1,55 @@
+.store {
+    padding: 24rpx;
+}
+
+.store__state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 24rpx;
+    padding: 120rpx 0;
+    color: #666;
+    font-size: 28rpx;
+}
+
+.store__retry {
+    margin: 0;
+}
+
+.store__item {
+    margin-bottom: 24rpx;
+    padding: 28rpx;
+    border-radius: 20rpx;
+    background: #fff;
+}
+
+.store__head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16rpx;
+}
+
+.store__name {
+    font-size: 32rpx;
+    font-weight: 600;
+    color: #222;
+}
+
+.store__price {
+    font-size: 32rpx;
+    font-weight: 600;
+    color: #e64340;
+}
+
+.store__desc {
+    display: block;
+    margin-top: 12rpx;
+    font-size: 26rpx;
+    color: #888;
+    line-height: 1.5;
+}
+
+.store__buy {
+    margin-top: 24rpx;
+}

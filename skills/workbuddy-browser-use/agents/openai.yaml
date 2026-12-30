@@ -1,0 +1,4 @@
+interface:
+  display_name: "WorkBuddy Browser Use"
+  short_description: "Control WorkBuddy's in-app browser, Chrome, Edge, and QQ Browser"
+  default_prompt: "Use $workbuddy-browser-use to open a website and interact with it safely."

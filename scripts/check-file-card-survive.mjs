@@ -15,8 +15,8 @@
  * ②③走隔离实例的真 HTTP（不启浏览器、不烧 token）。
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startIsolated } from './_test-instance.mjs';
 
 let pass = 0, fail = 0;
@@ -30,7 +30,8 @@ console.log('文件卡「不消失」检查');
 /* ── ① 历史投影（真代码） ── */
 try {
   global.window = global.window || {};
-  const itemsMod = await import(pathToFileURL(join(process.cwd(), 'src-ui/items.js')).href);
+  const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const itemsMod = await import(pathToFileURL(join(ROOT, 'src-ui/items.js')).href);
   const snap = (turns) => ({
     sid: 's1', turns, live: null, pendingUser: [], notes: [], windowStart: 0,
   });

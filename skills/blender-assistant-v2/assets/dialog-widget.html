@@ -1,0 +1,211 @@
+<section class="px-dialog" lang="zh-CN">
+<style>
+.px-dialog{container-type:inline-size;color-scheme:light dark;--ink:#1c1e23;--dim:#606777;--a:#5345c3;--line:#d9dee7;--bg:#fff;--soft:#f3f2ff;--err:#b12a37;--edge:#c8cedb}
+@media(prefers-color-scheme:dark){.px-dialog{--ink:#f4f5fc;--dim:#bbc2d2;--a:#c0b3ff;--line:#414657;--bg:#191b23;--soft:#302d48;--err:#ff9c9c;--edge:#60677b}}
+.px-dialog *{box-sizing:border-box;min-width:0}
+.px-dialog [hidden]{display:none!important}
+.px-dialog article{padding:clamp(19px,4.32cqi,36px) clamp(15px,3.55cqi,30px) clamp(15px,3.55cqi,30px);border:1px solid var(--line);border-radius:16px;color:var(--ink);background:var(--bg);font:16px/1.55 "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+.px-dialog :is(h2,p,dl,dd,fieldset,legend,pre){margin:0;border:0;padding:0}
+.px-dialog header{display:flex;align-items:center;gap:clamp(10px,1.65cqi,14px)}
+.px-dialog header svg{width:clamp(46px,9cqi,72px);color:var(--a);padding:2%;background:var(--soft);border-radius:50%;flex:none}
+.px-dialog h2{font-size:clamp(18px,2.7cqi,23px);line-height:1.35;margin-bottom:3px}
+.px-dialog header small{display:block;font-size:clamp(12px,1.8cqi,14px);color:var(--dim)}
+.px-dialog .px-summary,.px-dialog dd{white-space:pre-wrap}
+.px-dialog .px-summary,.px-dialog dl{margin-top:16px}
+.px-dialog dl div{display:grid;grid-template-columns:1fr 2fr;gap:10px;border-top:1px solid var(--line);padding:10px 0}
+.px-dialog dt,.px-dialog .px-caption small{color:var(--dim)}
+.px-dialog .px-controls{margin-top:20px}
+.px-dialog .px-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 16px}
+.px-dialog .px-field{grid-column:1/-1}
+.px-dialog .px-caption{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 9px;margin-bottom:7px;font-weight:600}
+.px-dialog .px-caption small{font-size:14px;font-weight:400}
+.px-dialog .px-count{margin-left:auto;font-variant-numeric:tabular-nums}
+.px-dialog :is(input,textarea,select,button){font:inherit;color:inherit;accent-color:var(--a);max-width:100%;margin:0}
+.px-dialog :where(input:not([type=radio],[type=checkbox]),textarea,select,.px-pick){display:block;background:var(--bg);padding:9px 12px;width:100%;border:1px solid var(--edge);border-radius:9px;min-height:46px}
+.px-dialog textarea{resize:vertical}
+.px-dialog .px-summary{user-select:text}
+.px-dialog .px-back{overflow-wrap:anywhere}
+.px-dialog select:disabled{color:var(--dim);cursor:default;background:color-mix(in srgb,var(--bg) 80%,var(--line));opacity:1}
+.px-dialog select:has(option[value=""]:checked){color:var(--dim)}
+.px-dialog option{color:var(--ink);background:var(--bg)}
+.px-dialog :is(input,textarea)::placeholder{color:var(--dim);opacity:.9}
+.px-dialog .px-options{display:grid;gap:9px}
+.px-dialog .px-pick,.px-dialog :is(button,select,summary){cursor:pointer}
+.px-dialog .px-pick{display:flex;align-items:center;gap:10px;line-height:1.5}
+.px-dialog .px-pick input{flex:none;width:17px;height:17px;cursor:inherit}
+.px-dialog .px-pick:has(:checked){background:var(--soft);border-color:var(--a);color:var(--a)}
+.px-dialog :is(.px-pick,select):hover,.px-dialog .px-pick:focus-within{border-color:var(--a)}
+.px-dialog :focus-visible{outline:2px solid var(--a);outline-offset:2px}
+.px-dialog .bad :is(input,textarea,select,.px-pick){border-color:var(--err)}
+.px-dialog .bad :is(.px-count,[role=alert]){color:var(--err)}
+.px-dialog [role=alert]:not(:empty){display:block;font-size:14px;margin-top:5px}
+.px-dialog footer{display:flex;align-items:center;gap:12px;margin-top:20px;border-top:1px solid var(--line);padding-top:16px}
+.px-dialog .px-note{display:flex;align-items:center;gap:10px;color:var(--dim);font-size:14px}
+.px-dialog footer svg{flex:none;width:clamp(23px,3.3cqi,28px);color:var(--a)}
+.px-dialog button{margin-left:auto;background:#5345c3;color:white;font-weight:600;border:0;min-height:46px;padding:9px 20px;border-radius:9px;white-space:normal;flex:none}
+.px-dialog button:hover{background:#4235ad}
+.px-dialog button:active{background:#352990}
+.px-dialog button:disabled{opacity:.7;cursor:default}
+.px-dialog details{margin-top:8px;font-size:14px}
+.px-dialog summary{color:var(--a);line-height:44px}
+.px-dialog pre{font:inherit;white-space:pre-wrap;user-select:text;padding:12px;background:var(--soft);border-radius:9px}
+@container (min-width:400px){.px-dialog .px-options{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container (min-width:560px){
+.px-dialog .px-field.half{grid-column:auto}
+.px-dialog .cols3{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@container (min-width:660px){.px-dialog .cols4{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@container (max-width:470px){
+.px-dialog footer{flex-direction:column;align-items:stretch}
+.px-dialog button{width:100%}
+.px-dialog dl div{grid-template-columns:1fr;gap:2px}
+}
+@media(prefers-reduced-motion:no-preference){.px-dialog :is(.px-pick,button,input,textarea,select){transition:background-color .15s,border-color .15s}}
+</style>
+<article>
+<header>
+<svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"><path d="<!--icon-->"/></svg>
+<div><h2><!--heading--></h2><!--byline--></div>
+</header>
+<!--panel--></div>
+<footer>
+<div class="px-note"><svg aria-hidden="true" viewBox="0 0 28 28" fill="currentColor">
+<path d="M14 3.4C7 3.4 1.5 7.6 1.5 13.1c0 3.1 1.7 5.7 4.5 7.5-.2 1.7-.8 3-1.9 4 2.4 0 4.5-.7 6.2-2q1.7.4 3.7.4c7 0 12.5-4.3 12.5-10S21 3.4 14 3.4Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="8.4" cy="13.2" r="1.5"/><circle cx="14" cy="13.2" r="1.5"/><circle cx="19.6" cy="13.2" r="1.5"/>
+</svg><span role="status">也可以直接在对话里回复。</span></div>
+<button type="button" class="px-submit">提交到对话</button>
+</footer>
+<details hidden><summary>查看可复制的内容</summary><pre class="px-back"></pre><button type="button" class="px-copy">复制完整内容</button></details>
+</div></article>
+<script>
+(()=>{
+async function copyText(source,note,answer=false){
+ try{
+  await navigator.clipboard.writeText(source.textContent);
+  note.textContent=answer?'已复制回答。':'已复制，请粘贴到对话并发送。';
+ }catch{
+  const range=document.createRange();range.selectNodeContents(source);
+  const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+  note.textContent=answer?'请手动复制选中的回答。':'请手动复制选中的完整内容，粘贴到对话发送。';
+ }
+}
+for(const btn of document.querySelectorAll('.px-dialog .px-answer-copy')){
+ if(btn.dataset.ready)continue;
+ btn.dataset.ready='1';
+ const parent=btn.closest('article');
+ btn.addEventListener('click',()=>copyText(parent.querySelector('.px-summary'),parent.querySelector('[role=status]'),true));
+}
+for(const panel of document.querySelectorAll('.px-dialog .px-controls')){
+ if(panel.dataset.ready)continue;
+ panel.dataset.ready='1';
+ const find=s=>panel.querySelector(s),note=find('[role=status]'),hint=note.textContent;
+ const copy=find('details'),send=find('.px-submit'),prefix='px'+Math.random().toString(36).slice(2);
+ const fields=[...panel.querySelectorAll('.px-field')].map((el,i)=>{
+  const d=el.dataset,inputs=[...el.querySelectorAll('input,select,textarea')],first=inputs[0];
+  const choice=['checkbox','radio'].includes(d.kind),error=el.querySelector('[role=alert]');
+  error.id=prefix+'err'+i;
+  for(const input of inputs){
+   input.setAttribute('aria-describedby',error.id);
+   if(d.kind==='radio')input.name=prefix+'group'+i;
+  }
+  return {el,d,first,inputs,choice,error,label:el.querySelector('.px-name').textContent,
+   when:d.when&&Object.entries(JSON.parse(d.when))[0],
+   choices:d.choices&&JSON.parse(d.choices),count:el.querySelector('.px-count')};
+ });
+ let busy=false,attempted=false;
+ find('.px-copy').addEventListener('click',()=>copyText(find('pre'),note));
+ function values(f){
+  if(f.el.hidden||f.waiting)return [];
+  if(f.choice)return f.inputs.filter(x=>x.checked).map(x=>x.nextElementSibling.textContent);
+  if(f.d.kind==='select')return f.first.selectedIndex>0?[f.first.selectedOptions[0].textContent]:[];
+  return f.first.value.trim()?[f.first.value]:[];
+ }
+ function validate(f,strict){
+  const a=f.first,n=Array.from(a.value).length,max=+a.dataset.limit;
+  if(f.count)f.count.textContent=max?n+' / '+max:n+' 字';
+  let msg='';
+  if(!f.el.hidden&&!f.waiting){
+   if(a.validity.badInput)msg='请检查输入格式。';
+   else if(max&&n>max)msg='超出 '+(n-max)+' 字，请精简。';
+   else if(a.validity.rangeUnderflow)msg='请填写不小于 '+a.min+' 的数值。';
+   else if(a.validity.rangeOverflow)msg='请填写不大于 '+a.max+' 的数值。';
+   else if(strict&&'required' in f.d&&!values(f).length)
+    msg=f.d.kind==='checkbox'?'请至少选择一项。':f.choice||f.d.kind==='select'?'请选择一项。':'请填写'+f.label+'。';
+  }
+  f.error.textContent=msg;f.el.classList.toggle('bad',!!msg);
+  for(const x of f.inputs)x.setAttribute('aria-invalid',String(!!msg));
+  return !msg;
+ }
+ function refresh(){
+  const answers=new Map(),visible=new Set();
+  let half;
+  for(const f of fields){
+   const {el,d,first,when,choices}=f;
+   const parent=d.from&&answers.get(d.from)[0];
+   const hidden=Boolean((when&&!answers.get(when[0]).includes(when[1]))||(choices&&!visible.has(d.from)));
+   f.waiting=!!choices&&!parent;
+   if(choices)first.options[0].textContent=parent?'请选择':first.dataset.wait;
+   if(choices&&f.last!==parent){
+    f.last=parent;first.length=1;first.value='';
+    if(parent)for(const value of choices[parent])first.add(new Option(value,value));
+   }
+   el.hidden=hidden;
+   for(const x of f.inputs){
+    x.disabled=hidden||f.waiting||busy;
+    if(hidden){if(f.choice)x.checked=false;else x.value=''}
+   }
+   answers.set(d.key,values(f));
+   el.classList.remove('half');
+   if(hidden)continue;
+   visible.add(d.key);
+   if(!f.choice&&d.kind!=='textarea'){
+    if(half){half.classList.add('half');el.classList.add('half');half=null}
+    else half=el;
+   }else half=null;
+  }
+ }
+ function update(){
+  if(busy)return;
+  copy.hidden=true;note.textContent=hint;refresh();
+  for(const f of fields)validate(f,attempted);
+ }
+ panel.addEventListener('input',update);
+ panel.addEventListener('change',update);
+ update();
+ function lock(flag){busy=flag;send.disabled=flag;refresh()}
+ panel.querySelector('.px-submit').addEventListener('click',async()=>{
+  if(busy)return;
+  attempted=true;refresh();
+  const bad=fields.filter(f=>!validate(f,true));
+  if(bad.length){note.textContent='请检查标出的项目。';bad[0].first.focus();return}
+  const lines=[];
+  for(const f of fields){
+   const list=values(f);
+   if(list.length)lines.push({label:f.label,value:list.join('、')});
+  }
+  if(!lines.length){note.textContent='请至少填写或选择一项。';fields[0].first.focus();return}
+  const answer=lines.length===1?lines[0].value:lines.map(row=>row.label+'：'+row.value).join('\n');
+  find('pre').textContent=answer;copy.hidden=true;copy.open=false;
+  if(answer.length>480||typeof window.sendPrompt!=='function'){
+   copy.hidden=false;copy.open=true;
+   note.textContent='请复制下方完整内容，粘贴到对话发送。';
+   return;
+  }
+  lock(true);note.textContent='正在发送到对话…';
+  const timer=setTimeout(()=>{
+   note.textContent='还没收到发送结果。请先核对对话，避免重复提交。';
+   copy.hidden=false;copy.open=true;
+  },8000);
+  try{
+   const result=await window.sendPrompt(answer);
+   if(result===false||result?.success===false||result?.ok===false||result?.isError||result?.error)throw Error();
+   send.textContent='已请求发送';
+   note.textContent='请在对话里查看。若未收到，可复制下方内容发送。';
+  }catch{
+   copy.open=true;note.textContent='请先核对对话。若未收到，请复制完整内容到对话发送。';
+  }
+  clearTimeout(timer);copy.hidden=false;
+ });
+}
+})();
+</script>

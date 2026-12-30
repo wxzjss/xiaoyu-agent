@@ -1,0 +1,11 @@
+{
+  "asset_id": "blender-assistant",
+  "version": "1.0.3",
+  "connector_source": "blender-assistant-v2",
+  "connector_sources": [
+    "blender-assistant-v2"
+  ],
+  "endpoint": "https://ai.zhmicroera.com/mcp/v2/blender-assistant",
+  "protocol": "mcp-v2",
+  "prefix": "blender_assistant_"
+}

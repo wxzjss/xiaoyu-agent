@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="docx-page-size" content="A4">
+<title>{{TITLE}}</title>
+<style>
+:root {
+  --fs-cover-title: 22pt;
+  --fs-cover-info: 12pt;
+  --fs-h1: 14pt;
+  --fs-h2: 10.5pt;
+  --fs-body: 10.5pt;
+  --fs-table: 9pt;
+  --fs-fin-table: 8pt;
+  --fs-small: 9pt;
+  --ff-heading: 黑体, SimHei;
+  --ff-body: 宋体, SimSun;
+  --ff-num: Arial, Helvetica, sans-serif;
+  --lh-body: 1.5;
+  --lh-title: 1.4;
+  --lh-table: 1.3;
+  --color-text: #000000;
+  --color-annual-red: #C00000;
+  --color-muted: #404040;
+  --color-border: #000000;
+  --fw-bold: 700;
+  --fw-normal: 400;
+  --border-cell: 0.5pt solid var(--color-border);
+  --border-statement: 0.75pt solid var(--color-border);
+  --indent-first: 2em;
+  --page-content-width: 15.6cm;
+}
+@page {
+  margin: 2.07cm 2.25cm 2.55cm 3.15cm;
+  @bottom-center { content: counter(page); }
+}
+@page cover {
+  margin: 2.07cm 2.25cm 2.55cm 3.15cm;
+  @bottom-center { content: none; }
+}
+section[role="cover"] { page: cover; }
+body { max-width: var(--page-content-width); margin-left: auto; margin-right: auto; color: var(--color-text); }
+
+p { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-indent: var(--indent-first); text-align: justify; margin-top: 0; margin-bottom: 0; color: var(--color-text); }
+h1 { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 18pt; margin-bottom: 8pt; color: var(--color-text); }
+h2 { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 12pt; margin-bottom: 4pt; color: var(--color-text); }
+h3 { font-family: var(--ff-heading); font-size: var(--fs-h2); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 8pt; margin-bottom: 2pt; color: var(--color-text); }
+h4 { font-family: var(--ff-body); font-size: var(--fs-body); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: var(--indent-first); margin-top: 6pt; margin-bottom: 0; color: var(--color-text); }
+
+/* 第五级标题「(1).」：引擎的 h5 未经实测，第五级也不需要进目录，用加粗段落承载（layout.md §3） */
+.para-title { font-family: var(--ff-body); font-size: var(--fs-body); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: var(--indent-first); margin-top: 4pt; margin-bottom: 0; color: var(--color-text); }
+
+ul, ol { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); margin-top: 0; margin-bottom: 0; padding-left: 3em; color: var(--color-text); }
+li { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: justify; color: var(--color-text); }
+
+/* 封面：纯文字、大量留白，标题红色加粗居中（封面标题禁用 h1–h6，html_rules §4） */
+.cover-code { font-family: var(--ff-body); font-size: var(--fs-cover-info); line-height: var(--lh-title); text-align: left; text-indent: 0; margin-top: 0; margin-bottom: 2pt; color: var(--color-text); }
+.cover-abbr { font-family: var(--ff-body); font-size: var(--fs-cover-info); line-height: var(--lh-title); text-align: left; text-indent: 0; margin-top: 0; margin-bottom: 120pt; color: var(--color-text); }
+.cover-title { font-family: var(--ff-heading); font-size: var(--fs-cover-title); font-weight: var(--fw-bold); line-height: var(--lh-title); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 24pt; color: var(--color-annual-red); }
+.cover-sub { font-family: var(--ff-heading); font-size: var(--fs-cover-info); font-weight: var(--fw-bold); line-height: var(--lh-title); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 150pt; color: var(--color-text); }
+.cover-date { font-family: var(--ff-body); font-size: var(--fs-cover-info); line-height: var(--lh-title); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 0; color: var(--color-text); }
+
+/* 目录 */
+.toc-title { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: var(--fw-bold); line-height: var(--lh-title); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 12pt; color: var(--color-text); }
+.toc-list { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); padding-left: 0; margin-top: 0; margin-bottom: 0; color: var(--color-text); }
+.toc-list, .toc-list ol, .toc-list ul { list-style: none; }
+.toc-list ol { padding-left: 2em; }
+
+/* 董事会声明与重大风险提示：法定要素，由 build.py 生成（compliance.md §2） */
+.board-statement { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: justify; text-indent: var(--indent-first); margin-top: 0; margin-bottom: 6pt; color: var(--color-text); }
+.statement-title { font-family: var(--ff-heading); font-size: var(--fs-h1); font-weight: var(--fw-bold); line-height: var(--lh-title); text-align: center; text-indent: 0; margin-top: 0; margin-bottom: 12pt; color: var(--color-text); }
+.audit-opinion { font-family: var(--ff-body); font-size: var(--fs-body); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: justify; text-indent: var(--indent-first); margin-top: 0; margin-bottom: 6pt; color: var(--color-text); }
+.major-risk { font-family: var(--ff-body); font-size: var(--fs-body); line-height: var(--lh-body); text-align: justify; text-indent: var(--indent-first); margin-top: 0; margin-bottom: 6pt; color: var(--color-text); }
+
+/* 内部整理稿声明：非披露稿提示，仅基于材料整理时生成（compliance.md §4） */
+.internal-notice { font-family: var(--ff-body); font-size: var(--fs-small); font-weight: var(--fw-bold); line-height: var(--lh-table); text-align: left; text-indent: 0; margin-top: 12pt; margin-bottom: 12pt; padding-top: 4pt; padding-bottom: 4pt; border-top: var(--border-statement); border-bottom: var(--border-statement); color: var(--color-text); }
+
+/* 表格：年报用全边框表，表头加粗居中、不加底纹（极简朴素） */
+table { width: 100%; border-collapse: collapse; margin-top: 6pt; margin-bottom: 6pt; }
+caption { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-bold); line-height: var(--lh-table); text-align: left; text-indent: 0; }
+th { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-bold); line-height: var(--lh-table); text-align: center; text-indent: 0; border: var(--border-cell); color: var(--color-text); }
+td { font-family: var(--ff-body); font-size: var(--fs-table); font-weight: var(--fw-normal); line-height: var(--lh-table); text-align: left; text-indent: 0; border: var(--border-cell); color: var(--color-text); }
+.annual-table { width: 100%; border-collapse: collapse; margin-top: 6pt; margin-bottom: 6pt; }
+/* 财务报表：字号更小，供横向节内的宽表使用（tables.md §3） */
+.fin-table { width: 100%; border-collapse: collapse; margin-top: 6pt; margin-bottom: 6pt; }
+.fin-table th { font-size: var(--fs-fin-table); }
+.fin-table td { font-size: var(--fs-fin-table); }
+/* 数字列：右对齐 + Arial（tables.md §2） */
+.num-cell { font-family: var(--ff-num); text-align: right; }
+.sum-row td { font-weight: var(--fw-bold); }
+.table-title { font-family: var(--ff-heading); font-size: var(--fs-body); font-weight: var(--fw-bold); line-height: var(--lh-body); text-align: left; text-indent: 0; margin-top: 10pt; margin-bottom: 2pt; color: var(--color-text); }
+.unit-note { font-family: var(--ff-body); font-size: var(--fs-small); line-height: var(--lh-table); text-align: right; text-indent: 0; margin-top: 0; margin-bottom: 2pt; color: var(--color-muted); }
+.doc-note { font-family: var(--ff-body); font-size: var(--fs-small); line-height: var(--lh-table); text-align: left; text-indent: 0; margin-top: 4pt; margin-bottom: 0; color: var(--color-muted); }
+</style>
+</head>
+<body>

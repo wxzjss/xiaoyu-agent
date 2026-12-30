@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="__THEME__" data-ratio="__RATIO__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="generator" content="ppt-master">
+<title>__TITLE__</title>
+<style>
+/* ============================================================
+   THEMES —— 12 套视觉风格，切换 html[data-theme] 即可
+   ============================================================ */
+__THEMES__
+
+/* ============================================================
+   BASE —— 画布 / 版式 / 组件
+   ============================================================ */
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+
+html{
+  --w:__W__; --h:__H__;
+  /* 所有字号/间距都乘以 --sc，保证换画布比例时版式等比不塌 */
+  --sc:calc(var(--w) / 1280);
+  --pad-x:calc(var(--sc) * 92px);
+  --pad-y:calc(var(--sc) * 64px);
+  --gap:calc(var(--sc) * 24px);
+  font-size:16px;
+}
+html[data-ratio="9:16"]{
+  /* 竖屏画布窄，基准取 800（而非 1000）：720/800=0.9，
+     字号与间距相对横屏放大约 25%，手机上看和投屏都更清晰 */
+  --sc:calc(var(--w) / 800);
+  --pad-x:calc(var(--sc) * 56px);--pad-y:calc(var(--sc) * 96px);
+}
+
+body{
+  background:var(--page-bg, #e9ebef);
+  color:var(--ink);
+  font-family:var(--font-b);
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+  overflow:hidden;
+  letter-spacing:.012em;
+}
+
+/* ---------- 舞台与画布 ---------- */
+.stage{
+  position:fixed;inset:0;
+  display:flex;align-items:center;justify-content:center;
+  background:var(--page-bg, #e9ebef);
+  overflow:hidden;
+}
+.deck{
+  position:relative;
+  width:calc(var(--w) * 1px);
+  height:calc(var(--h) * 1px);
+  transform-origin:center center;
+  transform:scale(var(--zoom,1));
+  background:var(--bg);
+  box-shadow:0 24px 80px rgba(0,0,0,.28);
+  border-radius:calc(var(--sc) * 6px);
+  overflow:hidden;
+  isolation:isolate;
+}
+.slide{
+  position:absolute;inset:0;
+  width:100%;height:100%;
+  display:flex;flex-direction:column;
+  background:var(--bg);
+  padding:var(--pad-y) var(--pad-x);
+  opacity:0;visibility:hidden;
+  transform:translateX(38px);
+  transition:opacity .42s cubic-bezier(.4,0,.2,1), transform .42s cubic-bezier(.4,0,.2,1), visibility .42s;
+  pointer-events:none;
+  overflow:hidden;
+}
+.slide.active{opacity:1;visibility:visible;transform:none;pointer-events:auto;z-index:2}
+.slide.prev{transform:translateX(-38px)}
+
+/* 背景装饰层（各主题用 ::before/::after 或 .bgfx 自定义） */
+.slide > .bgfx{position:absolute;inset:0;z-index:0;pointer-events:none;overflow:hidden}
+.slide > .inner{position:relative;z-index:1;display:flex;flex-direction:column;flex:1;min-height:0}
+
+/* 逐元素入场动画 */
+.slide .anim{opacity:0;transform:translateY(calc(var(--sc) * 16px));transition:opacity .5s ease,transform .5s cubic-bezier(.2,.7,.3,1)}
+.slide.active .anim,.slide.past .anim{opacity:1;transform:none}
+.slide.past .anim{transition:none}
+
+/* ---------- 排版 ---------- */
+.kicker{
+  font-size:calc(var(--sc) * 15px);
+  font-weight:600;letter-spacing:.16em;text-transform:uppercase;
+  color:var(--accent);
+  display:flex;align-items:center;gap:calc(var(--sc) * 12px);
+  margin-bottom:calc(var(--sc) * 22px);
+}
+.kicker::before{content:"";width:calc(var(--sc) * 26px);height:2px;background:var(--accent);flex:none}
+.kicker.plain::before{display:none}
+
+.h1{
+  font-family:var(--font-h);
+  font-size:calc(var(--sc) * 68px);
+  line-height:1.12;font-weight:var(--h-weight,700);
+  letter-spacing:-.015em;
+  color:var(--ink);
+}
+.h2{
+  font-family:var(--font-h);
+  font-size:calc(var(--sc) * 44px);
+  line-height:1.2;font-weight:var(--h-weight,700);
+  letter-spacing:-.01em;
+  color:var(--ink);
+}
+.h3{
+  font-family:var(--font-h);
+  font-size:calc(var(--sc) * 26px);
+  line-height:1.3;font-weight:600;
+  color:var(--ink);
+}
+.lead{
+  font-size:calc(var(--sc) * 24px);
+  line-height:1.62;color:var(--ink-2);font-weight:400;
+}
+.body{
+  font-size:calc(var(--sc) * 20px);
+  line-height:1.72;color:var(--ink-2);
+}
+.small{font-size:calc(var(--sc) * 15px);line-height:1.6;color:var(--ink-3)}
+.accent{color:var(--accent);white-space:nowrap}
+.mark{background:linear-gradient(transparent 58%,var(--accent-soft) 58%);padding:0 .12em;color:inherit}
+.u{text-decoration:underline;text-decoration-color:var(--accent);text-underline-offset:.18em;text-decoration-thickness:2px}
+.mono{font-family:var(--font-m)}
+.num{font-family:var(--font-n);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+
+/* 标题与正文的固定节奏 */
+.head{display:flex;flex-direction:column;gap:calc(var(--sc) * 14px);margin-bottom:calc(var(--sc) * 40px);flex:none}
+.head.tight{margin-bottom:calc(var(--sc) * 26px)}
+.head .sub{font-size:calc(var(--sc) * 19px);color:var(--ink-3);line-height:1.55;max-width:76%}
+.rule{height:1px;background:var(--line);width:100%;flex:none}
+.rule.thick{height:calc(var(--sc) * 3px);background:var(--accent);width:calc(var(--sc) * 72px)}
+
+/* ---------- 网格与卡片 ---------- */
+.row{display:flex;gap:var(--gap)}
+.row.between{justify-content:space-between}
+.row.center{align-items:center}
+.col{display:flex;flex-direction:column;gap:var(--gap)}
+.grow{flex:1;min-height:0}
+.g2{display:grid;grid-template-columns:repeat(2,1fr);gap:var(--gap)}
+.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--gap)}
+.g4{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--gap)}
+.g21{display:grid;grid-template-columns:1.35fr 1fr;gap:calc(var(--sc) * 48px)}
+.g12{display:grid;grid-template-columns:1fr 1.6fr;gap:calc(var(--sc) * 48px)}
+
+.card{
+  background:var(--surface);
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  padding:calc(var(--sc) * 30px);
+  display:flex;flex-direction:column;gap:calc(var(--sc) * 12px);
+  box-shadow:var(--shadow, none);
+  min-width:0;
+}
+.card.tint{background:var(--accent-soft);border-color:transparent}
+.card.flat{background:transparent;border:none;border-left:calc(var(--sc)*3px) solid var(--accent);border-radius:0;padding-left:calc(var(--sc)*22px)}
+.card .ct{font-size:calc(var(--sc) * 21px);font-weight:650;color:var(--ink);line-height:1.35}
+.card .cb{font-size:calc(var(--sc) * 16px);line-height:1.68;color:var(--ink-2)}
+.card .idx{font-family:var(--font-n);font-size:calc(var(--sc)*14px);font-weight:700;color:var(--accent);letter-spacing:.1em}
+
+/* 指标块 */
+.metric{display:flex;flex-direction:column;gap:calc(var(--sc) * 6px)}
+.metric .n{
+  font-family:var(--font-n);font-variant-numeric:tabular-nums;
+  font-size:calc(var(--sc) * 66px);line-height:1;font-weight:700;
+  color:var(--accent);letter-spacing:-.03em;
+}
+.metric .n small{font-size:.42em;font-weight:600;margin-left:.06em}
+.metric .l{font-size:calc(var(--sc) * 16px);color:var(--ink-3);line-height:1.45}
+.metric .d{font-size:calc(var(--sc) * 14px);color:var(--ink-3)}
+.up{color:#c0392b}.down{color:#1e8449}
+
+/* 要点列表 */
+.bullets{display:flex;flex-direction:column;gap:calc(var(--sc) * 18px);list-style:none}
+.bullets li{
+  position:relative;padding-left:calc(var(--sc) * 30px);
+  font-size:calc(var(--sc) * 20px);line-height:1.6;color:var(--ink-2);
+}
+.bullets li::before{
+  content:"";position:absolute;left:0;top:.62em;
+  width:calc(var(--sc) * 9px);height:calc(var(--sc) * 9px);
+  background:var(--accent);border-radius:var(--dot-radius,0);
+}
+.bullets li b{color:var(--ink);font-weight:650}
+.bullets.lg li{font-size:calc(var(--sc) * 23px)}
+
+/* 序号列表 */
+.steps{display:flex;flex-direction:column;gap:calc(var(--sc) * 22px);counter-reset:s;justify-content:center}
+.steps .step{display:flex;gap:calc(var(--sc) * 20px);align-items:flex-start}
+.steps .step::before{
+  counter-increment:s;content:counter(s,decimal-leading-zero);
+  font-family:var(--font-n);font-size:calc(var(--sc) * 15px);font-weight:700;
+  color:var(--accent);padding-top:calc(var(--sc) * 4px);flex:none;
+}
+.steps .step .st{font-size:calc(var(--sc) * 20px);font-weight:650;color:var(--ink);line-height:1.4}
+.steps .step .sd{font-size:calc(var(--sc) * 16px);color:var(--ink-2);line-height:1.6;margin-top:calc(var(--sc)*4px)}
+
+/* 条形图 / 进度 */
+.bars{display:flex;flex-direction:column;gap:calc(var(--sc) * 20px)}
+.bar-row{display:grid;grid-template-columns:calc(var(--sc)*140px) 1fr calc(var(--sc)*64px);gap:calc(var(--sc)*16px);align-items:center}
+.bar-row .bl{font-size:calc(var(--sc) * 16px);color:var(--ink-2);text-align:right}
+.bar-track{height:calc(var(--sc) * 14px);background:var(--line);border-radius:var(--radius-sm,2px);overflow:hidden}
+.bar-fill{height:100%;background:var(--accent);width:var(--p,50%);border-radius:inherit;transition:width .8s cubic-bezier(.2,.7,.3,1)}
+.bar-row .bv{font-family:var(--font-n);font-size:calc(var(--sc) * 16px);font-weight:650;color:var(--ink)}
+
+/* 表格 */
+.tbl{width:100%;border-collapse:collapse;font-size:calc(var(--sc) * 16px)}
+.tbl th{
+  text-align:left;font-weight:650;color:var(--ink);
+  padding:calc(var(--sc) * 13px) calc(var(--sc) * 14px);
+  border-bottom:calc(var(--sc)*2px) solid var(--ink);
+  font-size:calc(var(--sc) * 15px);letter-spacing:.04em;
+}
+.tbl td{
+  padding:calc(var(--sc) * 13px) calc(var(--sc) * 14px);
+  color:var(--ink-2);border-bottom:1px solid var(--line);
+}
+.tbl tr:last-child td{border-bottom:none}
+.tbl td.num,.tbl th.num{text-align:right;font-family:var(--font-n)}
+.tbl tr.hl td{background:var(--accent-soft);color:var(--ink);font-weight:600}
+
+/* 引用 */
+.quote{display:flex;flex-direction:column;gap:calc(var(--sc) * 26px);justify-content:center;flex:1;min-height:0}
+.quote .qt{
+  font-family:var(--font-h);font-size:calc(var(--sc) * 40px);line-height:1.42;
+  font-weight:var(--h-weight,700);color:var(--ink);letter-spacing:-.01em;
+}
+.quote .qt::before{content:"“";color:var(--accent);margin-right:.04em}
+.quote .qt::after{content:"”";color:var(--accent);margin-left:.04em}
+.quote .cite{font-size:calc(var(--sc) * 17px);color:var(--ink-3);display:flex;align-items:center;gap:calc(var(--sc)*12px)}
+.quote .cite::before{content:"";width:calc(var(--sc)*32px);height:1px;background:var(--ink-3)}
+
+/* 标签 / 徽章 */
+.tags{display:flex;flex-wrap:wrap;gap:calc(var(--sc) * 10px)}
+.tag{
+  font-size:calc(var(--sc) * 14px);font-weight:600;
+  padding:calc(var(--sc) * 7px) calc(var(--sc) * 15px);
+  border:1px solid var(--line);border-radius:var(--radius-pill,4px);
+  color:var(--ink-2);background:var(--surface);
+}
+.tag.solid{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+
+/* 时间线 */
+.timeline{display:flex;gap:calc(var(--sc) * 18px);align-items:stretch}
+.tl-item{flex:1;display:flex;flex-direction:column;gap:calc(var(--sc) * 12px);position:relative;padding-top:calc(var(--sc) * 30px)}
+.tl-item::before{content:"";position:absolute;top:0;left:0;right:0;height:calc(var(--sc)*3px);background:var(--line)}
+.tl-item:not(:last-child)::before{right:calc(var(--sc)*-18px)}
+.tl-item::after{content:"";position:absolute;top:calc(var(--sc)*-3px);left:0;width:calc(var(--sc)*9px);height:calc(var(--sc)*9px);background:var(--accent);border-radius:50%}
+.tl-item.cur::after{width:calc(var(--sc)*13px);height:calc(var(--sc)*13px);top:calc(var(--sc)*-5px);box-shadow:0 0 0 calc(var(--sc)*4px) var(--accent-soft)}
+.tl-item .ty{font-family:var(--font-n);font-size:calc(var(--sc) * 15px);font-weight:700;color:var(--accent);letter-spacing:.06em}
+.tl-item .tt{font-size:calc(var(--sc) * 19px);font-weight:650;color:var(--ink);line-height:1.35}
+.tl-item .td{font-size:calc(var(--sc) * 15px);color:var(--ink-2);line-height:1.6}
+
+/* 对比 */
+.vs{display:grid;grid-template-columns:1fr auto 1fr;gap:calc(var(--sc) * 24px);align-items:stretch}
+.vs .side{display:flex;flex-direction:column;justify-content:center;gap:calc(var(--sc) * 14px);padding:calc(var(--sc) * 28px);border-radius:var(--radius);background:var(--surface);border:1px solid var(--line)}
+.vs .side.win{border-color:var(--accent);background:var(--accent-soft)}
+.vs .side .sh{font-size:calc(var(--sc) * 15px);font-weight:700;letter-spacing:.1em;color:var(--ink-3);text-transform:uppercase}
+.vs .side.win .sh{color:var(--accent)}
+.vs .mid{font-size:calc(var(--sc) * 15px);font-weight:700;color:var(--ink-3);letter-spacing:.08em;align-self:center}
+
+/* 图片 */
+.figure{display:flex;flex-direction:column;gap:calc(var(--sc) * 10px);min-width:0;min-height:0}
+.figure img{width:100%;height:100%;object-fit:cover;border-radius:var(--radius);display:block}
+.figure .cap{font-size:calc(var(--sc) * 14px);color:var(--ink-3);line-height:1.5}
+.imgbox{flex:1;min-height:0;border-radius:var(--radius);overflow:hidden;background:var(--surface);display:flex;align-items:center;justify-content:center}
+
+/* 页脚 */
+.foot{
+  display:flex;justify-content:space-between;align-items:flex-end;
+  font-size:calc(var(--sc) * 13px);color:var(--ink-3);
+  letter-spacing:.04em;flex:none;margin-top:auto;padding-top:calc(var(--sc) * 20px);
+}
+.foot .pg{font-family:var(--font-n);font-variant-numeric:tabular-nums}
+
+/* 通用工具类 */
+.center-v{justify-content:center}
+.grow.center-v{display:flex;flex-direction:column}
+.g2.center-v,.g3.center-v,.g4.center-v,.g21.center-v,.g12.center-v{display:grid;align-content:center}
+.center-h{align-items:center;text-align:center}
+.mt-a{margin-top:auto}
+.grow > .card{justify-content:center}
+/* 标题换行更均衡，避免最后一行只剩一两个字 */
+.h1,.h2,.big,.cv-t,.qt,.layout-cover .cv-t,.layout-statement .big{text-wrap:balance;line-break:strict}
+.big{
+  font-family:var(--font-h);font-size:calc(var(--sc) * 52px);line-height:1.28;
+  font-weight:var(--h-weight,700);letter-spacing:-.015em;color:var(--ink);max-width:96%;
+}
+.pill{
+  display:inline-flex;align-items:center;gap:calc(var(--sc)*8px);
+  font-size:calc(var(--sc)*14px);font-weight:650;letter-spacing:.04em;
+  padding:calc(var(--sc)*6px) calc(var(--sc)*14px);border-radius:var(--radius-pill,4px);
+  background:var(--accent-soft);color:var(--accent);
+}
+.empty-line{height:1px;background:var(--line);width:100%}
+
+/* 封面/章节大字版式 */
+.layout-cover{justify-content:center;gap:calc(var(--sc) * 34px)}
+.layout-cover .cv-t{font-family:var(--font-h);font-size:calc(var(--sc) * 82px);line-height:1.1;font-weight:var(--h-weight,700);letter-spacing:-.02em;color:var(--ink)}
+.layout-cover .cv-s{font-size:calc(var(--sc) * 24px);color:var(--ink-2);line-height:1.6;max-width:78%}
+.layout-cover .cv-m{margin-top:calc(var(--sc)*26px);display:flex;gap:calc(var(--sc)*34px);font-size:calc(var(--sc)*16px);color:var(--ink-3)}
+.layout-section{justify-content:center}
+.layout-section .sec-n{font-family:var(--font-n);font-size:calc(var(--sc)*150px);line-height:.9;font-weight:700;color:var(--accent-soft);letter-spacing:-.05em}
+.layout-end{justify-content:center;align-items:center;text-align:center;gap:calc(var(--sc)*22px)}
+.layout-statement{justify-content:center;gap:calc(var(--sc)*30px)}
+.layout-statement .big{font-family:var(--font-h);font-size:calc(var(--sc)*56px);line-height:1.26;font-weight:var(--h-weight,700);letter-spacing:-.015em;color:var(--ink);max-width:94%}
+/* 9:16 竖屏 */
+html[data-ratio="9:16"] .h1,
+html[data-ratio="9:16"] .layout-cover .cv-t{font-size:calc(var(--sc) * 74px)}
+html[data-ratio="9:16"] .layout-statement .big{font-size:calc(var(--sc)*58px)}
+html[data-ratio="9:16"] .g2,html[data-ratio="9:16"] .g3,
+html[data-ratio="9:16"] .g4,html[data-ratio="9:16"] .g12,
+html[data-ratio="9:16"] .g21{grid-template-columns:1fr;gap:calc(var(--sc) * 18px)}
+html[data-ratio="9:16"] .vs{grid-template-columns:1fr}
+html[data-ratio="9:16"] .vs .mid{justify-self:center}
+html[data-ratio="9:16"] .card{padding:calc(var(--sc) * 24px)}
+/* 竖屏纵向空间富裕，让 grid 卡片铺满而不是聚在中间（只影响 grid，不影响 flex 居中） */
+html[data-ratio="9:16"] .g2.center-v,html[data-ratio="9:16"] .g3.center-v,
+html[data-ratio="9:16"] .g4.center-v,html[data-ratio="9:16"] .g21.center-v,
+html[data-ratio="9:16"] .g12.center-v{align-content:center}
+html[data-ratio="9:16"] .layout-cover .cv-t{font-size:calc(var(--sc) * 200px);line-height:1}
+html[data-ratio="9:16"] .layout-cover .cv-m{font-size:calc(var(--sc) * 24px)}
+/* 竖屏是"一页一句话"，关键数字必须够大——手机屏上一行只放 4-6 个字才算乔布斯风 */
+html[data-ratio="9:16"] .big{font-size:calc(var(--sc) * 110px);line-height:1.04}
+html[data-ratio="9:16"] .qt{font-size:calc(var(--sc) * 58px)}
+html[data-ratio="9:16"] .h1{font-size:calc(var(--sc) * 86px)}
+html[data-ratio="9:16"] .h2{font-size:calc(var(--sc) * 62px)}
+html[data-ratio="9:16"] .lead{font-size:calc(var(--sc) * 30px)}
+html[data-ratio="9:16"] .metric .n{font-size:calc(var(--sc) * 104px)}
+html[data-ratio="9:16"] .metric .l{font-size:calc(var(--sc) * 32px)}
+html[data-ratio="9:16"] .metric .d{font-size:calc(var(--sc) * 24px)}
+html[data-ratio="9:16"] .cv-s{font-size:calc(var(--sc) * 34px)}
+html[data-ratio="9:16"] .metric .n{font-size:calc(var(--sc) * 54px)}
+
+/* 讲稿备注（不显示，仅导出到 PPTX notes） */
+.notes{display:none}
+
+/* ---------- HUD ---------- */
+.hud{position:fixed;inset:0;pointer-events:none;z-index:50;font-family:var(--font-b)}
+.hud .prog{position:absolute;top:0;left:0;height:2px;background:var(--accent);width:0;transition:width .35s ease;box-shadow:0 0 12px var(--accent)}
+.hud .pgno{position:absolute;right:22px;bottom:16px;font-size:12px;color:var(--ink-3);background:var(--surface);border:1px solid var(--line);padding:4px 11px;border-radius:99px;opacity:.9;font-variant-numeric:tabular-nums}
+.hud .hint{position:absolute;left:22px;bottom:16px;font-size:12px;color:var(--ink-3);opacity:.75}
+.hud .btn{pointer-events:auto;cursor:pointer;background:var(--surface);border:1px solid var(--line);color:var(--ink-2);width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:14px;position:absolute;right:22px;top:16px}
+.hud .btn:hover{color:var(--accent);border-color:var(--accent)}
+.hud .toc{position:fixed;top:50%;right:22px;transform:translate(0,-50%) scale(.96);background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:14px;width:min(340px,80vw);max-height:76vh;overflow:auto;pointer-events:auto;opacity:0;visibility:hidden;transition:.22s;box-shadow:0 18px 50px rgba(0,0,0,.18);font-size:13px;z-index:60}
+.hud .toc.open{opacity:1;visibility:visible;transform:translate(0,-50%)}
+.hud .toc .ti{display:flex;gap:9px;padding:6px 8px;border-radius:7px;cursor:pointer;color:var(--ink-2);line-height:1.4}
+.hud .toc .ti:hover{background:var(--accent-soft);color:var(--ink)}
+.hud .toc .ti.now{color:var(--accent);font-weight:650}
+.hud .toc .ti i{font-style:normal;color:var(--ink-3);font-family:var(--font-n);flex:none;width:20px;text-align:right}
+
+body.is-print .hud{display:none}
+
+/* ============================================================
+   PRINT / PDF —— 一页一张，矢量文字
+   ============================================================ */
+@media print{
+  @page{size:__W__px __H__px;margin:0}
+  html,body{background:#fff!important;overflow:visible!important;height:auto!important}
+  .stage{position:static!important;display:block!important;overflow:visible!important;background:#fff!important}
+  .deck{
+    transform:none!important;width:calc(var(--w)*1px)!important;height:auto!important;
+    box-shadow:none!important;border-radius:0!important;overflow:visible!important;
+  }
+  .slide{
+    position:relative!important;inset:auto!important;display:flex!important;
+    opacity:1!important;visibility:visible!important;transform:none!important;
+    width:calc(var(--w)*1px)!important;height:calc(var(--h)*1px)!important;
+    break-after:page;page-break-after:always;break-inside:avoid;overflow:hidden;
+  }
+  .slide:last-of-type{break-after:auto;page-break-after:auto}
+  .slide .anim{opacity:1!important;transform:none!important;transition:none!important}
+  .hud{display:none!important}
+  *{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important}
+}
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <div class="deck" id="deck">
+__SLIDES__
+  </div>
+</div>
+
+<div class="hud" id="hud">
+  <div class="prog" id="prog"></div>
+  <div class="hint">← → 翻页 · O 目录 · F 全屏</div>
+  <div class="pgno" id="pgno">1 / 1</div>
+  <div class="btn" id="tocBtn" title="目录 (O)">☰</div>
+  <div class="toc" id="toc"></div>
+</div>
+
+<script>
+(function(){
+  var stage = document.getElementById('stage'),
+      deck  = document.getElementById('deck'),
+      slides= Array.prototype.slice.call(deck.querySelectorAll('.slide')),
+      prog  = document.getElementById('prog'),
+      pgno  = document.getElementById('pgno'),
+      toc   = document.getElementById('toc'),
+      tocBtn= document.getElementById('tocBtn'),
+      cur = 0, N = slides.length;
+
+  /* ---- 自适应缩放：保持画布比例，绝不拉伸 ---- */
+  function fit(){
+    var W = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--w')) || 1280,
+        H = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--h')) || 720,
+        padW = window.innerWidth  > 900 ? 96 : 12,
+        padH = window.innerHeight > 600 ? 76 : 12,
+        k = Math.min((window.innerWidth - padW) / W, (window.innerHeight - padH) / H);
+    deck.style.setProperty('--zoom', k);
+    deck.style.width  = W + 'px';
+    deck.style.height = H + 'px';
+    deck.style.transform = 'scale(' + k + ')';
+  }
+  window.addEventListener('resize', fit);
+
+  /* ---- 页码 / 进度 / 动画延迟 ---- */
+  function render(){
+    slides.forEach(function(s, i){
+      s.classList.toggle('active', i === cur);
+      s.classList.toggle('prev', i < cur);
+      s.classList.toggle('past', i < cur);
+      if(i === cur){
+        var items = s.querySelectorAll('.anim');
+        for(var j=0;j<items.length;j++){
+          items[j].style.transitionDelay = (j * 85) + 'ms';
+        }
+      }
+    });
+    prog.style.width = (N > 1 ? (cur / (N - 1) * 100) : 100) + '%';
+    pgno.textContent = (cur + 1) + ' / ' + N;
+    Array.prototype.forEach.call(toc.children, function(el, i){
+      el.classList.toggle('now', i === cur);
+    });
+    if(history.replaceState) history.replaceState(null, '', '#' + (cur + 1));
+  }
+  function go(i){
+    if(i < 0 || i >= N || i === cur) return;
+    cur = i; render();
+  }
+  function next(){ go(Math.min(cur + 1, N - 1)); }
+  function prev(){ go(Math.max(cur - 1, 0)); }
+
+  /* ---- 目录 ---- */
+  slides.forEach(function(s, i){
+    var d = document.createElement('div');
+    d.className = 'ti';
+    d.innerHTML = '<i>' + (i + 1) + '</i><span>' + (s.getAttribute('data-title') || '未命名') + '</span>';
+    d.onclick = function(){ go(i); toc.classList.remove('open'); };
+    toc.appendChild(d);
+  });
+  function toggleToc(){ toc.classList.toggle('open'); }
+  tocBtn.onclick = toggleToc;
+
+  /* ---- 全屏 ---- */
+  function fullscreen(){
+    if(!document.fullscreenElement){ (document.documentElement.requestFullscreen||function(){})(); }
+    else { document.exitFullscreen(); }
+  }
+
+  /* ---- 键盘 ---- */
+  document.addEventListener('keydown', function(e){
+    var k = e.key;
+    if(k === 'ArrowRight' || k === 'ArrowDown' || k === 'PageDown' || k === ' ' || k === 'Enter'){ e.preventDefault(); next(); }
+    else if(k === 'ArrowLeft' || k === 'ArrowUp' || k === 'PageUp' || k === 'Backspace'){ e.preventDefault(); prev(); }
+    else if(k === 'Home'){ e.preventDefault(); go(0); }
+    else if(k === 'End'){ e.preventDefault(); go(N - 1); }
+    else if(k === 'o' || k === 'O'){ e.preventDefault(); toggleToc(); }
+    else if(k === 'f' || k === 'F'){ e.preventDefault(); fullscreen(); }
+    else if(k === 'Escape'){ toc.classList.remove('open'); }
+  });
+
+  /* ---- 滚轮（节流，避免一次滚动跳多页） ---- */
+  var lock = 0;
+  stage.addEventListener('wheel', function(e){
+    var now = Date.now();
+    if(now - lock < 520) return;
+    if(Math.abs(e.deltaY) < 12) return;
+    lock = now;
+    e.deltaY > 0 ? next() : prev();
+  }, {passive:true});
+
+  /* ---- 触摸滑动 ---- */
+  var tx = 0, ty = 0;
+  stage.addEventListener('touchstart', function(e){
+    tx = e.touches[0].clientX; ty = e.touches[0].clientY;
+  }, {passive:true});
+  stage.addEventListener('touchend', function(e){
+    var dx = e.changedTouches[0].clientX - tx,
+        dy = e.changedTouches[0].clientY - ty;
+    if(Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)){ dx < 0 ? next() : prev(); }
+  }, {passive:true});
+
+  /* ---- 初始化 ---- */
+  fit();
+  // 自动补页脚页码，增删页后无需手改
+  slides.forEach(function(s, i){
+    var pgs = s.querySelectorAll('.foot .pg');
+    for(var j=0;j<pgs.length;j++){ pgs[j].textContent = (i+1 < 10 ? '0' : '') + (i+1) + ' / ' + N; }
+  });
+  var m = /#(\d+)/.exec(location.hash);
+  if(m){ var n = parseInt(m[1], 10) - 1; if(n >= 0 && n < N) cur = n; }
+  render();
+  window.deck = { go: go, next: next, prev: prev, total: N };
+})();
+</script>
+</body>
+</html>

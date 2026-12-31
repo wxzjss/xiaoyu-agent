@@ -69,7 +69,9 @@ ok('22 项上游仓库全在登记表（dedup-791 真账）', missingRepos.lengt
 
 /* 版本口径逐项钉（report 原文） */
 const byRepo = (r) => src.find((e) => e.repo === r);
-ok('graphify 以 release v0.9.138 为准', byRepo('Graphify-Labs/graphify')?.version === 'v0.9.138', byRepo('Graphify-Labs/graphify')?.version);
+/* 【2027-01-01 更新】graphify 已并入 release v0.9.139 正文（2027-01-01 拉取）；v1.0.0 tags 仍存疑不采——
+    门禁改守「版本是 release 口径（v0.9.x），不采存疑 v1.0.0」 */
+ok('graphify 以 release 口径（v0.9.x）为准、不采存疑 v1.0.0', /^v0\.9\.\d+$/.test(String(byRepo('Graphify-Labs/graphify')?.version || '')), byRepo('Graphify-Labs/graphify')?.version);
 ok('graphify tags v1.0.0 存疑并列登记', Array.isArray(table.suspectTags)
   && table.suspectTags.some((t) => t.repo === 'Graphify-Labs/graphify' && t.tag === 'v1.0.0'));
 ok('nvwa 无 tag 用 commit 短 hash+日期', /^commit:[0-9a-f]{4,}@\d{4}-\d{2}-\d{2}$/.test(byRepo('xmg2024/nvwa-skill')?.version || ''), byRepo('xmg2024/nvwa-skill')?.version);
@@ -99,7 +101,7 @@ ok('commit 型：基线 sha 未知 → unparsable（不猜）', uc.compareVersio
 /* 检测管线（注入 fetchOne，不碰真网） */
 const fakeFetch = async (e) => {
   if (e.repo === 'blader/humanizer') return { remote: 'v9.9.9', via: 'releases/latest', status: 200 };
-  if (e.repo === 'Graphify-Labs/graphify') return { remote: 'v0.9.138', via: 'releases/latest', status: 200 };
+  if (e.repo === 'Graphify-Labs/graphify') return { remote: 'v0.9.139', via: 'releases/latest', status: 200 };
   return { remote: null, via: null, status: null };
 };
 const fakeSummary = await uc.checkAllUpdates({ sources: src.slice(0, 3).concat([byRepo('blader/humanizer'), byRepo('Graphify-Labs/graphify')]).filter(Boolean), fetchOne: fakeFetch });

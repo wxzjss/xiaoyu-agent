@@ -70,11 +70,11 @@
     {
       "slug": "method-parallel-dispatch",
       "repo": "stablyai/orca",
-      "version": "v1.4.327",
+      "version": "v1.4.329",
       "versionKind": "tag",
       "localPath": "skills/method-parallel-dispatch",
       "license": "MIT",
-      "note": "orca 借鉴层落点（#785 融入的并行派活技能）；派活工具本体仓内自有，非 orca 代码"
+      "note": "orca 借鉴层落点（沿用 #785）；2027-01-01 核对 v1.4.329 无同名 SKILL.md——本技能按机制借鉴条保留、不并整仓（原设计）"
     },
     {
       "slug": "method-group-forecast",
@@ -160,11 +160,11 @@
     {
       "slug": "graphify",
       "repo": "Graphify-Labs/graphify",
-      "version": "v0.9.138",
+      "version": "v0.9.139",
       "versionKind": "tag",
       "localPath": "skills/graphify",
       "license": "Apache-2.0",
-      "note": "以 release v0.9.138 为准（gh-analyst-4:20）；tags 首项 v1.0.0 存疑并列登记（见 suspectTags），比对不以 v1.0.0 为新版依据"
+      "note": "2027-01-01 已并入官方 skills/graphify/SKILL.md v0.9.139 正文；tags v1.0.0 仍标存疑不采"
     },
     {
       "slug": "superpowers-using-superpowers",
@@ -178,20 +178,20 @@
     {
       "slug": "ppt-master-pro",
       "repo": "hugohe3/ppt-master",
-      "version": "v8.4.0",
+      "version": "v8.4.1",
       "versionKind": "tag",
       "localPath": "skills/ppt-master-pro",
       "license": "MIT",
-      "note": "盘上 ppt-master 为同名不同物的 workbuddy-merge 版（市场版 1.1.0），上游能力借鉴落点 ppt-master-pro"
+      "note": "上游能力借鉴落点；2027-01-01 已并入官方 SKILL.md v8.4.1 正文（盘上 ppt-master 为同名不同物市场版，不动）"
     },
     {
       "slug": "hyperframes",
       "repo": "heygen-com/hyperframes",
-      "version": "0.10.82",
+      "version": "0.10.84",
       "versionKind": "package",
       "localPath": "skills/hyperframes",
       "license": "Apache-2.0",
-      "note": "版本 @hyperframes/cli 0.10.82（packages_cli_package.json）；仓 release 口径未取证，比对走 tags 首项核数字"
+      "note": "2027-01-01 已并入官方 skills/hyperframes/SKILL.md v0.10.84 正文（本地前提说明保留在上方）"
     },
     {
       "slug": "method-learn-harness",

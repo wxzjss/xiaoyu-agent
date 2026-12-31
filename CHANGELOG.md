@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.1.135（2027-01-01）
+
+双端同号 1.1.135（手机 versionCode 154）。补四项技能上游升级（主人令「补」）。
+
+- **四项技能上游正文并入**：①`skills/ppt-master-pro` 并入官方 hugohe3/ppt-master **v8.4.1** 正文（原登记 v8.4.0；盘上 ppt-master 为同名不同物市场版不动）；②`skills/hyperframes` 并入官方 heygen-com/hyperframes **v0.10.84** 正文；③`skills/graphify` 并入官方 Graphify-Labs/graphify **v0.9.139** 正文（tags v1.0.0 仍存疑不采）；④`skills/method-parallel-dispatch` 核对 stablyai/orca **v1.4.329** 无同名 SKILL.md，按原设计保留借鉴条不并整仓。本地前提/口径说明保留在上方，官方原文标「上游正文并入」段。
+- `skills/_update-sources.json` 登记版同步（v8.4.1 / 0.10.84 / v0.9.139 / v1.4.329）；`check-update-sources.mjs` 的 graphify 旧版本锚改为守「release 口径 v0.9.x、不采存疑 v1.0.0」，门禁全绿。
+- 说明：桌面版 1.1.134 的 l3 压缩丢消息案仍在查证中（现场已锁定会话 smvwf26l5ap3c 01:07:41，已定位在 compress 削尾/锚点重建二选一），本版不含其修复。
+
 ## 1.1.134（2027-01-01）
 
 双端同号 1.1.134（手机 versionCode 153）。手机：档位表同步桌面（deepseek-v4 补上最高档）+ 防息屏；桌面：切模型后档位栏照实改口（中档残留不再骗人）。

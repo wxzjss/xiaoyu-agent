@@ -120,7 +120,7 @@ public final class DevKit {
         return d;
     }
 
-    private static File assetTarget(Context c, String name) {
+    static File assetTarget(Context c, String name) {
         return new File(baseDir(c), name);
     }
 
@@ -1125,7 +1125,7 @@ public final class DevKit {
         return launchInstaller(c, dst);
     }
 
-    private static String launchInstaller(Context c, File apk) {
+    static String launchInstaller(Context c, File apk) {
         if (Build.VERSION.SDK_INT >= 26 && !c.getPackageManager().canRequestPackageInstalls()) {
             try {
                 Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -1160,7 +1160,7 @@ public final class DevKit {
      *   ② 系统解析：PackageManager.getPackageArchiveInfo(MATCH_ALL) 必须非空且包名/版本号/签名都读得出来（与安装器同一条解析路）。
      * 任一关不过返回明确原因（绝不拿一个装不上的包冒充成功）；都过返回 null。
      */
-    private static String verifyBuiltApk(Context c, File apk) {
+    static String verifyBuiltApk(Context c, File apk) {
         if (apk == null || !apk.isFile() || apk.length() == 0) {
             return "成品 APK 不存在或为空：" + (apk == null ? "null" : apk.getAbsolutePath());
         }

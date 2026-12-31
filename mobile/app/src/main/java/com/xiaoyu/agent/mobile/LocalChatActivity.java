@@ -844,9 +844,20 @@ public class LocalChatActivity extends Activity {
 
         /** 【1.1.24 加】把可见各段正文拼成存档用的全文（段与段之间用 [[气泡]] 隔开）。 */
         String assembledText() {
+            return assembledText(false);
+        }
+
+        /**
+         * 【2026-12-31 修·断流/失败后一大串消息消失】includeHidden=true 的全量版：
+         * 敷衍隐藏段的内容也算进去。主人实测：长串多气泡回复断流后全部消失、
+         * 只剩一条重试气泡——根因是失败收尾用可见口径拼 half，被标 hidden 的段
+         * 全被跳过、half 为空 → keepHalf=false → 气泡整批摘掉。失败/停止收尾
+         * 一律用全量版：**上过屏的内容一个字都不许丢**；隐藏与否只影响正常收尾的展示口径。
+         */
+        String assembledText(boolean includeHidden) {
             StringBuilder sb = new StringBuilder();
             for (Seg s : segs) {
-                if (s.hidden) continue;
+                if (s.hidden && !includeHidden) continue;
                 String t = s.text == null ? "" : s.text;
                 if (t.trim().isEmpty()) continue;
                 if (sb.length() > 0) sb.append("\n[[气泡]]\n");
@@ -11122,7 +11133,10 @@ public class LocalChatActivity extends Activity {
                     /* 【2026-12-31 加·主人令】写游戏/程序/软件默认产出一台能装的 APK——她本来就跑在手机上。 */
                     + "【默认产出 = APK】主人说「写一个游戏/程序/软件」而没有特别指明形式时，默认就是安卓 APK："
                     + "devkit_new_project 建工程 → 写 Java（android.* / java.*）→ devkit_build_apk 真编出可安装的 APK → "
-                    + "要装的话 devkit_install_apk 拉起安装；不要默认给网页版/HTML/电脑程序，除非主人明确要别的形式。";
+                    + "要装的话 devkit_install_apk 拉起安装；不要默认给网页版/HTML/电脑程序，除非主人明确要别的形式。"
+                    + "\n【改自己】主人让你改小鱼自己（提取 APK 改资源/文案，或改代码）时：zip 层的改动用 "
+                    + "self_apk_extract 提取 → 改 → self_apk_repack 重签覆盖装；改代码（dex 层）用 DevKit 源码工程真编——"
+                    + "self_apk 那条路改不了代码，别硬试。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + devCap;
             /**
              * 【1.1.20 加·Office 文档生成能力】主人截图里问「能制作 pdf 和 ppt 吗」，
@@ -11186,7 +11200,11 @@ public class LocalChatActivity extends Activity {
                     + "中间过程不占你的上下文。派活把四要素写全：要它做什么、什么算做成了、在哪儿干（哪个目录/文件）、"
                     + "不许碰什么；任务之间必须互相独立，有先后依赖的分开两次调用。"
                     + "子 Agent 干活时主人能在卡片里实时展开看它的每一步；它们收工回来，你要用只读工具核一遍再收；"
-                    + "子 Agent 不能再派子 Agent，主人停止时它们会一起停。派 1 个能干完的活就直接自己干，别为了派而派。";
+                    + "子 Agent 不能再派子 Agent，主人停止时它们会一起停。"
+                    + "【该派就派】要读 5 个以上文件的排查、跨文件搜索、跑全量检查、读长日志、预计超过 10 分钟的活——"
+                    + "一律拆给子 Agent 并行干，你只收结论（数字/路径/行号），自己不读原文；能并行的活一次全派出去，别一件件排队。"
+                    + "【取名】每个子 Agent 取个「xx鱼」式短名（检查鱼、回归鱼、清账鱼），结果里好认。"
+                    + "【别过度】一步能完、或几步强依赖顺序的活，自己干更快；派 1 个能干完的就不拆两个。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + subCap;
             /**
              * 【2026-12-31 加·主人令「定时任务/闹钟权限/定时手势/定时脚本」】
@@ -11470,7 +11488,8 @@ public class LocalChatActivity extends Activity {
         firstSeg.uiBuilt = true;
         /* 【1.1.98】等待字画进上面的占位气泡本身，不再另挂独立等待行（showWaitRow 已删） */
         /* 【1.1.21 改·工作目录按会话】runTurnInSession 进入本会话工作目录作用域，跑完在 finally 里清掉 */
-        new Thread(() -> runTurnInSession(turn), "local-chat").start();
+        new Thread(null, () -> runTurnInSession(turn), "local-chat",
+                com.xiaoyu.agent.mobile.net.ToolLoop.WORK_STACK_BYTES).start();
     }
 
     /**
@@ -11981,7 +12000,7 @@ public class LocalChatActivity extends Activity {
          * 现在把「已经产生的部分」（正文 / 思考 / 图 / 文件）当成一条 assistant 消息落进历史：
          * 下一轮模型能看到自己上一条说到哪了，主人翻记录也还在。
          */
-        String partial = turn.assembledText();
+        String partial = turn.assembledText(true); /* 【2026-12-31 修】停止收尾也用全量口径，隐藏段不丢 */
         if (partial.isEmpty() && turn.replyTarget != null) partial = turn.replyTarget;
         if (partial.isEmpty() && turn.finalReply != null) partial = turn.finalReply;
         /* 【1.1.47 改】以前只看正文/图/文件，只调了工具、文本还没吐出来时点停止就什么都不存；
@@ -12786,6 +12805,9 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
         /* 【2026-12-31 加·屏幕操作（ui_*）+ 定时任务（提醒/定时手势/定时脚本）】 */
         reg.addAll(com.xiaoyu.agent.mobile.tools.UiOpTools.tools(this));
         reg.addAll(com.xiaoyu.agent.mobile.tools.AlarmTools.tools(this));
+        /* 【2026-12-31 加·主人令「改自己源码级别/提取apk再改」】提取自身 APK → zip 层改造 →
+         * 重签覆盖装；dex（代码）改不了走 DevKit 源码工程真编——边界在工具说明里写死。 */
+        reg.addAll(com.xiaoyu.agent.mobile.self.SelfApkTools.tools(this));
         /**
          * 【应用盘点】list_apps / open_app / create_home_shortcut（写法对齐 LifeTools）。
          * 桌面快捷方式靠系统确认框 + 回执广播，普通权限不能静默移动/隐藏已有桌面图标——
@@ -14815,12 +14837,14 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
             JSONArray parts = turn.partsJson();
             if (parts != null && parts.length() > 0) keep.put("parts", parts);
         }
+        /* 【2026-12-31 修·插话跑位】主人报：插话的消息在一轮结束后跑到最新消息位置。
+         * 原来先落回复再落插话 → 存档里插话 user 消息排在整条回复**后面**，渲染就到了
+         * 最新位置。现在先落插话再落回复，顺序与消费时刻一致（插话发生在回复生成期间）；
+         * 气泡在回复里的精细位置由 _atChars 钉（渲染层原机制不变）。 */
+        appendSteerArchive(session, turn);
         session.messages.put(keep);
         /* 落盘成功标记：三路（finishTurn / attach 补记 / 停止）只许落一次 */
         if (turn != null) turn.replyAppended = true;
-        /* 【1.1.90】本轮插话紧随回复落盘（已消费 + 残留一并写，幂等）；失败时
-         * 回复不会落这里，改由 finalizeFailedTurn 单独补写，不走本路。 */
-        appendSteerArchive(session, turn);
     }
 
     /** 【1.1.13 抽】失败收尾：不进入历史，占位气泡换成错误气泡（没有气泡时直接出错误气泡）。 */
@@ -14828,14 +14852,24 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
         turn.finalError = error == null ? "未知错误" : error;
         /* 【#775/#776·D】失败不删半截：已经吐出的正文先落进历史（界面气泡也留着），
          * 只把错误说明挂在下面。没吐过字（连接就失败）才走原来的「删占位气泡」老路。 */
-        String half = turn.assembledText();
+        /* 【2026-12-31 修】失败收尾的 half 用**全量口径**（含隐藏段）——上过屏的内容不许丢 */
+        String half = turn.assembledText(true);
         if (half.isEmpty() && turn.partialText != null && !turn.partialText.trim().isEmpty()) {
             half = turn.partialText;
         }
-        boolean keepHalf = !half.isEmpty() && !turn.replyAppended;
+        JSONArray _failParts = turn.partsJson();
+        boolean keepHalf = (!half.isEmpty() || (_failParts != null && _failParts.length() > 0))
+                && !turn.replyAppended;
         if (keepHalf) {
             try {
                 appendAssistantReply(turn.session, turn, half);
+            } catch (JSONException ignored) {
+            }
+        } else if (_failParts != null && _failParts.length() > 0 && !turn.replyAppended) {
+            /* 【2026-12-31 修】正文一个字没有、但段里有思考/工具/子卡痕迹：也落一条，
+             * 否则过程整批蒸发，下一轮模型失忆。 */
+            try {
+                appendAssistantReply(turn.session, turn, "（回复未完成：这里只有过程记录，正文没来得及写。）");
             } catch (JSONException ignored) {
             }
         }

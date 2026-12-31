@@ -116,11 +116,17 @@ public final class SubAgentTool {
             public JSONObject definition() {
                 return ToolRegistry.define(
                         "spawn_agents",
-                        "派出若干个子 Agent 并行干活。适合：批量读/写很多文件、同时查好几件事、"
-                                + "需要翻很多页才能得出结论的调研。每批最多同时跑 3 个，超出的自动分批接着跑、不会丢弃"
-                                + "（单次最多 24 个）。每个子 Agent 有自己的上下文，"
-                                + "只把结论交回来 —— 中间过程不会占用你自己的上下文。"
-                                + "任务之间必须互相独立；有先后依赖的请分两次调用。",
+                        "派出若干个子 Agent **并行**干活（同时跑，不是一个一个排队）。"
+                                + "\n\n【什么时候该派】一件活要读 5 个以上文件、跨很多目录排查、几件事互不依赖、"
+                                + "要翻很多页才能下结论、预计要跑很久——就拆给子 Agent，你只收结论，自己不读原文；"
+                                + "一步就能做完的自己动手。几件事互不依赖就一次全派出去，别一件件排队。"
+                                + "\n\n【派活四要素】每件 task 写清：要它做什么、什么算做成了（能一眼验的条件）、"
+                                + "在哪儿干（哪个目录/文件）、不许碰什么；任务之间必须互相独立，有先后依赖的分两次调用。"
+                                + "\n\n【给名字】每个子 Agent 取个「xx鱼」式短名（检查鱼、回归鱼、清账鱼），结果里好认。"
+                                + "\n\n【回来要核】结论不等于事实——拿只读工具抽查核验再收；哪件没干对，把要求改清楚重派一件。"
+                                + "每批最多同时跑 3 个，超出的自动分批接着跑、不会丢（单次最多 24 个）。"
+                                + "每个子 Agent 有自己的上下文，只把结论交回来——中间过程不占你的上下文。"
+                                + "子 Agent 不能再派子 Agent；主人停止时它们会一起停。",
                         ToolRegistry.props(
                                 "tasks", ToolRegistry.arr(
                                         "任务列表，每个元素是 {name, task}。"
@@ -259,7 +265,10 @@ public final class SubAgentTool {
 
         for (final Job job : batch) {
             if (job.skipped) continue;
-            Thread t = new Thread(() -> {
+            /* 【2026-12-31 修·StackOverflowError】主人真机实测：子 Agent 无论几个全报
+             * "StackOverflowError：stack size 1037KB"——ART 默认线程栈 ~1MB 被深调用链耗尽，
+             * 与任务复杂度无关。改用四参构造给子路线程 32MB 栈（虚拟预留，按需提交）。 */
+            Thread t = new Thread(null, () -> {
                 try {
                     job.result = runOne(job, deadline);
                 } catch (Throwable e) {
@@ -267,7 +276,7 @@ public final class SubAgentTool {
                 } finally {
                     settleCard(job);
                 }
-            }, "xiaoyu-sub-" + job.index + "-" + job.name);
+            }, "xiaoyu-sub-" + job.index + "-" + job.name, ToolLoop.WORK_STACK_BYTES);
             t.setDaemon(true);
             threads.add(t);
             started.add(job);

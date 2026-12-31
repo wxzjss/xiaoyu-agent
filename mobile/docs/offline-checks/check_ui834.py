@@ -123,6 +123,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class ToolLoop {
+    /* 【2027-01-01 同步】真 ToolLoop 新增的工作线程栈常量（stub 与真实现保持同形） */
+    public static final long WORK_STACK_BYTES = 32L * 1024L * 1024L;
     public static final int MAX_ROUNDS = 0;
     public interface CancelCheck { boolean cancelled(); }
     public interface Progress { void onText(String s); }

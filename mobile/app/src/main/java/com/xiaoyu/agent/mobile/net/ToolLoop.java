@@ -41,6 +41,13 @@ import java.nio.charset.StandardCharsets;
 public final class ToolLoop {
 
     /**
+     * 【2026-12-31 加·工作线程栈加大】主人真机实测：子 Agent 稳定报
+     * StackOverflowError（ART 默认线程栈 ~1MB，被深调用链耗尽——OkHttp+JSON+工具循环
+     * 叠起来很深）。子 Agent 线程与主轮线程一律用这个栈大小创建（虚拟预留，按需提交）。
+     */
+    public static final long WORK_STACK_BYTES = 32L * 1024L * 1024L;
+
+    /**
      * 最多几轮「调用工具 → 再问」；0 = 不限轮。
      *
      * 【1.1.29 改·主人：不要限制她】原来是 6 → 24 轮，结果还是「干一会儿就自己停了」。

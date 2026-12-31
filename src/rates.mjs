@@ -433,3 +433,20 @@ export function autoRatioVerdict(model, beforeTokens) {
   else if (ratio >= AUTO_COMFORT_RATIO) verdict = 'critical';
   return { ratio, window: win, verdict };
 }
+
+/**
+ * 【#825 C 线·未知窗口收缩纯函数口】
+ * contextWindowOf / windowIsKnown 保持无状态纯查表；收缩账由 compress.mjs 读写，
+ * 这里只提供「失败次数 → 系数 → 收缩后窗口」的纯计算，供压缩内核叠加。
+ */
+export const SHRINK_FLOOR_WINDOW = 32000;
+export function shrinkFactorForFails(fails) {
+  const f = Math.floor(Number(fails) || 0);
+  if (!(f > 0)) return 1;
+  return f === 1 ? 0.5 : 0.25;
+}
+export function shrunkWindowOf(win, fails) {
+  const w = Number(win);
+  if (!(w > 0)) return 0;
+  return Math.max(SHRINK_FLOOR_WINDOW, Math.floor(w * shrinkFactorForFails(fails)));
+}

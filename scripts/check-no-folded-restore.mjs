@@ -16,12 +16,16 @@
  *   ⑥ currentSegId 还在且可复现（压缩记忆对段校验的指纹，删了会拿错摘要换原文）
  *   ⑦ compress 真压路径不再有「存不上整轮不压」的 archive-failed 回滚
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const R = (p) => readFileSync(join(ROOT, p), 'utf8');
+// 隔离数据目录：必须在动态 import folded/config 之前钉好，跑完即删，绝不碰正式数据
+const TMP_DATA = mkdtempSync(join(tmpdir(), 'xy-folded-gate-'));
+process.env.MINI_AGENT_DATA = TMP_DATA;
 
 let pass = 0, fail = 0;
 const ok = (c, n) => { if (c) { pass++; console.log('  ok  ' + n); } else { fail++; console.log('  XX  ' + n); } };
@@ -40,7 +44,19 @@ ok(!/window\.openFoldedArchive\s*=/.test(index), '③ 前端无翻原文弹窗�
 ok(!server.includes("url.pathname === '/api/folded'") && !server.includes("'/api/folded/"), '④ /api/folded 三接口已删');
 ok(!/name:\s*'folded_(list|read)'/.test(tools), '⑤ folded_list/folded_read 工具已删');
 ok(!features.includes("id: 'foldedBox'"), '⑤ foldedBox 特性登记已删');
-ok(!compress.includes('saveSegment('), '⑤ compress 不再存盘（saveSegment 调用已删）');
+/* ⑤ 1.1.111 触顶解锁存档：compress 折前调 saveSegment 存 folded 段，且存档能读回真消息 */
+{
+  const { saveSegment, readSegmentMessages } = await import('../src/folded.mjs');
+  const sid = 'check-no-folded-' + process.pid;
+  const segMsgs = [
+    { role: 'user', content: '被折原文第一句' },
+    { role: 'assistant', content: '被折回复', _at: 123 },
+  ];
+  const entry = saveSegment({ sessionId: sid, fromIndex: 0, toIndex: 2, messages: segMsgs, tokens: 20, summary: '折摘要', reason: 'gate' });
+  const back = entry ? readSegmentMessages(sid, entry.id) : null;
+  ok(compress.includes('saveSegment({') && !!entry && !!back && back.ok && back.messages.length === 2
+    && back.messages[1].content === '被折回复', '⑤ compress 折前调 saveSegment 存 folded 段且能读回');
+}
 ok(!compress.includes('archive-failed-keep-original'), '⑦ 无「存不上整轮不压」回滚');
 
 /* ⑥ currentSegId 还在且稳定可复现 */
@@ -59,5 +75,6 @@ ok(!compress.includes('archive-failed-keep-original'), '⑦ 无「存不上整�
   ok(currentSegId(msgs2, 'sess-A') !== a, '⑥ 开头那句变了段号就变');
 }
 
+try { rmSync(TMP_DATA, { recursive: true, force: true }); } catch {}
 console.log('\n结果 ' + pass + ' 过 / ' + fail + ' 挂');
 process.exit(fail ? 1 : 0);

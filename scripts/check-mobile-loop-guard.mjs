@@ -12,23 +12,26 @@ const act = RD('mobile/app/src/main/java/com/xiaoyu/agent/mobile/LocalChatActivi
 let pass = 0, fail = 0;
 const ok = (name, cond) => { if (cond) { pass++; console.log('  ok  ' + name); } else { fail++; console.log('FAIL  ' + name); } };
 
-console.log('== ① ToolLoop 三规则 ==');
-ok('账本字段 rgCalls 在', loop.includes('private final java.util.List<RgCall> rgCalls'));
-ok('常量与电脑版同值(2/3/0.86/40)', loop.includes('RG_SAME_KEY_LIMIT = 2') && loop.includes('RG_SAME_FP_STREAK = 3')
-  && loop.includes('RG_NEAR_RATIO = 0.86') && loop.includes('RG_TRAJ_MAX = 40'));
-ok('规则一同参 key 判定在', /if \(sameKey >= RG_SAME_KEY_LIMIT\)/.test(loop) && loop.includes('期间没有任何状态变更'));
-ok('规则一写类分支在', loop.includes('同一目标、同一内容反复写'));
-ok('规则二同指纹判定在', loop.includes('traj.size() >= RG_SAME_FP_STREAK') && loop.includes('c.stateSeq != rgStateSeq'));
-ok('规则三失败近似在', loop.includes('与上次参数相似度') && loop.includes('别再磨了'));
-ok('记账口 rgNoteResult 在且真跑才调', loop.includes('private void rgNoteResult(')
-  && /rgNoteResult\(name, rawArgs, result, !rgIsFailure\(result\)\)/.test(loop));
-ok('被拦合成 BLOCKED 且 continue', loop.includes('Tool call blocked by PreToolUse hook: ')
-  && /if \(rgBlock != null\) \{[\s\S]{0,900}continue;/.test(loop));
-ok('被拦不记账（continue 在记账之前）', loop.indexOf('rgCheckBefore(name, rawArgs)') < loop.indexOf('rgNoteResult(name, rawArgs'));
-ok('只读催动手保留（READ_ONLY_NUDGE_ROUNDS）', loop.includes('READ_ONLY_NUDGE_ROUNDS = 5') && loop.includes('只在读文件/查资料'));
+console.log('== ① ToolLoop 三规则（1.1.111 主人令双端整拆，反向守不复活） ==');
+/* 【1.1.111 改口径·主人令】原话：正常工作被 repeat-guard 三规则连环拦单次、转述成「操作额度用光」，
+ * 双端整道拆除（commit df07602，ToolLoop.java 头注释同述）。旧断言钉的是 1.1.75 已拆机制，
+ * 现改为反向守「三规则不得复活」，同时守住仍保留的只读催动手与写类真成功判据。 */
+ok('三规则账本 rgCalls 已拆不复活', !loop.includes('rgCalls') && !loop.includes('RgCall'));
+ok('三规则常量 RG_SAME_* 已拆不复活', !loop.includes('RG_SAME_KEY_LIMIT') && !loop.includes('RG_SAME_FP_STREAK') && !loop.includes('RG_TRAJ_MAX'));
+ok('同参近似拦截判据已拆不复活', !loop.includes('期间没有任何状态变更') && !loop.includes('sameKey >='));
+ok('写类反复写拦截文案已拆不复活', !loop.includes('同一目标、同一内容反复写'));
+ok('同指纹 traj 拦截已拆不复活', !loop.includes('RG_SAME_FP_STREAK') && !loop.includes('c.stateSeq != rgStateSeq'));
+ok('失败近似度拦截文案已拆不复活', !loop.includes('与上次参数相似度') && !loop.includes('别再磨了'));
+const loopNoComment = loop.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+ok('rgNoteResult / rgCheckBefore 记账拦截口已拆不复活', !loopNoComment.includes('rgNoteResult') && !loopNoComment.includes('rgCheckBefore'));
+ok('合成 BLOCKED 拦截结果已拆不复活', !loopNoComment.includes('Tool call blocked by PreToolUse hook') && !loopNoComment.includes('rgBlock'));
+ok('拦截链不插在 execute 之前', loopNoComment.indexOf('String result = execute(name, rawArgs);') > 0
+  && !/rgBlock|rgCheckBefore/.test(loopNoComment));
+ok('只读催动手保留（READ_ONLY_NUDGE_ROUNDS=5，只提醒不拦工具）', loop.includes('READ_ONLY_NUDGE_ROUNDS = 5') && loop.includes('只在读文件/查资料')
+  && !loop.includes('ZERO_PROGRESS_ROUNDS'));
 ok('写类集合含 write/move/delete/run_command', loop.includes('"write_file"') && loop.includes('"move_file"')
   && loop.includes('"delete_file"') && loop.includes('"run_command"'));
-ok('指纹 sha256 前16hex 在', loop.includes('MessageDigest.getInstance("SHA-256")') && loop.includes('i < 8'));
+ok('不再用指纹 sha256 判重复', !loop.includes('MessageDigest.getInstance("SHA-256")'));
 
 console.log('== ② 话少模式 ==');
 ok('K_TALKLESS 键在', act.includes('private static final String K_TALKLESS = "talkLess";'));
@@ -89,10 +92,10 @@ ok('收尾预渲染只放第一段（splitSegments 切段）', act.includes('jav
 ok('含标记全文不再直接 setText 进单个气泡', !act.includes('turn.bubble.setText(ChatMd.render(_visReply));'));
 
 console.log('== ④ 1.1.76 打转侧边修复（不加新闸） ==');
-ok('失败不推进水位（rgNoteResult ok 门控）', /if \(ok && rgIsStateChange\(name\)\) rgStateSeq\+\+;/.test(loop));
+ok('写类真成功才计进展（WRITE_TOOLS + !rgIsFailure 门控）', loop.includes('if (WRITE_TOOLS.contains(name) && !rgIsFailure(result)) progressed = true;'));
 ok('进展不再看正文字数（>18 旧判据已删）', !/text\.trim\(\)\.length\(\) > 18/.test(loop));
-ok('进展=水位推进（seqBeforeRound 比较，只驱动只读催动手清零）', loop.includes('int seqBeforeRound = rgStateSeq;')
-  && loop.includes('progressed = rgStateSeq > seqBeforeRound;'));
+ok('进展清零催动手计数（!progressed 才累计 readOnlyRounds）', loop.includes('if (progressed) readOnlyRounds = 0;')
+  || /progressed\)[\s\S]{0,120}readOnlyRounds\+\+/.test(loop));
 /* 【1.1.76 订正】不新增「转满 N 圈自动停」闸：12-26 的旧闸是空转之后才加的补救，
  * 1.1.47 删闸的决定（干活也被误刹）不翻案。防空转只靠三规则拦单次——这里反向守住新闸别回来。 */
 ok('不新增零推进自动停闸（无 ZERO_PROGRESS_ROUNDS/zeroNote）', !loop.includes('ZERO_PROGRESS_ROUNDS')
@@ -118,7 +121,12 @@ ok('顶部按钮行在（点它往上补）', act.includes('private void ensureO
   && act.includes('"↑ 再往前看更早的"') && act.includes('b.setOnClickListener(v -> loadOlderChunk());'));
 ok('加载行在（转圈+正在打开会话）', act.includes('private void ensureLoadingRow()')
   && act.includes('new android.widget.ProgressBar(this)') && act.includes('"正在打开会话…"'));
-ok('分帧等待期窗口才显示加载行', act.includes('if (winStart > 0) ensureLoadingRow();'));
+/* 1.1.94 主人要求：>RENDER_CHUNK_MIN 分帧即藏列（list.setAlpha(0f)）并显示加载行，定位完再露面 */
+ok('分帧等待期藏列并显示加载行（1.1.94）', (() => {
+  const i = act.indexOf('if (msgs.length() > RENDER_CHUNK_MIN)');
+  const b = i >= 0 ? act.slice(i, i + 400) : '';
+  return b.includes('renderChunkPending = true;') && b.includes('list.setAlpha(0f);') && b.includes('ensureLoadingRow();') && b.indexOf('ensureLoadingRow();') < b.indexOf('renderChunk(gen,');
+})());
 ok('往上补一窗：代次守卫+离底锚点', act.includes('private void loadOlderChunk()')
   && act.includes('if (gen != renderGen || activeSession == null || msgs != activeSession.messages) return;')
   && act.includes('list.getHeight() - scroll.getHeight() - scroll.getScrollY()'));
@@ -161,7 +169,7 @@ ok('inflateHistoryMessage 在（读盘+编URL+拼数组）',
   act.includes('private JSONObject inflateHistoryMessage(JSONObject kept, Object keptContent)')
   && act.includes('imageFile(name)') && act.includes('readAllBytes(f)')
   && act.includes('Base64.encodeToString(raw, Base64.NO_WRAP)')
-  && act.includes('contentOf(text, urls)'));
+  && act.includes('contentOf(withPaths, urls)') && act.includes('【主人随这条消息一起发来的图片】'));
 ok('膨胀口读不到退 null（至少两处）', (() => {
   const i = act.indexOf('private JSONObject inflateHistoryMessage(');
   const j = act.indexOf('private void openPlusSheet(');
@@ -172,18 +180,23 @@ ok('回放 amplified 优先于 forModel',
   act.includes('JSONObject inflated = inflateHistoryMessage(kept, keptContent);')
   && act.includes('if (inflated != null)') && act.includes('requestMessages.put(inflated);')
   && act.includes('forModel(keptContent)'));
-ok('renderMessageBubbles 不再 addImageBubble、图进第一段气泡', (() => {
+/* 【1.1.98 主人明令改口径】「图片与文本不要显示在同一个气泡里」——推翻 1.1.83 的图文同气泡；
+ * 【1.1.100】再改按段落位（parts.images 画在产出段正文之后，_placedImgs 记账，未认领的末尾兜底不丢不重）。
+ * 门禁改为正向守 1.1.98/1.1.100 现行契约：文字气泡不带图、图片独立 addImageBubble、去重不丢。 */
+ok('renderMessageBubbles 图文分气泡（1.1.98）：图独立 addImageBubble、文字气泡不带图', (() => {
   const i = act.indexOf('private TextView renderMessageBubbles(');
   const j = act.indexOf('private TextView renderPartsMessage(');
   const b = i >= 0 && j > i ? act.slice(i, j) : '';
-  return !b.includes('addImageBubble') && b.includes('segImages')
-    && b.includes('addBubble(role, segs.get(s), msgIndex, hit, segImages)');
+  return b.includes('addImageBubble(f.getAbsolutePath(), role)')
+    && b.includes('addBubble(role, segs.get(s), msgIndex, hit, null)')
+    && !b.includes('addBubble(role, segs.get(s), msgIndex, hit, segImages)');
 })());
-ok('renderPartsMessage 不再 addImageBubble、图只消费一次', (() => {
+ok('renderPartsMessage 按段落位+_placedImgs 去重兜底（1.1.100）', (() => {
   const i = act.indexOf('private TextView renderPartsMessage(');
   const j = act.indexOf('private void addImageBubble(');
   const b = i >= 0 && j > i ? act.slice(i, j) : '';
-  return !b.includes('addImageBubble(') && b.includes('imagesPending = false;');
+  return b.includes('part.optJSONArray("images")') && b.includes('_placedImgs.add(nm)')
+    && b.includes('if (_placedImgs.contains(name)) continue;') && b.includes('addImageBubble(f.getAbsolutePath(), role)');
 })());
 ok('Turn.replyAppended 字段在', act.includes('boolean replyAppended = false;'));
 ok('appendAssistantReply 入口拦已落过', act.includes('if (turn != null && turn.replyAppended) return;'));

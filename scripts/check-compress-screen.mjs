@@ -151,11 +151,21 @@ try {
       const _chat = await fetch(base + '/api/chat', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sid, message: '（#805探针）请记住暗号 ZEBRA-805' }),
+        signal: AbortSignal.timeout(90000),
       });
       if (_chat && _chat.body) {
         const _rd = _chat.body.getReader(); const _dc = new TextDecoder(); let _buf = '';
         const _dl = Date.now() + 90000;
-        while (Date.now() < _dl) { const { value, done } = await _rd.read(); if (done) break; _buf += _dc.decode(value, { stream: true }); }
+        try {
+          while (Date.now() < _dl) {
+            const _rem = Math.max(1000, _dl - Date.now());
+            const { value, done } = await Promise.race([
+              _rd.read(),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('SSE 读超时')), _rem)),
+            ]);
+            if (done) break; _buf += _dc.decode(value, { stream: true });
+          }
+        } finally { try { await _rd.cancel(); } catch {} }
       }
     } catch {}
     const d2 = JSON.parse(fsP.readFileSync(sessFile, 'utf8'));

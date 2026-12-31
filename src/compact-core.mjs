@@ -291,6 +291,58 @@ export function decideCompact(input) {
 }
 
 /**
+ * 【#825 C 线·P0-3 单一压缩判据出口】
+ *
+ * 原先 agent 轮首 planTurnCompact / 批末 L2 decideCompact 与 compressHistory 内部的
+ * autoRatioVerdict（30%/45%）及 cap×0.45/0.70 双跑各算各的：闸门已经 hard 喊折，
+ * compressHistory 却用另一把尺子判线；闸门口径与压缩落点目标也不一致。
+ *
+ * 现在压缩侧的 L2/L3 档位与折叠触发线统一由本函数给出：
+ *   · 底层阈值只委托 decideCompact（ratio = absTokens / window，或绝对线 12 万 / 25 万）；
+ *   · tier none/slim/hard 一一对应 verdict comfortable/critical/act；
+ *   · shouldFold 只在 hard 为真（L3 折叠）；slim 只触发 L2 瘦身；
+ *   · foldTrigger 与 shouldFold 等价（窗口比例线与绝对线谁先到谁生效）；
+ *   · judgeLine / targetAfter 是压完落点参照，不再拿临界放行的 trigger=0 当落点。
+ * planTurnCompact 与 compress.mjs 的自动档分支都调它（compress.mjs 同名再导出）。
+ */
+export function compactDecision(input = {}) {
+  const o = input && typeof input === 'object' ? input : {};
+  const winNum = Number(o.window);
+  const limNum = Number(o.limit ?? o.cap);
+  const window = Number.isFinite(winNum) && winNum > 0 ? winNum : (Number.isFinite(limNum) && limNum > 0 ? limNum : 0);
+  const rawAbs = Number(o.absTokens ?? o.tokens);
+  const absTokens = Number.isFinite(rawAbs) && rawAbs > 0 ? Math.floor(rawAbs) : 0;
+  const ratio = window > 0 ? absTokens / window : 0;
+  const d = decideCompact({ ratio, absTokens });
+  const tier = d.tier;
+  const verdict = tier === 'hard' ? 'act' : tier === 'slim' ? 'critical' : 'comfortable';
+  const foldTrigger = window > 0
+    ? Math.max(1, Math.min(Math.floor(window * HARD_RATIO), HARD_ABS_TOKENS))
+    : HARD_ABS_TOKENS;
+  const slimTrigger = window > 0
+    ? Math.max(1, Math.min(Math.floor(window * SOFT_RATIO), SOFT_ABS_TOKENS))
+    : SOFT_ABS_TOKENS;
+  const targetAfter = window > 0 ? Math.max(1, Math.floor(window * 0.15)) : 0;
+  return {
+    tier,
+    verdict,
+    tierReason: d.reason,
+    reason: d.reason,
+    ratio,
+    window,
+    absTokens,
+    trigger: foldTrigger,
+    foldTrigger,
+    slimTrigger,
+    judgeLine: slimTrigger,
+    targetAfter,
+    shouldSlim: tier !== 'none',
+    shouldFold: tier === 'hard',
+    shouldCompress: tier === 'hard',
+  };
+}
+
+/**
  * 【2026-12-07 改·闸门也要能用真数】
  *
  * 量线（agent.mjs）已经改成「优先用网关回执的真实 prompt_tokens」。
@@ -2303,17 +2355,21 @@ export function autoVerdictFromCompact(input) {
 }
 export function planTurnCompact(messages, limit, sessionId, opts) {
   const gate = compactGate(messages, limit, sessionId, opts);
+  /* P0-3：档位与 L3 折叠映射统一走 compactDecision（分母 limit 即调用方给的窗口口径）。 */
+  const dec = compactDecision({ absTokens: gate.before, window: Number(limit) || 0, limit });
   return {
     ...gate,
+    tier: dec.tier,
+    tierReason: dec.tierReason,
+    verdict: dec.verdict,
+    foldTrigger: dec.foldTrigger,
+    targetAfter: dec.targetAfter,
     /** 要不要跑 L2（历史瘦身） */
-    shouldSlim: gate.tier !== 'none',
+    shouldSlim: dec.shouldSlim,
     /**
-     * 要不要真折叠（L3）。
-     *
-     * **只有到了 HARD 才要**：L2 已经在同一步里跑过了，跑完还超说明
-     * 旧工具结果这条路已经榨干，剩下能动的只有整段对话 —— 那一步必须我亲手写摘要。
+     * 要不要真折叠（L3）：与 compressHistory 自动档共用 compactDecision 判据。
      */
-    shouldFold: gate.tier === 'hard',
+    shouldFold: dec.shouldFold,
   };
 }
 

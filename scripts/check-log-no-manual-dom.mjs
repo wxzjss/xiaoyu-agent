@@ -130,16 +130,26 @@ console.log('\n五、attach* 装饰器族白名单（A5 登记，下轮收编）
   ok(read('public/index.html').includes(MARK), 'index.html 有 attach* 白名单登记注释（A5）');
   /* 登记表里的函数必须真的还在（登记与实现对得上） */
   for (const n of ['attachRewind', 'attachEdit', 'attachBranchBtn', 'attachDelBtn',
-    'attachCopyBtn', 'attachRetry', 'attachTime', 'maybeFoldBubble', 'appendTurnUsage', 'actionsOf']) {
+    'attachCopyBtn', 'attachRetry', 'attachTime', 'maybeFoldBubble', 'appendTurnUsage', 'actionsOf',
+    'attachArchRewind', 'attachArchEdit', 'attachArchBranchBtn', 'attachArchDelBtn']) {
     ok(new RegExp('function\\s+' + n + '\\s*\\(').test(html), '白名单成员在位：' + n);
   }
   /* 白名单之外不许再长出新的 attachXxx（下轮收编前冻结名单） */
   const WHITELIST = new Set(['attachRewind', 'attachEdit', 'attachBranchBtn', 'attachDelBtn',
-    'attachCopyBtn', 'attachRetry', 'attachTime', 'maybeFoldBubble', 'appendTurnUsage']);
+    'attachCopyBtn', 'attachRetry', 'attachTime', 'maybeFoldBubble', 'appendTurnUsage',
+    'attachArchRewind', 'attachArchEdit', 'attachArchBranchBtn', 'attachArchDelBtn']);
   const found = [...html.matchAll(/function\s+(attach[A-Z]\w*)\s*\(/g)].map((m) => m[1]);
   const outlaws = found.filter((n) => !WHITELIST.has(n));
   ok(outlaws.length === 0, '没有白名单之外的 attachXxx 函数（新装饰器先登记再上岗）',
     outlaws.join(', '));
+  /* 【1.1.111 存档四动作】受控性核验：走存档定位 _archOf + 受控回调/store 刷新，不手改 renderTurns 消息流 */
+  const archFnsBody = ['attachArchRewind', 'attachArchEdit', 'attachArchBranchBtn', 'attachArchDelBtn'].map((n) => {
+    const i = html.indexOf('function ' + n + '(');
+    const next = html.indexOf('\nfunction ', i + 10);
+    return i >= 0 ? html.slice(i, next > i ? next : undefined) : '';
+  });
+  ok(archFnsBody.every((b) => b.length > 50 && b.includes('_archOf(arch)') && !b.includes('renderTurns(')),
+    'attachArch* 四件套走 _archOf 存档定位且不手调 renderTurns 重画消息流');
 }
 
 console.log('\n结果: ' + pass + ' 过 / ' + fail + ' 挂\n');

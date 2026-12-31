@@ -4,18 +4,18 @@
  * 刻意不挂 `.msg` / `.bubble`：它不是对话内容，不该被当成谁说的话。
  */
 import { useState } from 'react';
+import { isQuietProcessEnabled } from './items.js';
 
 export default function SysNote({ it, sid }) {
   const acts = Array.isArray(it.actions) ? it.actions : [];
   /**
-   * 【2026-12-29 主人钦点·干活时闭嘴，仅汇报时说话】
+   * 【2026-12-30 #825 默认显示过程正文】
    *
-   * 过程话（工具循环中间的旁白）现在由 items.js 直接不上屏——
-   * 不进气泡、也不降级成灰字系统提示。走到这里的 process 条只剩历史边角料，
-   * 一律不画（返回 null），免得旧直播清单把旁白又捡回来刷屏。
-   * 真系统提示（报错/限流/断线）不带 process，照常显示。
+   * 与 items.js 历史/直播两处同一「显式闭嘴开关」口径（默认关）：
+   * 默认开关关时不按 process 隐藏（走到这里的兜底文本照常显示）；
+   * 只有显式开启闭嘴模式才返回 null。真系统提示不带 process，两档都照常显示。
    */
-  if (it.process === true || it._process === true) return null;
+  if ((it.process === true || it._process === true) && isQuietProcessEnabled()) return null;
   const isProcess = false;
   const [open, setOpen] = useState(false);
   /**

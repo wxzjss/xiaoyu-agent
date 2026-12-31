@@ -455,7 +455,8 @@ export function applyLiveDelta(sid, ev) {
     if (it.k !== kind) return false;
     const add = String(ev.text == null ? '' : ev.text);
     if (it.t.length + add.length !== Number(p.len)) return false;
-    if (add) { it.t += add; bump(); }
+    /* 增量也是新写入：同步刷新 liveCache 的 at，否则超 4 秒纯文本流切回会被判过期闪一下 */
+    if (add) { it.t += add; writeLive(sid, live); bump(); }
     return true;
   } catch (e) {
     try { console.warn('[live-delta] 增量落账出错，退回快照：' + String((e && e.message) || e)); } catch (e2) {}

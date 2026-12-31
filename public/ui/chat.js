@@ -367,6 +367,12 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
     ? ended.items
     : (liveTurnRelation(observed, ended) !== 'different' ? observed?.items : null);
   const lastText = normalize(Array.isArray(liveItems) ? liveItems.findLast((item) => item?.k === 'text' && item.t)?.t : '');
+  const countOccur = (hay, needle) => {
+    if (!needle) return 0;
+    let count = 0;
+    for (let pos = hay.indexOf(needle); pos >= 0; pos = hay.indexOf(needle, pos + needle.length)) count++;
+    return count;
+  };
   const sameObserved = liveTurnRelation(observed, ended) !== 'different';
   const turnId = ended.turnId || (sameObserved ? observed?.turnId : null);
   let readyHistory = null;
@@ -393,8 +399,20 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
         .map((item) => normalize(item.t)).filter(Boolean);
       const steerLanded = !liveUserTexts.length || liveUserTexts.every((t) =>
         normalize(history.filter((item) => item?.role === 'user').map((item) => item.text).join('\n')).includes(t));
+      /* 【#825 同轮重复正文计数/位置对齐】除 lastText 文本匹配外，限定在本轮起点之后
+       * （turnStart 之后，防跨轮旧同文顶包），且该文本出现次数须 >= 本轮 live 已见次数
+       * （防 live seq18 的同文替尚未落盘的 seq68 提前交账）。不足则走 #799 自排重试，
+       * 只延迟交接、不丢正文；正常无重复文本轮计数恒为 1>=1，不误伤。 */
+      const turnStart = turnId
+        ? history.findIndex((item) => item?.turn === turnId)
+        : history.findLastIndex((item) => item?.role === 'user' && !item?.steer);
+      const scopedText = normalize((turnStart >= 0 ? history.slice(turnStart) : history)
+        .filter((item) => item?.role === 'assistant' && !item.whale && (!turnId || item.turn === turnId))
+        .map((item) => item.text).join('\n'));
+      const liveTextAll = normalize((Array.isArray(liveItems) ? liveItems : [])
+        .filter((item) => item?.k === 'text').map((item) => item.t).join('\n'));
       const historyReady = steerLanded && (lastText
-        ? normalize(matching.map((item) => item.text).join('\n')).includes(lastText)
+        ? scopedText.includes(lastText) && countOccur(scopedText, lastText) >= Math.max(1, countOccur(liveTextAll, lastText))
         : hasLiveItems ? Boolean(turnId && matching.length) : history.length > 0);
       if (historyReady) {
         readyHistory = history;

@@ -29,13 +29,18 @@ const t = makeChecker('ui / 静默压缩');
 const ui = readUISource();
 const agent = fs.readFileSync('src/agent.mjs', 'utf8');
 const html = fs.readFileSync('public/index.html', 'utf8');
+const itemsSrc = fs.readFileSync('src-ui/items.js', 'utf8');
 
-// ── 1. 后端：不再有假的 compress 工具条 ──────────────────────────
+// ── 1. 后端：不再有假的 compress 工具条；现行口径是「压缩中亮灯提示 + 压完可查日志」 ──
 t.ok('后端不再推 compress 的 tool_start', !/name: 'compress'/.test(agent));
 t.ok('后端不再推 compress 的 tool_end', !/type: 'tool_end'[^}]*name: 'compress'/.test(agent));
 t.ok('压缩条变量已删干净', !/_compressBarId/.test(agent));
-t.ok('静默压完仍打日志（可查）', /静默压完/.test(agent));
-t.ok('compressed 事件仍在（数字要跟着掉）', /type: 'compressed'/.test(agent));
+/* 1.1.111 起主人要 WorkBuddy 式「正在压缩上下文…」提示，旧「真静默/静默压完」口径作废；
+ * 现行正确行为：压前发 compressing、压完发 compressed 并打可查日志，前端只画压缩中提示行。 */
+t.ok('压前发 compressing 提示事件（现行亮灯口径）', /onEvent\(\{\s*type: 'compressing'\s*\}\)/.test(agent));
+t.ok('压完打可查日志（[compress] 压缩完成）', /\[compress\] 压缩完成：/.test(agent));
+t.ok('compressed 事件仍在（灭灯 + 数字跟着掉）', /type: 'compressed'/.test(agent));
+t.ok('前端压缩中提示 compressing-hint 在位', /compressing-hint/.test(itemsSrc) && /正在压缩上下文/.test(itemsSrc));
 
 // ── 2. 正文里的「【压缩记忆」在**画之前**就被切掉 ────────────────
 /* 新架构里 markdown 仍走 window.mdInto（React 只负责把 text 交给它），
@@ -63,7 +68,7 @@ t.ok('没有任何地方真的画「已压缩」', !/addSysNote\([^)]*已压缩/
  * 没有这个环境变量就 SKIP —— 绝不去猜 9223，那是主人自己开着的浏览器。 */
 let cdp = null;
 if (!process.env.XY_CDP_PORT) {
-  console.log('\n真机格：SKIP（没有 XY_CDP_PORT，说明不是隔离实例在跑；源码断言已全过）');
+  console.log('\n真机格：SKIP（没有 XY_CDP_PORT，说明不是隔离实例在跑；源码断言结果见上方逐项）');
 } else {
   try {
     const { connect } = await import('./_cdp-connect.mjs');

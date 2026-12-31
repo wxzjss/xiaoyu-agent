@@ -79,7 +79,19 @@ import { postMail, peekMail, takeMail, mailCount, formatMail } from './peer.mjs'
 import { listSessions, getLastSessionId } from './sessions-core.mjs';
 import { addTask, listTasks, removeTask, parseWhen } from './cron.mjs';
 import { listWorkers, noteWorker, finishWorker, beatWorker, drainWorkerMail, noteWorkerProgress, sendWorkerMail, workerDetail, __withFileScope } from './task-mode.mjs';
-import { teamOn, dispatchWorker, stopWorker } from './team.mjs';
+import { teamOn, dispatchWorker, stopWorker, registerWorkerCtrl, releaseWorkerCtrl } from './team.mjs';
+
+/* 【#833 P1-2】同步子路取消联动：父轮 signal abort → syncAc.abort('stopped')。
+ * 返回解绑函数，调用方必须在 finally 里调（释放监听防泄漏，控制器注销由调用方一并做）。 */
+function linkSyncSubAbort(syncAc, parentSignal) {
+  if (!parentSignal) return () => {};
+  const onAbort = () => { try { syncAc.abort('stopped'); } catch {} };
+  if (parentSignal.aborted) onAbort();
+  else {
+    try { parentSignal.addEventListener('abort', onAbort, { once: true }); } catch {}
+  }
+  return () => { try { parentSignal.removeEventListener('abort', onAbort); } catch {} };
+}
 
 /*
  * 内存保护线：单条输出超过这个长度就地砍掉（保头保尾），防止一条 100MB 的命令把进程撑爆。
@@ -3058,29 +3070,40 @@ export const tools = [
        * 替代呈现＝信箱气泡（她的话）+ 上面「小鱼 → 小鲸」那条 whale 事件（派活原话）；
        * 若主人要看她的过程 delta/think/toolstep，再单开一单建卡走 appendLiveItem 同链。
        * 此处为显式保留、非静默跳过；新门禁 check-subagent-parity 钉此文案锚。 */
-      const r = await runSubagent({
-        task,
-        name: nick,
-        /* 【2026-11-10 按会话】把这一轮的会话带下去：子任务要听这个会话的功能开关 */
-        sessionId: currentSessionId(),
-        allowWrite: allowWrite === true || allowWrite === 'true',
-        // 主人要她像我一样：干多久干多久。这里不再写死 12 轮，用 subagent 的默认。
-        maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
-        /* C4 压缩亮灭灯透传：直返形态无柜卡可落步，透到同轮 live 通道
-         * （亮灯 compressing / 灭灯 compressed，与主路 server.mjs:15179 同形状）。 */
-        onCompressing: ((on, info) => {
-          try {
-            const _push = ctxNow().pushEvent;
-            if (typeof _push !== 'function') return;
-            if (on === false) {
-              const _i = info && typeof info === 'object' ? info : {};
-              _push({ type: 'compressed', before: _i.before || 0, after: _i.after || 0, removed: _i.removed || 0, error: _i.error || undefined, rescue: _i.rescue === true });
-            } else {
-              _push({ type: 'compressing' });
-            }
-          } catch { /* 亮/灭灯失败不挡她干活 */ }
-        }),
-      });
+      /* 【#833 P1-2】ask_subagent 直返形态不进花名册（没有 noteWorker 编号），
+       * 因此不适用 stop_worker（stop_worker 管的是花名册里的 worker）；
+       * 但必须接父轮停止信号：主人点停止时同步 runSubagent 跟着断。 */
+      const syncAc = new AbortController();
+      const unlinkParentAbort = linkSyncSubAbort(syncAc, ctxNow().signal || null);
+      let r;
+      try {
+        r = await runSubagent({
+          task,
+          name: nick,
+          /* 【2026-11-10 按会话】把这一轮的会话带下去：子任务要听这个会话的功能开关 */
+          sessionId: currentSessionId(),
+          allowWrite: allowWrite === true || allowWrite === 'true',
+          signal: syncAc.signal,
+          // 主人要她像我一样：干多久干多久。这里不再写死 12 轮，用 subagent 的默认。
+          maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
+          /* C4 压缩亮灭灯透传：直返形态无柜卡可落步，透到同轮 live 通道
+           * （亮灯 compressing / 灭灯 compressed，与主路 server.mjs:15179 同形状）。 */
+          onCompressing: ((on, info) => {
+            try {
+              const _push = ctxNow().pushEvent;
+              if (typeof _push !== 'function') return;
+              if (on === false) {
+                const _i = info && typeof info === 'object' ? info : {};
+                _push({ type: 'compressed', before: _i.before || 0, after: _i.after || 0, removed: _i.removed || 0, error: _i.error || undefined, rescue: _i.rescue === true });
+              } else {
+                _push({ type: 'compressing' });
+              }
+            } catch { /* 亮/灭灯失败不挡她干活 */ }
+          }),
+        });
+      } finally {
+        unlinkParentAbort();
+      }
 
       /**
        * 冒充谁说话（主人要的「用主人的名字跟小鱼说话」就靠这套）。
@@ -3107,7 +3130,7 @@ export const tools = [
        * 主人那边什么也看不到，还以为她被叫了却不吭声。
        * 现在不管成没成，只要有话说就推；失败的那句也让她自己说给主人听。
        */
-      if (r.text) {
+      if (r.text && !r.aborted) {
         try {
           const { pushWhaleSays } = await import('./whale-voice.mjs');
           pushWhaleSays(ctxNow().sessionId || 'default', r.text, displayName, sayMeta);
@@ -3128,7 +3151,10 @@ export const tools = [
 
       const head = r.ok
         ? '【' + nick + ' 已经直接把结论说给主人了】（跑了 ' + r.rounds + ' 轮、调了 ' + r.tools + ' 次工具）'
-        : '【' + nick + ' 没查成】';
+        : r.aborted ? '【' + nick + ' 被中途叫停，没有交回结论】' : '【' + nick + ' 没查成】';
+      if (r.aborted) {
+        return zhRenameNote5 + head + '\n（主人或上层停止了这一轮，她已停手。如实说一句被停下了就行，别编她的结论。）';
+      }
       if (r.ok) {
         /**
          * 不给摘要，一个字都不给。
@@ -3523,6 +3549,7 @@ export const tools = [
       const nick = __zh.name;
       const zhRenameNote = __zh.changed ? ('\n\n（名字规矩：worker 名字必须是中文，原来那个不合规矩，已自动改成「' + nick + '」。以后 tell_worker / 退回都用这个名字。）') : '';
       const push = ctxNow().pushEvent;
+      const parentSig = ctxNow().signal || null;
 
       /* 【2026-11-11 后台派发】登记花名册 → 交给 team.mjs 放到后台 → 立刻回来。
        * 门牌号在登记那一刻就定了，返回文案里直接用它。
@@ -3616,6 +3643,11 @@ export const tools = [
             }
           } catch {}
         };
+        /* 【#833 P1-2】同步 worker 进可停控制器池：stop_worker #N 查的就是这个池；
+         * 同时联动父轮 signal（主人停止主轮 → 同步 worker 一起停）。finally 注销+解绑。 */
+        const syncAc = new AbortController();
+        registerWorkerCtrl(sid, __tid, syncAc);
+        const unlinkParentAbort = linkSyncSubAbort(syncAc, parentSig);
         try {
         r = await __withFileScope(sid, String(scope || ''), __tid, ({ text }) => {
           try { if (text) __wPush('step', text); } catch {}
@@ -3625,6 +3657,7 @@ export const tools = [
           persona: personaText,
           /* 【2026-11-10 按会话】同上：子任务按派活会话的功能开关干活 */
           sessionId: sid,
+          signal: syncAc.signal,
           maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
           allowWrite: purposeNorm !== 'implement' ? false : true,
           pullMails: () => {
@@ -3663,13 +3696,16 @@ export const tools = [
         } catch (e) {
           try { __flushSaid(); } catch {}
           r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
+        } finally {
+          releaseWorkerCtrl(sid, __tid);
+          unlinkParentAbort();
         }
       } catch (e) {
         r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
       }
 
       const text = String(r?.text || '').trim();
-      finishWorker(sid, w.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
+      finishWorker(sid, w.id, { status: r?.ok ? 'reported' : (r?.aborted ? 'stopped' : 'failed'), rounds: r?.rounds, tools: r?.tools, said: text });
       try {
         if (typeof push === 'function') {
           /* 【#813·K3 note 口径】end note 仍截 400 字、只作摘要；
@@ -3825,6 +3861,7 @@ export const tools = [
       }
 
       const push = ctxNow().pushEvent;
+      const parentSig = ctxNow().signal || null;
       if (typeof push === 'function') {
         try {
           push({ type: 'note', text: '同时派了 ' + plans.length + ' 件活：' + plans.map((p) => p.nick).join('、') });
@@ -3864,6 +3901,10 @@ export const tools = [
             }
           } catch {}
         };
+        /* 【#833 P1-2】批量同步每件同样注册可停池 + 联动父轮 signal，finally 注销。 */
+        const syncAc = new AbortController();
+        registerWorkerCtrl(sid, p.id, syncAc);
+        const unlinkParentAbort = linkSyncSubAbort(syncAc, parentSig);
         try {
           const { runSubagent } = await import('./subagent.mjs');
           __wPush('start', '开始干：' + String(p.brief || '').slice(0, 120), { startedAt: Date.now() });
@@ -3875,6 +3916,7 @@ export const tools = [
             persona: p.persona,
             /* 【2026-11-10 按会话】同上 */
             sessionId: sid,
+            signal: syncAc.signal,
             maxRounds: roundMax,
             allowWrite: p.purpose !== 'implement' ? false : true,
             pullMails: () => {
@@ -3919,7 +3961,7 @@ export const tools = [
           }));
           try { __flushSaid(); } catch {}
           const text = String(r?.text || '').trim();
-          finishWorker(sid, p.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
+          finishWorker(sid, p.id, { status: r?.ok ? 'reported' : (r?.aborted ? 'stopped' : 'failed'), rounds: r?.rounds, tools: r?.tools, said: text });
           __wPush('end', '', { status: r?.ok ? 'ok' : 'err', note: text.slice(0, 400) });
           if (typeof push === 'function') {
             try { /* 主人 2026-11-22：静默不推 worker 汇报气泡，正文走返回值给主智能体 */ } catch {}
@@ -3931,6 +3973,9 @@ export const tools = [
           finishWorker(sid, p.id, { status: 'failed', said: msg });
           try { if (typeof push === 'function') push({ type: 'worker', wid: p.id, name: p.nick, kind: 'end', text: '', status: 'err', note: msg.slice(0, 400), endedAt: Date.now() }); } catch {}
           return { nick: p.nick, id: p.id, ok: false, text: msg };
+        } finally {
+          releaseWorkerCtrl(sid, p.id);
+          unlinkParentAbort();
         }
       };
 

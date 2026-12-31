@@ -46,12 +46,17 @@ const stepSlimCallIdx = agentSrc.indexOf('slimHistory(messages, { sessionId })',
 ok('①批末_slimHistory_调用存在且在工具批之后',
   stepSlimCallIdx > toolLoopIdx,
   'toolLoopIdx=' + toolLoopIdx + ' stepSlimIdx=' + stepSlimCallIdx);
-/* 批末复查段必须在 _repeatHits 注入之后（批末、回轮首之前） */
-const repeatAnchorIdx = agentSrc.indexOf('如果 _repeatHits.length', 0);
-const repeatCodeIdx = agentSrc.indexOf('if (_repeatHits.length)');
-ok('①批末复查在_repeatHits注入之后',
-  stepSlimCallIdx > repeatCodeIdx && repeatCodeIdx > toolLoopIdx,
-  'repeatIdx=' + repeatCodeIdx + ' stepSlimIdx=' + stepSlimCallIdx);
+/* 【1.1.111 改口径】_repeatHits 重复守卫已在 1.1.111（commit df07602 双端整拆重复/空转拦截）拆除；
+ * 现行契约改为：批末 slimHistory 必须在整批工具结果全部回填（insertAgentToolResult）之后、
+ * 且在本 round 循环收尾（回到下一轮模型请求）之前执行，同时确认 _repeatHits 没有复活。 */
+const roundLoopIdx = agentSrc.indexOf('for (let round = 0; round < config.maxRounds; round++)');
+const roundEndMarkIdx = agentSrc.indexOf('只有设了具体上限才会走到这里', stepSlimCallIdx);
+const toolPushIdx = agentSrc.indexOf('insertAgentToolResult(messages, {', toolLoopIdx);
+ok('①批末复查在整批工具结果回填之后且下一轮请求之前（_repeatHits已拆）',
+  roundLoopIdx >= 0 && toolLoopIdx > roundLoopIdx && toolPushIdx > toolLoopIdx
+  && stepSlimCallIdx > toolPushIdx && roundEndMarkIdx > stepSlimCallIdx
+  && !agentSrc.includes('_repeatHits'),
+  'round=' + roundLoopIdx + ' tool=' + toolLoopIdx + ' push=' + toolPushIdx + ' stepSlim=' + stepSlimCallIdx + ' roundEnd=' + roundEndMarkIdx);
 
 /* ── ④ 护栏：布尔量存在且瘦后置位 ── */
 const guardDecl = /let slimmedAtStepEnd = false;/.test(agentSrc);

@@ -266,6 +266,21 @@ function numOrNull(v) {
 }
 
 /**
+ * 【2026-12-30 #825/#824 P0-1】显式「闭嘴开关」（默认关 = false）。
+ * 过程正文（带 _process / process 标记）默认照常画成 assistant 气泡；
+ * 只有主人显式开启闭嘴模式（window.__xyQuietProcess === true 或 localStorage 'xy.quietProcess' === '1'）才隐藏。
+ */
+export function isQuietProcessEnabled() {
+  try {
+    if (globalThis.__xyQuietProcess === true) return true;
+    const ls = globalThis.localStorage;
+    return Boolean(ls && typeof ls.getItem === 'function' && ls.getItem('xy.quietProcess') === '1');
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 历史一条 turn → 若干 item。
  *
  * 刻意**不画**的（跟原实现一致）：system 消息、程序自己插的压缩提醒（turn.sysNote）、
@@ -548,19 +563,12 @@ function turnToItems(turn, abs, userChars) {
      * 它照旧留在历史里、照旧发给模型（她自己看得见自己刚才说过什么），
      * 只是屏幕上是干净的：只有柜子和她最终那句话。
      */
-    if (turn._process === true || turn.process === true) {
-      /* 【2026-12-29 主人钦点·干活时闭嘴，仅汇报时说话】
-       *
-       * 截图现场：她几乎每调用一次工具就冒一句「（尾巴轻晃，马上核对…）」，
-       * 气泡和工具行交替刷满屏，安静干活反而看不见重点。
-       *
-       * 判据不变（带 tool_calls 的那条 = 过程话，_process 标记由 agent.mjs 打），
-       * 只是显示口径改回「一个像素都不画」：
-       *   · 正文不进气泡、不进灰字条、不进系统提示 —— 屏幕只留工具行和结论；
-       *   · 内容仍在历史/上下文里（她自己看得见上一圈说了什么），只是主人看不见；
-       *   · 思考链另走 reasoning/think 条（柜子），不受这条影响；
-       *   · 纯递话轮、最终汇报走非 _process 的那条路，照常正常气泡（不误伤）。
-       * 11-17 那版「有正文就正常画」正是现在这屏旁白的来源，12-29 以本口径为准。 */
+    if ((turn._process === true || turn.process === true) && isQuietProcessEnabled()) {
+      /* 【2026-12-30 #825 默认显示过程正文】
+       * 默认（闭嘴开关关）跳过本 if，直接走下面 else if 画正常 assistant 气泡；
+       * 历史已落盘的 _process:true 消息也一并恢复可见。
+       * 仅当主人显式开启闭嘴开关时才在这里隐藏正文（工具行与思考链不受影响）。
+       * sysNote / _sysNote / context 过滤在上面另判，与本开关无关，绝不回归。 */
     } else if (hasText(text)) {
     out.push({
       kind: 'assistant',
@@ -759,9 +767,10 @@ function liveToItems(items, running, startedAt) {
        * 屏幕上一块金、下面又冒一个气泡，看着像她答了两遍。
        * 现在跟历史那半边一个口径：**不上屏**。它仍在事件流和上下文里，她自己看得见。
        */
-      if (it.process === true || it._process === true) {
-        /* 【2026-12-29 主人钦点·干活闭嘴】与历史半边一致：过程话直播也不上屏。
-         * 思考链仍由 think 条单独画（_takeThink 不消费这里的 reasoning），正文静静留在上下文。 */
+      if ((it.process === true || it._process === true) && isQuietProcessEnabled()) {
+        /* 【2026-12-30 #825 默认显示过程正文】与历史半边同一开关：
+         * 默认（开关关）不 continue，照常落入下方 assistant 气泡；显式开闭嘴才隐藏。
+         * tool_start 给 pv.process=true 只是语义标记，绝不再默认抹掉紧邻正文。 */
         continue;
       }
       out.push({

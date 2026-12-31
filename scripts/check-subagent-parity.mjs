@@ -195,4 +195,103 @@ const live = (rel) => stripComments(read(rel));
   }
 }
 
+/* ═══ #825 诊断断言：catch 不许只吞 err.message ═══ */
+{
+  const raw = read('src/subagent.mjs');
+  const idx = raw.lastIndexOf('子智能体出错了：');
+  const near = idx >= 0 ? raw.slice(Math.max(0, idx - 1200), idx + 900) : '';
+  t.ok('诊断：子路 catch 邻域记录 err.stack（stack 变量 + 落盘 diag.log/console + 返回 stack 字段），主人可读 message 保留',
+    /const\s+_errStack\s*=\s*String\(\s*err\?\.stack/.test(near)
+    && /\[subagent-error\]/.test(near) && /diag\.log/.test(near)
+    && /stack:\s*_errStack/.test(near)
+    && /`子智能体出错了：\$\{_errMsg\}`/.test(near));
+}
+
+/* ═══ #825 行为：模型名非空、ctxLiveText 非空时子路真入口跑一轮（本地假模型桩，零外部请求） ═══
+ * 子进程独立 MINI_AGENT_DATA + 自起 127.0.0.1 假模型服务：不受父进程已加载的 config 影响，
+ * 模型名经 models.json 配成非空（'qa-sub-model'），确保 ctxLiveText 必返非空整段。
+ * 临时把 `let systemPrompt` 改回 `const` 时，这两条必红、门禁 EXIT=1。 */
+{
+  let probe = null;
+  let childErr = '';
+  try {
+    const { execFileSync } = await import('node:child_process');
+    const { pathToFileURL } = await import('node:url');
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const subUrl = pathToFileURL(join(ROOT, 'src/subagent.mjs')).href;
+    const childCode = `
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const requests = [];
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+    let raw = '';
+    for await (const c of req) raw += c;
+    requests.push(JSON.parse(raw));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('data: ' + JSON.stringify({ id: 'r1', choices: [{ index: 0, delta: { role: 'assistant', content: '子Agent本地桩正常回复正文' } }] }) + '\\n\\n');
+    res.end('data: ' + JSON.stringify({ id: 'r1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 120, completion_tokens: 10, total_tokens: 130 } }) + '\\n\\ndata: [DONE]\\n\\n');
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+const baseURL = 'http://127.0.0.1:' + server.address().port + '/v1';
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-parity-sub-'));
+process.env.MINI_AGENT_DATA = dataDir;
+process.env.WORKSPACE = path.join(dataDir, 'workspace');
+process.env.BASE_URL = baseURL;
+process.env.MODEL = 'qa-sub-model';
+process.env.API_KEY = 'qa-local';
+fs.mkdirSync(path.join(dataDir, '.state'), { recursive: true });
+fs.mkdirSync(process.env.WORKSPACE, { recursive: true });
+fs.writeFileSync(path.join(dataDir, '.state', 'models.json'), JSON.stringify({
+  activeId: 'mqatest001',
+  models: [{ id: 'mqatest001', name: 'QA桩', model: 'qa-sub-model', baseURL, apiKey: 'qa-local', kind: 'chat', protocol: 'chat' }],
+}));
+let out = {};
+try {
+  const { runSubagent } = await import(${JSON.stringify(subUrl)});
+  const r = await runSubagent({ task: '只回一句测试话', model: 'mqatest001', sessionId: 'parity-sub-' + Date.now().toString(36), maxRounds: 3, timeoutMs: 20000 });
+  const msgs = requests.length ? (requests[0].messages || []) : [];
+  const userSetup = msgs.find((m) => m.role === 'user' && String(m.content || '').includes('下面是这次要办的事'));
+  const body = userSetup ? String(userSetup.content || '') : '';
+  out = {
+    ok: r.ok === true, rounds: Number(r.rounds) || 0, text: String(r.text || ''),
+    reqCount: requests.length, modelSent: requests[0] ? String(requests[0].model || '') : '',
+    liveOk: body.includes('【上下文实况 · 每轮自动刷新'), battOk: /· 电量(未知|\\d+%)/.test(body),
+    sysRoleIntact: msgs.some((m) => m.role === 'system' && String(m.content || '').includes('【本轮身份锚】')),
+  };
+} catch (e) {
+  out = { ok: false, text: 'THREW:' + (e && e.message ? e.message : String(e)), reqCount: requests.length, rounds: 0 };
+} finally {
+  try { server.closeAllConnections?.(); server.close(); } catch {}
+  try { fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+}
+console.log('PROBE_JSON=' + JSON.stringify(out));
+`;
+    const outTxt = execFileSync(process.execPath, ['--input-type=module', '-e', childCode], {
+      cwd: ROOT,
+      env: { ...process.env, MINI_AGENT_DATA: '' },
+      encoding: 'utf8',
+      timeout: 45000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const m = outTxt.match(/PROBE_JSON=(\{.*\})/);
+    probe = m ? JSON.parse(m[1]) : null;
+  } catch (e) {
+    childErr = String(e?.stderr || e?.message || e).slice(0, 300);
+  }
+  t.ok('行为：模型名非空时子路真入口一轮跑通（不抛 Assignment to constant，返回非空正文而非「子智能体出错了」）',
+    !!probe && probe.ok && probe.rounds >= 1 && probe.reqCount >= 1 && probe.modelSent === 'qa-sub-model'
+    && probe.text.includes('子Agent本地桩正常回复正文') && !probe.text.includes('子智能体出错了'),
+    probe ? '' : childErr || '子进程无输出');
+  t.ok('行为：子路组装设定消息同时含 ctxLiveText 实况特征段与 batterySeg 电量段（身份锚 system 仍在）',
+    !!probe && probe.liveOk && probe.battOk && probe.sysRoleIntact,
+    probe ? '' : childErr || '子进程无输出');
+}
+
 t.done();

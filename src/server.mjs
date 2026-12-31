@@ -1110,10 +1110,10 @@ function publicSession(session) {
       reasoning: typeof m._reasoning === 'string' ? m._reasoning : '',
       rewindId: i,
       edited,
-      /* 【2026-11-16 主人要求·过程话别刷屏幕】
-       * 带工具调用的那条 assistant 消息里，content 是工具循环中间的旁白
-       * （"正在改 xxx；先补上…"），不是她对主人说的话。
-       * 交给前端时标上 process，前端画成一行灰字系统提示。 */
+      /* 【2026-12-30 #825/#824 P0-1 展示与历史分离】
+       * process 标记照旧投影（数据语义：这条正文来自带工具调用的旁白），
+       * 但前端默认不按它隐藏；只有显式开启闭嘴开关（isQuietProcessEnabled）才隐藏。
+       * 历史里已存的 _process:true 消息在默认口径下同样恢复为正常气泡。 */
       ...(m._process === true ? { process: true } : {}),
       spectator: m._spectator === true,
       out: Array.isArray(m._out) ? m._out : [],
@@ -3399,11 +3399,10 @@ function appendLiveItem(items, ev) {
   } else if (ev.type === 'tool_start') {
     /* 【2026-11-11 加】startedAt 从事件上读（agent 发 tool_start 时带 ts）——
      * 前端工具卡「正在跑 · Xs」的动态耗时靠它。旧事件没带就是 0，前端不画耗时。 */
-    /* 【2026-11-16 加·主人：过程旁白别刷我屏幕】
-     * 工具调用**之前**冒出来的那段话，是模型在干活中途的碎碎念（「我先看看」「换成搜索定位」），
-     * 不是给主人看的正式回复。真正对主人说的那段，永远在最后一次工具调用之后。
-     * 所以遇到 tool_start 时，把紧挨着的上一条正文标成 process，前端画成灰字系统提示。
-     * 判据很简单：后面还跟着工具卡 → 这句话是过程话。 */
+    /* 【2026-12-30 #825/#824 P0-1 展示与历史分离】
+     * `process` 只作「后面紧跟工具调用」的数据语义标记保留，不再代表默认隐藏。
+     * 显隐统一由前端显式「闭嘴开关」isQuietProcessEnabled() 决定（默认关 = 正常气泡显示）；
+     * 开关随时可切，直播条目无需回写标记也能立即按新档显隐。 */
     {
       const pv = last();
       if (pv && pv.k === 'text') pv.process = true;
@@ -4425,7 +4424,7 @@ async function wakePeer(sessionId) {
    */
   if (!getSession(sessionId)) return { ok: false, note: '没有这个会话（「' + sessionId + '」不存在），信留在信箱里了' };
   const busy = runningTurns.get(sessionId);
-  if (busy && !busy.ac.signal.aborted) return { ok: false, note: '她正在跑' };
+  if (busy && (busy.settled !== true || (busy.ac && !busy.ac.signal.aborted))) return { ok: false, note: '她正在跑' };
   let ep;
   try {
     ep = activeEndpoint();
@@ -4525,6 +4524,92 @@ async function deliverMailNow(to, fromTitle, text, { allowWake = true, mailId = 
  * 走的是和 /api/chat 一样的路子，但没有 HTTP 客户端在等 —— 所以 onEvent
  * 只记日志，除了 peer_mail 之外不往任何地方发。她答完的话照常落盘。
  */
+/** 【#832】属主校验删锁：只有表里当前登记的还是同一个对象，才允许删除。 */
+export function releaseTurnRegistration(map, sid, reg) {
+  if (!map || !reg) return false;
+  if (map.get(sid) === reg) { map.delete(sid); return true; }
+  return false;
+}
+
+/** 【#832】把 tool 结果插回 owner assistant(tool_calls) 的连续 tool 段末尾；找不到 owner 不盲 push。 */
+function insertToolIntoOwnerGroup(history, m, onOrphan = null) {
+  if (!Array.isArray(history) || !m || m.role !== 'tool') return 'orphan';
+  const id = String(m.tool_call_id || '');
+  if (!id) return 'orphan';
+  for (let i = 0; i < history.length; i++) {
+    const h = history[i];
+    if (!h || h.role !== 'assistant' || !Array.isArray(h.tool_calls)) continue;
+    if (!h.tool_calls.some((tc) => tc && String(tc.id || '') === id)) continue;
+    let p = i + 1;
+    let dup = false;
+    while (p < history.length && history[p] && history[p].role === 'tool') {
+      if (String(history[p].tool_call_id || '') === id) dup = true;
+      p++;
+    }
+    if (dup) return 'dup';
+    history.splice(p, 0, m);
+    return 'inserted';
+  }
+  try { if (onOrphan) onOrphan(m); } catch {}
+  return 'orphan';
+}
+
+/** 【#832】停止时压话的 user 条目：只写在工具组收口之后，绝不插在 assistant(tool_calls) 与 tool 中间。 */
+function writeStopKeptItems(sessionObj, items) {
+  if (!sessionObj || !Array.isArray(items) || !items.length) return 0;
+  const arr = Array.isArray(sessionObj.messages) ? sessionObj.messages : (sessionObj.messages = []);
+  try { repairHistory(arr); } catch {}
+  let added = 0;
+  for (const it of items) {
+    const text = String(it?.text ?? '').trim();
+    const message = it?._sysNote === true
+      ? { role: 'user', content: text, context: true, _sysNote: true }
+      : { ...composeUserMessage(text, it?.attachments), _keptOnStop: true };
+    if (!message.content) continue;
+    message.at = Number(it?.at) || Date.now();
+    if (it?._inboxId) message._inboxId = it._inboxId;
+    if (it?.who && it._sysNote !== true) message._who = String(it.who);
+    if (it?.whoId && it._sysNote !== true) message._whoId = String(it.whoId);
+    if (it?._sysNote !== true) {
+      message._steer = true;
+      if (Number.isFinite(Number(it?.atChars))) message._atChars = Number(it.atChars);
+    }
+    if (message._inboxId && arr.some((m) => m && m._inboxId === message._inboxId)) continue;
+    if (alreadyCollected(arr, message)) continue;
+    arr.push(message);
+    added += 1;
+  }
+  if (added) { try { saveSession(sessionObj); } catch {} }
+  return added;
+}
+
+function flushStopKeptInputs(turnObj, sessionId, sessionObj = null) {
+  if (!turnObj || !Array.isArray(turnObj.stopKeptInputs) || !turnObj.stopKeptInputs.length) return 0;
+  const items = turnObj.stopKeptInputs.splice(0, turnObj.stopKeptInputs.length);
+  const s = sessionObj || getSession(sessionId);
+  const n = writeStopKeptItems(s, items);
+  if (n) { try { console.log('[stop] 旧轮收尾后把 ' + n + ' 句压话落在工具组之后（不自动跑）'); } catch {} }
+  return n;
+}
+
+function flushStopClosure(turnObj, sessionId, sessionObj = null) {
+  if (!turnObj || turnObj.stopRequested !== true || turnObj._stopClosureDone) return false;
+  const s = sessionObj || getSession(sessionId);
+  if (!s || !Array.isArray(s.messages)) return false;
+  turnObj._stopClosureDone = true;
+  const _m = s.messages;
+  try { repairHistory(_m); } catch {}
+  let _k = _m.length - 1;
+  while (_k >= 0 && _m[_k] && _m[_k]._sysNote === true) _k--;
+  const _last = _m[_k];
+  if (_last && (_last.role === 'tool' || (_last.role === 'assistant' && _last.tool_calls?.length))) {
+    _m.push({ role: 'assistant', content: '（主人把这一轮停掉了，活停在这儿，没做完。）', at: Date.now(), _sysNote: true });
+    try { saveSession(s); } catch {}
+    return true;
+  }
+  return false;
+}
+
 async function startPeerTurn(sessionId) {
   const session = getSession(sessionId);
   /**
@@ -4563,7 +4648,7 @@ async function startPeerTurn(sessionId) {
   }
 
   const ac = new AbortController();
-  const turn = { ac, done: null, peerTurn: true, startedAt: Date.now() }; /* 【2026-11-15 修·幽灵轮】不带 startedAt，自愈清理器会判成「纯幽灵」立刻删，
+  const turn = { ac, done: null, peerTurn: true, startedAt: Date.now(), settled: false, stopKeptInputs: [] }; /* 【2026-11-15 修·幽灵轮】不带 startedAt，自愈清理器会判成「纯幽灵」立刻删，
    *  表现成「叫醒她了却一声不响就停」。peerTurn 是真轮，必须带。 */
   runningTurns.set(sessionId, turn);
   /**
@@ -4720,7 +4805,9 @@ async function startPeerTurn(sessionId) {
   } finally {
     /* 【2026-11-19】直播缓存收尾：不收这一下，前端那条轮询会一直以为她还在跑 */
     if (live) { live.done = true; live.endedAt = Date.now(); }
-    if (runningTurns.get(sessionId) === turn) runningTurns.delete(sessionId);
+    try { flushStopClosure(turn, sessionId, session); flushStopKeptInputs(turn, sessionId, session); } catch {}
+    turn.settled = true;
+    releaseTurnRegistration(runningTurns, sessionId, turn);
   }
 }
 
@@ -4929,21 +5016,19 @@ async function startQueuedTurn(sessionId, queue = null) {
    */
   const holderAlive = Boolean(
     holder
+    && holder.settled !== true
     && holder.ac
     && !holder.ac.signal.aborted
     && holder.done !== null
     && !holder.finished
   ) ;
-  if (holder && holderAlive && !holder.queuedTurn) {
-    try {
-      const { logWhaleAction } = await import('./whale-presence.mjs');
-      logWhaleAction('插话接续被挡：确实还有一轮真在跑（queuedTurn=' + Boolean(holder.queuedTurn) + '）');
-    } catch {}
-    return { ok: false, note: '还有一轮在跑，这句话等它', rest: rest() };
+  if (holder && holder.settled !== true) {
+    try { diagLog('queued-turn-wait-unsettled', sessionId + '（旧轮未 settled，接续不抢锁）'); } catch {}
+    return { ok: false, note: '上一轮还没完全退出，等它收尾后再接', rest: rest() };
   }
-  // 放行：顺手把那条不活的登记摘掉，免得下一轮又踩同一个坑
-  if (holder && !holderAlive) {
-    try { runningTurns.delete(sessionId); } catch {}
+  // 只有已 settled 的旧登记才允许按属主摘除，绝不删未退出的轮次
+  if (holder && holder.settled === true) {
+    try { releaseTurnRegistration(runningTurns, sessionId, holder); } catch {}
   }
 
   /**
@@ -4962,7 +5047,7 @@ async function startQueuedTurn(sessionId, queue = null) {
    *  可 snap 在这个函数里从来没声明 —— 一叫醒就抛 ReferenceError，
    *  被外层 catch 吞掉，表现成「重启后没人叫醒我」。 */
   const snap = {};
-  const turn = { ac, done: null, queuedTurn: true, startedAt: Date.now() }; /* 【2026-11-15 修·幽灵轮】同上：排队接续轮也是真轮，漏了 startedAt 会被当幽灵删掉。 */
+  const turn = { ac, done: null, queuedTurn: true, startedAt: Date.now(), settled: false, stopKeptInputs: [] }; /* 【2026-11-15 修·幽灵轮】同上：排队接续轮也是真轮，漏了 startedAt 会被当幽灵删掉。 */
   runningTurns.set(sessionId, turn);
   /* 【2026-11-12 修·续跑账】排队轮也记账：插话后的接续轮被硬杀时，
    * 主轮开局记的那笔已经在主轮正常收尾时清掉了 —— 这里不重新记，
@@ -5116,7 +5201,9 @@ async function startQueuedTurn(sessionId, queue = null) {
     throw e;
   } finally {
     if (live) { live.done = true; live.endedAt = Date.now(); }
-    if (runningTurns.get(sessionId) === turn) runningTurns.delete(sessionId);
+    try { flushStopClosure(turn, sessionId, session); flushStopKeptInputs(turn, sessionId, session); saveSession(session); } catch {}
+    turn.settled = true;
+    releaseTurnRegistration(runningTurns, sessionId, turn);
     /* 【2026-11-12 续跑账收尾】跟主轮同一规矩：正常跑完清账；stop 也清（主人点了停）；
      * 其余 abort（quit/handoff）不清 —— 优雅退出/自重启的记账比我晚一步，别抢。 */
     try {
@@ -5575,7 +5662,7 @@ async function resumeInterruptedTurn(onlySessionId) {
    *  跟上面叫她起来那一轮是同一个错（那边修过又抄漏了）。 */
   const ac = new AbortController();
   const snap = {};
-  const turn = { ac, done: null, resumeTurn: true, startedAt: Date.now() };
+  const turn = { ac, done: null, resumeTurn: true, startedAt: Date.now(), settled: false, stopKeptInputs: [] };
   runningTurns.set(sessionId, turn);
   /* ══════════════════════════════════════════════════════════════════
      【2026-11-14 主人问「为什么这次只有干活鱼还在跑」· 续跑轮漏记账】
@@ -5955,7 +6042,8 @@ async function resumeInterruptedTurn(onlySessionId) {
     diagLog('resume-fail', `session=${sessionId} ${String(e?.message ?? e)}`);
     return { ok: false, sessionId, error: String(e?.message ?? e) };
   } finally {
-    if (runningTurns.get(sessionId) === turn) runningTurns.delete(sessionId);
+    turn.settled = true;
+    releaseTurnRegistration(runningTurns, sessionId, turn);
   }
 }
 
@@ -7358,10 +7446,13 @@ const server = createServer(async (req, res) => {
     let alive = runningTurns.has(sid);
     if (alive) {
       const reg = runningTurns.get(sid);
-      if (reg && reg.ac && reg.ac.signal && reg.ac.signal.aborted) {
-        try { runningTurns.delete(sid); } catch {}
+      if (reg && reg.settled === true) {
+        try { releaseTurnRegistration(runningTurns, sid, reg); } catch {}
         alive = false;
-        try { diagLog('stale-turn-cleared', sid); } catch {}
+      } else if (reg && reg.ac && reg.ac.signal && reg.ac.signal.aborted) {
+        // 【#832】已请求停止但工具/finally 未退出：界面仍报不在跑，但锁留到旧轮真收尾再删
+        alive = false;
+        try { diagLog('stopping-turn-lock-kept', sid); } catch {}
       }
     }
     /**
@@ -7494,8 +7585,12 @@ const server = createServer(async (req, res) => {
       // 【2026-10-31 修 52】跟 /api/chat/live 同一条兜底：登记还在、但那一轮其实早被停掉了
       // （ac 已 abort），这份残骸会让界面一直以为还在跑：按钮显示「停止」、输入框锁着，
       // 主人切回会话发不出话，还以为是程序卡死。这里先清残骸再报，别把它当活的。
+      if (t && t.settled === true) {
+        try { releaseTurnRegistration(runningTurns, id, t); } catch {}
+        continue;
+      }
       if (t && t.ac && t.ac.signal && t.ac.signal.aborted) {
-        try { runningTurns.delete(id); } catch {}
+        // 【#832】aborted 只代表请求过停止，未 settled 前绝不删锁放行
         continue;
       }
       const live = liveLogs.get(id);
@@ -7582,12 +7677,12 @@ const server = createServer(async (req, res) => {
         }
       }
       if ((!Number(t.startedAt) || Number(t.startedAt) <= 0) && _evN === 0) {
-        try { runningTurns.delete(id); } catch {}
+        try { releaseTurnRegistration(runningTurns, id, t); } catch {}
         try { diagLog('ghost-turn-clean', id + ' startedAt=0 events=0（幽灵登记）'); } catch {}
         continue;
       }
       if (Number(t.startedAt) > 0 && (_nowMs - _lastAlive) > 30 * 60 * 1000) {
-        try { runningTurns.delete(id); } catch {}
+        try { releaseTurnRegistration(runningTurns, id, t); } catch {}
         try { diagLog('ghost-turn-clean', id + ' 静了 ' + Math.round((_nowMs - _lastAlive) / 60000) + ' 分钟（判定早结束）'); } catch {}
         continue;
       }
@@ -12809,17 +12904,80 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
     const attachments = Array.isArray(payload.attachments) ? payload.attachments : [];
     // 这个会话已经在跑就别再起一轮：两轮同时改同一个 messages 数组，改一句话也会打架。
     // 注意判断要用「这里的 sessionId」——别处的接口用的是 id 变量，名字不一样。
-    /* 【2026-11-02 主人报「消息被吞」】
-     * 原来只要 runningTurns 里有这条就一律 409。可那一轮可能早就 abort 了
-     * （续跑失败 / 崩溃后重启留下的残骸），ac 已 aborted 只是没人删。
-     * 那样主人每发一句都吃 409，界面上就是「消息被吞」。
-     * 现在先看 ac 是不是已经废了：废了当场清掉，让这句话正常发出去。 */
+    /* 【#832】只有 settled===true 才允许清锁接管；aborted 只代表请求过停止，旧工具可能还在跑。
+     * 停止后紧接着发新消息：先等旧轮收尾（≤3s），锁释放后走正常 /api/chat 新轮；
+     * 超过 3s 的顽固工具未退时，把话入 inbox 落盘（不直推 user 进工具组中间），
+     * 挂 reg.afterStopAutoRun 由旧轮 finally 收尾并释放锁后自动起 startQueuedTurn 接续。 */
     if (runningTurns.has(sessionId)) {
       const _st = runningTurns.get(sessionId);
-      const _dead = !!(_st && _st.ac && _st.ac.signal && _st.ac.signal.aborted);
-      if (_dead) {
-        diagLog('409-cleanup', 'session=' + sessionId + '（残留的 aborted 轮次，清掉放行）');
-        try { runningTurns.delete(sessionId); } catch {}
+      if (_st && _st.settled === true) {
+        try { releaseTurnRegistration(runningTurns, sessionId, _st); } catch {}
+      } else if (_st && _st.ac && _st.ac.signal && _st.ac.signal.aborted && !_st.settled) {
+        diagLog('chat-wait-stop-settle', 'session=' + sessionId + '（旧轮 aborted 未 settled，等收尾不抢锁）');
+        try {
+          await Promise.race([
+            Promise.resolve(_st.done).catch(() => {}),
+            new Promise((r) => setTimeout(r, 3000)),
+          ]);
+        } catch {}
+        const _cur = runningTurns.get(sessionId);
+        if (!_cur || (_cur && _cur.settled === true)) {
+          if (_cur) { try { releaseTurnRegistration(runningTurns, sessionId, _cur); } catch {} }
+        } else if (_cur === _st) {
+          if (!resume && (String(message).trim() || attachments.length)) {
+            try {
+              const __meQ = (() => { try { return currentIdentity(sessionId); } catch { return null; } })();
+              const _attQ = attachments.map((a) => ({ path: String(a.path), name: String(a.name || ''), kind: String(a.kind || '') }));
+              steer(sessionId, message, Object.assign(
+                _attQ.length ? { attachments: _attQ } : {},
+                __meQ && __meQ.name ? { who: String(__meQ.name), whoId: String(__meQ.id || '') } : {},
+              ));
+              for (const _ex of (Array.isArray(payload.extraMessages) ? payload.extraMessages : [])) {
+                if (_ex && String(_ex.text || '').trim()) {
+                  steer(sessionId, String(_ex.text), { attachments: Array.isArray(_ex.attachments) ? _ex.attachments : [] });
+                }
+              }
+              _cur.afterStopAutoRun = true;
+              try {
+                const lvQ = liveLogs.get(sessionId);
+                if (lvQ) {
+                  lvQ.done = false;
+                  lvQ.pendingNext = true;
+                  const _steerEv = {
+                    type: 'steer', text: String(message || ''), ts: Date.now(), at: Date.now(),
+                    ...(__meQ && __meQ.name ? { who: String(__meQ.name), whoId: String(__meQ.id || '') } : {}),
+                    ...(_attQ.length ? { atts: _attQ } : {}),
+                  };
+                  lvQ.rev = (typeof lvQ.rev === 'number' ? lvQ.rev : 0) + 1;
+                  _steerEv.rev = lvQ.rev;
+                  if (!Array.isArray(lvQ.items)) lvQ.items = [];
+                  if (Array.isArray(lvQ.events) && lvQ.events.length < LIVE_MAX_EVENTS) {
+                    _steerEv.seq = lvQ.events.length;
+                    lvQ.events.push(_steerEv);
+                  }
+                  appendLiveItem(lvQ.items, _steerEv);
+                }
+              } catch {}
+              diagLog('chat-queued-after-stop', 'session=' + sessionId + ' pending=' + inboxCount(sessionId));
+            } catch (e) {
+              return json(res, 500, { error: '排队失败：' + String(e?.message ?? e) });
+            }
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+            });
+            try {
+              res.write(`data: ${JSON.stringify({ type: 'steer', count: 1 })}\n\n`);
+              res.write(`data: ${JSON.stringify({ type: 'done', queued: true, aside: true, turnTexts: [] })}\n\n`);
+            } catch {}
+            return res.end();
+          }
+          return json(res, 409, { error: '上一轮正在停止收尾，请稍后再发' });
+        } else {
+          return json(res, 409, { error: '这个会话还在跑，等它跑完（或者点停止）再发' });
+        }
       } else {
         return json(res, 409, { error: '这个会话还在跑，等它跑完（或者点停止）再发' });
       }
@@ -13598,7 +13756,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
      * 改成挂一个真正等着被 resolve 的 promise，下面 reg.done = done 时接管。 */
     let _releaseRegDone = () => {};
     const _regDone = new Promise((r) => { _releaseRegDone = r; });
-    const reg = { ac: null, done: _regDone, startedAt: (Number(live && live.startedAt) || Date.now()), sessionId };
+    const reg = { ac: null, done: _regDone, startedAt: (Number(live && live.startedAt) || Date.now()), sessionId, settled: false, stopKeptInputs: [] };
 
     /**
      * 【闸 3：主人喊收工，就别叫她开口】
@@ -14284,6 +14442,16 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
       return removed;
     };
 
+    const _orphanToolLogged = new Set();
+    const reportOrphanTool = (tm) => {
+      try {
+        const _key = String(tm?.tool_call_id || '') + '|' + String(tm?.content || '').slice(0, 80);
+        if (_orphanToolLogged.has(_key)) return;
+        _orphanToolLogged.add(_key);
+        diagLog('late-tool-no-owner', 'session=' + sessionId + ' tool_call_id=' + String(tm?.tool_call_id || ''));
+        try { journalLiveEvent(sessionId, live, { type: 'tool_result_orphan', toolCallId: String(tm?.tool_call_id || ''), preview: String(tm?.content || '').slice(0, 2000), at: Date.now() }); } catch {}
+      } catch {}
+    };
     const commitWireBack = () => {
       let n = 0;
       /* 【2026-11-12】正常收尾（有话接回历史）= 上游活过来了 → 连败账清零，
@@ -14433,8 +14601,13 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         }
         /* 【2026-11-18】盖轮次号：前端靠它判断「直播那半是不是已经落进历史」，不再靠正文比对 */
         if (!m._turn && live && live.turnId) m._turn = live.turnId;
-        history.push(m);
-        n++;
+        if (m.role === 'tool') {
+          // 【#832】tool 结果必须贴回 owner 连续 tool 段，绝不盲 push 到尾部 user/收口之后
+          if (insertToolIntoOwnerGroup(history, m, reportOrphanTool) === 'inserted') n++;
+        } else {
+          history.push(m);
+          n++;
+        }
       }
       } catch {}
       return n;
@@ -14478,6 +14651,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
     const commitToolsNow = () => {
       try {
         let added = 0;
+        let toolAdded = 0;
         for (const m of wireMessages) {
           if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls) || !m.tool_calls.length) continue;
           if (m.context || committed.has(m) || wireSeenBefore.has(m) || seenBefore.has(m)) continue;
@@ -14487,19 +14661,10 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
            * 主人原话：「一切落盘机制都要求必须实时落盘，我不想看到手动停止，
            * 或退出重进后最新的那部分消息（包括工具调用消息等）没有落盘」。
            *
-           * 原来这里是「这一组必须每个 id 都有结果，否则先不接」——
-           * 一组三个工具只要有一个还没回来，**整组（assistant + 所有已回来的结果）
-           * 一条都不落盘**。而跑长工具（装包、全量回归、跑脚本）时这组能挂好几分钟，
-           * 这段时间里进程一没（任务管理器结束、断电、崩溃），
-           * 屏幕上刚才明明还看得见的工具卡，重进就整片消失。
-           *
            * 为什么敢先落「缺结果的组」：发给模型的**不是** history，是 llm.mjs 再走
-           * 一遍 `wireMessage()` —— 它的 `closeOpen()`（llm.mjs:531-538）会给每个
-           * 没回传的 id 补一条「（这条工具结果没有回传）」。所以历史上的悬空
-           * tool_calls 不会 400；后面结果真的回来时，下面那段再接着往上补。
+           * 一遍 `wireMessage()` 会补齐未闭合 id；后面迟到结果回来时由下面
+           * `insertToolIntoOwnerGroup` 插回这条 owner 的连续 tool 段，不落到 user 后面。
            */
-          /* 去重照旧：已经在别处接过的不再接 */
-          // 指纹去重：最近 40 条里已经有同一批就不接
           const key = m.tool_calls.map((t) => String(t && t.id ? t.id : '')).join(',');
           const tailFrom = Math.max(0, history.length - 40);
           let already = false;
@@ -14511,31 +14676,23 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           if (already) { committed.add(m); continue; }
           committed.add(m);
           if (!m._at) m._at = Date.now();
-        /* 【2026-11-18】盖轮次号：前端靠它判断「直播那半是不是已经落进历史」，不再靠正文比对 */
           if (!m._turn && live && live.turnId) m._turn = live.turnId;
           history.push(m);
           added++;
         }
-        if (!added) return 0;
-        // 还没接的结果（按 assistant 接进去的顺序）也补上，保证 tool 紧跟在它的 assistant 后面
+        // 【#832】即使本轮 assistant 早已落盘（added=0），后来跑完的工具结果也要照常接回 owner 组
         for (const m of wireMessages) {
           if (!m || m.role !== 'tool') continue;
           if (committed.has(m) || wireSeenBefore.has(m)) continue;
           const id = String(m.tool_call_id || '');
           if (!id) continue;
-          // 它的 assistant 已经在 history 里了才接
-          let ownerIn = false;
-          for (let k = history.length - 1; k >= 0 && k >= history.length - 40; k--) {
-            const h = history[k];
-            if (h && h.role === 'assistant' && Array.isArray(h.tool_calls) &&
-                h.tool_calls.some((t) => String(t && t.id ? t.id : '') === id)) { ownerIn = true; break; }
-          }
-          if (!ownerIn) continue;
+          const st = insertToolIntoOwnerGroup(history, m, reportOrphanTool);
+          if (st === 'orphan') continue;
           committed.add(m);
-        /* 【2026-11-18】盖轮次号：前端靠它判断「直播那半是不是已经落进历史」，不再靠正文比对 */
           if (!m._turn && live && live.turnId) m._turn = live.turnId;
-          history.push(m);
+          if (st === 'inserted') toolAdded += 1;
         }
+        if (!added && !toolAdded) return 0;
         // 记账之后立刻写盘 —— 这才是主人要的「重启后照样在」
         try { saveSession(session); } catch {}
         /* 【2026-11-16 修·重启后「她一下子吐出一大堆话」（搭建鱼 07:49，1534 字）】
@@ -14554,7 +14711,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
           saveDraft(sessionId, { text: '', reasoning: draftReasoning, toolCalls: [], startedAt: draftStartedAt });
           if (typeof dropDraft === 'function') { try { dropDraft(sessionId); } catch (e) {} }
         } catch (e) {}
-        return added;
+        return added + toolAdded;
       } catch { return 0; }
     };    // 这一轮改过的文件先记在这条消息身上；回退到它时一起还原。
     const snap = {};
@@ -16613,7 +16770,7 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
          */
         if (!mine) {
           // 已经没人登记了，什么都不用做
-        } else if (mine === reg || (mine && mine.ac === ac)) {
+        } else if (mine === reg) {
           _unregAfterSave = mine;      // 真正的 delete 放到存盘之后（见 finally 末尾）
         }
         // else：登记的是别人（多半是插话接续刚起的那一轮），留着它，别动
@@ -16623,6 +16780,10 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         try {
           commitWireBack();
         } catch {}
+        /* 【#832】旧轮工具循环与迟到 tool_end 落位后，再落停止收口和 stopKeptInputs（排在工具组之后） */
+        try { commitToolsNow(); } catch {}
+        try { flushStopClosure(reg, sessionId, session); } catch {}
+        try { flushStopKeptInputs(reg, sessionId, session); } catch {}
         /**
          * 【收尾存盘：绝不能拿这一轮开工时那份老 session 覆盖】
          *
@@ -16787,17 +16948,27 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
         });
       }
       /* 【2026-11-12】到这里历史已经落盘、屏幕也收尾了，再摘登记 ——
-       * 顺序反过来就是「服务端说没在跑、历史还差一截」那个空档（见上面 _unregAfterSave 的注释）。 */
-      if (_unregAfterSave) {
-        try { if (runningTurns.get(sessionId) === _unregAfterSave) runningTurns.delete(sessionId); } catch {}
-      }
-      /* 【2026-11-12 续跑账收尾（配套轮开局记账）】正常跑完 → 清账，硬杀残留的才是待续轮。
-       * 被 abort 时不在这里清：优雅退出/自重启的记账路径比我晚一步跑，别抢它刚写的账。
-       * 例外 stop：主人点停止=这一轮到此为止，账必须清（否则下次开机把已停的轮又续起来）。 */
+       * 顺序反过来就是「服务端说没在跑、历史还差一截」那个空档（见上面 _unregAfterSave 的注释）。
+       * 【#832】删锁、settled 置位与 finishTurn 放进同一段收尾保证块，任何一步出错都不留死锁。 */
       try {
-        if (!ac.signal.aborted || String(ac.signal.reason ?? '') === 'stop') dropInterrupted(sessionId);
-      } catch {}
-      finishTurn();
+        if (_unregAfterSave) {
+          try { if (runningTurns.get(sessionId) === _unregAfterSave) releaseTurnRegistration(runningTurns, sessionId, _unregAfterSave); } catch {}
+        }
+        try {
+          if (!ac.signal.aborted || String(ac.signal.reason ?? '') === 'stop') dropInterrupted(sessionId);
+        } catch {}
+      } finally {
+        reg.settled = true;
+        try { finishTurn(); } catch {}
+      }
+      /* 停止后超过 3s 才退出的慢工具：主人新发的话已在 inbox 里，旧轮退出后由排队轮接着答（不并发写 history） */
+      if (reg.afterStopAutoRun && inboxCount(sessionId) > 0) {
+        setImmediate(() => {
+          startQueuedTurn(sessionId, null).catch((e) => {
+            try { console.warn('[stop-followup] 停止后排队接续失败：' + String(e?.message ?? e)); } catch {}
+          });
+        });
+      }
 
     }
     return res.end();
@@ -16806,101 +16977,56 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
   if (req.method === 'POST' && url.pathname === '/api/stop') {
     const { sessionId = 'default' } = await body(req).catch(() => ({}));
     const turn = runningTurns.get(sessionId);
-    // 带上原因：stop = 主人真的要让这一轮停手
-    if (turn?.ac) turn.ac.abort('stop');
-    // 停手就连压着的插话一起清：主人点停止的意思是「这一轮到此为止」，
-    // 停完还让排着的插话自动跑起来，会变成「明明点了停还在动」。
-    /**
-     * 【2026-11-09 主人报·「调用工具中途停止后，插话的消息不在插话时的位置」】
-     *
-     * 原来的做法是**直接丢掉**压着的那几句。于是：
-     *   · 主人插话时界面上画出来的那个气泡，其实只在屏幕上，历史里没有；
-     *   · 刷新一次它就没了，或者下一次发消息时被当成新的一句，跑到最末尾去。
-     * 换句话说，「点了停止」顺带把主人刚打的那句话也删了 —— 这不是他要的。
-     *
-     * 现在改成：**不跑，但落盘**。把压着的插话按顺序写进历史（就是停下来的那个位置），
-     * 不自动起轮（守住「点了停就别自己动」），主人再发一句就接着用。
-     */
+    if (turn?.ac && !turn.ac.signal.aborted) turn.ac.abort('stop');
+    if (turn) turn.stopRequested = true;
+
+    /* 【#832 P0-1】停止不再当场删 runningTurns、不置 lv.done=true、不把压话 push 进 _s.messages：
+     * 1. 旧轮登记项暂存 stopKeptInputs，由旧轮 finally（工具循环退出、迟到 tool 结果已贴回 owner 段后）统一 flush 并落盘；
+     * 2. runningTurns 的锁由旧轮自己按属主 releaseTurnRegistration 释放，并仅在收尾完成时置 reg.settled = true；
+     * 3. 界面点停止仍即时拿到 running:false + stopping:true 解冻，输入新消息由 /api/chat 闸门排队/等收尾，绝不并发两轮写同一 history。 */
     try {
       const _left = peekInbox(sessionId);
       const _queued = [...(_left.steps || []), ...(_left.turns || [])];
-      clearInbox(sessionId);
       if (_queued.length) {
-        const _s = getSession(sessionId);
-        if (_s) {
-          _s.messages = Array.isArray(_s.messages) ? _s.messages : [];
-          let _added = 0;
-          for (const it of _queued) {
-            const text = String(it.text ?? '').trim();
-            const message = it._sysNote === true
-              ? { role: 'user', content: text, context: true, _sysNote: true }
-              : { ...composeUserMessage(text, it.attachments), _keptOnStop: true };
-            if (!message.content) continue;
-            message.at = Number(it.at) || Date.now();
-            if (it._inboxId) message._inboxId = it._inboxId;
-            if (it.who && it._sysNote !== true) message._who = String(it.who);
-            if (it.whoId && it._sysNote !== true) message._whoId = String(it.whoId);
-            if (it._sysNote !== true) {
-              message._steer = true;
-              if (Number.isFinite(Number(it.atChars))) message._atChars = Number(it.atChars);
-            }
-            const turnId = liveLogs.get(sessionId)?.turnId;
-            if (turnId && it._sysNote !== true) message._turn = turnId;
-            if (alreadyCollected(_s.messages, message)) continue;
-            _s.messages.push(message);
-            _added += 1;
-          }
-          if (_added) {
-            try { saveSession(_s); } catch (e) {}
-            try { console.log('[stop] 把压着的 ' + _added + ' 句插话落进历史（不自动跑）'); } catch (e) {}
-          }
+        if (turn && turn.settled !== true) {
+          turn.stopKeptInputs = Array.isArray(turn.stopKeptInputs) ? turn.stopKeptInputs : [];
+          turn.stopKeptInputs.push(..._queued);
+          clearInbox(sessionId);
+        } else if (!turn) {
+          // 会话当前没有运行轮登记：不存在迟到工具写 history 的对手方，直接落到干净队尾
+          const _s0 = getSession(sessionId);
+          if (_s0) writeStopKeptItems(_s0, _queued);
+          clearInbox(sessionId);
         }
       }
     } catch { /* 清不掉不影响停止 */ }
-    /**
-     * 【修·说停就停 · 2026-10-31】
-     *
-     * 以前这里只掐信号、不把这一轮从 runningTurns 里划掉。那一轮赖在表里不退，
-     * 界面就一直以为还在跑：按钮停在【停止】、输入框锁着。主人点了停止再想发下一句，
-     * 得干等五分钟那个兜底清理才松口 ——「说停停不下来、接着发消息要等五分钟」就这来的。
-     *
-     * 现在当场划掉；真在跑的那一轮被打断后自己收尾，收尾时再删一次是幂等的，撞不上。
-     * 界面收到 running:false 立刻解冻按钮和输入框。
-     */
-    const had = runningTurns.delete(sessionId);
-    try { const lv = liveLogs && liveLogs.get && liveLogs.get(sessionId); if (lv && !lv.done) { lv.done = true; lv.endedAt = Date.now(); } } catch {}
-    /**
-     * 【2026-11-08 加·停止要在上下文里留个收口】
-     *
-     * 主人：「重启后给她发消息，她回我的还是【嗯，我在。】」
-     *
-     * 查下来：这里只掐信号、清插话、划掉 runningTurns，**啥都不落盘**。
-     * 于是历史尾部停在 `assistant(tool_calls) → tool([主人点了停止，命令被掐掉])`——
-     * 一组不齐的工具调用。下一次主人发话时，repairHistory 会把这一组整个砍掉，
-     * 她看到的是一段**被掐断的**上下文，再看到「继续」两个字，
-     * 只能顺着「你还在吗」去理解，于是回一句「嗯，我在。」
-     *
-     * 修法：停的时候补一条 sysNote 的 assistant 痕迹（界面上不画），
-     * 让上下文干净收口 —— 下一句「继续」就是正常的续接，不用她猜。
-     */
-    try {
-      const _s = getSession(sessionId);
-      const _m = _s && Array.isArray(_s.messages) ? _s.messages : null;
-      if (_m && _m.length) {
-        const _last = _m[_m.length - 1];
-        const _tailIsTool = _last && (_last.role === 'tool' || (_last.role === 'assistant' && _last.tool_calls?.length));
-        if (_tailIsTool) {
-          _m.push({
-            role: 'assistant',
-            content: '（主人把这一轮停掉了，活停在这儿，没做完。）',
-            at: Date.now(),
-            _sysNote: true,
-          });
-          try { saveSession(_s); } catch (e) {}
+
+    if (turn && turn.settled !== true) {
+      try {
+        const lv = liveLogs && liveLogs.get && liveLogs.get(sessionId);
+        if (lv) { lv.stopping = true; lv.done = false; }
+      } catch {}
+      // 双保险：轮 promise 正常 resolve 后若还有未 flush 的压话（理论上 finally 已清），补落一次
+      try {
+        if (turn.done && typeof turn.done.then === 'function') {
+          Promise.resolve(turn.done).then(() => {
+            if (turn.stopKeptInputs && turn.stopKeptInputs.length) {
+              flushStopKeptInputs(turn, sessionId, getSession(sessionId));
+            }
+          }).catch(() => {});
         }
-      }
-    } catch (e) {}
-    return json(res, 200, { ok: true, stopped: Boolean(turn?.ac) || had, running: false });
+      } catch {}
+    } else if (turn && turn.settled === true) {
+      try { releaseTurnRegistration(runningTurns, sessionId, turn); } catch {}
+    }
+
+    return json(res, 200, {
+      ok: true,
+      stopped: Boolean(turn?.ac),
+      running: false,
+      stopping: true,
+      stillStopping: Boolean(turn && turn.settled !== true),
+    });
   }
 
   // 生成中插话：先把这句落盘，再停住当前这一轮，让前端带着新话接着跑。
@@ -17085,6 +17211,31 @@ if (req.method === 'POST' && url.pathname === '/api/app/restart') {
      * 半轮对话就被这份旧的覆盖没了。表现就是：插话之后，
      * 前面那一轮的工具调用和她说过的话全消失，只剩主人两句问话。
      */
+    /* 【#832】旧轮已 abort 但未 settled（例如前端遇 409 兜底改走 /api/interject）：
+     * 也绝不把 user 直接推进还没落齐工具结果的 history，统一入 inbox 并挂旧轮收尾后接续。 */
+    if (turn && turn.settled !== true) {
+      try {
+        const __meQ2 = (() => { try { return currentIdentity(sessionId); } catch { return null; } })();
+        steer(sessionId, message, Object.assign(
+          Number.isFinite(Number(atChars)) ? { atChars: Number(atChars) } : {},
+          _att.length ? { attachments: _att } : {},
+          __meQ2 && __meQ2.name ? { who: String(__meQ2.name), whoId: String(__meQ2.id || '') } : {},
+        ));
+      } catch (e) {
+        return json(res, 500, { ok: false, running: true, error: '话没排进信箱：' + String(e?.message ?? e) });
+      }
+      if (turn.ac?.signal?.aborted) {
+        turn.afterStopAutoRun = true;
+        try {
+          const lvQ2 = liveLogs.get(sessionId);
+          if (lvQ2) { lvQ2.done = false; lvQ2.pendingNext = true; }
+        } catch {}
+      }
+      return json(res, 200, {
+        ok: true, running: true, steered: true, queued: true, count: inboxCount(sessionId),
+      });
+    }
+
     const freshSession = getSession(sessionId) || session;
     const history = freshSession.messages;
     repairHistory(history);

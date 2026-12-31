@@ -84,7 +84,7 @@ ok(iStatus >= 0 && iWild > iStatus, 'blender status 接口排在 /<id> 通配之
 ok(server.includes("'/api/plugins/' + BLENDER_ID + '/ensure'"), 'POST ensure 接口在册');
 ok(server.includes("'/api/plugins/' + BLENDER_ID + '/setup'"), 'POST setup 接口在册');
 const iBoot = server.indexOf('ensureBlenderRegistered()');
-const iMcpBoot = server.indexOf('m.loadAndRegisterMcpTools()');
+const iMcpBoot = server.indexOf('m.loadAndRegisterMcpTools(');
 ok(iBoot >= 0 && iMcpBoot > iBoot, '开机自动补登记在 loadAndRegisterMcpTools 之前');
 
 /* ── ③ 前端：项目页 + 项目钮分发 ── */

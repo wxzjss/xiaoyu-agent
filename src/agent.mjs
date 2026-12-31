@@ -3208,19 +3208,13 @@ for (let round = 0; round < config.maxRounds; round++) {
         type: 'function',
         function: { name: tc.name, arguments: tc.arguments || '{}' },
       })),
-      /* 【2026-11-16 主人要求·过程话别刷主人屏幕】
-       * 主人原话：「工作过程中有时候重启时屏幕上会显示密密麻麻的你做了什么的话，
-       * 我希望是仅你自己可见的系统提示形式，不要直接发在我屏幕上让我看见。」
-       *
-       * 病根：这一圈我说的话（"正在修改 plan.mjs；先补上…"这类）和工具调用一起
-       * 被塞进同一条 assistant 消息。一轮几十圈，这些中间话全留在历史里，
-       * 重启/补回草稿时前端一次性画成一大坨「我说的话」铺满屏幕。
-       *
-       * 做法：带工具调用的这条 assistant 消息，content 里的字是**过程旁白**，
-       * 打上 _process: true。【2026-12-29 主人钦点升级：干活时闭嘴，仅汇报时说话】
-       * 前端（src-ui/items.js 历史路+直播路、SysNote.jsx）对 _process 一律一个像素都不画：
-       * 不进气泡、不降级灰字条。content 本身照旧留着、照旧发回模型 ——
-       * 下一圈模型还要看得见自己上一圈说了什么，历史语义不变；主人屏幕只留工具行与最终汇报。 */
+      /* 【2026-12-30 #825/#824 P0-1 展示投影与历史分离】
+       * 选「落盘保留字段、展示默认不按它隐藏」：_process:true 只记录数据语义
+       * （这条 assistant 带工具调用，正文是工具循环中间的过程旁白），落盘与 wire 照旧，
+       * 下一圈模型照常看得见自己说过什么。
+       * 屏幕显隐不再由本字段一刀切写死：前端 items.js / SysNote.jsx 统一按显式
+       * 「闭嘴开关」isQuietProcessEnabled() 决定（默认关 = 全部作为正常正文气泡显示，
+       * 历史已存 _process:true 的旧消息同样恢复显示；主人显式开闭嘴模式才隐藏）。 */
       ...(String(text || '').trim() ? { _process: true } : {}),
     };
     /**
@@ -3665,7 +3659,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       const _durMs = Math.max(0, Date.now() - (toolStartedAt.get(call.id) || Date.now()));
       try { toolStartedAt.delete(call.id); } catch { /* 删不掉最多多留一条账 */ }
       const journalToken = journalTokens.get(call.id);
-      messages.push({
+      insertAgentToolResult(messages, {
         role: 'tool',
         tool_call_id: call.id,
         content: toolContent,
@@ -3685,176 +3679,202 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 于是磁盘上永远只有主人那句话，看起来像「她什么都没回」。
        * 现在跑完手上这一个就停，已经说过的话照样进 finally 落盘。
        */
-      /**
-       * ★ 2026-10-31 主人选 B：一轮还没结束的时候也要量。
-       *
-       * 以前只在「轮边界」（每轮调模型前）量一次线，于是一条超长一轮里
-       * 工具连甩几十次、消息撑爆了没人吭声，撑到最后直接报错或者把老对话挤掉。
-       * 现在每跑完一个工具就本地估一次 token（estimateTokens 是纯本地累加，
-       * 不联网、不花钱）。
-       *
-       * ★ 主人又说「别只设 30% 一条线，多设几条提醒」——所以这里分四档：
-       *   30% 提一句（宽裕，先别忘了有这么回事）
-       *   40% 催（该动手了）
-       *   50% 逼（再不动就要挤掉老对话了）
-       *   60% 快爆了（剩下的活先别干，把结论落下来）
-       *   70% 极限（什么都别干了，先写完压缩记忆）
-       * 每档只响一次（midWarned 记的是已经响到第几档），几十个工具不会刷屏。
-       * 线一律按真窗口算（第 553 行的 win = contextWindowOf(turnModel)），
-       * 不用 config.contextLimit —— 那是旧 config.mjs 的 128000，跟模型真窗口两码事。
-       */
-      /**
-       * 【2026-11-01 主人揪出的第二处哑火】
-       *
-       * 原来这里是 `midWarned < MID_TIERS.length`：
-       * 70% 那档一响，midWarned 就等于 5，这条件不成立 ——
-       * **整个量线检查被整个跳过**，后面压到多少都不再量、不再喊，
-       * 一路静默到 100 万当场撑死。改我上面内层逻辑根本白改，进都进不来。
-       *
-       * 现在判的是「窗口量出来没有」，跟「响过几档」脱钩：
-       * 每跑完一个工具都进来量一次，响不响由内层的档位/水位决定。
-       */
-      if (win > 0) {
-        try {
-          /**
-           * 【2026-12-06 改·量线先用真数，估的只当兜底】
-           *
-           * 原来一律 `estimateTokens(messages, sessionId)` —— 纯本地按字符估。
-           * 校准系数（calibRatio）就是为了补这个偏差才存在的，实测同一份历史
-           * 估算 47,439 而网关报 76,603（差 1.6 倍）。估算偏一点没关系，
-           * 偏了还在**每档边界**上判「该不该喊」，就会喊错：
-           * 明明 68% 报成 70%（白喊一次「极限」），或者 72% 报成 65%（一句不吭）。
-           * 主人报的「系统连续提醒压缩了好几次还提醒压缩」，一半是这个来的。
-           *
-           * 现在：这一轮只要拿到过**仍然有效**的网关回执，就用那条真实
-           * prompt_tokens 当水位（它**就是**当前上下文大小）；否则用估算。
-           *
-           * 【2026-12-07 补·必须用 freshUsageOf，不能用 realUsageOf】
-           * 真值回答的是「上一次请求发出去多大」。压缩之后 messages 已经小了，
-           * 真值还是压前那个大数 —— 压成功会把档位清成 0，紧接着这一行又拿旧真值
-           * 量一次，**当场再喊一遍「70% 极限」**。主人点名的病就是这个。
-           * freshUsageOf 在「历史被压过」时返回 null，自然回落到估算。
-           */
-          let _realNow = 0;
-          try {
-            const _fresh = freshUsageOf(sessionId);
-            if (_fresh && _fresh.tokens > 0 && lastUsage && Number(lastUsage.prompt_tokens) > 0) {
-              _realNow = _fresh.tokens;
-            }
-          } catch { _realNow = 0; }
-          const midTokens = _realNow > 0 ? _realNow : estimateTokens(messages, sessionId);
-          /**
-           * 【2026-11-01 修·压缩完必须能重新提醒】
-           *
-           * 上一版只把「响到第几档」挂到跨轮，压完不归零 ——
-           * 那等于「响过一次，以后永不再响」：压到 8 万之后，
-           * 哪天再涨回 70 万也一声都不吭。这是把提醒废掉了，不是修好。
-           *
-           * 所以这里加一道复位：水位比上次响的时候明显低下来了
-           * （真压过一轮才会这样），就把档位和水位一起清零，
-           * 以后再涨上去照样从 30% 一路提醒下来。
-           */
-          const _prevAt = warnedRec.at;
-          if (_prevAt > 0 && midTokens < _prevAt * MID_WARN_RESET_DROP) {
-            warnedRec.tier = 0;
-            warnedRec.at = 0;
-            midWarned = 0;
-            if (process.env.COMPRESS_DEBUG) {
-              console.log('[compress] 水位降下来了（' + midTokens + ' 远低于 ' + _prevAt
-                + '），量线档位已复位');
-            }
-          }
-          // 从高档往低档找：已经撑到 55% 就直接报 50% 那档，不补报 30%/40%
-          for (let ti = MID_TIERS.length - 1; ti >= 0; ti--) {
-            const tier = MID_TIERS[ti];
-            const lineAt = Math.floor(win * tier.ratio);
-            if (midTokens < lineAt) continue;
-            /**
-             * 【2026-11-01 主人指出的致命漏洞：压缩没压下去，就一路静默到死】
-             *
-             * 上一版是「每档只响一次」：70% 响过之后，就算上下文一路涨到 100 万
-             * 也一声不响，会话当场终态（code:11115 prompt is too long）再也救不回来。
-             * 主人原话：「压缩后还是 70% 以上，是不是也不会再响了？然后直到超 100 万上下文？」
-             * —— 是的，那一版确实会。已经用 repro-warn-death.mjs 复现过。
-             *
-             * 现在分两种档：
-             *   · 低档（30~60%）：还是每档只响一次，别啰嗦；
-             *   · 最高档（70% 极限）：**没压下去就一直喊**，每再涨 5% 窗口喊一次，
-             *     直到真的压下来为止。会话快死了的时候，宁可吵，不能哑。
-             */
-            const isTop = ti === MID_TIERS.length - 1;
-            /**
-             * 【2026-11-01 补第三处漏洞：跨档不能被水位闸卡住】
-             *
-             * 复现出来的：32 万时响了 30% 档（水位记 32 万），
-             * 后来涨到 43 万 —— 已经过了 40% 的线，可只涨了 11 万 < 12 万，
-             * 被水位闸挡掉，40% 那档一声不吭。档位跳过去了就永远补不回来。
-             *
-             * 所以：**第一次响这一档**（tier < ti+1）不受水位闸限制，到线就响；
-             * 水位闸只管「同一档重响」，防止来回刷。
-             */
-            const firstTimeThisTier = midWarned < ti + 1;
-            if (!firstTimeThisTier && !isTop) continue;   // 低档响过了就不重响
-            if (!firstTimeThisTier) {
-              // 同一档重响（只可能发生在最高档）：要真涨出一截才许再喊
-              const gap = Math.floor(win * 0.05);
-              /**
-               * 【2026-11-01 严检揪出的哑火漏洞】
-               *
-               * 水位基准 warnedRec.at 是「上次响的时候多大」。压缩如果只把
-               * 98 万压到 92 万（没压干净），复位条件（跌到 90% 以下）不成立，
-               * at 还停在 98 万 —— 于是要涨到 103 万才允许再响，
-               * 可窗口只有 100 万，会话早就死了。这就是「一路静默到死」。
-               *
-               * 兜底：不管水位基准多高，只要**已经涨过窗口的 95%**，
-               * 就必须再响一次。宁可多喊一嗓子，也不许静默到爆。
-               */
-              const _hardCap = Math.floor(win * 0.95);
-              const _overHardCap = midTokens >= _hardCap;
-              if (!_overHardCap && warnedRec.at > 0 && midTokens < warnedRec.at + gap) continue;
-            }
-            midWarned = ti + 1;                          // 记到这一档
-            warnedRec.tier = ti + 1;                     // 跨轮记住：这一档响过了
-            warnedRec.at = midTokens;                    // 跨轮记住：响的时候多大
-            /**
-             * 【2026-11-01 严检揪出：提醒自己会变成新的膨胀源】
-             *
-             * 最高档没压下去时会反复重响，每响一次就往 messages 里 push 一条。
-             * 那些是**真消息**，会一直留在历史里 —— 攒上十几条，
-             * 「提醒你别撑爆」的这段话自己先把上下文撑大了。荒唐。
-             *
-             * 所以插新的之前，先把同类旧提醒整条摘掉：历史里永远只保留最新那一条，
-             * 既不会丢提示，也不会叠罗汉。别的 _sysNote（比如压缩工作单）不动。
-             */
-            for (let mi = messages.length - 1; mi >= 0; mi--) {
-              const mm = messages[mi];
-              if (mm && mm._sysNote === true && typeof mm.content === 'string'
-                  && mm.content.indexOf('〔量线') !== -1) {
-                messages.splice(mi, 1);
-              }
-            }
-            messages.push({
-              role: 'user',
-              content: SYS_MID_NOTE + tier.say(midTokens, lineAt, Math.round(tier.ratio * 100)),
-              // 量线提醒是程序自己插的，不是主人说的：打上标记，界面只当系统小字画，
-              // 不冒充「主人」说话，也不许被当成主人的话存进会话记录。
-              _sysNote: true,
-            });
-            if (process.env.COMPRESS_DEBUG) {
-              console.log('[compress] 中途第 ' + (ti + 1) + ' 档（' + Math.round(tier.ratio * 100) + '%）：' + midTokens + ' / ' + lineAt);
-            }
-            // 【2026-10-31 主人原话：不想看到任何压缩有关的显示】
-            // 所以这档只在我自己的上下文里记一笔（上面那条 _sysNote），
-            // 不再往屏幕上冒气泡，也不许说「压缩好了」这种话。
-            break;                                       // 一次只报一档，别连珠炮
-          }
-        } catch { /* 量不出来就算了，别打断干活 */ }
-      }
 
       if (signal?.aborted) {
+        /* 【#832】工具在中断后才跑完：结果虽已贴回 owner 段，但模型本圈已不会再被调用，
+         * 而下一轮 llm.mjs flattenOldToolTurns 会抹掉更早工具段的纯文字 tool 结果。
+         * 补一条模型可见、落盘可压缩、界面不画主人气泡的 _sysNote 回执（不带 context 标记，
+         * 免被 effectiveIndexes 过滤出模型 wire），把真结果原文递给下一轮，防重做副作用。 */
+        try { assertTopology(messages, 'abort-tool-tail', sessionId); } catch {}
+        try {
+          const _rawOut = (typeof output === 'string' ? output : String(output?.text ?? toolContent ?? '')).slice(0, 6000);
+          messages.push({
+            role: 'user', _sysNote: true,
+            content: '〔中断前已执行完的工具回执·防副作用重做〕以下工具在中断前已实际跑完并返回结果（当时还没送交模型看），请勿当作没发生而原样重跑：\n'
+              + '- ' + String(call.function.name || '') + '（call_id=' + String(call.id || '') + '）返回：\n' + _rawOut,
+          });
+        } catch {}
         onEvent({ type: 'aborted' });
         return { text, usage: usageTotal, aborted: true, files: outbox };
       }
+    }
+
+    /**
+     * 【#819 路线A · 批末统一插量线】原本这段挂在「每跑完一个工具」的循环体内，
+     *   并行批第 1 条结果回填后就 push 一条 role:user 的 _sysNote，直接劈开未齐的
+     *   assistant(tool_calls) → tool×N 组：agent.mjs dedupeToolCalls 向上只跳过连续
+     *   tool，撞见 _sysNote 就把后两条真结果当孤儿删；llm.mjs flattenOldToolTurns
+     *   见尾是 _sysNote 又把整段工具往返抹平、normalizeToolPairing 补「没有回传」占位，
+     *   主历史只剩「三调用→第1条结果→_sysNote」。现统一挪到整批工具结果全部回填后
+     *   只查/插一次：批内逐工具不再 push，量线对模型可见、_sysNote 仍不上主人屏幕，
+     *   工具后实况尾巴（ctxLiveLine / 程序实况·工具后）照旧拼在 tool 正文里一字不丢。
+     *
+     * ★ 2026-10-31 主人选 B：一轮还没结束的时候也要量。
+     *
+     * 以前只在「轮边界」（每轮调模型前）量一次线，于是一条超长一轮里
+     * 工具连甩几十次、消息撑爆了没人吭声，撑到最后直接报错或者把老对话挤掉。
+     * 【#819 改】现在每批工具结果全部回填后本地估一次 token（estimateTokens 是纯本地累加，
+     * 不联网、不花钱），批内逐工具不再 push _sysNote。
+     *
+     * ★ 主人又说「别只设 30% 一条线，多设几条提醒」——所以这里分四档：
+     *   30% 提一句（宽裕，先别忘了有这么回事）
+     *   40% 催（该动手了）
+     *   50% 逼（再不动就要挤掉老对话了）
+     *   60% 快爆了（剩下的活先别干，把结论落下来）
+     *   70% 极限（什么都别干了，先写完压缩记忆）
+     * 每档只响一次（midWarned 记的是已经响到第几档），几十个工具不会刷屏。
+     * 线一律按真窗口算（第 553 行的 win = contextWindowOf(turnModel)），
+     * 不用 config.contextLimit —— 那是旧 config.mjs 的 128000，跟模型真窗口两码事。
+     */
+    /**
+     * 【2026-11-01 主人揪出的第二处哑火】
+     *
+     * 原来这里是 `midWarned < MID_TIERS.length`：
+     * 70% 那档一响，midWarned 就等于 5，这条件不成立 ——
+     * **整个量线检查被整个跳过**，后面压到多少都不再量、不再喊，
+     * 一路静默到 100 万当场撑死。改我上面内层逻辑根本白改，进都进不来。
+     *
+     * 现在判的是「窗口量出来没有」，跟「响过几档」脱钩：
+     * 每跑完一个工具都进来量一次，响不响由内层的档位/水位决定。
+     */
+    if (win > 0) {
+      try {
+        /**
+         * 【2026-12-06 改·量线先用真数，估的只当兜底】
+         *
+         * 原来一律 `estimateTokens(messages, sessionId)` —— 纯本地按字符估。
+         * 校准系数（calibRatio）就是为了补这个偏差才存在的，实测同一份历史
+         * 估算 47,439 而网关报 76,603（差 1.6 倍）。估算偏一点没关系，
+         * 偏了还在**每档边界**上判「该不该喊」，就会喊错：
+         * 明明 68% 报成 70%（白喊一次「极限」），或者 72% 报成 65%（一句不吭）。
+         * 主人报的「系统连续提醒压缩了好几次还提醒压缩」，一半是这个来的。
+         *
+         * 现在：这一轮只要拿到过**仍然有效**的网关回执，就用那条真实
+         * prompt_tokens 当水位（它**就是**当前上下文大小）；否则用估算。
+         *
+         * 【2026-12-07 补·必须用 freshUsageOf，不能用 realUsageOf】
+         * 真值回答的是「上一次请求发出去多大」。压缩之后 messages 已经小了，
+         * 真值还是压前那个大数 —— 压成功会把档位清成 0，紧接着这一行又拿旧真值
+         * 量一次，**当场再喊一遍「70% 极限」**。主人点名的病就是这个。
+         * freshUsageOf 在「历史被压过」时返回 null，自然回落到估算。
+         */
+        let _realNow = 0;
+        try {
+          const _fresh = freshUsageOf(sessionId);
+          if (_fresh && _fresh.tokens > 0 && lastUsage && Number(lastUsage.prompt_tokens) > 0) {
+            _realNow = _fresh.tokens;
+          }
+        } catch { _realNow = 0; }
+        const midTokens = _realNow > 0 ? _realNow : estimateTokens(messages, sessionId);
+        /**
+         * 【2026-11-01 修·压缩完必须能重新提醒】
+         *
+         * 上一版只把「响到第几档」挂到跨轮，压完不归零 ——
+         * 那等于「响过一次，以后永不再响」：压到 8 万之后，
+         * 哪天再涨回 70 万也一声都不吭。这是把提醒废掉了，不是修好。
+         *
+         * 所以这里加一道复位：水位比上次响的时候明显低下来了
+         * （真压过一轮才会这样），就把档位和水位一起清零，
+         * 以后再涨上去照样从 30% 一路提醒下来。
+         */
+        const _prevAt = warnedRec.at;
+        if (_prevAt > 0 && midTokens < _prevAt * MID_WARN_RESET_DROP) {
+          warnedRec.tier = 0;
+          warnedRec.at = 0;
+          midWarned = 0;
+          if (process.env.COMPRESS_DEBUG) {
+            console.log('[compress] 水位降下来了（' + midTokens + ' 远低于 ' + _prevAt
+              + '），量线档位已复位');
+          }
+        }
+        // 从高档往低档找：已经撑到 55% 就直接报 50% 那档，不补报 30%/40%
+        for (let ti = MID_TIERS.length - 1; ti >= 0; ti--) {
+          const tier = MID_TIERS[ti];
+          const lineAt = Math.floor(win * tier.ratio);
+          if (midTokens < lineAt) continue;
+          /**
+           * 【2026-11-01 主人指出的致命漏洞：压缩没压下去，就一路静默到死】
+           *
+           * 上一版是「每档只响一次」：70% 响过之后，就算上下文一路涨到 100 万
+           * 也一声不响，会话当场终态（code:11115 prompt is too long）再也救不回来。
+           * 主人原话：「压缩后还是 70% 以上，是不是也不会再响了？然后直到超 100 万上下文？」
+           * —— 是的，那一版确实会。已经用 repro-warn-death.mjs 复现过。
+           *
+           * 现在分两种档：
+           *   · 低档（30~60%）：还是每档只响一次，别啰嗦；
+           *   · 最高档（70% 极限）：**没压下去就一直喊**，每再涨 5% 窗口喊一次，
+           *     直到真的压下来为止。会话快死了的时候，宁可吵，不能哑。
+           */
+          const isTop = ti === MID_TIERS.length - 1;
+          /**
+           * 【2026-11-01 补第三处漏洞：跨档不能被水位闸卡住】
+           *
+           * 复现出来的：32 万时响了 30% 档（水位记 32 万），
+           * 后来涨到 43 万 —— 已经过了 40% 的线，可只涨了 11 万 < 12 万，
+           * 被水位闸挡掉，40% 那档一声不吭。档位跳过去了就永远补不回来。
+           *
+           * 所以：**第一次响这一档**（tier < ti+1）不受水位闸限制，到线就响；
+           * 水位闸只管「同一档重响」，防止来回刷。
+           */
+          const firstTimeThisTier = midWarned < ti + 1;
+          if (!firstTimeThisTier && !isTop) continue;   // 低档响过了就不重响
+          if (!firstTimeThisTier) {
+            // 同一档重响（只可能发生在最高档）：要真涨出一截才许再喊
+            const gap = Math.floor(win * 0.05);
+            /**
+             * 【2026-11-01 严检揪出的哑火漏洞】
+             *
+             * 水位基准 warnedRec.at 是「上次响的时候多大」。压缩如果只把
+             * 98 万压到 92 万（没压干净），复位条件（跌到 90% 以下）不成立，
+             * at 还停在 98 万 —— 于是要涨到 103 万才允许再响，
+             * 可窗口只有 100 万，会话早就死了。这就是「一路静默到死」。
+             *
+             * 兜底：不管水位基准多高，只要**已经涨过窗口的 95%**，
+             * 就必须再响一次。宁可多喊一嗓子，也不许静默到爆。
+             */
+            const _hardCap = Math.floor(win * 0.95);
+            const _overHardCap = midTokens >= _hardCap;
+            if (!_overHardCap && warnedRec.at > 0 && midTokens < warnedRec.at + gap) continue;
+          }
+          midWarned = ti + 1;                          // 记到这一档
+          warnedRec.tier = ti + 1;                     // 跨轮记住：这一档响过了
+          warnedRec.at = midTokens;                    // 跨轮记住：响的时候多大
+          /**
+           * 【2026-11-01 严检揪出：提醒自己会变成新的膨胀源】
+           *
+           * 最高档没压下去时会反复重响，每响一次就往 messages 里 push 一条。
+           * 那些是**真消息**，会一直留在历史里 —— 攒上十几条，
+           * 「提醒你别撑爆」的这段话自己先把上下文撑大了。荒唐。
+           *
+           * 所以插新的之前，先把同类旧提醒整条摘掉：历史里永远只保留最新那一条，
+           * 既不会丢提示，也不会叠罗汉。别的 _sysNote（比如压缩工作单）不动。
+           */
+          for (let mi = messages.length - 1; mi >= 0; mi--) {
+            const mm = messages[mi];
+            if (mm && mm._sysNote === true && typeof mm.content === 'string'
+                && mm.content.indexOf('〔量线') !== -1) {
+              messages.splice(mi, 1);
+            }
+          }
+          const _midNote = {
+            role: 'user',
+            content: SYS_MID_NOTE + tier.say(midTokens, lineAt, Math.round(tier.ratio * 100)),
+            // 量线提醒是程序自己插的，不是主人说的：打上标记，界面只当系统小字画，
+            // 不冒充「主人」说话，也不许被当成主人的话存进会话记录。
+            _sysNote: true,
+          };
+          /* #819：插在整批结果全部回填之后（批尾）；llm.mjs flattenOldToolTurns
+           * 对「齐组 + 尾部 _sysNote」放行，保证这一组不被误判成旧轮抹平。 */
+          messages.push(_midNote);
+          if (process.env.COMPRESS_DEBUG) {
+            console.log('[compress] 中途第 ' + (ti + 1) + ' 档（' + Math.round(tier.ratio * 100) + '%）：' + midTokens + ' / ' + lineAt);
+          }
+          // 【2026-10-31 主人原话：不想看到任何压缩有关的显示】
+          // 所以这档只在我自己的上下文里记一笔（上面那条 _sysNote），
+          // 不再往屏幕上冒气泡，也不许说「压缩好了」这种话。
+          break;                                       // 一次只报一档，别连珠炮
+        }
+      } catch { /* 量不出来就算了，别打断干活 */ }
     }
     /**
      * 【#478-甲 步级水位复查 · 只在工具批末尾瘦 L2】
@@ -3950,6 +3970,28 @@ for (let round = 0; round < config.maxRounds; round++) {
 const MISSING_TOOL_RESULT = '（这次调用没等到结果 —— 进程在结果回来之前退出了。'
   + '它可能已经生效，也可能没做完，别假设它没发生；需要的话先查清楚实际效果，再决定要不要重做。）';
 
+function missingToolResultContent(tc, tag = '被中断/未执行完成') {
+  const nm = String(tc?.function?.name || tc?.name || '').trim();
+  return nm ? MISSING_TOOL_RESULT + '（工具：' + nm + '，' + tag + '）' : MISSING_TOOL_RESULT + '（' + tag + '）';
+}
+
+/** 【#832】工具回填时紧贴 owner 连续 tool 段插入，避免跨 user/_sysNote 盲 push。 */
+function insertAgentToolResult(messages, msg) {
+  if (!Array.isArray(messages) || !msg) return;
+  const id = String(msg.tool_call_id || '');
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === 'assistant' && Array.isArray(m.tool_calls)
+      && m.tool_calls.some((tc) => tc && String(tc.id || '') === id)) {
+      let p = i + 1;
+      while (p < messages.length && messages[p] && messages[p].role === 'tool') p++;
+      messages.splice(p, 0, msg);
+      return;
+    }
+  }
+  messages.push(msg);
+}
+
 export function repairHistory(messages, out) {
   /* 【2026-11-19 加·被砍掉的工具调用得留个名】
    *
@@ -4027,14 +4069,18 @@ export function repairHistory(messages, out) {
         continue;
       }
       for (const tc of missing) {
-        messages.push({ role: 'tool', tool_call_id: tc.id, content: MISSING_TOOL_RESULT });
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: missingToolResultContent(tc) });
       }
       continue;
     }
-    // assistant 带着 tool_calls 但后面一条 tool 结果都没有 —— 这组是不齐的，砍掉
+    // 【#832 P1-1】零结果尾组：保留 assistant(tool_calls)，为每个未回 id 补带工具名的占位
     if (last.role === 'assistant' && last.tool_calls?.length) {
-      _drop(last.tool_calls);
-      messages.pop();
+      const missing = last.tool_calls.filter((tc) => tc && tc.id);
+      _drop(missing);
+      if (!missing.length) { messages.pop(); continue; }
+      for (const tc of missing) {
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: missingToolResultContent(tc, '被中断/未执行完成') });
+      }
       continue;
     }
     // 到这里尾部是正常的 user / 干净的 assistant，没什么要修的
@@ -4056,12 +4102,24 @@ export function repairHistory(messages, out) {
  * 防新增续跑路漏关口，故不逐个 continue 挂）；② round 级 steer/mail/filler
  * 三路 continue 前。repairHistory 幂等清洗，正常历史零改动。
  */
+const _topologyDropLogKeys = new Set();
 function assertTopology(messages, where, sessionId) {
   const _out = { dropped: [] };
   try { repairHistory(messages, _out); } catch (e) { throw e; }
   const dropped = _out.dropped.length;
   if (dropped > 0) {
     noteRepairSkipped({ sessionId: sessionId || undefined, where, dropped });
+    try {
+      const key = String(sessionId || '') + '|' + String(where || '') + '|'
+        + _out.dropped.map((d) => String(d.id || '') + ':' + String(d.name || '')).join(',');
+      if (!_topologyDropLogKeys.has(key)) {
+        if (_topologyDropLogKeys.size > 500) _topologyDropLogKeys.clear();
+        _topologyDropLogKeys.add(key);
+        console.warn('[topology-repair] session=' + String(sessionId || '') + ' where=' + String(where || '')
+          + ' dropped=' + dropped + ' detail(<=10): '
+          + _out.dropped.slice(0, 10).map((d) => String(d.name || '?') + '(' + String(d.id || '?') + ')').join(', '));
+      }
+    } catch { /* 诊断日志失败不影响拓扑修复 */ }
   }
   return messages;
 }
@@ -4098,6 +4156,7 @@ function dedupeToolCalls(messages, floor = 0, onDrop = null) {
   const ownerIndex = new Map();   // tool_call id → 第一次认领它的消息下标
   const drop = new Set();         // 要整条丢掉的 assistant 下标
   const replacedOk = new Set();   // 被「只剩人话」替代掉的那些下标
+  const zeroResultFills = [];     // 【#832 P1-1】零结果组保留 assistant，drop 清理后统一补占位
 
   // —— 第一趟：认领 id，标记重复 ——
   for (let i = floor; i < messages.length; i++) {
@@ -4221,22 +4280,31 @@ function dedupeToolCalls(messages, floor = 0, onDrop = null) {
       if (owned && okTool.has(owned)) { hasFollowing = true; break; }
     }
     if (hasFollowing) continue;   // 还有结果在，交给下一轮判断，不在这儿拆
-    /* 【2026-11-19 加·这一句最容易把模型骗一遍】
-     * 到这里 = 这些调用一个结果都没回来，接下来要把 tool_calls 剥掉。
-     * 人话还留着（它要说「我先写个文件」，模型就真以为自己只是说了一句），
-     * 所以必须把被剥掉的调用名报上去，让续跑提示点名。 */
+    /* 【#832 P1-1】零结果组不再剥 tool_calls 或 pop：模型需要看见自己刚发起过什么调用。
+     * 仍记 onDrop（供遥测与续跑提示点名），并在 drop 索引清理完成后统一补 MISSING_TOOL_RESULT。 */
     if (onDrop) onDrop(m.tool_calls.filter((tc) => tc && tc.id && !okTool.has(String(tc.id))));
-    const said = typeof m.content === 'string' ? m.content.trim() : '';
-    if (said) {
-      messages[i] = { role: 'assistant', content: m.content, ...(m._at ? { _at: m._at } : {}) };
-    } else {
-      drop.add(i);
-    }
+    zeroResultFills.push(m);
   }
 
-  if (!drop.size) return messages;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (drop.has(i)) messages.splice(i, 1);
+  if (drop.size) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (drop.has(i)) messages.splice(i, 1);
+    }
+  }
+  for (const owner of zeroResultFills) {
+    const oi = messages.indexOf(owner);
+    if (oi < 0) continue;
+    const tcs = Array.isArray(owner.tool_calls) ? owner.tool_calls : [];
+    if (!tcs.length) continue;
+    let p = oi + 1;
+    const haveIds = new Set();
+    while (p < messages.length && messages[p] && messages[p].role === 'tool') {
+      haveIds.add(String(messages[p].tool_call_id || ''));
+      p++;
+    }
+    const add = tcs.filter((tc) => tc && tc.id && !haveIds.has(String(tc.id)))
+      .map((tc) => ({ role: 'tool', tool_call_id: tc.id, content: missingToolResultContent(tc) }));
+    if (add.length) messages.splice(p, 0, ...add);
   }
   return messages;
 }

@@ -1,5 +1,22 @@
 # 变更记录
 
+## 1.1.124（2026-12-31）
+
+双端同号 1.1.124（手机 versionCode 143）。本批收口 #819/#825/#827/#830/#832/#833/#834/#835，并修对 5 条陈旧门禁、增强 1 条挂死门禁；严检底线 56 个门禁 1299/0 全绿、隔离真接口组合实测 42/0。
+
+- **桌面·量线批末插话（#819）**：并行工具批的量线提醒挪到整批工具结果之后（`src/agent.mjs`）；`src/llm.mjs` 出站归一 `flattenOldToolTurns` 跳过尾部连续 `_sysNote` 再找连续工具段，避免批末注记把工具组劈成两段。
+- **桌面·子 Agent 瞬败根治（#825 A）**：`src/subagent.mjs` 子路系统提示拼装 `const systemPrompt +=` 改 `let`（1.1.123 子 Agent 一调就抛 TypeError 的根因）；诊断日志补 `err.stack` 落盘。
+- **桌面·过程正文默认恢复显示（#825 B）**：`tool_start` 与历史投影保留过程正文，`src-ui/items.js`、`src-ui/SysNote.jsx` 改为只在显式闭嘴开关（`xy.quietProcess`）打开时隐藏、默认显示；`_sysNote` 系统注记仍不上屏；`public/ui/chat.js` 历史/直播文本计数对账防同轮重复顶包。新增门禁 `check-process-text-visible`（30/30，另经真 Edge CDP 实测）。
+- **桌面·压缩六项与单一判据（#825 C）**：降级切点恢复、四处切点 `_sysNote` 防劈组、未知窗口收缩账 `.state/window-shrink.json`、schemaOverweight 观测标注、审计 before/after 同源估算、`compactDecision` 单一判据 + `compact_boundary` 字段；新增门禁 `check-compress-boundary` 等。
+- **提示词·工作上的问题先联网搜（#827）**：`src/persona.mjs` 加「先搜再答再干活」段，`persona/FACTORY-PROMPT.md` 快照刷新（10350/10550），手机同口径提示进 `LocalChatActivity`；`check-prompt-facts` 73/73。
+- **桌面·组中 `_sysNote` 防丢工具结果（#830）**：`src/llm.mjs` 出站归一遇组中注记先进 `pendingNotes` 缓冲、工具组闭合后再出，不再把真 tool 结果丢成「没回传」假占位；`flattenOldToolTurns` 把注记视为透明。
+- **桌面·停止竞态根治（#832 P0）**：`/api/stop` 只发 abort 并把压话暂存 `stopKeptInputs`，锁与 `settled` 到旧轮真正收尾才释放；`/api/chat` 等旧轮 settle ≤3s，超时走 inbox + afterStopAutoRun 自动接续，绝不并发写历史；迟到工具结果插回 owner 连续 tool 段保留、不重跑副作用；零结果尾组保留 `assistant(tool_calls)` 并补带工具名 `MISSING_TOOL_RESULT` 占位（幂等），`assertTopology` 报前 10 条明细；新增门禁 `check-stop-race`（38/38）。
+- **桌面·子 Agent 隔离与可停（#833）**：子路每趟独立随机 `subSessionId` 隔离自压 selfnote、用量、压缩熔断键；`ask_subagent`、同步单派、批量同步接父轮 signal 联动控制器并注册可停池，父停与 `stop_worker` 都能停；`allowWrite=false` 剔除 `browser_eval/click/type/setcookie` 与 `memory_add/pin`（`browser_cookies` 纯读保留）；子路禁 `ask_subagent/spawn_worker/spawn_workers/spawn_agents`；`src-ui/store.js` `applyLiveDelta` 刷新缓存时间；新增门禁 `check-subagent-isolation`（36/36）。
+- **手机·子 Agent 分批与超时真取消（#834）**：`SubAgentTool` 超 3 任务按 `MAX_PARALLEL=3` 分批真跑全、结果按输入顺序汇总（每调用上限 24 个，超上限明报错不静默丢弃）；180s 超时置取消标志 + 断开独享 `ToolLoop` 流 + interrupt，超时子卡落 failed；`check_ui834.py` 42/42。
+- **手机·汇报不再连串短气泡 + 气泡逐条冒出（#835）**：收紧 `bubbleCap`/`reportCap`——日常闲聊仍每段 ≤15 字拆多个气泡（仅撒娇/问候/随口聊才这样），干活/汇报/技术回答/回答主人提问时明确禁止发一连串简短气泡、整合成一条完整连贯的消息说清楚；新增 `BubblePace`（相邻新气泡最短间隔 420ms，沉默够久立刻出现，押后不提前切段/收尾）让短气泡逐条冒出；`check_ui835.py` 17/17。
+- **门禁修对**：`check-blender-plugin`、`check-compact-step-gate`、`check-log-no-manual-dom`、`check-mobile-loop-guard`、`check-resume-tool-journal` 陈旧锚对齐现行实现；`check-compress-screen` 加 SSE 读超时防挂死。
+- **生效边界**：运行层已 sync-live；正式实例内存需托盘退出重开才生效。手机版需重装本版 APK 至 1.1.124。
+
 ## 1.1.123（2026-12-30）
 
 双端同号 1.1.123（手机 versionCode 142）。收口 #813/#814/#815；本版定性：V4 裁定——`ask_subagent` 直返不进柜子（保留现状，不补柜面渲染）。

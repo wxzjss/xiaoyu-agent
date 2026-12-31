@@ -15,7 +15,9 @@
  *   二、轮数上限：防止模型在工具循环里打转。
  *   三、总超时：防止某个工具卡住把整轮拖死。
  *   四、工具范围：**跟小鱼同一套**（主人 2026-10-26：「让小鲸也能有和你一样的权限
- *      一样的能力，而不是只会说话」）。只排除 ask_subagent 一个（防无限套娃）。
+ *      一样的能力，而不是只会说话」）。排除派活/递归类工具（ask_subagent、
+ *      spawn_worker、spawn_workers、spawn_agents），子路不再派后台孙 worker 成孤儿；
+ *      allowWrite=false 只给纯读白名单 READONLY_TOOLS。
  *      allowWrite 现在反过来用：传 false 才是「这次只让她查」。
  */
 import { streamChat } from './llm.mjs';
@@ -117,23 +119,20 @@ const READONLY_TOOLS = new Set([
   'note',
   // 下面这些以前压根没列进来 —— 不是「不给她」，是写这份清单的时候我还不知道有。
   // 主人说要平级，那就不能再靠「我想到哪个给她哪个」，一次补齐。
+  // 【#833 P1-3】只读白名单只放纯读工具：browser_click/browser_type/browser_eval/
+  // browser_setcookie（改页面/发请求/写 cookie）与 memory_add/memory_pin（改长期记忆）
+  // 已移出 —— allowWrite=false 承诺「只能查，不能改东西」。
+  // browser_cookies 保留：tools-browser.mjs 实现只调 c.cookies() 读取并格式化现有 cookie，
+  // 纯查询无副作用（写 cookie 的是 browser_setcookie）。
   'plan',
   'browser_open',
   'browser_goto',
   'browser_snap',
   'browser_state',
-  'browser_eval',
   'browser_cookies',
-  'browser_setcookie',
   'browser_network',
-  'browser_click',
-  'browser_type',
   'browser_wait',
   'browser_read',
-  'browser_snap',
-  'browser_state',
-  'memory_add',
-  'memory_pin',
 ]);
 
 /** 会动东西的工具。以前要显式 allowWrite 才给，现在跟只读的一起默认给她 —— 见上面那段。 */
@@ -643,7 +642,12 @@ export async function runSubagent({
   // snap / pushEvent / stashFile 要跟着她走（worker 是父会话的手），深度要从父层往上加。
   const parent = ctxNow();
   const parentDepth = subagentDepth();
-  const subSessionId = sessionId || `sub-${name}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  /* 【#833 P1-1】子路内部运行键必须每趟唯一：原来直接取 sessionId，四个调用方都传父会话 sid，
+   * 于是 selfnote（.state/selfnote/<键>.txt）、_subLastUsage、noteUsage/freshUsageOf、
+   * 压缩熔断全按主会话 sid 落账，并发 worker 与主会话互相覆盖/消费摘要、串用量、连坐熔断。
+   * 现在 subSessionId 永远是子路独有的运行键；父会话花名册/记忆本/功能开关/会话模型查找
+   * 继续走 sessionId / gateSessionId / ownerSessionId，不拿运行键去查主会话。 */
+  const subSessionId = `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   /**
    * 【2026-11-10 按会话】功能开关该听谁的？听**派活那个会话**的，不听子任务自己的。
    *
@@ -663,10 +667,11 @@ export async function runSubagent({
 
   const abortCtrl = new AbortController();
   // 把主人的「请她出去」接到这一轮的信号上：外面一掐，这里立刻跟着断
+  const _onOuterSignalAbort = () => { try { abortCtrl.abort('stop'); } catch {} };
   if (signal) {
-    if (signal.aborted) abortCtrl.abort('stop');
+    if (signal.aborted) _onOuterSignalAbort();
     else {
-      try { signal.addEventListener('abort', () => abortCtrl.abort('stop'), { once: true }); } catch {}
+      try { signal.addEventListener('abort', _onOuterSignalAbort, { once: true }); } catch {}
     }
   }
   // 【坑】timeoutMs 传 Infinity 时不能挂定时器 —— Node 的 setTimeout(Infinity)
@@ -706,7 +711,8 @@ const progressReports = [];
   let outcomeText = '';
 
   /* 【2026-11-10 审计修·核心】她这一轮跑在自己的 ALS 里，六处字段显式传：
-   *   sessionId      —— 她自己的；计划、便签落她名下，不串到主人板上。
+   *   sessionId      —— 本趟独有的 subSessionId；工具由 runTool 显式传 gateSessionId，
+   *                      故工具的工作区与功能开关仍按父会话，内部槽位不串主会话。
    *   snap / pushEvent / stashFile —— 继承父层（worker 是父会话的手，
    *                      她发的文件要能挂上回复、事件要能推到界面）。
    *   signal         —— 这一轮自己的 abortCtrl：父轮被掐 / 超时，工具立刻跟着断。
@@ -753,8 +759,9 @@ const progressReports = [];
      * 主人说要平级之后，这条就是最硬的那处不平等 —— 同一个模型、同一份人设，
      * 凭什么是她动不了东西。
      *
-     * 现在：全套工具里，去掉「不该让子智能体递归叫子智能体」的那一个（ask_subagent，
-     * 防的是无限套娃，跟我对她没有任何关系），剩下的她都能用。
+     * 现在：全套工具里，去掉「派活/递归类」工具（ask_subagent / spawn_worker /
+     * spawn_workers / spawn_agents）—— 子路不再往下派孙 worker（后台孙控制器独立于
+     * 父控制器，父结束后孙变孤儿；MAX_SUBAGENT_DEPTH 闸保留不动）。剩下的她都能用。
      */
     /**
      * 【2026-10-26 主人原话：「让小鲸也能有和你一样的权限一样的能力，而不是只会说话」】
@@ -765,26 +772,24 @@ const progressReports = [];
      * 白名单这种写法天生会漏：我想到哪个给她哪个，我没想到的她就永远没有，
      * 表现就是「她好像只会说话」。
      *
-     * 现在反过来：拿小鱼的全套，只**排除**绝对不能给的那一个 ——
-     * ask_subagent（防无限套娃，跟她本人无关，MAX_SUBAGENT_DEPTH 也是同一件事）。
+     * 现在反过来：拿小鱼的全套，排除派活/递归类工具（ask_subagent、spawn_worker、
+     * spawn_workers、spawn_agents —— 防递归套娃与脱离父控制器的孙孤儿）。
      *
-     * 她自己真去叫 subagent 时，tools.mjs 那边还有深度闸兜着，
-     * 这里是第二道：两道都留着，谁也别指望单靠一层。
-     *
-     * allowWrite=false 是调用方在收窄（比如「这次只让她查一查」），那时才退回只读。
+     * allowWrite=false 是调用方在收窄（比如「这次只让她查一查」），那时退回纯读白名单：
+     * READONLY_TOOLS 只含纯读工具（副作用工具已移出），再叠 !WRITE_TOOLS 双保险。
      */
     const ALLOWED_FOR_WHALE = new Set([...READONLY_TOOLS, ...WRITE_TOOLS]);
-    const DENIED_FOR_WHALE = new Set(['ask_subagent']);
+    const DENIED_FOR_WHALE = new Set(['ask_subagent', 'spawn_worker', 'spawn_workers', 'spawn_agents']);
     let allowedWhale;
     if (allowWrite) {
-      // 全套：小鱼有什么她有什么，只扣掉递归那一个
+      // 全套：小鱼有什么她有什么，扣掉派活/递归类工具（不派孙 worker）
       allowedWhale = new Set(
         enabledToolSchemas(gateSessionId)
           .map((t) => t.function.name)
           .filter((n) => !DENIED_FOR_WHALE.has(n)),
       );
     } else {
-      // 调用方明确收窄成只读
+      // 调用方明确收窄成只读：只给纯读白名单（副作用工具不在 READONLY_TOOLS 即被挡住）
       allowedWhale = new Set(
         enabledToolSchemas(gateSessionId)
           .map((t) => t.function.name)
@@ -916,7 +921,13 @@ const progressReports = [];
     const __ownPersona = String(persona || '').trim();
     const __hasOwn = !!__ownPersona;
 
-    const systemPrompt = [
+    /* 【2026-12-30 #825 修·子Agent 0轮瞬死】这里必须是 let：下方 #813 的 C6/C7
+     * 会把 ctxLiveText 整段与 batterySeg 电量段 `systemPrompt +=` 拼进同一段。
+     * 之前写成 const，`+=` 必抛 TypeError: Assignment to constant variable.，
+     * 子路在首轮 streamChat 之前就掉进 catch（0 轮 0 工具、假模型 0 请求）。
+     * 直接声明 let 而不另起别名：下方估算、设定消息与追加处
+     * 引用同一个变量名，绝不会改了一处漏另一处。 */
+    let systemPrompt = [
       /**
        * 【小鲸的人设从哪儿来：只有功能页 -> 子智能体 -> 人设栏这一处】
        *
@@ -1126,7 +1137,7 @@ const progressReports = [];
        * 于是姐妹被告知的工作区跟它真正能写的地方**不是一处**：
        * 它相对路径落到自己会话目录，提示词却指着公共根。
        * 现在两边取同一个值（见 src/workspace.mjs）。 */
-      '工作区就在这儿：' + WS_DIR(),
+      '工作区就在这儿：' + WS_DIR(gateSessionId),
       '相对路径都按它算。找东西先 list_dir 看一眼这个目录，别满磁盘乱翻；',
       '连查两三次还找不到，就停手说「没找到，找过这些地方：…」，别一直翻。',
       appRoot && appRoot !== WS_DIR()
@@ -1173,6 +1184,7 @@ const progressReports = [];
        */
       ...(identityNote ? [identityNote, ''] : []),
       '交结论时，一句话能说清就一句话。不写小标题、不分点、不解释你怎么查的。',
+      '这一趟的活你自己做完：不可再派后台子Agent（你手上没有派活工具），专注当前任务。',
       '问「多少个」回数字加文件名；问「在哪」回路径；问「是什么」回答案本身。',
       allowWrite
         ? null
@@ -1637,7 +1649,15 @@ const progressReports = [];
       }
 
       if (abortCtrl.signal.aborted) {
-        return { ok: false, text: `超时了（${Math.round(timeoutMs / 1000)} 秒还没查完）。已经查到的：\n${trace.join('\n') || '（无）'}`, timedOut: true };
+        const _abortWhy = String(abortCtrl.signal.reason || 'stop');
+        if (_abortWhy !== 'timeout') {
+          return {
+            ok: false, aborted: true, timedOut: false,
+            text: `已按停止指令中止。已经查到的：\n${trace.join('\n') || '（无）'}`,
+            rounds: round, tools: trace.length, usage: totalUsage, sessionId: subSessionId,
+          };
+        }
+        return { ok: false, text: `超时了（${Math.round(timeoutMs / 1000)} 秒还没查完）。已经查到的：\n${trace.join('\n') || '（无）'}`, timedOut: true, sessionId: subSessionId };
       }
 
       /* 【#813·C1/C2/C3 轮首压缩闸接线】每轮发请求前先跑一遍：
@@ -1710,7 +1730,8 @@ const progressReports = [];
             messages: sendSub,
             tools: toolSchemas,
             signal: abortCtrl.signal,
-            sessionId: subSessionId,
+            /* 会话模型覆盖与思考档位按父会话查（llm 只读这两项 + 救援校准系数） */
+            sessionId: gateSessionId || subSessionId,
             /* 子Agent 的静默上限单独收紧（见 SUB_IDLE_MS 注释） */
             idleMs: SUB_IDLE_MS,
             /**
@@ -2091,9 +2112,33 @@ const progressReports = [];
         sessionId: subSessionId,
       };
   } catch (err) {
-    return { ok: false, text: `子智能体出错了：${String(err?.message ?? err)}` };
+    /* 【#833 P1-2】父轮停止 / stop_worker / 超时信号把模型流或工具掐断时走这里：
+     * 手动停止如实返回 aborted:true（不当报错也不写报错 stack），超时仍走原有报错口径。 */
+    if (abortCtrl.signal.aborted && String(abortCtrl.signal.reason || 'stop') !== 'timeout') {
+      return {
+        ok: false, aborted: true, timedOut: false,
+        text: '已按停止指令中止。',
+        sessionId: subSessionId,
+      };
+    }
+    /* 【2026-12-30 #825 诊断增强】以前只回 err.message，stack 被吞，正式 diag.log
+     * 里查不到出错行号（#821 只能外部桩复现才定位到 const +=）。
+     * 主人可读文案照旧只带 message；完整 stack 另写 stderr/console 与 .state/diag.log，
+     * 并附在返回值的 stack 字段里。记日志本身失败绝不影响返回。 */
+    const _errMsg = String(err?.message ?? err);
+    const _errStack = String(err?.stack || _errMsg);
+    try { console.error('[subagent] 子智能体出错 stack：\n' + _errStack); } catch {}
+    try {
+      const { appendFileSync, mkdirSync } = await import('node:fs');
+      const _diagDir = path.join(config.dataDir, '.state');
+      mkdirSync(_diagDir, { recursive: true });
+      const _diagLine = `${new Date().toISOString()} [subagent-error] sid=${subSessionId} :: ${_errStack.replace(/\s*\n\s*/g, ' | ')}\n`;
+      appendFileSync(path.join(_diagDir, 'diag.log'), _diagLine, 'utf8');
+    } catch {}
+    return { ok: false, text: `子智能体出错了：${_errMsg}`, error: _errMsg, stack: _errStack };
   } finally {
     clearTimeout(timer);
+    if (signal) { try { signal.removeEventListener('abort', _onOuterSignalAbort); } catch {} }
     // 兜底：她说完的话，无论如何都投进主人的信箱一份。
     // 投两次也没关系，whale-voice 那边会按时间戳去重。
     if (lastSaid && !saidDelivered) {
@@ -2112,9 +2157,9 @@ const progressReports = [];
  * 正在替哪个会话干活就给它哪个目录；拿不到就退回共享区。
  * 放函数里而不是常量：姐妹是被不同会话叫起来的，目录得现算。
  */
-function WS_DIR() {
+function WS_DIR(sid = '') {
   try {
-    return workspaceFor(currentSessionId()) || sharedWorkspace();
+    return workspaceFor(sid || currentSessionId()) || sharedWorkspace();
   } catch {
     return (config.workspace || process.cwd());
   }

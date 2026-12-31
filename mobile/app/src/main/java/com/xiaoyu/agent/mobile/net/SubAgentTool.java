@@ -5,6 +5,7 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 【2026-11-23 新·手机版派子 Agent】
@@ -32,12 +33,16 @@ import java.util.List;
  */
 public final class SubAgentTool {
 
-    /** 一次最多开几个子 Agent。再多就是抢资源，快不了。 */
+    /** 一批最多同时开几个子 Agent（#834：超出的不丢弃，按批串行接着跑）。 */
     public static final int MAX_PARALLEL = 3;
+    /** 单次调用任务总数安全上限：超出明确报错不静默截断（最多 8 批、24 个）。 */
+    public static final int MAX_TASKS_PER_CALL = 24;
     /** 单个子 Agent 的正文回传上限 —— 子 Agent 容易写长篇，主上下文吃不下。 */
     private static final int RESULT_LIMIT = 3000;
-    /** 子 Agent 最多跑多久（毫秒）。超时就掐掉，别让一次点击变成几分钟无响应。 */
+    /** 每一批子 Agent 最多跑多久（毫秒）。超时真取消：掐连接 + cancel 标志 + interrupt。 */
     private static final long TIMEOUT_MS = 180_000;
+    /** 超时取消后的短宽限（毫秒）：等子线程响应取消收尾，不等不可中断的慢工具无限挂。 */
+    private static final long CANCEL_GRACE_MS = 3_000L;
 
     private final String url;
     private final String key;
@@ -112,7 +117,8 @@ public final class SubAgentTool {
                 return ToolRegistry.define(
                         "spawn_agents",
                         "派出若干个子 Agent 并行干活。适合：批量读/写很多文件、同时查好几件事、"
-                                + "需要翻很多页才能得出结论的调研。每个子 Agent 有自己的上下文，"
+                                + "需要翻很多页才能得出结论的调研。每批最多同时跑 3 个，超出的自动分批接着跑、不会丢弃"
+                                + "（单次最多 24 个）。每个子 Agent 有自己的上下文，"
                                 + "只把结论交回来 —— 中间过程不会占用你自己的上下文。"
                                 + "任务之间必须互相独立；有先后依赖的请分两次调用。",
                         ToolRegistry.props(
@@ -131,38 +137,50 @@ public final class SubAgentTool {
             @Override
             public String run(JSONObject args) {
                 JSONArray tasks = args.optJSONArray("tasks");
-                if (tasks == null || tasks.length() == 0) return "失败：没有给任务";
+                if (tasks == null || tasks.length() == 0) return "失败：没有给任务（tasks 为空）";
+                if (tasks.length() > MAX_TASKS_PER_CALL) {
+                    return "失败：一次最多派 " + MAX_TASKS_PER_CALL + " 个子任务（本次给了 "
+                            + tasks.length() + " 个），一个都没跑；请拆成多次调用";
+                }
                 List<Job> jobs = new ArrayList<>();
-                for (int i = 0; i < tasks.length() && i < MAX_PARALLEL * 2; i++) {
+                int valid = 0;
+                for (int i = 0; i < tasks.length(); i++) {
                     JSONObject t = tasks.optJSONObject(i);
-                    if (t == null) continue;
-                    String task = t.optString("task", "").trim();
-                    if (task.isEmpty()) continue;
-                    String nm = t.optString("name", "").trim();
-                    jobs.add(new Job(nm.isEmpty() ? ("子Agent" + (i + 1)) : nm, task));
-                }
-                if (jobs.isEmpty()) return "失败：任务内容都是空的";
-                if (jobs.size() > MAX_PARALLEL) {
-                    /* 超出的不丢，串成第二批 —— 直接丢掉会让模型以为全跑了。
-                     * 这里明确告诉它「分两批」，它下一轮就知道该怎么安排。 */
-                    while (jobs.size() > MAX_PARALLEL) {
-                        Job dropped = jobs.remove(jobs.size() - 1);
-                        dropped.skipped = true;
+                    String nm = t == null ? "" : t.optString("name", "").trim();
+                    String task = t == null ? "" : t.optString("task", "").trim();
+                    Job job = new Job(nm.isEmpty() ? ("子Agent" + (i + 1)) : nm, task);
+                    job.index = jobs.size();
+                    if (t == null) {
+                        job.skipped = true;
+                        job.skipReason = "（第 " + (i + 1) + " 项不是对象，未执行）";
+                    } else if (task.isEmpty()) {
+                        job.skipped = true;
+                        job.skipReason = "（task 为空，未执行）";
+                    } else {
+                        valid++;
                     }
+                    jobs.add(job);
                 }
-                return runJobs(jobs);
+                if (valid == 0) return "失败：任务内容都是空的（没有任何合法 task）";
+                return runJobs(jobs, TIMEOUT_MS);
             }
         };
     }
 
-    private static final class Job {
+    static final class Job {
         final String name;
         final String task;
+        int index = -1; /* 全局输入序号（跨批唯一，供子卡 cardKey 与线程名用） */
         boolean skipped;
-        String result = "";
-        String error = "";
+        String skipReason = "";
+        volatile boolean timedOut;
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        volatile ToolLoop loop; /* 本 job 独享的 ToolLoop 实例（runOne 内每 job 新建，不共享） */
+        volatile String result = "";
+        volatile String error = "";
+        final AtomicBoolean doneNotified = new AtomicBoolean(false);
         /* 【#815】本 job 的子卡台账（挂了 subListener 才建；没挂恒 null，老路不受影响） */
-        SubSteps book;
+        volatile SubSteps book;
         String cardKey = "";
 
         Job(String name, String task) {
@@ -172,69 +190,36 @@ public final class SubAgentTool {
     }
 
     /**
-     * 并发跑，然后按顺序拼成一份报告。
-     *
-     * 顺序很重要：模型是按它给的 tasks 顺序理解的，结果乱序会读错。
-     * 所以线程各跑各的，最后按 jobs 原顺序拼，不按完成先后。
+     * 【#834】按 MAX_PARALLEL 分批跑：一批全部 join（或超时取消收尾）后再开下一批，
+     * 所有合法任务都真实执行，不再只跑前 3 个就静默丢弃。
+     * 结果始终按 jobs（即输入 tasks）原顺序拼装，不按完成先后或批次乱序。
      */
     private String runJobs(List<Job> jobs) {
-        List<Thread> threads = new ArrayList<>();
-        long deadline = System.currentTimeMillis() + TIMEOUT_MS;
+        return runJobs(jobs, TIMEOUT_MS);
+    }
 
-        /* 【#815】挂了界面回调就给每个 job 开一张子卡台账并先通知界面挂卡；
-         * 顺序与 jobs 原顺序一致（卡的先后就是任务先后，与结果拼装顺序同源）。 */
-        for (int i = 0; i < jobs.size(); i++) {
-            Job job = jobs.get(i);
-            if (subListener == null) continue;
-            job.book = new SubSteps(job.name);
-            job.cardKey = "call-" + System.currentTimeMillis() + "-" + i + "-" + job.name;
-            if (job.skipped) {
-                job.book.markSkipped();
-            }
-            try {
-                subListener.onSubStart(job.cardKey, job.book);
-            } catch (Throwable ignored) {
-            }
+    /** 与上同，允许离线探针以短 timeoutMs 真跑超时取消分支（包级可见）。 */
+    String runJobs(List<Job> jobs, long timeoutMs) {
+        long token = System.currentTimeMillis();
+        for (int from = 0; from < jobs.size(); from += MAX_PARALLEL) {
+            int to = Math.min(from + MAX_PARALLEL, jobs.size());
+            runBatch(new ArrayList<>(jobs.subList(from, to)), timeoutMs, token);
         }
 
-        for (Job job : jobs) {
-            if (job.skipped) continue;
-            Thread t = new Thread(() -> {
-                try {
-                    job.result = runOne(job, deadline);
-                } catch (Throwable e) {
-                    job.error = brief(e);
-                } finally {
-                    /* 【#815】子线程收尾：把最终状态落进卡并通知界面刷新（挂了回调才有卡） */
-                    if (subListener != null && job.book != null) {
-                        if (!job.error.isEmpty()) job.book.fail();
-                        else if (SubSteps.ST_RUNNING.equals(job.book.status())) job.book.finish(SubSteps.ST_DONE);
-                        try {
-                            subListener.onSubDone(job.cardKey, job.book);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }
-            }, "xiaoyu-sub-" + job.name);
-            t.setDaemon(true);
-            threads.add(t);
-            t.start();
-        }
-        for (Thread t : threads) {
-            try {
-                long left = deadline - System.currentTimeMillis();
-                if (left > 0) t.join(left);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
-        }
-
+        int ran = 0;
+        for (Job job : jobs) if (!job.skipped) ran++;
         StringBuilder out = new StringBuilder();
-        out.append("子 Agent 结果（共 ").append(jobs.size()).append(" 个）：\n");
+        out.append("子 Agent 结果（共 ").append(ran).append(" 个");
+        if (ran < jobs.size()) out.append("，另有 ").append(jobs.size() - ran).append(" 项无效未跑");
+        out.append("）：\n");
         for (Job job : jobs) {
             out.append("\n──────── ").append(job.name).append(" ────────\n");
             if (job.skipped) {
-                out.append("（这一批满了，没跑。需要的话再单独派一次）\n");
+                out.append(job.skipReason == null || job.skipReason.isEmpty()
+                        ? "（未执行）\n" : job.skipReason + "\n");
+            } else if (job.timedOut || job.cancelled.get()) {
+                out.append("超时取消：超过 ").append((timeoutMs + 999) / 1000)
+                        .append(" 秒未跑完，已中断子任务与当前模型请求（未跑完部分不会继续执行）\n");
             } else if (!job.error.isEmpty()) {
                 out.append("失败：").append(job.error).append('\n');
             } else if (job.result == null || job.result.trim().isEmpty()) {
@@ -249,6 +234,104 @@ public final class SubAgentTool {
             }
         }
         return out.toString();
+    }
+
+    /** 跑一批（最多 MAX_PARALLEL 个）并等这批落定；超时任务真取消，卡状态落 failed。 */
+    private void runBatch(List<Job> batch, long timeoutMs, long token) {
+        List<Thread> threads = new ArrayList<>();
+        List<Job> started = new ArrayList<>();
+        long deadline = System.currentTimeMillis() + timeoutMs;
+
+        /* 【#815】挂了界面回调就给每个 job 开一张子卡台账并先通知界面挂卡。
+         * cardKey 用全局 job.index（跨批唯一）+ 本轮 token，第二批绝不会覆盖第一批卡。 */
+        for (Job job : batch) {
+            if (subListener == null) continue;
+            job.book = new SubSteps(job.name);
+            job.cardKey = "call-" + token + "-" + job.index + "-" + job.name;
+            if (job.skipped) {
+                job.book.markSkipped();
+            }
+            try {
+                subListener.onSubStart(job.cardKey, job.book);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        for (final Job job : batch) {
+            if (job.skipped) continue;
+            Thread t = new Thread(() -> {
+                try {
+                    job.result = runOne(job, deadline);
+                } catch (Throwable e) {
+                    job.error = brief(e);
+                } finally {
+                    settleCard(job);
+                }
+            }, "xiaoyu-sub-" + job.index + "-" + job.name);
+            t.setDaemon(true);
+            threads.add(t);
+            started.add(job);
+            t.start();
+        }
+        for (Thread t : threads) {
+            try {
+                long left = deadline - System.currentTimeMillis();
+                if (left > 0) t.join(left);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        /* 【#834】超时真取消：先置每 job 独享的 cancel 标志（ToolLoop 循环头、每个工具前、
+         * 每次 HTTP 尝试前、读流每行都会查它），再调本 job 独享 ToolLoop.disconnect()
+         * 掐断阻塞中的 HTTP 流，并 interrupt 子线程。绝不只 join 完让子线程继续烧 token/改文件。 */
+        long graceEnd = System.currentTimeMillis() + CANCEL_GRACE_MS;
+        for (int i = 0; i < threads.size(); i++) {
+            Thread t = threads.get(i);
+            if (!t.isAlive()) continue;
+            Job job = started.get(i);
+            job.timedOut = true;
+            job.cancelled.set(true);
+            disconnectJob(job);
+            t.interrupt();
+        }
+        for (int i = 0; i < threads.size(); i++) {
+            Thread t = threads.get(i);
+            Job job = started.get(i);
+            if (!job.timedOut) continue;
+            while (t.isAlive() && System.currentTimeMillis() < graceEnd) {
+                disconnectJob(job); /* 防 openConnection 刚赋值前的竞态漏断 */
+                try {
+                    t.join(50L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (t.isAlive()) t.interrupt();
+            settleCard(job); /* 卡立即落 failed（doneNotified 原子闸防与子线程重复 onSubDone） */
+        }
+    }
+
+    private static void disconnectJob(Job job) {
+        try {
+            ToolLoop l = job.loop;
+            if (l != null) l.disconnect();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 【#815】子卡落定 done/failed；超时取消恒落 failed，绝不显示「已完成」骗人。 */
+    private void settleCard(Job job) {
+        if (subListener == null || job.book == null) return;
+        if (job.timedOut || job.cancelled.get() || !job.error.isEmpty()) job.book.fail();
+        else if (SubSteps.ST_RUNNING.equals(job.book.status())) job.book.finish(SubSteps.ST_DONE);
+        if (job.doneNotified.compareAndSet(false, true)) {
+            try {
+                subListener.onSubDone(job.cardKey, job.book);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /** 单独跑一个子 Agent：给它一套自己的 messages，跑完只取最后那段正文。 */
@@ -319,14 +402,15 @@ public final class SubAgentTool {
             }
         };
         ToolLoop loop = new ToolLoop(url, key, msgs, registry != null, () -> {
-            /* 只有超时算取消；主对话点「停止」不该连带掐掉子 Agent ——
-             * 那些活儿可能已经快干完了，而且结果下次还能复用（文件已经写了）。 */
-            return System.currentTimeMillis() > deadline;
+            /* 【#834】每 job 独享 cancel 标志：超时一到主控线程置位即真停本 job；
+             * 兄弟 job 与主对话各有独立 cancel，互不误伤。 */
+            return job.cancelled.get() || System.currentTimeMillis() > deadline;
         }, subProgress, subThinking, subListenerForLoop,
                 /* 【关键】去掉 spawn_agents 自己 —— 子 Agent 不许再派子 Agent，
                  * 否则递归下去没人拦（理由见 ToolRegistry.without 的注释）。 */
                 registry == null ? null : registry.without("spawn_agents"),
                 extraBody);
+        job.loop = loop;
         /* 【#802·电量现算】子路跑在子线程，ToolLoop 的 ThreadLocal 读不到主路那格；
          * 在这条子线程上把组装点链进来的电量填回 ThreadLocal，工具尾巴才读得到。 */
         try { com.xiaoyu.agent.mobile.ContextMeter.setLiveBattery(this.batteryNowArr); } catch (Exception ignored) {}
@@ -335,7 +419,7 @@ public final class SubAgentTool {
         /* 【#775】协议、备用协议、熔断键跟主对话同一套 */
         loop.protocol(protocol).fallbackProtocol(fallbackProtocol).modelId(modelId);
 
-        String text = loop.run();
+        String text = job.cancelled.get() ? "" : loop.run();
         if (text == null) return "";
         return text;
     }

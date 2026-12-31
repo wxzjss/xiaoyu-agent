@@ -7583,6 +7583,7 @@
       if (it.t.length + add.length !== Number(p.len)) return false;
       if (add) {
         it.t += add;
+        writeLive(sid, live);
         bump();
       }
       return true;
@@ -8137,6 +8138,15 @@
   function numOrNull(v) {
     return Number.isFinite(Number(v)) ? Number(v) : null;
   }
+  function isQuietProcessEnabled() {
+    try {
+      if (globalThis.__xyQuietProcess === true) return true;
+      const ls = globalThis.localStorage;
+      return Boolean(ls && typeof ls.getItem === "function" && ls.getItem("xy.quietProcess") === "1");
+    } catch {
+      return false;
+    }
+  }
   function turnToItems(turn, abs, userChars) {
     const out = [];
     if (!turn || typeof turn !== "object") return out;
@@ -8279,7 +8289,7 @@
         });
       }
     } else if (hasText(text) || outs.length) {
-      if (turn._process === true || turn.process === true) {
+      if ((turn._process === true || turn.process === true) && isQuietProcessEnabled()) {
       } else if (hasText(text)) {
         out.push({
           kind: "assistant",
@@ -8391,7 +8401,7 @@
         if (!visibleText(it.t)) continue;
         if (!visibleText(it.t)) continue;
         if (/^\s*【压缩记忆[·・]/.test(String(it.t || ""))) continue;
-        if (it.process === true || it._process === true) {
+        if ((it.process === true || it._process === true) && isQuietProcessEnabled()) {
           continue;
         }
         out.push({
@@ -10370,7 +10380,7 @@
   var import_jsx_runtime10 = __toESM(require_jsx_runtime());
   function SysNote({ it, sid }) {
     const acts = Array.isArray(it.actions) ? it.actions : [];
-    if (it.process === true || it._process === true) return null;
+    if ((it.process === true || it._process === true) && isQuietProcessEnabled()) return null;
     const isProcess = false;
     const [open, setOpen] = (0, import_react12.useState)(false);
     const fullText = String(it.text || "").replace(/^[\s\u3000]+|[\s\u3000]+$/g, "");

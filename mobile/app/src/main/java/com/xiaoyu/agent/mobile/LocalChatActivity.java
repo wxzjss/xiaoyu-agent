@@ -775,6 +775,10 @@ public class LocalChatActivity extends Activity {
         final List<TextView> bubbles = new ArrayList<>();
         /** 每个气泡当前已渲染到的原文片段（只更新变化的那一个） */
         final List<String> bubbleShown = new ArrayList<>();
+        /** 【#835 加】下一个新气泡最早可露面的 uptimeMillis（短气泡逐条冒出的最短间隔；0=随时可露） */
+        long nextBubbleRevealAt;
+        /** 【#835 加】本拍因气泡节拍被押后（已吐出的后段还没立气泡）：切段/收尾须等它落位 */
+        boolean bubbleHeld;
         boolean bubbleHidden;
         /** 【1.1.98】本段的尾巴等待气泡行（本段文字吐完、本轮还没结束时挂在段末）；
          * null = 不在。下一段 uiBuilt 时摘掉；正文真出现时清掉。 */
@@ -5740,7 +5744,9 @@ public class LocalChatActivity extends Activity {
              * 是否真的全面，盘上能查的用工具查实，盘外时效内容联网搜后标来源；
              * 仍不确定就明说查到什么、还差什么。手机取不到的工具边界照旧标法，
              * 不假装能联网查盘上没有的文件（如本机文件系统以工具表为准）。 */
-            + "· 意图判定（#806）：先判意图——闲聊/陪聊/吐槽/确认收到直接答，不调工具、不拆清单；要事实/结果/操作先自查是否真的全面、是否最新，只记得大概别硬答，盘上有的（文件/会话/主人原话）先用工具查实，盘外时效内容联网搜后标来源，仍不确定就说清已查到什么、还差什么。";
+            + "· 意图判定（#806）：先判意图——闲聊/陪聊/吐槽/确认收到直接答，不调工具、不拆清单；要事实/结果/操作先自查是否真的全面、是否最新，只记得大概别硬答，盘上有的（文件/会话/主人原话）先用工具查实，盘外时效内容联网搜后标来源，仍不确定就说清已查到什么、还差什么。"
+            /* 【#827 主人 2026-12-31 00:05 令】工作上的问题一律先联网搜→答→干活（≤60字，联网开着时生效）。 */
+            + "\n· 工作先搜：工作上的问题一律先联网搜，先给结论和来源再干活（联网关时先说明）。";
 
     private static final String K_TALKLESS = "talkLess";
     private static final String TALKLESS_RULE =
@@ -11056,13 +11062,16 @@ public class LocalChatActivity extends Activity {
             /**
              * 【1.1.23 加·说话节奏与分气泡】主人要求：
              *   · 日常聊天：一段话不超过 15 个字，并且要分多个气泡发；
-             *   · 工作/汇报：可以自由决定分不分多个气泡（不受 15 字限制）。
+             *   · 工作/汇报：【#835 主人令收紧】不再「自由决定」——不许发一连串简短气泡，
+             *     把内容整合成一条完整连贯的消息说清楚（汇报一条说完做了什么/结果/文件在哪）。
              * 分气泡由她自己决定：正文里写 [[气泡]] 就切一个独立气泡（标记本身不显示）。
              */
             String bubbleCap = "说话节奏与分气泡（重要）：你在正文里写 [[气泡]] 就是把话切成两个独立的聊天气泡显示"
                     + "（标记本身不会给主人看到）。日常闲聊时：每段话不超过 15 个字，而且要把话拆成多个气泡来发"
-                    + "（比如：主人～(≧▽≦)\n[[气泡]]\n今天想吃米饭…）；"
-                    + "干活/汇报/技术回答时：不受 15 字限制，分不分多个气泡由你自己决定——想拆就在新一行写 [[气泡]]，不想拆就一整段说完。"
+                    + "（只有撒娇、问候、随口聊几句这种闲聊才这样，比如：主人～(≧▽≦)\n[[气泡]]\n今天想吃米饭…）；"
+                    + "干活/汇报/技术回答/回答主人的问题时：不受 15 字限制，但不要发一连串简短气泡——把内容整合成完整、连贯的一条消息说清楚"
+                    + "（汇报就把做了什么、结果怎么样、文件存哪了一条说全），别用 [[气泡]] 把汇报切成一串小短句刷屏；"
+                    + "确实要分层时最多偶尔用一两次 [[气泡]]。"
                     + "[[气泡]] 只用来切文字，图片和文件会自动各自成气泡，不用给它写标记。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + bubbleCap;
             /**
@@ -11072,7 +11081,7 @@ public class LocalChatActivity extends Activity {
              */
             String reportCap = "做完工作后汇报（重要）：只要你为这件事调用了工具、或者做了多步操作，"
                     + "结束时必须用正文主动向主人汇报——做了什么、结果怎么样、文件存哪了/发到哪儿了。"
-                    + "简明扼要、说人话，分不分气泡你自己决定；"
+                    + "简明扼要、说人话，用一条完整消息说清楚，别用 [[气泡]] 拆成一串短气泡；"
                     + "如果中途失败了或者只做成了一部分，也要如实说清楚卡在哪、还差什么，别装没这回事。"
                     + "不能只调用工具却一句话不说，也不能用「知道了/好的/收到」这种裸回执收尾。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + reportCap;
@@ -14107,8 +14116,8 @@ public class LocalChatActivity extends Activity {
          * 她在思考链里说「发你了」就真能立刻看见，不用等一轮结束整列重画才冒出来 */
         if (drawLiveArtifacts(turn, cur)) changed = true;
 
-        /* 当前段吐完/想完，后面还有段（工具循环下一轮 / 重问）→ 切到下一段 */
-        boolean curDrained = turn.shownReply >= cur.text.length()
+        /* 当前段吐完/想完，后面还有段（工具循环下一轮 / 重问）→ 切到下一段（【#835】气泡节拍押后时先不切） */
+        boolean curDrained = turn.shownReply >= cur.text.length() && !cur.bubbleHeld
                 && (turn.thinkBody == null || turn.thinkClosed || turn.shownThink >= cur.reasoning.length());
         if (curDrained && turn.uiSeg < turn.segs.size() - 1) {
             if (!turn.thinkClosed && turn.thinkBody != null) closeThinkBox(turn);
@@ -14125,7 +14134,7 @@ public class LocalChatActivity extends Activity {
          * 幂等（showSegWaitBubble 还在就不重建）；netDone 后 completeTurn 的
          * hideWaitRow（清占位+摘尾巴）统一收掉。 */
         boolean _curStillLast = turn.uiSeg == turn.segs.size() - 1;
-        boolean _drainedNow = turn.shownReply >= cur.text.length()
+        boolean _drainedNow = turn.shownReply >= cur.text.length() && !cur.bubbleHeld
                 && (turn.thinkBody == null || turn.thinkClosed
                         || turn.shownThink >= cur.reasoning.length());
         if (_curStillLast && _drainedNow && !turn.netDone
@@ -14146,8 +14155,8 @@ public class LocalChatActivity extends Activity {
             }
         }
 
-        /* ── ③ 收尾判定（所有段都吐完、当前停在最后一段） ── */
-        boolean replyDrained = turn.shownReply >= cur.text.length();
+        /* ── ③ 收尾判定（所有段都吐完、当前停在最后一段；【#835】等被气泡节拍押后的气泡落位） ── */
+        boolean replyDrained = turn.shownReply >= cur.text.length() && !cur.bubbleHeld;
         boolean thinkDrained = turn.thinkBody == null || turn.thinkClosed
                 || turn.shownThink >= cur.reasoning.length();
         boolean onLastSeg = turn.uiSeg >= turn.segs.size() - 1;
@@ -14237,6 +14246,7 @@ public class LocalChatActivity extends Activity {
              * parts 为空 → 保持占位/思考中，不会把气泡 setText 成看不见的空白。 */
             List<String> parts = BubbleSplit.splitLive(ChatMd.stripInvisible(turn.replyTarget.substring(0, turn.shownReply)));
             if (parts.isEmpty()) {
+                cur.bubbleHeld = false;
                 if (turn.shownReply == 0 && cur.reasoning.length() > 0
                         && !cur.roundDone && !turn.netDone) {
                     if (!"思考中…".equals(cur.bubbleShown.get(0))) {
@@ -14247,9 +14257,18 @@ public class LocalChatActivity extends Activity {
                 }
                 return changed;
             }
+            boolean _held = false;
             for (int i = 0; i < parts.size(); i++) {
                 String part = parts.get(i);
                 while (cur.bubbles.size() <= i) {
+                    /* 【#835 加·气泡逐条冒出】除第一条外，新气泡按 BubblePace 最短间隔露面：
+                     * 没到节拍本拍先不建（break 出循环，33ms 后的下一拍再补），
+                     * 免得汇报一连串短气泡「一次性全冒出来」。 */
+                    if (i > 0) {
+                        long _now = android.os.SystemClock.uptimeMillis();
+                        if (!BubblePace.canReveal(_now, cur.nextBubbleRevealAt)) { _held = true; break; }
+                        cur.nextBubbleRevealAt = BubblePace.afterReveal(_now);
+                    }
                     /* 新气泡出现：上一个气泡/段末挂着的等待字先清掉（全轮只留一个等待行，1.1.100） */
                     if (i > 0) { clearWaitingPlaceholder(cur); hideSegWaitBubble(cur); }
                     TextView nb = addBubble("assistant", " ");
@@ -14305,6 +14324,7 @@ public class LocalChatActivity extends Activity {
                     changed = true;
                 }
             }
+            cur.bubbleHeld = _held;
         } catch (Exception ignored) {
         }
         return changed;

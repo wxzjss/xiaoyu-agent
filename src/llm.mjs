@@ -552,6 +552,15 @@ export function normalizeToolPairing(list) {
   const out = [];
   // 当前这组 tool_calls 里，还没被响应掉的 id
   let open = null;
+  // 组中 _sysNote 暂存：先让它等着，等本组 tool 结果闭合后统一放到组后，不劈开 tool 序列
+  let pendingNotes = [];
+
+  const flushNotes = () => {
+    if (pendingNotes.length) {
+      for (const n of pendingNotes) out.push(n);
+      pendingNotes = [];
+    }
+  };
 
   const closeOpen = () => {
     if (open && open.ids.size) {
@@ -560,11 +569,19 @@ export function normalizeToolPairing(list) {
       }
     }
     open = null;
+    flushNotes();
   };
 
   for (const raw of arr) {
     const m = wireMessage(raw);
     if (!m || typeof m !== 'object') continue;
+
+    // 【#830】_sysNote 是程序自注记，不是主人插话：组未闭合时缓冲到组闭合之后，
+    // 绝不能 closeOpen 补假占位、更不能把后面迟到的真 tool 结果挤成孤儿丢掉。
+    if (raw && raw._sysNote === true && open) {
+      pendingNotes.push(m);
+      continue;
+    }
 
     if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
       /* 【2026-11-26 加·撕断的 arguments 会让整个会话永久 400】
@@ -660,7 +677,7 @@ export function normalizeToolPairing(list) {
         open.ids.delete(id);
         out.push(m);
         // 这一组都回完了，就关掉，免得后面的 tool 被错认
-        if (!open.ids.size) open = null;
+        if (!open.ids.size) { open = null; flushNotes(); }
         continue;
       }
       // 孤儿：前面没有认领它的 tool_calls —— 丢掉，不发给模型
@@ -722,10 +739,15 @@ export function flattenOldToolTurns(list) {
   const isToolish = (m) => m && (m.role === 'tool'
     || (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length));
 
-  /* 从尾巴往前，找出「最后一段连续的工具往返」的起点 */
+  /* 【#819 修 + #830 续修】尾部或组中的 _sysNote（role:user + _sysNote）是程序自注记，
+   * **不是主人插话**，找最后一段连续工具往返时对它透明（跳过但连同它一起保留）。
+   * 遇到真正的非工具非注记消息才停；这样组中夹着 _sysNote 的工具段不会被截成两段
+   * 分别抹平或留下孤儿 tool。注记与工具段相对顺序原样保留，随后 normalizeToolPairing
+   * 会把组中注记归位到闭合组之后。 */
+  const isNote = (m) => m && m.role === 'user' && m._sysNote === true;
   let keepFrom = arr.length;
   for (let i = arr.length - 1; i >= 0; i -= 1) {
-    if (isToolish(arr[i])) { keepFrom = i; continue; }
+    if (isToolish(arr[i]) || isNote(arr[i])) { keepFrom = i; continue; }
     break;
   }
   if (keepFrom === 0) return arr;   // 整段都是工具往返（刚开始干活）：不动

@@ -9544,6 +9544,9 @@ function addUser(text, tag, atts, target, rewindId, who = '') {
      · maybeFoldBubble   —— 超长正文折叠（.foldToggle，插在 .bubble 之后）
      · appendTurnUsage   —— 【#807 已删】用量行不再画（no-op 桩，见函数本体注释）
      · actionsOf         —— 按钮容器（.msgActions，上面几个的宿主）
+     · attachArchRewind / attachArchEdit / attachArchBranchBtn / attachArchDelBtn
+                       —— 【1.1.111 触顶解锁存档条目四动作】同款小装饰，仅作用于解锁画出的存档气泡；
+                          变更后统一走 openRewindArch / branchHereArch / refreshAfterArchiveOp，不手改消息 DOM
    scripts/check-log-no-manual-dom.mjs 以注释登记它们：白名单外的 attach 系
    函数一律算违规。下轮收编方向：按钮族改 React 渲染。
    ════════════════════════════════════════════════════════════════════ */

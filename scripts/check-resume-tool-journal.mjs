@@ -54,9 +54,16 @@ const { repairHistory } = await import(pathToFileURL(join(ROOT, 'src', 'agent.mj
     out.dropped.length ? JSON.stringify(out.dropped[0]).slice(0, 120) : '什么都没收集到');
   ok('① 收集项带着参数（模型据此判断自己当时要干什么）',
     /echo hit/.test(out.dropped[0]?.args || ''), out.dropped[0]?.args || '');
-  ok('① 那一组确实被从历史里清掉了（历史仍然合法）',
-    !msgs.some((m) => m.role === 'assistant' && m.tool_calls?.length),
-    '剩 ' + msgs.length + ' 条');
+  /* 【#832 P1-1 改口径】零结果尾组不再删 assistant(tool_calls)，而是保留并补带工具名的占位结果；
+   * 验：assistant 保留 + tool 结果补齐配对 + 幂等再跑一次不重复补、不重复记 dropped。 */
+  const _asstKept = msgs.some((m) => m.role === 'assistant' && m.tool_calls?.length === 1);
+  const _ph = msgs.filter((m) => m.role === 'tool' && m.tool_call_id === 'call_A');
+  const _beforeLen = msgs.length, _beforeDrops = out.dropped.length;
+  repairHistory(msgs, out);
+  ok('① 零结果 assistant 保留且补齐带工具名的占位（幂等不重复补）',
+    _asstKept && _ph.length === 1 && /MISSING|没等到结果/.test(_ph[0].content) && /run_command/.test(_ph[0].content)
+    && msgs.length === _beforeLen && out.dropped.length === _beforeDrops,
+    'msgs=' + msgs.length + ' 占位=' + (_ph[0] ? _ph[0].content.slice(0, 90) : '无'));
 }
 
 /* ══ ② 部分有结果 → 只收集没等到结果的那些，已有结果不许被连坐扔掉 ══ */
@@ -102,8 +109,11 @@ const { repairHistory } = await import(pathToFileURL(join(ROOT, 'src', 'agent.mj
   let threw = '';
   try { repairHistory(msgs); } catch (e) { threw = String(e && e.message || e); }
   ok('③ 不传 out 也不报错（老调用点不受影响）', !threw, threw || '正常返回');
-  ok('③ 不带 out 时照样清理了不完整的那组',
-    !msgs.some((m) => m.role === 'assistant' && m.tool_calls?.length), '剩 ' + msgs.length + ' 条');
+  ok('③ 不带 out 时也保留零结果 assistant 并补齐占位（幂等）',
+    msgs.some((m) => m.role === 'assistant' && m.tool_calls?.length === 1)
+    && msgs.filter((m) => m.role === 'tool' && m.tool_call_id === 'call_X').length === 1
+    && (repairHistory(msgs), msgs.filter((m) => m.role === 'tool' && m.tool_call_id === 'call_X').length === 1),
+    '剩 ' + msgs.length + ' 条');
 }
 
 /* ══ ④ 续跑提示真的会写出这段提醒 ══ */
@@ -111,12 +121,12 @@ const { repairHistory } = await import(pathToFileURL(join(ROOT, 'src', 'agent.mj
   const src = readFileSync(join(ROOT, 'src', 'server.mjs'), 'utf8');
   ok('④ 续跑入口把 dropped 传进了 repairHistory（不是单参调用）',
     /repairHistory\(history, _repair\)/.test(src), '找到 repairHistory(history, _repair)');
-  ok('④ 续跑提示里明说「已经开始跑了，但结果没等到」',
-    /已经开始跑了，但结果没等到/.test(src));
+  ok('④ 续跑提示里明说「已经开始跑、结果没等到」',
+    /已经开始跑、结果没等到/.test(src) || /已经开始跑了，但结果没等到/.test(src));
   ok('④ 续跑提示里明说「别原样再执行一遍」',
     /别原样再执行一遍/.test(src));
-  ok('④ 要求先确认实际效果（该看文件就看文件）',
-    /该看文件就看文件/.test(src));
+  ok('④ 要求先确认实际效果',
+    /先确认实际效果/.test(src) || /该看文件就看文件/.test(src));
 }
 
 /* ⑤ 真实进程在工具返回后退出，下一进程用正式 saveSession 提交。 */

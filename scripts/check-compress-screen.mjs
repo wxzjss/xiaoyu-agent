@@ -63,6 +63,14 @@ ok(html.includes('#805') && html.includes('压缩灯'), 'index.html 带【#805 �
 ok(items.includes('#805') && items.includes('压缩灯'), 'items.js 带【#805 修·压缩灯】标记注释');
 ok(/snap\.compressing/.test(items) && items.includes('正在压缩上下文'),
   'items.js compressing 提示行在册（复用 1.1.111 文案口径）');
+/* 【1.1.125】压缩摘要时输入框左上角改口「正在压缩摘要」（主人令） */
+ok(html.includes("return '正在压缩摘要'") && /isCompressing\(_sid\)/.test(html),
+  '输入框左上角：压缩中改口「正在压缩摘要」');
+ok(/function _liveHintText\s*\(\)\s*\{[\s\S]{0,700}?isCompressing\(_sid\)[\s\S]{0,700}?正在发送消息/.test(html),
+  '改口判断在 _liveHintText 内、排在「正在发送消息」之前');
+ok((html.match(/setCompressing\(turnSession, true\)[\s\S]{0,320}_hintSetText\(_liveHintText\(\)\)/g) || []).length >= 1
+  && (html.match(/setCompressing\(turnSession, false\)[\s\S]{0,320}_hintSetText\(_liveHintText\(\)\)/g) || []).length >= 1,
+  '亮灯/灭灯当场刷新提示文案（不等 1 秒 tick）');
 
 const csumAt = items.indexOf('if (turn.csum)');
 const userAt = items.indexOf("if (turn.role === 'user')", csumAt >= 0 ? csumAt : 0);

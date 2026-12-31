@@ -12023,6 +12023,16 @@ function _hintWho() {
  * 主人就以为消息已经发出去了，其实还在队列里等着。
  */
 function _liveHintText() {
+  /* 【1.1.125·主人令】压缩摘要期间输入框左上角改口「正在压缩摘要」：
+   * 亮灯（compressing 事件 → store.setCompressing）时这一行立刻换字，压完自动换回。
+   * 排在排队文案之前：正在压摘要就不是「正在发送消息」。 */
+  try {
+    const _st = window.__logStore;
+    if (_st && typeof _st.isCompressing === 'function') {
+      const _sid = (typeof sessionId === 'string' && sessionId) || '';
+      if (_st.isCompressing(_sid)) return '正在压缩摘要';
+    }
+  } catch (e) {}
   try {
     /* 【2026-11-16 修·TDZ】_queueHintUntil 声明在文件靠后（12191），
      * 而这个函数在 10437 —— `let` 有暂时性死区，早期调用会抛 ReferenceError，
@@ -12946,11 +12956,15 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
            * 「正在压缩上下文…」，不画工具卡、不进气泡（store compState + items.js
            * 的 note 条）。旧「静默压缩」口径从此作废。按 turnSession 分账不串台。 */
           try { if (window.__logStore && window.__logStore.setCompressing) window.__logStore.setCompressing(turnSession, true); } catch (e) {}
+          /* 【1.1.125】压缩亮灯后立刻把输入框左上角那行改口，不等 1 秒 tick */
+          try { if (sendingHint && sendingHint.classList.contains('show') && !sendingHint.classList.contains('done')) _hintSetText(_liveHintText()); } catch (e) {}
         } else if (ev.type === 'compressed') {
           /* 【1.1.111 改口径·原 2026-10-31 静默压缩作废】压完了就灭灯，
            * 数字照旧刷新（球要跟着掉下来）。熔断分支的 compressed 不开灯，
            * 关一下无妨（setCompressing(false) 幂等）。 */
           try { if (window.__logStore && window.__logStore.setCompressing) window.__logStore.setCompressing(turnSession, false); } catch (e) {}
+          /* 【1.1.125】压完把左上角文案换回（正在发送消息/已排队） */
+          try { if (sendingHint && sendingHint.classList.contains('show') && !sendingHint.classList.contains('done')) _hintSetText(_liveHintText()); } catch (e) {}
           noteNewContent();
         } else if (ev.type === 'aborted') {
           /**

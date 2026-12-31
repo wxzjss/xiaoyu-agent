@@ -2219,8 +2219,12 @@ export function buildRescueNote(messages, { planText = '', segId = '' } = {}) {
    * 可真正不可再生的恰恰是**主人的原话**：他定的规矩、改口纠正过的地方、
    * 说过的数字。她的旁白可以重编，主人的话编不出来。
    */
+  /* 【1.1.125 修】_sysNote 程序注记（量线提醒、该你自己压了、程序提示）也是 role:user
+   * 且不少没带 context:true —— 旧过滤只排 context，把它们当成「最新主人要求」抄进摘要目标，
+   * 模型压完后只看到一条量线提醒当最新任务、完全不知道主人要什么（实测 11:58 兜底摘要）。
+   * 只认主人真说的：排除 context 与 _sysNote。 */
   const users = body.filter(
-    (m) => m.role === 'user' && !m.context && typeof m.content === 'string'
+    (m) => m.role === 'user' && !m.context && m._sysNote !== true && typeof m.content === 'string'
       && m.content.trim().length > 0,
   );
 

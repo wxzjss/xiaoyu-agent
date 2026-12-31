@@ -338,6 +338,54 @@ export function takeFreshToolCalls(list, sessionId, roundKey) {
 const CONTEXT_PREAMBLE = '下面是本次对话的设定与规则，从现在起一直有效，直到我明确要求更换。接下来才是我要说的话。';
 
 /**
+ * 【1.1.125 修·设定副本锚点身份判据（实测事故：队尾设定被当主人发言）】
+ *
+ * 旧写法只认 role=user + context + !summary + !_ws —— 把带 context:true 的程序注记
+ * （自动接续提示「别回我在」、量线提醒、汇报投递等）也当成了头部设定副本：
+ *   · 压缩把真正的设定锚点折掉后，下一轮 ws-diff / 补锚点分支找到的第一条
+ *     「context 且非摘要」其实是队尾那条自动接续提示 → 把它的正文整段覆盖成
+ *     22945 字的设定 → 模型最后看到一条 user 消息全是设定规则 → 回了「主人，小鱼在」。
+ *   · 历史里也留着好几条这种被挤到队尾的设定副本（会话 idx 6/10/12），每轮都被
+ *     当成主人刚说的话读一遍。
+ * 现在：① 正文必须以 CONTEXT_PREAMBLE 开头（程序注记不是）；② 只认头部框架区
+ * （第一条真对话消息之前：system / 摘要 / context 注记都算框架，设定副本只可能在这里）；
+ * ③ 被挤到非头部区的设定残骸由 stripMisplacedCtxSettings 清掉。
+ */
+export function isCtxSettingsMessage(m) {
+  return Boolean(m && m.role === 'user' && m.context && !m.summary && !m._ws
+    && typeof m.content === 'string' && m.content.trimStart().startsWith(CONTEXT_PREAMBLE));
+}
+function headZoneEnd(messages) {
+  let i = 0;
+  while (i < messages.length) {
+    const m = messages[i];
+    if (!m) { i++; continue; }
+    if (m.role === 'system') { i++; continue; }
+    if (m.context) { i++; continue; }
+    if (m.role === 'user' && (m.resumeNote || m._prelude || m._turnStartHint)) { i++; continue; }
+    break;
+  }
+  return i;
+}
+/** 头部框架区里真正的设定副本下标（不在头部区就返回 -1 —— 绝不把队尾注记当锚点）。 */
+export function findCtxAnchorIndex(messages) {
+  if (!Array.isArray(messages)) return -1;
+  const end = headZoneEnd(messages);
+  for (let i = 0; i < end; i++) if (isCtxSettingsMessage(messages[i])) return i;
+  return -1;
+}
+/** 清掉被挤到非头部区的设定副本残骸（旧 bug 留下、会被当主人发言的）；返回删掉条数。 */
+export function stripMisplacedCtxSettings(messages) {
+  if (!Array.isArray(messages)) return 0;
+  const end = headZoneEnd(messages);
+  let n = 0;
+  for (let i = messages.length - 1; i >= end; i--) {
+    if (isCtxSettingsMessage(messages[i])) { messages.splice(i, 1); n++; }
+  }
+  return n;
+}
+
+/**
  * The rules text, framed for delivery as a user-role context message.
  *
  * 为什么要把规则发两遍（system 一遍、user 一遍）：很多网关会悄悄丢掉 system，
@@ -1212,7 +1260,8 @@ const _truncIds = new Map();
          * 正常差分）。易变节在基线里记「未知」——首轮差分会全量追加一遍，
          * 新旧两份并存几轮，取代头保证以最新为准；这是迁移期一次性代价，
          * 换基线全对（不用拿切分猜各节哈希，切分偏一字就误判全量重刷）。 */
-        const headMsg = (msgs || []).find((m) => m && m.role === 'user' && m.context && !m.summary && !m._ws);
+        const _hI = findCtxAnchorIndex(msgs || []);
+        const headMsg = _hI >= 0 ? msgs[_hI] : null;
         if (headMsg && typeof headMsg.content === 'string') {
           if (!base.has('__legacyHead__')) base.set('__legacyHead__', wsHash(headMsg.content));
           if (!base.has('head')) base.set('head', wsHash(CONTEXT_PREAMBLE));
@@ -1226,7 +1275,7 @@ const _truncIds = new Map();
          *    legacy 头（__legacyHead__ 在基线里）第一轮无条件刷成新分节形状：
          *    锚点文本换成 prefix 节拼接，易变节留待下面差分追加补齐（基线里
          *    易变节未知 → 全量追加一遍，取代头兜底）。 */
-        const headIdx = msgs.findIndex((m) => m && m.role === 'user' && m.context && !m.summary && !m._ws);
+        const headIdx = findCtxAnchorIndex(msgs);
         const headChanged = diff.headUpdates.length > 0 || baseline.has('__legacyHead__');
         if (headIdx >= 0 && headChanged) {
           msgs[headIdx].content = _wsPrefixText();
@@ -1240,7 +1289,11 @@ const _truncIds = new Map();
       /* 头部锚点在不在决定走哪条：没有锚点（首轮/全压掉）→ 建锚点（全量 prefix
        * 文本）+ 基线按 legacy 播种走差分（易变节首轮不重复追加，因为锚点文本里
        * 不含易变节——首轮追加靠这里显式补一遍，见下）；老存档有锚点 → 原地差分。 */
-      const _headNow = messages.find((m) => m && m.role === 'user' && m.context && !m.summary && !m._ws);
+      /* 【1.1.125】先把旧 bug 挤到队尾的设定残骸清掉（它们不是主人发言），
+       * 再只在头部框架区找锚点 —— 绝不把队尾的程序注记（自动接续提示等）当锚点覆盖。 */
+      try { stripMisplacedCtxSettings(messages); } catch {}
+      const _headIdx = findCtxAnchorIndex(messages);
+      const _headNow = _headIdx >= 0 ? messages[_headIdx] : null;
       if (_headNow) {
         _wsApply(messages, _wsBaseline(messages));
       } else {
@@ -1265,7 +1318,10 @@ const _truncIds = new Map();
          * 不动锚点本身（无 system 时锚点在下标 0，位置数不清）。 */
         for (let _i = messages.length - 1; _i >= 0; _i--) {
           const _m = messages[_i];
-          if (_m && _m !== _anchorMsg && _m._ws) messages.splice(_i, 1);
+          /* 【1.1.125 修】只删真正的世界状态追加节（_ws = {id,hash}）；
+           * 主人消息/正常消息被服务端挂过空占位 `_ws: {}`，按真值判会把主人原话删掉！ */
+          if (_m && _m !== _anchorMsg && _m._ws && typeof _m._ws === 'object'
+            && typeof _m._ws.id === 'string') messages.splice(_i, 1);
         }
       }
     }
@@ -2198,7 +2254,8 @@ for (let round = 0; round < config.maxRounds; round++) {
         const _postById = new Map(_postSecs.map((s) => [s.id, s]));
         const _emptyBase = new Map();
         const _pdiff = wsDiff(_postSecs, _emptyBase, { forceAll: true });
-        const _pIdx = messages.findIndex((m) => m && m.role === 'user' && m.context && !m.summary && !m._ws);
+        try { stripMisplacedCtxSettings(messages); } catch {}
+        const _pIdx = findCtxAnchorIndex(messages);
         const _pText = ['head', 'rules', 'silent', 'docs'].map((id) => (_postById.get(id) || {}).text || '').filter(Boolean).join('\n\n');
         if (_pIdx >= 0) {
           if (_pdiff.headUpdates.length) messages[_pIdx].content = _pText;

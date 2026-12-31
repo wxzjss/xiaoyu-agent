@@ -15015,6 +15015,9 @@ async function fetchPredict(sid) {
     showPredict(r.text, wanted);
   } catch (e) { /* 预测失败**静默**——本来就是锦上添花，不弹红条不打扰 */ }
 }
+/* 【1.1.127】给 public/ui/chat.js 的 finishTurn 用：后台叫醒/排队轮（followLive 收尾那条路）
+ * 没有 runTurn 的 finally，原来不会触发预测——统一从这里拿同一个入口。 */
+try { window.fetchPredict = fetchPredict; } catch (e) {}
 
 /* 设置里的预测开关（跟插件页「Tab键预测」是同一颗，走 features）。
  * 【2026-12-27】主人要求把 Tab键预测做成插件页开关（默认开）：真相从旧的

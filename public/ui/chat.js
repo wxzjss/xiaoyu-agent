@@ -311,6 +311,21 @@ async function finishTurn(id, snap) {
   try { window.hideSending(); } catch (e) {}
   try { window.syncSendBtn(); } catch (e) {}
   try { window.refreshSessions({ silent: true }).catch(() => {}); } catch (e) {}
+  /* 【1.1.127 加·Tab 预测补排队轮】后台 worker 回来把主智能体叫醒的那一轮
+   * （followLive→finishTurn 这条路，不走 runTurn 的 finally）收尾后原来从不去要
+   * Tab 灰字预测；与 runTurn finally 同口径补一发：等 400ms 落盘稳定、若又起了
+   * 下一轮就跳过（交给它自己的收尾）。 */
+  try {
+    const _predSid = id;
+    setTimeout(() => {
+      try {
+        if (window.sessionId !== _predSid) return;
+        if (window.busy) return;
+        if (window.turnsInFlight && window.turnsInFlight.size) return;
+        if (typeof window.fetchPredict === 'function') window.fetchPredict(_predSid);
+      } catch (e) {}
+    }, 400);
+  } catch (e) {}
   if (window.pendingResume) {
     window.pendingResume = false;
     const text = String(window.lastInterjectText || '').trim();
@@ -389,8 +404,17 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
     const history = selected?.session?.turns;
     if (Array.isArray(history)) {
       const assistant = history.filter((item) => item?.role === 'assistant' && !item.whale);
-      const matching = turnId ? assistant.filter((item) => item.turn === turnId) : assistant;
+      /* 【1.1.127 修·本轮消息没盖 _turn 时不要误判「历史没接住」】后台叫醒/排队轮落盘的
+       * assistant 有的没带 turn（_turn 缺失），旧逻辑按 turnId 过滤拿到空集，把已落盘的历史
+       * 判成没到位 → 交接失败/闪回；只在历史里确实存在带该 turn 标记的消息时才按轮收窄。 */
+      const _turnScoped = Boolean(turnId && assistant.some((item) => item.turn === turnId));
+      const matching = _turnScoped ? assistant.filter((item) => item.turn === turnId) : assistant;
       const hasLiveItems = Boolean(liveItems?.length);
+      /* 【1.1.127 修·刚说完那句话瞬间消失】若这一拍拿到的历史比轮结束还早一截（最后一条
+       * assistant 时间明显早于 endedAt），说明写盘还没跟上，别当就绪交账——继续下一拍重试。 */
+      const _histLastTs = assistant.reduce((mx, item) => Math.max(mx, Number(item.ts) || 0), 0);
+      const _endedMs = Number(ended?.endedAt) || 0;
+      const freshEnough = !(_endedMs > 0 && _histLastTs > 0 && _histLastTs < _endedMs - 4000);
       /* 【#804】插话的 user 直播条（k:'user'）也必须已落进历史才算接住：
        * 大轮末段若只有工具/子Agent事件、没有新正文，lastText 命中的是本轮早期一段，
        * 光凭它就交接会把插话气泡连同 live 一起清掉（F5 才回来）。没插话时此项恒真。 */
@@ -403,15 +427,15 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
        * （turnStart 之后，防跨轮旧同文顶包），且该文本出现次数须 >= 本轮 live 已见次数
        * （防 live seq18 的同文替尚未落盘的 seq68 提前交账）。不足则走 #799 自排重试，
        * 只延迟交接、不丢正文；正常无重复文本轮计数恒为 1>=1，不误伤。 */
-      const turnStart = turnId
+      const turnStart = _turnScoped
         ? history.findIndex((item) => item?.turn === turnId)
         : history.findLastIndex((item) => item?.role === 'user' && !item?.steer);
       const scopedText = normalize((turnStart >= 0 ? history.slice(turnStart) : history)
-        .filter((item) => item?.role === 'assistant' && !item.whale && (!turnId || item.turn === turnId))
+        .filter((item) => item?.role === 'assistant' && !item.whale && (!_turnScoped || item.turn === turnId))
         .map((item) => item.text).join('\n'));
       const liveTextAll = normalize((Array.isArray(liveItems) ? liveItems : [])
         .filter((item) => item?.k === 'text').map((item) => item.t).join('\n'));
-      const historyReady = steerLanded && (lastText
+      const historyReady = freshEnough && steerLanded && (lastText
         ? scopedText.includes(lastText) && countOccur(scopedText, lastText) >= Math.max(1, countOccur(liveTextAll, lastText))
         : hasLiveItems ? Boolean(turnId && matching.length) : history.length > 0);
       if (historyReady) {

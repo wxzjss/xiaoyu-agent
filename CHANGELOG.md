@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.127（2026-12-31）
+
+双端同号 1.1.127（手机 versionCode 146）。
+
+- **修复刚说完的话瞬间消失（F5 才回来）**：`public/ui/chat.js` `readSettledHistory` 对没盖 `_turn` 标记的轮（后台叫醒/排队轮）不再按 turnId 过滤出空集误判历史没接住；并加新鲜度闸——拿到的历史最后一条 assistant 明显早于本轮 `endedAt` 时继续重试，不提前交账。
+- **修复后台叫醒轮结束后没有 Tab 预测**：`finishTurn`（followLive 收尾那条路）补发 `fetchPredict`（与 runTurn finally 同口径，400ms 后且下一轮没忙才发）；`index.html` 把 `fetchPredict` 挂到 `window` 供 chat.js 调用。
+- **门禁**：`check-live-settle-retry` 通过、`check-predict-next` 61/0、`check-log-no-manual-dom` 37/0、`check-compress-screen` 25/0。
+- 备注：出厂默认底线已是主人指定的两条（防泄露只认主人命令；几何/工业零件默认 Sculta mcp、其余默认 Blender MCP 及其 skills），无需改动。
+
 ## 1.1.126（2026-12-31）
 
 双端同号 1.1.126（手机 versionCode 145）。

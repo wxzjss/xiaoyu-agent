@@ -38,7 +38,9 @@ public class TurnService extends Service {
     private static final int NOTIFY_ID = 1201;
     /* 【1.1.108】完成提醒通知 id 每轮不同（按毫秒打底），避免连发两轮互相顶掉 */
     private static int doneSeq = 0;
-    private static final long WAKE_TIMEOUT_MS = 10 * 60 * 1000L;
+    /* 【2027-01-01 改·主人报「息屏后工作进行会断」】10 分钟太短（长任务必断档）——
+     * 抬到 30 分钟；每轮开始都会重新 acquire（setForeground/start 链路），够一轮长活。 */
+    private static final long WAKE_TIMEOUT_MS = 30 * 60 * 1000L;
 
     /** 现在是否还需要保活（start 置 true / stop 置 false，防止 stop 先于 onStartCommand 落地时通知卡住）。 */
     private static volatile boolean wanted;
@@ -49,6 +51,9 @@ public class TurnService extends Service {
     public static boolean isForeground() { return foreground; }
 
     private PowerManager.WakeLock wake;
+    /* 【2027-01-01 加】WifiLock：息屏后不少 ROM 把 Wi-Fi 降频/休眠，SSE 流就断——
+     * 跑轮期间按住高性能 Wi-Fi 锁，跑完/停服务即放。 */
+    private android.net.wifi.WifiManager.WifiLock wifiLock;
 
     public static void start(Context c) {
         if (c == null) return;
@@ -100,6 +105,15 @@ public class TurnService extends Service {
                     wake.setReferenceCounted(false);
                     wake.acquire(WAKE_TIMEOUT_MS);
                 }
+                if (wifiLock == null) {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                            getApplicationContext().getSystemService(WIFI_SERVICE);
+                    if (wm != null) {
+                        wifiLock = wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "xiaoyu:turn");
+                        wifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
             }
         } catch (Throwable ignored) {
         }
@@ -256,6 +270,8 @@ public class TurnService extends Service {
 
     @Override
     public void onDestroy() {
+        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}
+        try { if (wake != null && wake.isHeld()) wake.release(); } catch (Throwable ignored) {}
         try {
             if (wake != null && wake.isHeld()) wake.release();
         } catch (Throwable ignored) {

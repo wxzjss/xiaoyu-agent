@@ -107,6 +107,13 @@ try {
   const thinkSrc = fs.readFileSync(path.join(ROOT, 'src', 'thinking.mjs'), 'utf8');
   ok(/learnedModelLevels\(ep\) \?\? knownModelLevels\(ep\)/.test(thinkSrc),
     'S6 sessionLevelsFor 优先级 learned > 官方表 > 方言保底');
+
+  /* ── ⑥ paintThink：存的档不被当前模型支持时照实改口（2027-01-01 主人报中档残留） ── */
+  const htmlSrc = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+  ok(/const effSupported = !activeLevels \|\| activeLevels\.some\(\(l\) => l\.id === stored\);/.test(htmlSrc),
+    'P1 paintThink 判断存档是否在当前模型支持表内');
+  ok(/const eff = effSupported \? stored : 'auto';/.test(htmlSrc), 'P2 不支持 → 生效值落「默认」（不再挂旧档名）');
+  ok(/该模型不支持，已按默认发/.test(htmlSrc), 'P3 thinkNow 照实注明原档不支持');
 } catch (e) {
   fail += 1;
   console.log('  [!!] 门禁异常：' + String(e && e.stack || e).slice(0, 600));

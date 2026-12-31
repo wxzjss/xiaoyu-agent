@@ -24700,7 +24700,12 @@ function paintThink() {
   // 当前选中的模型优先显示它自己的档位，没设过就显示全局
   const curModel = mdlState.activeId;
   const own = curModel ? thinkState.perModel[curModel] : undefined;
-  const eff = own ?? thinkState.level;
+  const stored = own ?? thinkState.level;
+  /* 【2027-01-01 修·主人报「切到不支持中档的模型后档位栏还显示中档」】存的档不在
+   * 当前模型支持表里时，实际发出去的是「默认」（resolveLevel('auto')=不发档位），
+   * 显示照实改口：下拉落「默认」+ thinkNow 注明原档不支持，不挂旧档名糊弄人。 */
+  const effSupported = !activeLevels || activeLevels.some((l) => l.id === stored);
+  const eff = effSupported ? stored : 'auto';
 
   thinkSel.innerHTML = '';
   for (const lv of (activeLevels || thinkState.levels)) {
@@ -24712,7 +24717,9 @@ function paintThink() {
     thinkSel.appendChild(o);
   }
   const nameOf = (id) => (thinkState.levels.find((l) => l.id === id) || {}).name || id;
-  thinkNow.textContent = own ? '· 这个模型：' + nameOf(own) : '· 全局：' + nameOf(thinkState.level);
+  const _thinkLabel = (own ? '· 这个模型：' : '· 全局：') + nameOf(eff);
+  thinkNow.textContent = effSupported ? _thinkLabel
+    : _thinkLabel + '（原「' + nameOf(stored) + '」该模型不支持，已按默认发）';
 }
 
 function paintR429() {

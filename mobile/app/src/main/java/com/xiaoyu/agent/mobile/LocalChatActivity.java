@@ -11961,6 +11961,16 @@ public class LocalChatActivity extends Activity {
     }
 
     private void setBusy(boolean busy) {
+        /* 【2027-01-01 加·主人令「阻止息屏」】干活期间屏幕常亮（FLAG_KEEP_SCREEN_ON）——
+         * 长时间放着不动不到点熄灭，息屏把网络流/工作进行打断就没了；跑完自动恢复省电。 */
+        try {
+            if (busy) {
+                getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        } catch (Throwable ignored) {
+        }
         sendBtn.setText(busy ? (hasDraftText() ? "发送" : "停止") : "发送"); /* 【1.1.101】忙时有草稿按钮变「发送」（主人原话口径）：点它照常入信箱插话、不打断当前轮；没草稿才是「停止」 */
         /**
          * 【1.1.16 改·主人问「发消息过程中为什么点不动加号和左上角侧边栏按钮」】
@@ -15552,6 +15562,44 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
                 && (id.charAt(14) == '5' || id.charAt(14) == '6')) {
             return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
                     ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
+        }
+        /* 【2027-01-01 同步桌面 1.1.130 官方表】gpt-6.2 家族/terra/luna/GLM/Kimi/MiniMax/DeepSeek-V4——
+         * 手机版此前没同步这些行：deepseek-v4.1-flash-1214 落回保底集（不含 max）→「最高」档缺失
+         * （主人实测）；gpt-6.2-sol 还列着官方明文拒绝的「关」。检索日 2026-12-31，与桌面 KNOWN_MODEL_LEVELS 同口径。 */
+        if (id.equals("gpt-6.2-sol") || id.startsWith("gpt-6.2-sol-")
+                || id.equals("gpt-6.2-astra") || id.startsWith("gpt-6.2-astra-")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
+                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
+        }
+        if (id.equals("gpt-6.1-terra") || id.startsWith("gpt-6.1-terra-")
+                || id.equals("gpt-6-luna") || id.startsWith("gpt-6-luna-")) {
+            return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
+                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
+        }
+        if (id.equals("glm-5.3") || id.startsWith("glm-5.3-")
+                || id.equals("glm-5.4") || id.startsWith("glm-5.4-")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.HIGH, ThinkingLevel.MAX};
+        }
+        if (id.equals("glm-5.2") || id.startsWith("glm-5.2-")) {
+            return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
+                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
+        }
+        if (id.startsWith("kimi-k3")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.HIGH, ThinkingLevel.MAX};
+        }
+        if (id.equals("kimi-k2.7-code") || id.startsWith("kimi-k2.7-code-")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.HIGH, ThinkingLevel.MAX};
+        }
+        if (id.equals("minimax-m4") || id.startsWith("minimax-m4-")
+                || id.equals("minimax-m3") || id.startsWith("minimax-m3-")) {
+            return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM,
+                    ThinkingLevel.HIGH, ThinkingLevel.ULTRA, ThinkingLevel.MAX};
+        }
+        /* DeepSeek-V4（openai 方言网关）：off/low/high/max，无 medium——「最高」档在这（主人问的那条） */
+        if (id.equals("deepseek-v4") || id.startsWith("deepseek-v4.")
+                || id.startsWith("deepseek-v4-")) {
+            return new ThinkingLevel[]{ThinkingLevel.OFF, ThinkingLevel.LOW,
+                    ThinkingLevel.HIGH, ThinkingLevel.MAX};
         }
         if (id.startsWith("o1") || id.startsWith("o3") || id.startsWith("o4")) {
             return new ThinkingLevel[]{ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH};

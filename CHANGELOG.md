@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.134（2027-01-01）
+
+双端同号 1.1.134（手机 versionCode 153）。手机：档位表同步桌面（deepseek-v4 补上最高档）+ 防息屏；桌面：切模型后档位栏照实改口（中档残留不再骗人）。
+
+- **手机版「最高」档缺失修复（主人报 deepseek-v4.1-flash-1214 没有最高）**：根因是手机 knownThinkingLevels 没同步桌面 1.1.130 的官方表——deepseek-v4 家族等全落回不含 max 的保底集。已补：deepseek-v4/v4.1/v4-pro/v4-flash=OFF/LOW/HIGH/MAX、gpt-6.2-sol/astra、gpt-6.1-terra、gpt-6-luna、GLM-5.3/5.4、GLM-5.2、Kimi K3/K2.7-code、MiniMax-M4/M3。与桌面 KNOWN_MODEL_LEVELS 完全同口径（电脑版本来就有最高档，所以只有手机缺）。
+- **手机版防息屏（主人令「阻止息屏」）**：① 跑轮期间 FLAG_KEEP_SCREEN_ON——干活时屏幕不再到点熄灭，闲下来自动恢复省电；② TurnService PARTIAL_WAKE_LOCK 时限 10 分钟→30 分钟；③ 新增 WifiLock（WIFI_MODE_FULL_HIGH_PERF）——不少 ROM 息屏会降频/休眠 Wi-Fi 把 SSE 流掐断，跑轮期间按住高性能 Wi-Fi 锁，onDestroy 释放。
+- **电脑版切模型档位栏残留修复（主人报中档依旧显示）**：paintThink 原来「存的值被藏了但 thinkNow 还照实显示存值」。修：存档不在当前模型支持表内时，生效值落「默认」（resolveLevel auto=不发档位，这才是实际发出去的行为），thinkNow 照实注明「原『中』该模型不支持，已按默认发」。
+- 门禁：新探针 check_ui839.py 13 断言；check-thinking-caps 27/0（新增 paintThink 3 条）；回归 ui838 24/0、ui836 43/0、ui834 42/0、ui815 38/0、thinking-levels 80/80、think-display 28/28、log-no-manual-dom 37/0、process-text-visible 30/0。
+
 ## 1.1.133（2027-01-01）
 
 双端同号 1.1.133（手机 versionCode 152）。手机端主人实测四件事：子Agent 全灭（StackOverflowError）、插话跑位、断流后长串消息消失只剩重试气泡、几乎不用子Agent（提示词对齐电脑版）；另加自改 APK 能力（主人令：提取 APK 在上面改 + 参考 MT 管理器）。桌面无代码改动随版出包。

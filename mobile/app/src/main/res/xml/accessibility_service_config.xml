@@ -1,12 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    【无障碍服务配置·最小骨架】
-    canRetrieveWindowContent=false 是写死的底线：这项服务不读窗口内容、不看屏幕文字，
-    只留一个「已启用」状态位给设置页和状态工具回读。以后若要扩展，必须先过主会话复核。
+    【无障碍服务配置·2026-12-31 放开】
+    原来是故意最小化的骨架（canRetrieveWindowContent=false），只留「已启用」状态位。
+    主人 2026-12-31 明确指令：「解决这个问题」（截屏没配好 + 没有"点屏幕、打字"操作工具）
+    + 「让她默认可以看见整个屏幕而不是单个应用」——所以放开两项能力：
+      · canRetrieveWindowContent=true：能读当前屏幕的控件树文字（ui_screen_text / ui_click_text /
+        ui_type 都靠它），配合整屏 MediaProjection 就是"看见整屏 + 读得懂 + 点得动"；
+      · canPerformGestures=true：能代点坐标 / 滑动（ui_tap / ui_swipe）。
+    这些能力同样受系统无障碍开关约束：主人亲手在系统页开启才生效，关掉即失能。
+    本服务只在小鱼工具被模型显式调用时才读屏幕/做手势，绝不后台自动记录。
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewClicked|typeViewFocused"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:notificationTimeout="100"
-    android:canRetrieveWindowContent="false"
+    android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:canPerformGestures="true"
     android:description="@string/accessibility_service_desc" />

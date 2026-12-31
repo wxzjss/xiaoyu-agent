@@ -1,5 +1,16 @@
 # 变更记录
 
+## 1.1.132（2026-12-31）
+
+双端同号 1.1.132（手机 versionCode 151）。手机端主人报四件事：截屏坏、不会动手、定时任务/定时手势/定时脚本、写程序默认出 APK；桌面无代码改动随版出包。
+
+- **截屏修复（主人实测报错）**：`Media projections require a foreground service of type FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`——根因是 onProjectionGranted 里**先建投影会话再挂前台服务，顺序反了**（Android 14 硬规矩）。修：先 begin() → 等服务真正 startForeground（新增前台挂好闩锁，最多 3 秒）→ 再 getMediaProjection；挂前台失败如实报错关窗，不再吞错。
+- **默认看整个屏幕**：34+ 用 `MediaProjectionConfig.createConfigForDefaultDisplay()` 锁死镜像整屏，系统授权框不再出现「只分享单个应用」选项。
+- **会动手了（无障碍放开）**：服务从只读状态位放开为 canRetrieveWindowContent + canPerformGestures；新增 8 件 ui_* 工具——ui_screen_size（真实分辨率，截图是缩放过的先换算）/ui_screen_text（读整屏控件文字带坐标）/ui_click_text（按文字点按钮）/ui_type（焦点输入框打字，SET_TEXT 优先粘贴兜底）/ui_tap/ui_swipe/ui_back/ui_home；未开无障碍如实拒绝并引导。陪玩/操作链：截屏看 → ui_screen_text 确认 → ui_tap/ui_swipe 动手 → 再截屏确认（watchCap 已写进提示词）。
+- **定时任务三件套（主人令：定时任务/闹钟权限/定时手势/定时脚本）**：schedule_task/list_tasks/cancel_task + SCHEDULE_EXACT_ALARM 闹钟权限（没给自动拉系统设置页）。三类到点真执行：remind（提醒 + 界面活着自动把任务文本发进会话开跑）、gestures（定时手势脚本，经无障碍逐步执行）、script（定时脚本，复用 run_command 同一条 shell 路，结果发通知）；repeat_min 循环到点自动排下一轮；重启 BootReceiver 重排不丢；上限 32 个。
+- **写游戏/程序/软件默认出 APK（主人令）**：devCap 写死默认产出 = 安卓 APK（devkit 建工程→真编→安装），不再默认给网页版/HTML。
+- 门禁：新探针 check_ui837.py 48 断言（投影顺序注入红 3 挂→还原 sha 一致→绿）；回归 ui836 43/0、ui815 38/0、ui834 42/0、ui835 17/0、mobile-loop-guard 73/0、mobile-toolloop-null 11/0。未真机实测（同 #834 先例声明）：投影/手势/闹钟三条真机链请主人装 APK 后首验。
+
 ## 1.1.131（2026-12-31）
 
 双端同号 1.1.131（手机 versionCode 150）。手机端三件安全/体验加固 + 提示词两处；桌面无代码改动随版出包。

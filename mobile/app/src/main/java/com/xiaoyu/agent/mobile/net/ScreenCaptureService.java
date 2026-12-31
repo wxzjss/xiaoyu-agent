@@ -35,13 +35,35 @@ public class ScreenCaptureService extends Service {
     private static volatile boolean windowOpen;
     /** 当前服务实例（回调作废时由 Activity 侧经此停掉自己）。 */
     private static volatile ScreenCaptureService self;
+    /**
+     * 【2026-12-31 加·前台挂好闩锁】Android 14 上 getMediaProjection 之前必须已有
+     * mediaProjection 类型前台服务**真正挂上前台**（startForeground 跑完才算）。
+     * begin() 换一把新闩锁 → onStartCommand 挂前台完成后 countDown →
+     * Activity 侧 awaitForegroundStarted 等它，等到才建投影会话。
+     */
+    private static volatile java.util.concurrent.CountDownLatch fgLatch =
+            new java.util.concurrent.CountDownLatch(1);
 
     public static boolean isWindowOpen() { return windowOpen; }
 
-    /** Activity 授权回来后立刻调用：把服务挂上前台（必须在拿到 MediaProjection 之后、抓帧之前）。 */
+    /** begin() 之后等 onStartCommand 真正 startForeground（最多等 timeoutMs）。 */
+    public static boolean awaitForegroundStarted(long timeoutMs) {
+        java.util.concurrent.CountDownLatch l = fgLatch;
+        if (l == null) return false;
+        try {
+            return l.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** Activity 授权回来后立刻调用：把服务挂上前台（必须在拿到 MediaProjection 之前）。 */
     public static void begin(android.content.Context c) {
         if (c == null) return;
         windowOpen = true;
+        /* 每个授权窗口换一把新闩锁；旧窗口残留的 countDown 不会误放开新等待 */
+        fgLatch = new java.util.concurrent.CountDownLatch(1);
         try {
             Intent i = new Intent(c, ScreenCaptureService.class);
             if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i);
@@ -84,7 +106,19 @@ public class ScreenCaptureService extends Service {
             } else {
                 startForeground(NOTIFY_ID, n);
             }
+            /* 【2026-12-31 加】前台真挂上了：放开等待线程（getMediaProjection 的前置条件已满足） */
+            java.util.concurrent.CountDownLatch l = fgLatch;
+            if (l != null) l.countDown();
         } catch (Throwable ignored) {
+            /* 【2026-12-31 改·挂前台失败不再静默】Android 14 上 startForeground 失败 =
+             * 授权作废：放行等待线程（await 会返回 false，Activity 侧如实报错关窗），
+             * 不再吞错后让 getMediaProjection 去撞那堵墙。 */
+            windowOpen = false;
+            java.util.concurrent.CountDownLatch l = fgLatch;
+            if (l != null) l.countDown();
+            try { stopForeground(true); } catch (Throwable ignored2) {}
+            stopSelf();
+            return START_NOT_STICKY;
         }
         if (!windowOpen) {
             try { stopForeground(true); } catch (Throwable ignored) {}

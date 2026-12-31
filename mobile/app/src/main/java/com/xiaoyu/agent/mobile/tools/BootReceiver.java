@@ -25,6 +25,12 @@ public final class BootReceiver extends BroadcastReceiver {
         if (context == null || intent == null) return;
         if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
         try {
+            /* 【2026-12-31 加】重启后把还没到点的定时任务重排上（循环任务从当下重排下一拍） */
+            AlarmTools.rescheduleAll(context);
+        } catch (Throwable e) {
+            Log.w(TAG, "reschedule alarms failed: " + e);
+        }
+        try {
             TurnService.start(context);
             Log.i(TAG, "boot completed: TurnService.start requested");
         } catch (Throwable e) {

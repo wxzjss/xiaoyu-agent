@@ -1083,6 +1083,7 @@ public class LocalChatActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         sp = getSharedPreferences(SP, MODE_PRIVATE);
+        alarmHook = this; /* 【2026-12-31】定时任务到点自动开跑的钩子（onDestroy 摘除） */
         store = new AtomicFile(new File(getFilesDir(), "local-chat.json"));
 
         /**
@@ -10219,6 +10220,28 @@ public class LocalChatActivity extends Activity {
             browser = null;
         }
         super.onDestroy();
+        if (alarmHook == this) alarmHook = null;
+    }
+
+    /**
+     * 【2026-12-31 加·定时任务到点自动开跑】AlarmFireReceiver 到点时若本界面活着，
+     * 经这里把任务文本当主人消息发进当前会话（走与主人输入完全相同的 send() 路）。
+     * 正在跑一轮时返回 false（不打断在途回合，任务只发通知）；界面不在也返回 false。
+     */
+    private static volatile LocalChatActivity alarmHook;
+
+    public static boolean autoRunFromAlarm(String text) {
+        LocalChatActivity a = alarmHook;
+        if (a == null || a.isFinishing() || a.isDestroyed()) return false;
+        if (a.activeTurn != null) return false;
+        final String t = text;
+        a.runOnUiThread(() -> {
+            try {
+                a.input.setText(t);
+                a.send();
+            } catch (Throwable ignored) { /* 自动开跑失败：通知已发过，不硬来 */ }
+        });
+        return true;
     }
 
     private TextView label(String s) {
@@ -11065,7 +11088,13 @@ public class LocalChatActivity extends Activity {
                     + "（每轮只回第一帧图 + 帧文件名清单，其余帧用 look_at_image 传文件名逐张看）；"
                     + "只确认一瞬用 auto，只想截一张留底用 semi。截不到直说看不到，别瞎猜图里内容。"
                     + "看屏→判断→用 send_notification 发通知跟主人说话，是一条链：看一步判断一步，该说就说，别等看完一长串才出声。"
-                    + "每次截屏都要过系统授权框、录屏图标常驻，这是安卓防偷看的设计，别想着静默看屏。";
+                    + "每次截屏都要过系统授权框、录屏图标常驻，这是安卓防偷看的设计，别想着静默看屏。"
+                    /* 【2026-12-31 加·主人令「解决这个问题/定时手势」】看屏→读屏→动手→确认的操作链。 */
+                    + "动手操作链（ui_* 工具，无障碍没开会如实拒绝并引导主人去开）："
+                    + "ui_screen_text 读整屏控件文字（带可点标记和中心坐标），ui_click_text 按文字点按钮/入口，"
+                    + "ui_tap/ui_swipe 按真实像素坐标点/滑（截图是缩放过的，先 ui_screen_size 拿真实分辨率换算），"
+                    + "ui_type 往焦点输入框打字（发送要主人确认，不替主人发），ui_back/ui_home 全局键。"
+                    + "帮主人玩游戏/操作别的 App 的循环就是：截屏看 → ui_screen_text/读屏确认 → ui_tap/ui_swipe 动手 → 再截屏确认结果。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + watchCap;
             /**
              * 【1.1.11 加·输出格式规矩】发代码必须进 ``` 围栏，聊天里会画成能复制/放大/预览的代码框；
@@ -11089,7 +11118,11 @@ public class LocalChatActivity extends Activity {
                     + "另有 run_command(command, cwd, timeout_ms) 可直接执行 shell 命令（修工具链/手动编译/翻私有目录）。"
                     + "工程放在文件区 devkit-projects/<名>/（AndroidManifest.xml + src/**/*.java + res/），产物在 devkit-out/<名>.apk。"
                     + "只能用 Android 框架自带的 android.* / java.*，Java 1.8 语法，没有 gradle/Kotlin/第三方库。"
-                    + "更细的流程和踩坑看技能 devkit-build-apk（use_skill 翻正文）。主人要「在手机上做个 App/小程序/APK」时，先 devkit_status，再按这套做。";
+                    + "更细的流程和踩坑看技能 devkit-build-apk（use_skill 翻正文）。主人要「在手机上做个 App/小程序/APK」时，先 devkit_status，再按这套做。"
+                    /* 【2026-12-31 加·主人令】写游戏/程序/软件默认产出一台能装的 APK——她本来就跑在手机上。 */
+                    + "【默认产出 = APK】主人说「写一个游戏/程序/软件」而没有特别指明形式时，默认就是安卓 APK："
+                    + "devkit_new_project 建工程 → 写 Java（android.* / java.*）→ devkit_build_apk 真编出可安装的 APK → "
+                    + "要装的话 devkit_install_apk 拉起安装；不要默认给网页版/HTML/电脑程序，除非主人明确要别的形式。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + devCap;
             /**
              * 【1.1.20 加·Office 文档生成能力】主人截图里问「能制作 pdf 和 ppt 吗」，
@@ -11155,6 +11188,19 @@ public class LocalChatActivity extends Activity {
                     + "子 Agent 干活时主人能在卡片里实时展开看它的每一步；它们收工回来，你要用只读工具核一遍再收；"
                     + "子 Agent 不能再派子 Agent，主人停止时它们会一起停。派 1 个能干完的活就直接自己干，别为了派而派。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + subCap;
+            /**
+             * 【2026-12-31 加·主人令「定时任务/闹钟权限/定时手势/定时脚本」】
+             * 工具 schedule_task/list_tasks/cancel_task 挂在注册表里，这里教「能干什么、三种类型怎么选」。
+             */
+            String alarmCap = "定时任务（schedule_task / list_tasks / cancel_task）：到点**自动执行**，三类——"
+                    + "① remind：到点提醒；界面活着会自动把 text 当主人消息发进会话开跑（=到点自动干活）。"
+                    + "② gestures：定时手势，到点经无障碍自动替主人点/滑/打字（steps 步骤数组，t 可选 "
+                    + "tap/swipe/text/back/home/wait；签到、定期收菜、定时点按钮这类）。"
+                    + "③ script：定时脚本，到点真跑一条 shell 命令（走 run_command 同一条路，App 沙箱 uid），结果发通知。"
+                    + "repeat_min 每隔 N 分钟循环（到点自动排下一轮）。"
+                    + "「闹钟和提醒」权限没给时工具会自己打开系统设置页请主人开；重启后任务自动重排不丢。"
+                    + "主人说「明早八点叫我」「每天帮我签个到」「到点帮我点一下」这类话，就用 schedule_task 排上。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + alarmCap;
             /* 【1.1.78 加·手动检索说明】自动注入已删，翻已压缩原文改模型自己调 retrieve_old。 */
             String retrieveCap = "翻更早对话的原文（手动检索）：本会话已经被压缩成记录的那部分，"
                     + "需要原文细节时用 retrieve_old(query, want?) 自己查——query 写要找的人名/文件名/原话关键词（越具体命中越准），"
@@ -12737,6 +12783,9 @@ public class LocalChatActivity extends Activity {
 reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccessAndWait));
         /* 【1.1.10 加】时间 / 天气 / 精确位置（get_location 授权走 askLocationAccess 弹窗） */
         reg.addAll(com.xiaoyu.agent.mobile.life.LifeTools.tools(this, this::askLocationAccessAndWait));
+        /* 【2026-12-31 加·屏幕操作（ui_*）+ 定时任务（提醒/定时手势/定时脚本）】 */
+        reg.addAll(com.xiaoyu.agent.mobile.tools.UiOpTools.tools(this));
+        reg.addAll(com.xiaoyu.agent.mobile.tools.AlarmTools.tools(this));
         /**
          * 【应用盘点】list_apps / open_app / create_home_shortcut（写法对齐 LifeTools）。
          * 桌面快捷方式靠系统确认框 + 回执广播，普通权限不能静默移动/隐藏已有桌面图标——
@@ -16358,7 +16407,16 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
                         (android.media.projection.MediaProjectionManager)
                                 getSystemService(MEDIA_PROJECTION_SERVICE);
                 if (mpm == null) { failPendingCapture("这台手机没有截屏授权界面"); return; }
-                Intent consent = mpm.createScreenCaptureIntent();
+                /* 【2026-12-31 加·主人令「默认看整个屏幕」】34+ 用 createConfigForDefaultDisplay
+                 * 锁死镜像整个默认屏：系统授权框不再出现「只分享单个应用」的选项
+                 * （Android 15 上单应用是候选，不锁死就可能选成单应用——小鱼就只看得到自己）。 */
+                Intent consent;
+                if (android.os.Build.VERSION.SDK_INT >= 34) {
+                    consent = mpm.createScreenCaptureIntent(
+                            android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay());
+                } else {
+                    consent = mpm.createScreenCaptureIntent();
+                }
                 startActivityForResult(consent, REQ_PROJECTION);
             } catch (Throwable e) {
                 failPendingCapture("系统截屏框拉不起来：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
@@ -16396,11 +16454,20 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
                     (android.media.projection.MediaProjectionManager)
                             getSystemService(MEDIA_PROJECTION_SERVICE);
             if (mpm == null) { failPendingCapture("这台手机没有截屏服务"); return; }
+            /* 【2026-12-31 修·顺序反了】主人真机实测：建会话稳定报
+             * "Media projections require a foreground service of type
+             * ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION"。
+             * Android 14 硬规矩：getMediaProjection 之前必须已有挂上前台的
+             * mediaProjection 服务——原代码先建会话再 begin()，顺序正好反了。
+             * 现在：先 begin → 等服务真挂上前台（最多 3 秒）→ 再建会话。 */
+            com.xiaoyu.agent.mobile.net.ScreenCaptureService.begin(this);
+            if (!com.xiaoyu.agent.mobile.net.ScreenCaptureService.awaitForegroundStarted(3000)) {
+                com.xiaoyu.agent.mobile.net.ScreenCaptureService.end(this);
+                failPendingCapture("前台服务没挂上（Android 14 要求先有 mediaProjection 前台服务才能建投影会话）——再试一次通常能过");
+                return;
+            }
             android.media.projection.MediaProjection proj = mpm.getMediaProjection(RESULT_OK, data);
             if (proj == null) { failPendingCapture("系统没给出截屏授权"); return; }
-
-            /* 先挂服务壳再建显示面（顺序不能反，14 上反了会被回收） */
-            com.xiaoyu.agent.mobile.net.ScreenCaptureService.begin(this);
 
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
             int w = dm.widthPixels, h = dm.heightPixels, dpi = dm.densityDpi;

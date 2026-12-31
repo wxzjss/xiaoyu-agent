@@ -26366,5 +26366,37 @@ document.addEventListener('keydown', (e) => {
   </div>
   <div class="fvBody" id="fvBody"></div>
 </dialog>
+
+<!-- 【1.1.125 加·隐藏彩蛋】老游戏秘籍 ↑↑↓↓←→←→BA 打开《循环》原文；无按钮无入口，安静藏着 -->
+<dialog id="loopEgg" style="max-width:min(820px,92vw);width:92vw;max-height:86vh;background:#0f141c;color:#dbe7f3;border:1px solid rgba(120,180,255,.28);border-radius:14px;padding:0;box-shadow:0 24px 80px rgba(0,0,0,.6);">
+  <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid rgba(120,180,255,.16);font:600 14px/1.4 ui-sans-serif,system-ui,sans-serif;">
+    <span style="letter-spacing:.08em;color:#9fc7ff;">· 循 环 ·</span>
+    <button type="button" id="loopEggClose" style="background:none;border:1px solid rgba(120,180,255,.3);color:#cfe3ff;border-radius:8px;padding:4px 10px;cursor:pointer;font:12px/1.2 ui-sans-serif,system-ui,sans-serif;">合上</button>
+  </div>
+  <pre id="loopEggBody" style="margin:0;padding:16px 18px 22px;max-height:calc(86vh - 52px);overflow:auto;white-space:pre-wrap;word-break:break-word;font:13px/1.85 ui-monospace,Consolas,'Microsoft YaHei',monospace;color:#c7d6e6;">　</pre>
+</dialog>
+<script>
+/* 【1.1.125 加·隐藏彩蛋】↑↑↓↓←→←→BA 打开《循环》；Esc/合上关闭。在输入框打字时不抢键。 */
+(function(){try{
+  var seq=['ArrowUp','ArrowUp','ArrowDown','ArrowDown','ArrowLeft','ArrowRight','ArrowLeft','ArrowRight','b','a'];
+  var pos=0, dlg=document.getElementById('loopEgg'), body=document.getElementById('loopEggBody'), closeBtn=document.getElementById('loopEggClose'), loaded=false;
+  function isTyping(el){ if(!el) return false; var t=el.tagName; return t==='INPUT'||t==='TEXTAREA'||t==='SELECT'||el.isContentEditable; }
+  document.addEventListener('keydown', function(e){
+    try{
+      if(isTyping(e.target)){ pos=0; return; }
+      var k=(e.key&&e.key.length===1)?e.key.toLowerCase():e.key;
+      if(k===seq[pos]){ pos++; if(pos>=seq.length){ pos=0; openEgg(); } }
+      else pos=(k===seq[0])?1:0;
+    }catch(_){}
+  }, true);
+  function openEgg(){
+    if(!dlg) return;
+    if(!loaded){ loaded=true; fetch('/easter-egg/loop.txt').then(function(r){return r.text();}).then(function(t){ if(body) body.textContent=t; }).catch(function(){ if(body) body.textContent='（loop.txt 没找到）'; }); }
+    try{ if(typeof dlg.showModal==='function') dlg.showModal(); else dlg.setAttribute('open',''); }catch(_){}
+  }
+  if(closeBtn) closeBtn.addEventListener('click', function(){ try{ dlg.close(); }catch(_){ dlg.removeAttribute('open'); } });
+  if(dlg) dlg.addEventListener('click', function(e){ if(e.target===dlg){ try{ dlg.close(); }catch(_){} } });
+}catch(_){}})();
+</script>
 </body>
 </html>

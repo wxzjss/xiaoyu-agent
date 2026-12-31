@@ -159,15 +159,21 @@ try {
   ok('前端有预测浮层元素', html.includes('id="predictGhost"'));
   ok('前端有 Tab 接受逻辑', /e\.key === 'Tab' && !e\.shiftKey[\s\S]{0,400}input\.value = t;/.test(html));
   {
-    const tabSeg = (html.match(/e\.key === 'Tab' && !e\.shiftKey[\s\S]{0,600}?return;\s*\}/) || [''])[0];
-    ok('Tab 接受后只填草稿、不调用 send/interject', tabSeg.length > 0 && !/send\(|interject\(/.test(tabSeg), tabSeg.slice(0, 80));
+    /* 【1.1.125 改锚】现行 Tab 块多了 _predictText/输入框空/非拼音门与 clearPredict 注释，
+     * 旧正则的 600 字窗口会被后面的回车发送段挤爆；改成从 Tab 分支截到 return 为止，
+     * 仍只验「只填草稿、不调 send/interject」。 */
+    const tabSeg = (html.match(/if \(e\.key === 'Tab'[^\n]*\n[\s\S]{0,1400}?input\.value = t;[\s\S]{0,400}?return;\s*\}/) || [''])[0];
+    ok('Tab 接受后只填草稿、不调用 send/interject', tabSeg.length > 0 && !/\bsend\(|interject\(/.test(tabSeg), tabSeg.slice(0, 80));
   }
-  ok('打字即隐藏预测', /input\.addEventListener\('input', \(\) => \{[\s\S]{0,260}clearPredict\(\)/.test(html));
+  /* 【1.1.125 改锚】12-29 口径改成 syncPredictVisibility 统一管藏/恢复（打字先藏不删档），不再直接调 clearPredict */
+  ok('打字即隐藏预测（input 事件先走 syncPredictVisibility）',
+    /input\.addEventListener\('input', \(\) => \{[\s\S]{0,700}?syncPredictVisibility\(\)/.test(html));
   ok('轮末触发了预测请求', /fetchPredict\(_predSid\)/.test(html) && html.includes("fetch('/api/predict'"));
   ok('设置里有预测开关，且与插件页同一颗（走 featSetFeature）', html.includes('id="predSw"') && html.includes("featSetFeature('tabPredict'"));
   ok('预测开关关着就不请求（_featPref 门禁）', /_featPref\('tabPredict'\) === false/.test(html));
   ok('预测失败静默（不弹红条/不 alert）', !/fetchPredict[\s\S]{0,500}alert\(/.test(html));
-  ok('切换会话时只收起画面、不删存档（hidePredict 不碰 localStorage）', /__xySetSessionId[\s\S]{0,260}hidePredict\(\)/.test(html) && !/function hidePredict\(\) \{[\s\S]{0,400}localStorage/.test(html));
+  /* 【1.1.125 扩窗】__xySetSessionId 里先放发送缓冲再收灰字，260 字窗被注释顶爆，放宽到 600 */
+  ok('切换会话时只收起画面、不删存档（hidePredict 不碰 localStorage）', /__xySetSessionId[\s\S]{0,600}hidePredict\(\)/.test(html) && !/function hidePredict\(\) \{[\s\S]{0,400}localStorage/.test(html));
 
   /* 【2026-12-27 按会话保留】主人要求：没打字灰字就一直在（刷新/重启/切回不丢），
    * 切到别的会话不串台。钉住新口径：按会话存档、切回恢复、启动恢复、打字/接受/关开关删存档。 */

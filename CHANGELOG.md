@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.1.128（2026-12-31）
+
+双端同号 1.1.128（手机 versionCode 147）。
+
+- **模型页新增「sharellm聚合」预设**：`public/index.html` PROVIDERS 加 sharellm 条目（地址 https://sharellm.net/v1，match 认 sharellm.net/.cn，附常见模型建议）。
+- **Blender MCP 不再「连不上就说不行」**：新增 `src/blender-launch.mjs` 自动探测 Blender（环境变量 → 记住的路径 → 运行中进程 → PATH → 注册表 → Steam 游戏库 libraryfolders.vdf → Program Files\Blender Foundation），并 `ensureBlenderRunning()` 在 9876 没开时自动拉起 Blender 等端口开门（已在跑不重开、开着没开端口会教去 N 面板 Start MCP Server）；`src/mcp.mjs` 调 blender 工具撞连接失败时自动找+拉起后重试同一次调用，仍失败把「找到哪/卡在哪/下一步」写进结果给模型（普通没开 Blender 不再误报 fix-ticket）。
+- **门禁**：新增 `scripts/check-blender-autostart.mjs`（22 条，含两处注入红绿）；`check-blender-plugin` 30/0、`check-model-providers` 10/0、`check-model-page-isolation` 20/0。
+
 ## 1.1.127（2026-12-31）
 
 双端同号 1.1.127（手机 versionCode 146）。

@@ -23593,6 +23593,14 @@ const PROVIDERS = [
     hint: '地址带 /v1。支持开思考（reasoning_effort），但明文思考链时有时无；关思考写法会被拒，别选「关」。',
   },
   {
+    /* 【1.1.128 主人令】模型页增加「sharellm聚合」预设：ShareLLM 社区共享/聚合路由，
+     * OpenAI 兼容入口 https://sharellm.net/v1（sharellm.cn 同站；match 两个域名都认）。 */
+    key: 'sharellm', name: 'sharellm聚合', base: 'https://sharellm.net/v1',
+    match: /sharellm/i,
+    models: ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'kimi-k2.7-code', 'glm-5.3', 'gpt-6.2-sol', 'claude-opus-5'],
+    hint: '社区化聚合站：一个 key 走多家模型，免费/低价线路多；地址带 /v1（sharellm.net 或 sharellm.cn 都认）。',
+  },
+  {
     /* 【2026-12-25 晚·主人指定】A6 换新地址 https://api-a6api.asia/v1（旧 a6api666.top 继续能认，
        但不作为预设地址；之前误删成两条重复的，这次只留一条）。 */
     key: 'a6api', name: 'A6聚合', base: 'https://api-a6api.asia/v1',

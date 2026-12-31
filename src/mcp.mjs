@@ -450,30 +450,78 @@ export function toToolDefinition(serverId, t) {
   };
 }
 
+/** 把一次外部工具返回拼成可读文本（images 通道只标个数）。 */
+function mcpResultText(res) {
+  try {
+    const o = res && res.output;
+    if (typeof o === 'string') return o;
+    if (o && typeof o === 'object') return String(o.text || '') + (o.images ? ' [images:' + o.images.length + ']' : '');
+  } catch { /* ignore */ }
+  return '';
+}
+/** Blender MCP 的典型「Blender 没开/插件 server 没起」报错。 */
+function isBlenderConnFail(res) {
+  return /Could not connect to Blender|Connection refused|ECONNREFUSED|ECONNRESET|connect ECONN|localhost:9876|127\.0\.0\.1:9876/i.test(mcpResultText(res));
+}
+
 /** 调外部工具：连接不在就报清楚原因，不抛。 */
-async function callExternal(serverId, toolName, args) {
+async function callExternalOnce(serverId, toolName, args) {
   const client = LIVE.get(serverId);
   if (!client) {
     const st = SERVER_STATUS.get(serverId);
-    reportFixTicket({
-      source: 'mcp-call',
-      file: st && st.file ? st.file : join(config.dataDir, '.state', 'mcp.json'),
-      reason: '外部工具 server=' + serverId + ' 现在不可用（进程没起来或已退出）' + (st && st.error ? '；连接时报错：' + st.error : ''),
-      detail: '工具：' + toolName,
-    });
+    if (serverId !== 'blender') {
+      reportFixTicket({
+        source: 'mcp-call',
+        file: st && st.file ? st.file : join(config.dataDir, '.state', 'mcp.json'),
+        reason: '外部工具 server=' + serverId + ' 现在不可用（进程没起来或已退出）' + (st && st.error ? '；连接时报错：' + st.error : ''),
+        detail: '工具：' + toolName,
+      });
+    }
     return { ok: false, output: '外部工具 server=' + serverId + ' 现在不可用（进程没起来或已退出）。' + (st && st.error ? '连接时报错：' + st.error : '') };
   }
   try {
     return await client.callTool(toolName, args);
   } catch (e) {
     const errText = String((e && e.message) || e);
-    reportFixTicket({
-      source: 'mcp-call',
-      file: (SERVER_STATUS.get(serverId) || {}).file || join(config.dataDir, '.state', 'mcp.json'),
-      reason: '调用外部工具 server=' + serverId + ' 的 ' + toolName + ' 失败：' + errText,
-      detail: '参数键：' + Object.keys(args || {}).join(', '),
-    });
+    /* 【1.1.128】Blender 连不上大概率是 Blender 没开：不急着报工单，交给 callExternal 自动找+拉起。 */
+    if (!(serverId === 'blender' && isBlenderConnFail({ ok: false, output: errText }))) {
+      reportFixTicket({
+        source: 'mcp-call',
+        file: (SERVER_STATUS.get(serverId) || {}).file || join(config.dataDir, '.state', 'mcp.json'),
+        reason: '调用外部工具 server=' + serverId + ' 的 ' + toolName + ' 失败：' + errText,
+        detail: '参数键：' + Object.keys(args || {}).join(', '),
+      });
+    }
     return { ok: false, output: '调用外部工具失败：' + errText };
+  }
+}
+
+/**
+ * 【1.1.128 主人令·Blender MCP 不许「连不上就说不行」】
+ * 调 blender 工具撞上「Could not connect to Blender / 9876 连不上」时：
+ *   程序自动探测 Blender 可执行文件（运行中进程/注册表/Steam 库/Program Files/PATH）并拉起，
+ *   等 9876 端口开门后**把这次工具调用重试一次**；仍不行就把「找到了哪、卡在哪、下一步怎么做」
+ *   写进结果给模型看，而不是一句冷冰冰的连接失败。
+ */
+async function callExternal(serverId, toolName, args) {
+  const first = await callExternalOnce(serverId, toolName, args);
+  if (serverId !== 'blender' || !isBlenderConnFail(first)) return first;
+  try {
+    const bl = await import('./blender-launch.mjs');
+    const ens = await bl.ensureBlenderRunning({});
+    if (ens && ens.ok) {
+      await new Promise((r) => setTimeout(r, 800));
+      const second = await callExternalOnce(serverId, toolName, args);
+      if (!isBlenderConnFail(second)) return second;
+      const hint = bl.explainBlenderEnsure(ens);
+      const txt = mcpResultText(second) + '\n\n[程序自动处理·Blender] ' + hint;
+      return { ok: false, output: (second && second.output && typeof second.output === 'object') ? { ...second.output, text: txt } : txt };
+    }
+    const hint = bl.explainBlenderEnsure(ens);
+    const txt = mcpResultText(first) + '\n\n[程序自动处理·Blender] ' + hint;
+    return { ok: false, output: txt };
+  } catch (e) {
+    return first;
   }
 }
 

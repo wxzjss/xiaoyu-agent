@@ -205,11 +205,30 @@ export async function predictNext(session, opts = {}) {
   const timer = setTimeout(() => { try { ctl.abort(); } catch {} }, ms);
   try {
     const { chat } = await import('./llm.mjs');
-    const res = await chat({
-      messages,
-      sessionId: sid,
-      signal: ctl.signal,
-    });
+    let res = null;
+    try {
+      res = await chat({
+        messages,
+        sessionId: sid,
+        signal: ctl.signal,
+      });
+    } catch (e1) {
+      /* 【2026-12-31 加·预测不跟着会话的「关」一起死】会话档位选了「关」而该模型
+       * 不支持关思考（如 gpt-6.2-sol）时，主聊天会收到说人话的 400；预测这种
+       * 锦上添花的调用不该陪葬——降到「低」重试一次（low 是各家支持列表里
+       * 都有的档）。再失败就当没有建议，绝不给界面甩红条。 */
+      const msg1 = String(e1?.message ?? e1);
+      if (!/reasoning|effort|思考/i.test(msg1)) throw e1;
+      try {
+        console.warn('[predict] 会话档位不被上游认（' + msg1.slice(0, 120) + '），降到「低」重试一次');
+        res = await chat({
+          messages,
+          sessionId: sid,
+          signal: ctl.signal,
+          level: 'low',
+        });
+      } catch { throw e1; }
+    }
     /* 只要正文；content 空着就别拿思考链凑数（那是模型内心独白，不是建议） */
     const raw = res?.choices?.[0]?.message?.content ?? '';
     const text = cleanSuggestion(typeof raw === 'string' ? raw : '');

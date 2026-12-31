@@ -1,5 +1,18 @@
 # 变更记录
 
+## 1.1.130（2026-12-31）
+
+双端同号 1.1.130（手机 versionCode 149）。手机端本版无代码改动（随版真出包）。
+
+- **思考档位对齐官方（主人报 gpt-6.2-sol 不能关思考但菜单有「关」）**：
+  - `src/thinking.mjs` `KNOWN_MODEL_LEVELS` 补官方档位（检索日 2026-12-31）：gpt-6.2-sol/astra（low..max，无 off）、gpt-6.1-terra、gpt-6-luna（含 off）、GLM-5.3/5.4（low/high/max）、GLM-5.2（全档）、Kimi K3/K2.7-code（low/high/max）、MiniMax-M4/M3.1/M3、DeepSeek-V4（off/low/high/max）；菜单对这类模型自动藏掉必 400 的档。
+  - 新增**网关 400 学习**（learned caps）：llm.mjs 流式/非流式两条路径撞「档位值不被认」时解析上游原话里的支持列表（如 gpt-6.2-sol "use low, medium, high, xhigh or max"），按 主机/模型 存 `.state/thinking-caps.json`，优先级在官方表之上——任何网关撞一次 400 就自动对齐；「关」被拒的报错顺带列出上游支持档位。
+  - **预测不再陪葬**：`chat()` 支持 `level` 入参，`predictNext` 撞思考档位类错误时降到「低」重试一次——会话档位选了「关」而模型不支持时，Tab 预测照样出灰字。
+  - 新门禁 `scripts/check-thinking-caps.mjs`（24/0）；修对陈旧门禁 `check-thinking-levels`（minimal 已是真档位等 6 条旧锚，80/80）。
+- **调研文档**：`docs/思考档位支持一览-2026-12.md`（OpenAI/Claude/DeepSeek/GLM/Kimi/MiniMax/Qwen/Gemini 各家思考档位与来源）。
+- **子Agent 实时可见性实测**：新增临时探针实测（11/11）——后台 worker 干活期间「工具步（可展开看参数/输出）/她说的话/她的思考」全部实时到达卡片，不用等干完；链路本就通（1.1.124 起），本次以真接口回归钉死。
+- 门禁：thinking 家族全绿（caps 24、levels 80、off 78、display 28、peek、leak、predict-next 61/0、model-providers 10/0）。
+
 ## 1.1.129（2026-12-31）
 
 双端同号 1.1.129（手机 versionCode 148）。

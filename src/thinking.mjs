@@ -477,9 +477,119 @@ const KNOWN_MODEL_LEVELS = [
    * 所以不能只用 /^o[134](-|$)/（那会把 o4-mini 漏掉回落全档）；认 o1/o3/o4 前缀，
    * o1/o3/o4-mini 这几个号的档位官方就只有 low/medium/high（同上，宽前缀的误伤由降档链兜）。 */
   { re: /^o[134]/, levels: ['low', 'medium', 'high'] },
+  /* 【2026-12-31 补·官方 models 页 + deployment-checklist 复核（检索日 2026-12-31）】
+   * gpt-6.2 家族：官方页 Reasoning 一栏只有 low/medium/high/xhigh/max，
+   * deployment-checklist 原话 "GPT-6.2 Astra and GPT-6.2 Sol do not [support none]"；
+   * 本应用 Chat Completions 实测上游 400 原话：gpt-6.2-sol
+   * "does not support reasoning effort \"none\"; use low, medium, high, xhigh or max"
+   * （sharellm.net，2026-12-31 14:34）——主人踩的正是这一格：菜单里有「关」，
+   * 选了必 400。gpt-6.1-terra / gpt-6-luna 官方页则明列 none，给全档含 off。 */
+  { re: /^gpt-6\.2-(sol|astra)(-|$)/, levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  { re: /^gpt-6\.1-terra(-|$)/, levels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  { re: /^gpt-6-luna(-|$)/, levels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  /* 【2026-12-31 补·腾讯云《深度思考》文档（intl.cloud.tencent.com/zh/document/product/1300/80637，
+   * cloud.tencent.com.cn/document/api/647/131208）+ 千问平台思考模式页，检索日 2026-12-31】
+   * 各家官方档位（openai 方言网关转发同样适用；zai/qwen/deepseek 方言走 fieldsForLevel
+   * 的开关字段，本表只决定菜单列哪几档）：
+   * · GLM-5.4 / 5.3 / 5.3-Flash / 5.3-FlashX：仅 low/high/max，其余取值报错，思考不可关；
+   *   GLM-5.2 全档（none/minimal=放弃思考，low/medium→high、xhigh→max 上游映射）；
+   * · Kimi K3 / K3.1 Pro（含 HighSpeed）：low/high/max；Kimi K2.7 Code：不支持
+   *   reasoning_effort（发了轻则被忽略重则 400，降档链兜底）；
+   * · MiniMax-M4 / M3.1-Flash：low..max，不支持 none（传入 400）；MiniMax-M3：强度
+   *   参数被忽略（adaptive，思考不可关）——给 effort 档只为把「关」藏掉；
+   * · DeepSeek V4 Pro / Flash（openai 方言网关）：none/low/high/max（无 medium）。 */
+  { re: /^glm-5\.[34](-|$)/, levels: ['low', 'high', 'max'] },
+  { re: /^glm-5\.2(-|$)/, levels: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  { re: /^kimi-k3(\.1)?(-pro)?(-highspeed)?(-|$)/, levels: ['low', 'high', 'max'] },
+  { re: /^kimi-k2\.7-code(-|$)/, levels: ['low', 'high', 'max'] },
+  { re: /^minimax-m4(-|$)/, levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  { re: /^minimax-m3(\.1-flash)?(-|$)/, levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  { re: /^deepseek-v4(\.1)?(-|$)/, levels: ['off', 'low', 'high', 'max'] },
 ];
 
 /** 模型名归一：小写、去掉 vendor 前缀（meta/xxxx、openai/xxxx），供已知表精确匹配用。 */
+/* ═══ 【2026-12-31 加·上游亲口教出来的档位（learned caps）】═══
+ *
+ * 网关对不认的档位回 400 时，原话里经常带着完整支持列表（例如
+ * gpt-6.2-sol: "does not support reasoning effort \"none\"; use low, medium,
+ * high, xhigh or max"）。这是比任何文档都准的一手事实 —— 当场解析、按
+ * 「主机/模型」稳定键存进 .state/thinking-caps.json；sessionLevelsFor 在
+ * 探测无果时优先用它。于是任何网关 × 任何模型，只要撞过一次 400，
+ * 下一次档位菜单就会把不支持的档（比如「关」）藏掉，主人选不到必炸的档。
+ *
+ * 优先级（sessionLevelsFor）：主人自配 thinkingLevels / 上游探测结果
+ * > learned（本网关实测）> KNOWN_MODEL_LEVELS（官方文档表）> 方言保底。
+ */
+const CAPS_FILE = join(config.dataDir, '.state', 'thinking-caps.json');
+const learnedCache = new Map();
+const EFFORT_TOKENS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+/** 从上游报错原话里解析出支持档位列表；认不出返回 null。 */
+export function parseSupportedEfforts(text) {
+  const t = String(text ?? '');
+  if (!t) return null;
+  const m = t.match(/use\s+((?:[a-z]+)(?:\s*,\s*[a-z]+)*(?:\s*,?\s*or\s+[a-z]+)?)/i)
+    || t.match(/supported[^:.\n]{0,40}:\s*([a-z]+(?:\s*,\s*[a-z]+)*)/i);
+  if (!m) return null;
+  const raw = m[1].split(/,|\s+or\s+/i).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const out = [];
+  for (const tok of raw) {
+    const lv = tok === 'none' ? 'off' : tok;
+    if (EFFORT_TOKENS.has(lv) && !out.includes(lv)) out.push(lv);
+  }
+  return out.length ? out : null;
+}
+
+function readCaps() {
+  try {
+    const j = JSON.parse(readFileSync(CAPS_FILE, 'utf8'));
+    return j && typeof j === 'object' ? j : {};
+  } catch { return {}; }
+}
+function writeCaps(data) {
+  const dir = join(config.dataDir, '.state');
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  writeFileAtomic(CAPS_FILE, JSON.stringify(data, null, 2));
+}
+
+/** 记住某个网关×模型真正支持的档位（内存 + 落盘，重启不丢）。 */
+export function learnModelLevels(ep, levels) {
+  const key = perModelKeyOf(ep);
+  const clean = Array.isArray(levels) ? levels.filter((l) => EFFORT_TOKENS.has(l)) : [];
+  if (!key || !clean.length) return null;
+  learnedCache.set(key, clean.slice());
+  try {
+    const cur = readCaps();
+    cur[key] = { levels: clean, at: new Date().toISOString() };
+    writeCaps(cur);
+  } catch { /* 落盘失败也留着内存版，本进程内照样生效 */ }
+  return clean.slice();
+}
+
+/** 读某个网关×模型学到的档位（内存缓存优先，其次读盘）。 */
+export function learnedModelLevels(ep) {
+  const key = perModelKeyOf(ep);
+  if (!key) return null;
+  const hit = learnedCache.get(key);
+  if (hit) return hit.slice();
+  const cur = readCaps();
+  const v = cur && cur[key];
+  const levels = v && Array.isArray(v.levels) ? v.levels.filter((l) => EFFORT_TOKENS.has(l)) : null;
+  if (levels && levels.length) { learnedCache.set(key, levels); return levels.slice(); }
+  return null;
+}
+
+/**
+ * 撞到「档位值不被认」的 400/422 时调：把上游列的支持档学下来。
+ * 返回学到的数组（认不出返回 null），调用方可把它拼进给主人看的报错里。
+ */
+export function learnFromUpstreamError(ep, status, text) {
+  if (status !== 400 && status !== 422) return null;
+  const levels = parseSupportedEfforts(text);
+  if (!levels) return null;
+  return learnModelLevels(ep, levels);
+}
+
 export function normalizedModelId(ep) {
   const raw = String(ep?.model ?? '').trim().toLowerCase();
   return raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
@@ -497,8 +607,7 @@ export function knownModelLevels(ep) {
 
 export function sessionLevelsFor(ep) {
   const format = thinkingFormatOf(ep);
-  const configured = ep?.thinkingLevels;
-  /* 【2026-11-22 回滚·主人要求「思考档位恢复多档可选」】
+  const configured = ep?.thinkingLevels;  /* 【2026-11-22 回滚·主人要求「思考档位恢复多档可选」】
    *
    * 上一版这里把「官方 deepseek 只认开关」的实测结论放大成了全局规则：
    * verified 只给 ['off']，再被下面的 `format === 'openai' || id === 'off'` 一卡，
@@ -517,8 +626,14 @@ export function sessionLevelsFor(ep) {
   const isOfficialDeepseek = format === 'deepseek' && hostOf(ep?.baseURL) === 'api.deepseek.com';
   /* 【2026-12-28】已知模型表垫在探测之后、方言保底之前：configured（自配或探测结果）
    * 有就用它；没有才查表（官方文档档位）；表里也没有才回到 deepseek 官方特例 /
-   * 方言保底。探测拿到真结果会经 configured 进来盖过本表，不会用旧情报压新事实。 */
-  const fallback = isOfficialDeepseek ? ['off'] : knownModelLevels(ep);
+   * 方言保底。探测拿到真结果会经 configured 进来盖过本表，不会用旧情报压新事实。
+   * 【2026-12-31 再加一层·上游 400 亲口教的（learned）】网关把「这个模型到底认哪些档」
+   * 写进 400 原话时（例：gpt-6.2-sol "does not support reasoning effort \"none\";
+   * use low, medium, high, xhigh or max"），当场解析存进 .state/thinking-caps.json，
+   * 下次画菜单就用它——比任何文档都准的一手事实，优先于官方表（它描述的是
+   * 主人正在用的这家网关，而不是官方直连）。 */
+  const fallback = learnedModelLevels(ep) ?? knownModelLevels(ep)
+    ?? (isOfficialDeepseek ? ['off'] : null);
   const supported = Array.isArray(configured) ? configured : fallback;
   if (supported) {
     return LEVELS.filter(({ id }) => id === 'auto' || supported.includes(id));

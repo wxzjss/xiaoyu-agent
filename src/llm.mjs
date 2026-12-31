@@ -1,7 +1,7 @@
 // OpenAI-compatible chat client with streaming (SSE) support.
 // 端点 / key / 模型名都从 models.mjs 取：界面里能换，.env 只是其中一套。
 import { activeEndpoint } from './models.mjs';
-import { levelFor, resolveLevel, withEffort, isThinkingUnsupported, isEffortValueRejected, EFFORT_ORDER_PUBLIC, contextOverflowSize } from './thinking.mjs';
+import { levelFor, resolveLevel, withEffort, isThinkingUnsupported, isEffortValueRejected, EFFORT_ORDER_PUBLIC, contextOverflowSize, learnFromUpstreamError } from './thinking.mjs';
 import { compressHistory, noteRealTokens } from './compress.mjs';
 import { endpointFor } from './models.mjs';
 import { getOverride, setOverride } from './session-overrides.mjs';
@@ -1129,6 +1129,11 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
      * 注意绝不退到 off —— 那是主人明确关掉的语义，不能偷偷打开。
      */
     if (isEffortValueRejected(r.status, lastText)) {
+      /* 【2026-12-31 加·上游亲口教的档位当场记住】400 原话里常带完整支持列表
+       * （"use low, medium, high, xhigh or max"），解析存盘后档位菜单下次就藏掉
+       * 不支持的档（比如 gpt-6.2-sol 的「关」）。 */
+      let __learned = null;
+      try { __learned = learnFromUpstreamError(ep, r.status, lastText); } catch { /* 学习失败不影响降档 */ }
       const i = EFFORT_ORDER_PUBLIC.indexOf(level);
       const lower = i > 0 ? EFFORT_ORDER_PUBLIC[i - 1] : null;
       if (lower) {
@@ -1161,6 +1166,7 @@ export async function* streamChat({ messages, tools, signal, temperature, sessio
         if (r.status === 400 || r.status === 422) noteBadRequest(r.status, payload, ep);
         throw new Error('LLM HTTP ' + r.status + ': 这个接入点不接受「关思考」，'
           + '但也不会偷偷打开它。换个不思考的模型，或者在模型设置里把思考强度改成「低」。'
+          + (__learned && __learned.length ? '上游支持的档位：' + __learned.join(' / ') + '。' : '')
           + '（上游原话：' + humanErrorOfUpstream(r.status, lastText).text + '）');
       }
       if (level) { level = null; continue; }
@@ -1782,7 +1788,7 @@ function normalizeNonStream(j, protocol) {
  * 现在跟 streamChat 一致：显式给的 model → 会话里切过的 → 全局默认。
  * 摘要调用（compress.mjs）就是靠这个把当前会话的模型带进来的。
  */
-export async function chat({ messages, tools, signal, sessionId = '', model }) {
+export async function chat({ messages, tools, signal, sessionId = '', model, level: forcedLevel }) {
   const _ovEp = endpointForForSession(sessionId) ?? activeEndpoint();
   const ep = epForModelArg(model, _ovEp);
   /* 【#775】非流式口同步走同一套协议转换（摘要/探活都经这里）：
@@ -1837,7 +1843,9 @@ export async function chat({ messages, tools, signal, sessionId = '', model }) {
   // 不传就当没有会话级覆盖，退回全局档位。
   const ov2 = sessionId ? getOverride(sessionId) : {};
   // 同上：传整个接入点，档位才能按这家的方言翻译（稳定键也要地址+模型名）
-  const effort = resolveLevel(ov2.level || levelFor(ep), { hasTools: Boolean(tools?.length) });
+  // 【2026-12-31 加·level 入参】调用方可显式指定档位（如预测降级到 low），
+  // 优先于会话覆盖——预测这种锦上添花的调用不该跟着会话的「关」一起 400。
+  const effort = resolveLevel(forcedLevel || ov2.level || levelFor(ep), { hasTools: Boolean(tools?.length) });
   let lastStatus = 0;
   let lastText = '';
   let level = effort;
@@ -1861,6 +1869,9 @@ export async function chat({ messages, tools, signal, sessionId = '', model }) {
     /* 【2026-11-17 同主路径】档位值不被认就降一档（xhigh 在官方 OpenAI 会 400）。
      * 这里是非流式那条路（摘要生成 / 测连通），逻辑保持一致。 */
     if (isEffortValueRejected(res.status, lastText)) {
+      /* 【2026-12-31 同主路径·上游亲口教的档位当场记住】 */
+      let __learned2 = null;
+      try { __learned2 = learnFromUpstreamError(ep, res.status, lastText); } catch { /* 学习失败不影响降档 */ }
       const i = EFFORT_ORDER_PUBLIC.indexOf(level);
       const lower = i > 0 ? EFFORT_ORDER_PUBLIC[i - 1] : null;
       if (lower) { console.warn('[llm] 网关不认档位「' + level + '」，降一档重试：' + lower); level = lower; continue; }
@@ -1869,6 +1880,7 @@ export async function chat({ messages, tools, signal, sessionId = '', model }) {
         console.warn('[llm] chat 路径：网关不接受「关思考」，不退化。');
         noteUpstreamError(res.status, lastText, ep);
         throw new Error('LLM HTTP ' + res.status + ': 这个接入点不接受「关思考」，但也不会偷偷打开它。'
+          + (__learned2 && __learned2.length ? '上游支持的档位：' + __learned2.join(' / ') + '。' : '')
           + '（上游原话：' + humanErrorOfUpstream(res.status, lastText).text + '）');
       }
       if (level) { level = null; continue; }

@@ -29,10 +29,11 @@ const agentSrc = fs.readFileSync(path.join(root, 'src', 'llm.mjs'), 'utf8');
 
 const mod = await import('../src/thinking.mjs');
 
-// ── ① 七档（2026-11-17 加回「自动」） ──────────────────────
+// ── ① 八档（2026-11-17 加回「自动」；2026-12-29 加回真档 minimal——Meta Muse /
+//        gpt-5 家族官方就是 minimal..max，KNOWN_MODEL_LEVELS 依赖它） ──────────
 const ids = mod.LEVELS.map((l) => l.id);
-t.ok('档位正好七个', mod.LEVELS.length === 7, ids.join(','));
-t.ok('就是 默认/关/低/中/高/超高/最高', ids.join(',') === 'auto,off,low,medium,high,xhigh,max', ids.join(','));
+t.ok('档位正好八个', mod.LEVELS.length === 8, ids.join(','));
+t.ok('就是 默认/关/最小/低/中/高/超高/最高', ids.join(',') === 'auto,off,minimal,low,medium,high,xhigh,max', ids.join(','));
 /* 默认档排第一位：界面按数组顺序画选项，最上面最顺手 */
 t.ok('默认档排第一个', ids[0] === 'auto', ids[0]);
 /* 【2026-12-26 主人改】「自动」改名「默认」（语义=按模型上游自带档位）；新会话默认「低」 */
@@ -50,10 +51,11 @@ t.ok('官方实测的 DeepSeek 接入点只提供自动和关', sessionIds(deepS
  * 把「官方 deepseek 固定强度」的实测结论放大到所有中转站，结果就是主人的
  * 选择权被没收 —— 界面上只剩一个「自动」。
  *
- * 现在的规矩：没探测到就**全档放出去试**，不认的档网关会报错，主人自己切回来。
- * 官方 api.deepseek.com 仍然只给 auto,off（那条实测是准的，见上一条）。 */
-t.ok('中转站同名模型能力未知时，全档放出去试（不再只剩自动）',
-  sessionIds({ ...deepSeek, baseURL: 'https://example.invalid/v1' }) === 'auto,off,low,medium,high,xhigh,max',
+ * 现在的规矩：没探测到就按 2026-12-28 收窄口径给保守集 off/low/medium/high/xhigh
+ * （minimal 只有 Meta/gpt-5 家族认、max 只有 Muse/gpt-5.6/Claude 认——都不进未知保底，
+ * 免得把假档列给表外模型）。官方 api.deepseek.com 仍然只给 auto,off（那条实测是准的）。 */
+t.ok('中转站同名模型能力未知时给保守集（含 off，不含 minimal/max 假档）',
+  sessionIds({ ...deepSeek, baseURL: 'https://example.invalid/v1' }) === 'auto,off,low,medium,high,xhigh',
   sessionIds({ ...deepSeek, baseURL: 'https://example.invalid/v1' }));
 t.ok('明确声明可以覆盖已知能力，即使声明没有手动档', sessionIds({ ...deepSeek, thinkingLevels: [] }) === 'auto');
 t.ok('仅显示声明过的有效档，按界面顺序去重',
@@ -72,7 +74,7 @@ t.ok('模型自己声明了强度档就照它显示（不再被砍成只剩开�
 const CASES = [
   ['auto', 'auto'], ['off', 'off'], ['low', 'low'], ['medium', 'medium'],
   ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max'],
-  ['minimal', 'low'],
+  ['minimal', 'minimal'], /* 【2026-12-29 起 minimal 是真档位（gpt-5/Muse 官方值），不再折算 */
   ['on', 'auto'], ['', 'low'], ['胡说八道', 'low'],
 ];
 for (const [input, want] of CASES) {
@@ -129,8 +131,8 @@ for (const lv of ['low', 'medium', 'high', 'xhigh', 'max']) {
 
 // ── ⑥ 降档链把新档排进强度梯度 ────────────────────────────────
 const order = src.match(/const EFFORT_ORDER = \[([^\]]+)\]/)?.[1] || '';
-t.ok('EFFORT_ORDER 是 low→medium→high→xhigh→max',
-  order.replace(/[\s']/g, '') === 'low,medium,high,xhigh,max', order.trim());
+t.ok('EFFORT_ORDER 是 minimal→low→medium→high→xhigh→max',
+  order.replace(/[\s']/g, '') === 'minimal,low,medium,high,xhigh,max', order.trim());
 
 // ── ⑦ 前端兜底表跟后端一致 ────────────────────────────────────
 const fb = html.slice(html.indexOf('const FALLBACK_LEVELS'), html.indexOf('const FALLBACK_LEVELS') + 800);
@@ -152,9 +154,12 @@ t.ok('key 错不该被当成档位问题', mod.isEffortValueRejected(400, 'inval
 t.ok('5xx 不该被当成档位问题', mod.isEffortValueRejected(500, 'unsupported reasoning effort') === false);
 t.ok('llm.mjs 主路径会降一档', /isEffortValueRejected\(r\.status, lastText\)/.test(agentSrc));
 
-// ── ⑩ 删掉的档位不许在源码里复活（minimal/on 仍是非法档位） ──────
-t.ok('thinking.mjs 里没有 minimal/on 的档位定义',
-  !/id:\s*'(minimal|on)'/.test(src));
+// ── ⑩ 删掉的档位不许在源码里复活（'on' 仍是非法档位；minimal 自 2026-12-29
+//        起是真档位——Meta Muse / gpt-5 家族官方值，KNOWN_MODEL_LEVELS 在用） ──
+t.ok('thinking.mjs 里没有 on 的档位定义（minimal 已是真档，允许存在）',
+  !/id:\s*'on'/.test(src));
+t.ok('KNOWN_MODEL_LEVELS 的 minimal 档是发给真认它的家族（muse/gpt-5）',
+  /muse-.*'minimal'|gpt-5.*'minimal'|'minimal'/.test(src) && /muse-wonder-1\\\.0/.test(src));
 
 /* 【2026-12-27 主人要求「切换模型时自动测、隐藏不支持的」】
  * 三处接线都要在：服务端两条接口带 activeLevels、前端顶栏补探和模型面板

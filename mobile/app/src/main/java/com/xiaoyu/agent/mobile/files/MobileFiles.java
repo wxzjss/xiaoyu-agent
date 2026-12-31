@@ -454,9 +454,12 @@ public final class MobileFiles {
                 return com.xiaoyu.agent.mobile.net.ToolRegistry.define("download_file",
                         "把网上的一个文件下载到手机上（不限大小，流式落盘）。"
                                 + "不传 path 就存到 下载/小鱼Agent/（有所有文件权限时）或文件区的 downloads/；"
-                                + "也可以传具体保存路径。下完告诉主人存哪了，他要用 send_file 发过去。",
+                                + "也可以传具体保存路径。只认 http/https **直链**——B 站、抖音这类带签名防盗链的"
+                                + "页面链接解析不了（那是电脑版命令行工具 yt-dlp 的活），别假装能下。"
+                                + "下完告诉主人存哪了；下载的图片会自动挂进聊天给主人看，"
+                                + "视频/音乐做完媒体扫描主人能在相册里直接播。",
                         com.xiaoyu.agent.mobile.net.ToolRegistry.props(
-                                "url", com.xiaoyu.agent.mobile.net.ToolRegistry.str("文件的 http/https 地址"),
+                                "url", com.xiaoyu.agent.mobile.net.ToolRegistry.str("文件的 http/https 直链"),
                                 "path", com.xiaoyu.agent.mobile.net.ToolRegistry.str(
                                         "可选：保存路径（绝对路径或文件区相对路径）")),
                         "url");

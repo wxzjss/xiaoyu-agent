@@ -4673,6 +4673,52 @@ public class LocalChatActivity extends Activity {
      * @param msgIndex 这条消息在 {@code activeSession.messages} 里的下标；
      *                 流式过程中的临时气泡、错误提示传 -1（它们不在历史里，不能删也不能重生成）。
      */
+    /**
+     * 【2026-12-31 加·链接可点开】主人报：她发的链接在手机上点不了，得复制到浏览器才能开。
+     * 桌面端气泡是 HTML（浏览器自己处理 &lt;a&gt;），手机端这里是 TextView —— 补齐同一体验：
+     *   · Linkify 探测正文里的网址，探测在**副本**上做，再把探到的 URLSpan 合并回
+     *     ChatMd.render 的原 span（直接对原文 addLinks 会把加粗等 markdown span 冲掉）；
+     *   · 已有可点 span 整段覆盖的同一段（markdown 链接 [字](网址)）不重复挂；
+     *   · 只放行 http/https（别的 scheme 一律不挂，防 intent 花活）；
+     *   · 挂上后 setMovementMethod(LinkMovementMethod)，点网址直接开浏览器；
+     *     没探到链接的气泡完全不动 —— 不影响 SelTextView 的选字与滚动让行。
+     */
+    private void applyChatLinks(TextView tv) {
+        try {
+            CharSequence cs = tv.getText();
+            if (cs == null || cs.length() < 5) return;
+            android.text.SpannableString probe = android.text.SpannableString.valueOf(cs);
+            if (!android.text.util.Linkify.addLinks(probe, android.text.util.Linkify.WEB_URLS)) return;
+            android.text.style.URLSpan[] found = probe.getSpans(0, probe.length(), android.text.style.URLSpan.class);
+            if (found == null || found.length == 0) return;
+            android.text.Spannable sp;
+            if (cs instanceof android.text.Spannable) {
+                sp = (android.text.Spannable) cs;
+            } else {
+                sp = new android.text.SpannableStringBuilder(cs);
+                tv.setText(sp);
+            }
+            int added = 0;
+            for (android.text.style.URLSpan u : found) {
+                int st = probe.getSpanStart(u), en = probe.getSpanEnd(u);
+                if (st < 0 || en <= st) continue;
+                String url = u.getURL();
+                if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) continue;
+                boolean covered = false;
+                for (android.text.style.ClickableSpan e0
+                        : sp.getSpans(st, en, android.text.style.ClickableSpan.class)) {
+                    if (sp.getSpanStart(e0) <= st && sp.getSpanEnd(e0) >= en) { covered = true; break; }
+                }
+                if (covered) continue;
+                sp.setSpan(new android.text.style.URLSpan(url), st, en, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                added++;
+            }
+            if (added > 0) tv.setText(sp);
+            tv.setMovementMethod(android.text.method.LinkMovementMethod.getInstance());
+            tv.setHighlightColor(0x337788ff);
+        } catch (Throwable ignored) { /* 链接点不开是小事，绝不能连累正文渲染 */ }
+    }
+
     private TextView addBubble(String role, String content, int msgIndex) {
         return addBubble(role, content, msgIndex, false);
     }
@@ -4724,6 +4770,8 @@ public class LocalChatActivity extends Activity {
         TextView b = new SelTextView(this);
         /* 【1.1.10 加】助手消息把 `**字**` 渲染成真加粗（以前原样打出星号）；用户/错误气泡不动 */
         b.setText(me || err ? content : ChatMd.render(content));
+        /* 【2026-12-31 加·链接可点开】正文里的网址自动变可点（点一下开浏览器） */
+        applyChatLinks(b);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         b.setTextColor(me ? 0xFFffffff : (err ? Ui.ERR_TEXT : Ui.TEXT));
         b.setLineSpacing(Ui.dp(this, 3), 1f);
@@ -6098,13 +6146,14 @@ public class LocalChatActivity extends Activity {
         bp2.topMargin = Ui.dp(this, 8);
         card.addView(baseField, bp2);
 
-        final EditText keyField = Ui.input(this, "API 密钥", true);
+        /* 【2026-12-31 改·密钥不外显】会话覆盖面板那把也掩码；预填的 keyOverride 只显示圆点 */
+        final EditText keyField = Ui.secretInput(this, "API 密钥", true);
         keyField.setText(target.keyOverride == null ? "" : target.keyOverride);
         keyField.setSelectAllOnFocus(true);
         LinearLayout.LayoutParams kp2 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         kp2.topMargin = Ui.dp(this, 8);
-        card.addView(keyField, kp2);
+        card.addView(Ui.secretRow(this, keyField), kp2);
         /* 【1.1.106 加·拉一下（会话面板）】跟设置页同一套：表单填了只问这一把；
          * 留空回落本会话解析出的地址对应的第一把已存 Key（本组优先、语言组其次），不合并。
          * 这张卡不在滚动区里，列表套一段固定高滚动区，拉到才显形。 */
@@ -7340,14 +7389,16 @@ public class LocalChatActivity extends Activity {
 
         final EditText eBase = Ui.input(this, "https://api.deepseek.com/v1", true);
         eBase.setText(sp.getString(K_BASE, DEFAULT_BASE));
-        final EditText eKey = Ui.input(this, "sk-…", true);
+        /* 【2026-12-31 改·密钥不外显】三把密钥（全局聊天/生图/会话覆盖）全部改掩码输入，
+         * 预填的已存密钥只显示圆点，要看点「显示」。桌面端同口径（type="password"）。 */
+        final EditText eKey = Ui.secretInput(this, "sk-…", true);
         eKey.setText(sp.getString(K_KEY, ""));
         final EditText eModel = Ui.input(this, DEFAULT_MODEL, true);
         eModel.setText(sp.getString(K_MODEL, DEFAULT_MODEL));
         /* 【2026-12-23 加·生图模型】地址和密钥留空就用上面聊天那组，只填模型名也能用 */
         final EditText eImgBase = Ui.input(this, "留空同上面的接口地址", true);
         eImgBase.setText(sp.getString(K_IMG_BASE, ""));
-        final EditText eImgKey = Ui.input(this, "留空同上面的密钥", true);
+        final EditText eImgKey = Ui.secretInput(this, "留空同上面的密钥", true);
         eImgKey.setText(sp.getString(K_IMG_KEY, ""));
         final EditText eImgModel = Ui.input(this, "如 gpt-image-1 / doubao-seedream-3-0-t2i-250415", true);
         eImgModel.setText(sp.getString(K_IMG_MODEL, ""));
@@ -7390,7 +7441,7 @@ public class LocalChatActivity extends Activity {
         chatPanel.addView(label("接口地址（OpenAI 兼容，一般到 /v1 为止）"));
         chatPanel.addView(eBase);
         chatPanel.addView(label("密钥"));
-        chatPanel.addView(eKey);
+        chatPanel.addView(Ui.secretRow(this, eKey));
         /* 【#775】协议与备用协议（全局默认那份设置；按会话的覆盖在协议解析 protocolFor(Session) 处）。
          * 做成「点一下循环切换」的行，不用系统 Spinner（样式跟整页不一致）。 */
         final String[] protoOptions = {"chat", "responses", "messages"};
@@ -7641,7 +7692,7 @@ public class LocalChatActivity extends Activity {
         imgPanel.addView(label("生图接口地址（留空同语言模型的接口地址）"));
         imgPanel.addView(eImgBase);
         imgPanel.addView(label("生图密钥（留空同语言模型的密钥）"));
-        imgPanel.addView(eImgKey);
+        imgPanel.addView(Ui.secretRow(this, eImgKey));
         /* 【1.1.106 加·拉一下（生图页）】同一套：先生图自己的密钥、再回落语言密钥，
          * 两把都只认地址对得上的那一把，一次只问一把，绝不合并。 */
         final TextView imgPullStatus = Ui.text(this, "", 12.5f, Ui.DIM, false);
@@ -11083,8 +11134,27 @@ public class LocalChatActivity extends Activity {
                     + "结束时必须用正文主动向主人汇报——做了什么、结果怎么样、文件存哪了/发到哪儿了。"
                     + "简明扼要、说人话，用一条完整消息说清楚，别用 [[气泡]] 拆成一串短气泡；"
                     + "如果中途失败了或者只做成了一部分，也要如实说清楚卡在哪、还差什么，别装没这回事。"
-                    + "不能只调用工具却一句话不说，也不能用「知道了/好的/收到」这种裸回执收尾。";
+                    + "不能只调用工具却一句话不说，也不能用「知道了/好的/收到」这种裸回执收尾。"
+                    /* 【2026-12-31 对齐桌面 1.1.126·四段收尾】主人令：四段只写有内容的小节。 */
+                    + "干完活的收尾按【结论】【动了什么】【怎么验的】【还剩什么】四段来："
+                    + "只写有内容的小节——没改文件就整节不写【动了什么】、没验就整节不写【怎么验的】、"
+                    + "没剩就整节不写【还剩什么】，绝不写「没改/没验/没有」这种空壳小节凑格式；"
+                    + "日常闲聊/陪聊不用这格式，自然说话就好。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + reportCap;
+            /**
+             * 【2026-12-31 加·子 Agent 使用指引】spawn_agents 的详细说明在工具描述里，
+             * 但「什么时候该派、怎么写任务才靠谱」光靠描述不够——主人问「会用子Agent吗」，
+             * 答案取决于模型有没有被教过。补一段手机版专属指引（对齐桌面 spawn_worker
+             * 描述的四要素口径 + #834 分批/超时语义 + 子卡实时可展开）。
+             */
+            String subCap = "子 Agent（spawn_agents）：一件活要同时推进几件互不相干的事、要批量读写很多文件、"
+                    + "或要翻很多页才能下结论时，派子 Agent 并行干——每批最多 3 个同时跑，超出的自动分批接着跑、"
+                    + "不会丢任务（单次最多 24 个）。每个子 Agent 有自己的上下文，只把结论交回来，"
+                    + "中间过程不占你的上下文。派活把四要素写全：要它做什么、什么算做成了、在哪儿干（哪个目录/文件）、"
+                    + "不许碰什么；任务之间必须互相独立，有先后依赖的分开两次调用。"
+                    + "子 Agent 干活时主人能在卡片里实时展开看它的每一步；它们收工回来，你要用只读工具核一遍再收；"
+                    + "子 Agent 不能再派子 Agent，主人停止时它们会一起停。派 1 个能干完的活就直接自己干，别为了派而派。";
+            systemContext += (systemContext.isEmpty() ? "" : "\n\n") + subCap;
             /* 【1.1.78 加·手动检索说明】自动注入已删，翻已压缩原文改模型自己调 retrieve_old。 */
             String retrieveCap = "翻更早对话的原文（手动检索）：本会话已经被压缩成记录的那部分，"
                     + "需要原文细节时用 retrieve_old(query, want?) 自己查——query 写要找的人名/文件名/原话关键词（越具体命中越准），"
@@ -12655,13 +12725,16 @@ public class LocalChatActivity extends Activity {
         /* 联网：web_search / fetch_url —— 这个永远有，不依赖任何运行时状态 */
         reg.add(com.xiaoyu.agent.mobile.net.NetTools.searchTool());
         reg.add(com.xiaoyu.agent.mobile.net.NetTools.fetchTool());
-        /* 文件区：list / read / write / delete / send */
+        /* 文件区：list / read / write / delete / send
+         * 【2026-12-31 加】download_file 套 wrapDownloadFile：MediaScanner + 图片直挂聊天。
+         * 注意 download_file 只有一份（MobileFiles 定义），这里只包装不改名——
+         * 同名双工具会让模型看到重复 schema、注册表 find 还会互相遮蔽。 */
         for (com.xiaoyu.agent.mobile.net.ToolRegistry.Tool t
                 : com.xiaoyu.agent.mobile.files.MobileFiles.tools(this, this::askAllFilesAccessAndWait)) {
-            reg.add("send_file".equals(t.name()) ? wrapSendFile(t) : t);
+            reg.add("send_file".equals(t.name()) ? wrapSendFile(t)
+                    : "download_file".equals(t.name()) ? wrapDownloadFile(t, producedImages, liveTurn) : t);
         }
-        /* 【1.1.10 加】看视频 / HLS 下载：video_info / video_sheet / video_frame / video_probe / download_hls */
-        reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccessAndWait));
+reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFilesAccessAndWait));
         /* 【1.1.10 加】时间 / 天气 / 精确位置（get_location 授权走 askLocationAccess 弹窗） */
         reg.addAll(com.xiaoyu.agent.mobile.life.LifeTools.tools(this, this::askLocationAccessAndWait));
         /**
@@ -12974,6 +13047,67 @@ public class LocalChatActivity extends Activity {
      * 现在注册表不认名字，只好在这里显式包一层 —— 也顺便把「什么算成功」写清楚：
      * 只要不是以「失败」开头，就真弹面板。
      */
+    /**
+     * 【2026-12-31 加·download_file 包装】MobileFiles.download_file 下完只回路径，这里补三件事：
+     *   ① MediaScanner 扫描 —— 相册/播放器/文件管理立刻能看见，不用等系统慢慢扫；
+     *   ② 图片再挂一份进聊天（imagesDir + producedImages + 会话工作目录镜像），
+     *      回复里写文件名就像生图一样显示在气泡里（同 ImageGenTool 的出图通路）；
+     *   ③ 视频补一句去相册播放的指引。
+     * 委托原工具执行；保存路径从回执文本取（MobileFiles.download 首行固定「下载好了：<绝对路径>（…）」）。
+     *包装失败绝不连累下载本身（Throwable 兜底，原回执原样返回）。
+     */
+    private com.xiaoyu.agent.mobile.net.ToolRegistry.Tool wrapDownloadFile(
+            final com.xiaoyu.agent.mobile.net.ToolRegistry.Tool inner,
+            final java.util.List<String> producedImages, final Turn liveTurn) {
+        return new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {
+            @Override
+            public String name() {
+                return inner.name();
+            }
+
+            @Override
+            public org.json.JSONObject definition() {
+                return inner.definition();
+            }
+
+            @Override
+            public String run(org.json.JSONObject args) throws Exception {
+                String result = inner.run(args);
+                try {
+                    if (result != null && result.startsWith("下载好了：")) {
+                        java.util.regex.Matcher m = java.util.regex.Pattern
+                                .compile("下载好了：([^（\\r\\n]+)（").matcher(result);
+                        File saved = m.find() ? new File(m.group(1).trim()) : null;
+                        if (saved != null && saved.isFile()) {
+                            try {
+                                android.media.MediaScannerConnection.scanFile(LocalChatActivity.this,
+                                        new String[]{saved.getAbsolutePath()}, null, null);
+                            } catch (Throwable ignored) {}
+                            String lower = saved.getName().toLowerCase(java.util.Locale.US);
+                            boolean isImg = lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                                    || lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".gif");
+                            boolean isVideo = lower.endsWith(".mp4") || lower.endsWith(".mkv")
+                                    || lower.endsWith(".webm") || lower.endsWith(".m4v");
+                            if (isImg) {
+                                File img = new File(imagesDir(), saved.getName());
+                                java.nio.file.Files.copy(saved.toPath(), img.toPath(),
+                                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                                if (producedImages != null) producedImages.add(saved.getName());
+                                mirrorImageToWorkDir(activeSession == null ? "" : activeSession.id, saved.getName());
+                                result += "\n这是图片：已经挂进聊天，回复里直接写文件名 " + saved.getName()
+                                        + " 主人就能看到（跟生图同一条显示通路），不用再 send_file。";
+                            } else if (isVideo) {
+                                result += "\n视频已做媒体扫描，主人在相册/文件管理里就能直接播放；"
+                                        + "要看内容可以用 video_sheet 抽帧看图版。";
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) { /* 包装失败不连累下载本身 */ }
+                return result;
+            }
+        };
+    }
+
     private com.xiaoyu.agent.mobile.net.ToolRegistry.Tool wrapSendFile(
             final com.xiaoyu.agent.mobile.net.ToolRegistry.Tool inner) {
         return new com.xiaoyu.agent.mobile.net.ToolRegistry.Tool() {

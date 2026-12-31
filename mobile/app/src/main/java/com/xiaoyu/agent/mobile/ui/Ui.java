@@ -346,6 +346,55 @@ public final class Ui {
     }
 
     /**
+     * 【2026-12-31 加·密钥不外显】密钥输入框：密码掩码 + 「显示/隐藏」切换。
+     *
+     * 主人报：手机版 API 密钥是外显的 —— 明文躺在输入框里，旁边人瞟一眼就看到。
+     * 桌面端一直是 &lt;input type="password"&gt;（保存后清空不回显），手机版补齐同一口径：
+     *   · 输入框一律密码掩码（TYPE_TEXT_VARIATION_PASSWORD），预填的已存密钥也只显示圆点；
+     *   · 配 {@link #secretRow} 的「显示/隐藏」按钮，主人要看时点一下才露出；
+     *   · 切 inputType 会重置 typeface，secretRow 里切换后补回等宽。
+     *
+     * @return 掩码好的 EditText；挂面板时用 {@link #secretRow} 的返回行，别直接 addView 它。
+     */
+    public static EditText secretInput(Context c, String hint, boolean mono) {
+        EditText e = input(c, hint, mono);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        return e;
+    }
+
+    /**
+     * 掩码输入框的「显示 / 隐藏」切换行：横向布局（输入框占满 + 按钮在右）。
+     * 切换时保住光标位置并把等宽字体补回去（setInputType 会重置 typeface）。
+     */
+    public static LinearLayout secretRow(final Context c, final EditText e) {
+        LinearLayout row = new LinearLayout(c);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(e, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final Button eye = button(c, "显示", false);
+        eye.setOnClickListener(v -> {
+            boolean hidden = (e.getInputType() & InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0;
+            int sel = e.getSelectionEnd();
+            if (hidden) {
+                e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                eye.setText("隐藏");
+            } else {
+                e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                eye.setText("显示");
+            }
+            e.setTypeface(Typeface.MONOSPACE);
+            if (sel >= 0 && sel <= e.getText().length()) e.setSelection(sel);
+        });
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp.leftMargin = dp(c, 8);
+        row.addView(eye, bp);
+        return row;
+    }
+
+    /**
      * 勾选框，自带主题染色。
      *
      * 【0.9.54·深色】`new CheckBox(this)` 出来的是**系统原生样式**：那个小方块和勾

@@ -1195,6 +1195,13 @@ export function buildMerged(snap) {
       }
       /* ① 我得被答过，才谈得上「已答完」 */
       if (lastU < 0 || lastA <= lastU) return false;
+      /* 【1.1.128 修·发消息后上一条工具/回复被裁没】末尾那条回答若是上一轮的（时间早于本轮
+       * live 开工），不能算「本条 pending 已答完」——否则 trimTurnsForLive 会按旧规则把上一轮
+       * 正文连同工具调用卡整段裁掉，等新 live 一接管就看着像「上一条工具调用消失」。
+       * ts 缺失/无 live 时不启用该闸，老行为不变。 */
+      const _liveStartedAt = Number(snap.live && snap.live.startedAt) || 0;
+      const _lastATs = Number(t[lastA] && t[lastA].ts) || 0;
+      if (_liveStartedAt > 0 && _lastATs > 0 && _lastATs < _liveStartedAt - 1500) return false;
       /* ② 末尾那条 user 得是本轮这句（跟某条 pending 对得上） */
       const _uTxt = _pendingNorm(t[lastU] && t[lastU].text);
       if (!_uTxt) return false;

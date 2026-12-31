@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.1.129（2026-12-31）
+
+双端同号 1.1.129（手机 versionCode 148）。
+
+- **相邻图片横排换行**：`src-ui/LogView.jsx` 新增 `groupImageRows` 把连续的图片 file 条目并成 `.imgFlow` 行（`public/index.html` 加 `#log > .imgFlow` flex-wrap 样式，宽同消息列 884，排满一行再换行；夹着消息/工具/别的文件就断开）。
+- **修复读图后切备用协议 HTTP 400 停轮（鹈鹕骑鱼干一会就停）**：`src/api-protocol.mjs` 的 `toResponsesInput`/`toMessagesPayload` 补内容块转换——① responses：`text→input_text`（助手 `output_text`）、`image_url→input_image`；② messages(Anthropic)：`text→text`、图片 data URL→`image base64`/http→`image url`。read_file 读 SVG/图片返回多模态数组后，主协议 chat 失败切 responses 时不再因 `Invalid value: 'text'` 400。
+- **修复发消息后上一轮工具/回复被裁没**：`src-ui/items.js` 的 pendingLanded 判定加时间新鲜度闸（历史末尾回答早于本轮 live 开工 → 不算本条 pending 已答完 → 不触发 trimTurnsForLive 裁上一轮）。
+- **门禁**：新增 `scripts/check-img-flow-protocol.mjs`（15 条）；`check-api-protocol` 62 项全过。
+
 ## 1.1.128（2026-12-31）
 
 双端同号 1.1.128（手机 versionCode 147）。

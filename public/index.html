@@ -880,6 +880,17 @@
       margin-right: auto;
       flex: 0 0 auto;
     }
+    /* 【1.1.128 主人令】相邻图片横排：排满一行再换行；跟气泡列左缘对齐，宽度同消息列上限 884 */
+    #log > .imgFlow {
+      display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px;
+      width: min(884px, calc(100vw - 32px));
+      margin-left: max(0px, calc(50% - 442px));
+      margin-right: auto;
+      flex: 0 0 auto;
+      box-sizing: border-box;
+    }
+    #log > .imgFlow > .fileCard { margin: 0; flex: 0 0 auto; max-width: 100%; }
+    #log > .imgFlow > .fileCard img.fthumb { max-width: min(260px, calc(100vw - 70px)); }
     #log > .teamBar, #log > .teamBar details.wcard, #log > .teamBar .teamTail {
       max-width: 100%; box-sizing: border-box;
     }

@@ -8645,6 +8645,9 @@
           if (lastU >= 0 && lastA >= 0) break;
         }
         if (lastU < 0 || lastA <= lastU) return false;
+        const _liveStartedAt = Number(snap.live && snap.live.startedAt) || 0;
+        const _lastATs = Number(t[lastA] && t[lastA].ts) || 0;
+        if (_liveStartedAt > 0 && _lastATs > 0 && _lastATs < _liveStartedAt - 1500) return false;
         const _uTxt = _pendingNorm(t[lastU] && t[lastU].text);
         if (!_uTxt) return false;
         const _pendList = Array.isArray(snap.pendingUser) ? snap.pendingUser : [];
@@ -11032,11 +11035,32 @@
     }
     return hoistTurnThinks(rows);
   }
+  function groupImageRows(rows) {
+    const isImg = (r) => r && r.type === "item" && r.it && r.it.kind === "file" && r.it.fkind === "image";
+    const out = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!isImg(r)) {
+        out.push(r);
+        continue;
+      }
+      const imgs = [r];
+      let j = i + 1;
+      while (j < rows.length && isImg(rows[j])) {
+        imgs.push(rows[j]);
+        j++;
+      }
+      if (imgs.length > 1) out.push({ type: "imgs", key: "imgs-" + r.key, items: imgs.map((x) => x.it) });
+      else out.push(r);
+      i = j - 1;
+    }
+    return out;
+  }
   function LogView() {
     (0, import_react17.useSyncExternalStore)(subscribe, getVersion, getVersion);
     const snap = getSnapshot();
     const merged = (0, import_react17.useMemo)(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart, snap.archTurns, snap.compressing]);
-    const rows = (0, import_react17.useMemo)(() => toRows(merged.items), [merged]);
+    const rows = (0, import_react17.useMemo)(() => groupImageRows(toRows(merged.items)), [merged]);
     const __renderT0 = (0, import_react17.useRef)(0);
     if (typeof performance !== "undefined" && performance.now) __renderT0.current = performance.now();
     (0, import_react17.useLayoutEffect)(() => {
@@ -11390,6 +11414,7 @@
   function renderRow(r, running, lastItem, sid) {
     {
       if (r.type === "day") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "daySep", role: "separator", children: r.label });
+      if (r.type === "imgs") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "imgFlow", children: r.items.map((it2) => /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(FileCard_default, { it: it2 }, it2.key)) });
       if (r.type === "group") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(ToolGroup, { items: r.items });
       const it = r.it;
       if (it.kind === "user") return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(UserBubble, { it });

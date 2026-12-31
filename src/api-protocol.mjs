@@ -90,6 +90,54 @@ const parseArgs = (a) => {
   try { const j = JSON.parse(String(a)); return (j && typeof j === 'object') ? j : {}; } catch { return {}; }
 };
 
+/**
+ * 【1.1.128 修·切 responses 后图片/文本内容块协议不认导致 400 停轮】
+ * 实测（鹈鹕骑鱼 14:03/14:09）：read_file 读图片返回 [{type:'text'},{type:'image_url'}]，
+ * chat 主协议失败切到 fallback=responses 后，内容块还是 chat 格式 type:'text'/'image_url'，
+ * 上游直接 400：Invalid value: 'text'. Supported values are: 'input_text','input_image',...
+ * 这里按目标协议转换内容块数组：responses 用 input_text/input_image（助手文本 output_text），
+ * messages(Anthropic) 用 text / image(base64 或 url)；纯字符串内容原样不动。
+ */
+function toResponsesContent(role, content) {
+  if (!Array.isArray(content)) return content;
+  const out = [];
+  const textType = role === 'assistant' ? 'output_text' : 'input_text';
+  for (const p of content) {
+    if (typeof p === 'string') { if (p) out.push({ type: textType, text: p }); continue; }
+    if (!p || typeof p !== 'object') continue;
+    const t = String(p.type || '');
+    if (t === 'text' || t === 'input_text' || t === 'output_text') {
+      out.push({ type: textType, text: String(p.text ?? '') });
+    } else if (t === 'image_url' || t === 'input_image') {
+      const u = typeof p.image_url === 'object' && p.image_url ? p.image_url.url : (typeof p.image_url === 'string' ? p.image_url : p.url);
+      if (u) out.push({ type: 'input_image', image_url: String(u) });
+    } else {
+      out.push(p);
+    }
+  }
+  return out.length ? out : content;
+}
+function toMessagesContent(content) {
+  if (!Array.isArray(content)) return content;
+  const out = [];
+  for (const p of content) {
+    if (typeof p === 'string') { if (p) out.push({ type: 'text', text: p }); continue; }
+    if (!p || typeof p !== 'object') continue;
+    const t = String(p.type || '');
+    if (t === 'text' || t === 'input_text') {
+      out.push({ type: 'text', text: String(p.text ?? '') });
+    } else if (t === 'image_url' || t === 'input_image') {
+      const u = String(typeof p.image_url === 'object' && p.image_url ? p.image_url.url : (typeof p.image_url === 'string' ? p.image_url : p.url || ''));
+      const m = u.match(/^data:([^;,]+);base64,(.+)$/i);
+      if (m) out.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } });
+      else if (/^https?:\/\//i.test(u)) out.push({ type: 'image', source: { type: 'url', url: u } });
+    } else {
+      out.push(p);
+    }
+  }
+  return out.length ? out : content;
+}
+
 /** OpenAI 工具定义 → Responses 扁平形态（无 function 包裹层）。 */
 export function toResponsesTools(tools) {
   return (tools || []).map((t) => {
@@ -133,7 +181,7 @@ export function toResponsesInput(messages) {
       }
       continue;
     }
-    out.push({ role, content: m.content });
+    out.push({ role, content: toResponsesContent(role, m.content) });
   }
   return out;
 }
@@ -170,7 +218,7 @@ export function toMessagesPayload(messages) {
       out.push({ role: 'assistant', content: blocks });
       continue;
     }
-    out.push({ role: m.role, content: m.content });
+    out.push({ role: m.role, content: toMessagesContent(m.content) });
   }
   return { system: sys.join('\n') || undefined, messages: out };
 }

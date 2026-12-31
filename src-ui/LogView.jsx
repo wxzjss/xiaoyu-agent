@@ -264,6 +264,27 @@ function toRows(items) {
 }
 
 /**
+ * 【1.1.128 主人令】相邻的图片卡横向排，一行排不下再自动换行。
+ * 纯显示分组：把连续的「图片 file 条目」并成一行（imgs），由 .imgFlow 的 flex-wrap 排版；
+ * 中间夹着消息/工具/文字/别类文件就断开，各排各的。只动行分组，不改条目与 key。
+ */
+function groupImageRows(rows) {
+  const isImg = (r) => r && r.type === 'item' && r.it && r.it.kind === 'file' && r.it.fkind === 'image';
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!isImg(r)) { out.push(r); continue; }
+    const imgs = [r];
+    let j = i + 1;
+    while (j < rows.length && isImg(rows[j])) { imgs.push(rows[j]); j++; }
+    if (imgs.length > 1) out.push({ type: 'imgs', key: 'imgs-' + r.key, items: imgs.map((x) => x.it) });
+    else out.push(r);
+    i = j - 1;
+  }
+  return out;
+}
+
+/**
  * 对话区本体。
  *
  * 整个 #log 的内容只由这个组件画 —— 屏幕 = f(turns, liveItems)，
@@ -276,7 +297,7 @@ export default function LogView() {
    * 不带这一项 unlockSegment 的 bump 只会 bump version、buildMerged 的 useMemo 不重算，
    * 存档气泡永远画不出来。 */
   const merged = useMemo(() => buildMerged(snap), [snap.sid, snap.turns, snap.live, snap.pendingUser, snap.notes, snap.windowStart, snap.archTurns, snap.compressing]);
-  const rows = useMemo(() => toRows(merged.items), [merged]);
+  const rows = useMemo(() => groupImageRows(toRows(merged.items)), [merged]);
   /**
    * 【2026-11-28 加·帧耗时打点（FR-06 / B1-4 前端一半）】
    *
@@ -891,6 +912,8 @@ function renderRow(r, running, lastItem, sid) {
         /* 【2026-11-28 加·按天分隔】纯展示行，不可点、不进 keyed 状态。
            样式走主题变量（.daySep 见 index.html），暗底亮字/亮底暗字都跟着主题走。 */
         if (r.type === 'day') return <div className="daySep" role="separator">{r.label}</div>;
+        /* 【1.1.128】连续图片并排一行（横排到没位置自动换行） */
+        if (r.type === 'imgs') return <div className="imgFlow">{r.items.map((it) => <FileCard key={it.key} it={it} />)}</div>;
         if (r.type === 'group') return <ToolGroup items={r.items} />;
         const it = r.it;
         if (it.kind === 'user') return <UserBubble it={it} />;

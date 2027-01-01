@@ -1,5 +1,19 @@
 # 变更记录
 
+## 1.1.142（2027-01-01）
+
+双端同号 1.1.142（手机 versionCode 161）。
+
+- 双端重新打包（带 1.1.142 的电脑安装包与手机 APK），把 1.1.141 发布后才做的「40 份 WorkBuddy 专属技能清理」打进包里（1.1.141 的 APK/Setup 里还带着那 40 份 hidden 技能）。
+- 顺手修老探针 `check_ui162.py`：版本号断言不再写死 1.1.111/137，改成动态核对 `build.gradle` 与 `package.json` 同步 + `versionCode` 正整数。
+
+
+- **清理 40 份「只有 WorkBuddy 能用、小鱼用不了」的借用技能**（清单与硬依赖依据见 `skills/_wb-removed.md`）：
+  - 平台/云/市场专属 8 份：workbuddy-browser-use、workbuddy-computer-use、find-skills、mini-program-development、agent-proposal-pdf、geo-map-compliance-guard、buddy-image-processing、buddy-multimodal-generation；
+  - WorkBuddy 文档/办公插件栈 25 份：workbuddy-pdf / sheetagent / sheet-generation / pptx-skill / office-routing、xmind-skill、html-to-doc、format-extract-engine、tdoc-orchestrator、paper、doc-typeset、generate-fillable-contract-html + 本地通道专家 13 份（annual-report…work-report）；
+  - 连接器/CLI 7 份：github、libtv-blender-live-action、libtv-to-treatment、music-driven-product-ad、wecom-unified、tmeet-skill、dalan-ld-blender。
+  - 已从仓库 `skills/`、手机 APK `assets/skills/`、运行层 `data/code/skills/` 删除；`check-update-sources` 融合对账阈值 117→77、`check_ui841` 技能包阈值 300→250 同步更新。
+
 ## 1.1.141（2027-01-01）
 
 双端同号 1.1.141（手机 versionCode 160）。

@@ -2674,10 +2674,6 @@ public class LocalChatActivity extends Activity {
      * 主人想加东西，直接跟她说一句「记一下，以后 XX 要这么做」比填表快得多。
      */
     private void showSelfMade() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
@@ -2891,10 +2887,7 @@ public class LocalChatActivity extends Activity {
 
     /** 相册：系统文档选择器，只挑图片。选完压缩落地到 shots/。 */
     private void pickImage() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
+        /* 【2027-01-01 改·忙时放开】图只挂 pendingImages，不碰在途回合；轮末由 endLiveTurn 自动发 */
         Intent i = new Intent(Intent.ACTION_GET_CONTENT);
         i.setType("image/*");
         i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -2908,10 +2901,7 @@ public class LocalChatActivity extends Activity {
 
     /** 拍照：先查相机权限，再拉起系统相机写进我们自己的临时文件。 */
     private void takePhoto() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
+        /* 【2027-01-01 改·忙时放开】同相册，进 pendingImages 轮末自动发 */
         if (Build.VERSION.SDK_INT >= 23
                 && checkSelfPermission(android.Manifest.permission.CAMERA)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -6168,10 +6158,6 @@ public class LocalChatActivity extends Activity {
     }
 
     private void showSessionModel() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
         Session target = activeSession;
         /**
          * 【2026-12-23 改·会话可切「语言模型 / 生图模型」】
@@ -6362,7 +6348,7 @@ public class LocalChatActivity extends Activity {
 
     private void setSessionModel(Session target, String kind, String modelOverride,
                                  String baseOverride, String keyOverride) {
-        if (activeTurn != null || activeSession != target) return;
+        if (activeSession != target) return;
         String newKind = "image".equals(kind) ? "image" : "";
         String nb = baseOverride == null ? "" : baseOverride.trim();
         String nk = keyOverride == null ? "" : keyOverride.trim();
@@ -6442,7 +6428,7 @@ public class LocalChatActivity extends Activity {
             row.setOnClickListener(v -> {
                 closeSheet();
                 thinkingSheetRepaint = null;
-                if (activeTurn != null || activeSession != sess) return;
+                if (activeSession != sess) return;
                 sess.thinking = index == 0 ? ThinkingLevel.DEFAULT : optsNow[index - 1];
                 save();
                 updateHeader();
@@ -6461,7 +6447,7 @@ public class LocalChatActivity extends Activity {
          * 守卫跟 closeSheet 时清的引用对得上就不再重画（关了就别拿旧面板盖回来）。 */
         Runnable[] self = new Runnable[1];
         self[0] = () -> {
-            if (isFinishing() || isDestroyed() || activeTurn != null) return;
+            if (isFinishing() || isDestroyed()) return;
             if (activeSession != sess) return;
             closeSheet();
             thinkingSheetRepaint = null;
@@ -6502,7 +6488,6 @@ public class LocalChatActivity extends Activity {
      * 动态表：官方 deepseek-flash 只有 关；其它端点先按上游报的列、没报就全档保底。
      */
     private void showDefaultThinkingSheet() {
-        if (activeTurn != null) return;
         String base = sp.getString(K_BASE, DEFAULT_BASE);
         String model = defaultModel();
         String apiKey = sp.getString(K_KEY, "").trim();
@@ -6558,7 +6543,7 @@ public class LocalChatActivity extends Activity {
          * 就重开一次拿新档位表（守卫同上：关了就别拿旧面板盖回来）。 */
         Runnable[] self = new Runnable[1];
         self[0] = () -> {
-            if (isFinishing() || isDestroyed() || activeTurn != null) return;
+            if (isFinishing() || isDestroyed()) return;
             closeSheet();
             defaultThinkingRepaint = null;
             showDefaultThinkingSheet();
@@ -6697,7 +6682,7 @@ public class LocalChatActivity extends Activity {
      * 它不为空就说明这次的文件选择是为记忆框服务的。
      */
     private void pickMemoryFile(EditText note) {
-        if (activeTurn != null || textImportTarget != null) {
+        if (textImportTarget != null) {
             Toast.makeText(this, "请等当前操作结束后再导入", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -7470,7 +7455,6 @@ public class LocalChatActivity extends Activity {
     }
 
     private void showSettings() {
-        if (activeTurn != null) return;
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         int p = Ui.dp(this, 18);
@@ -8149,10 +8133,6 @@ public class LocalChatActivity extends Activity {
      * 否则新会话一进来框里是空的，主人会以为没设人设，其实正在用默认那条。
      */
     private void showPersonaSheet() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
         final Session target = activeSession;
 
         LinearLayout card = new LinearLayout(this);
@@ -8272,10 +8252,6 @@ public class LocalChatActivity extends Activity {
      * 以后版本更新内置人设也能跟着变）；否则原样存进 K_SYS。
      */
     private void showGlobalPersonaSheet() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(Ui.roundTop(Ui.PANEL, 18, this));
@@ -8375,10 +8351,6 @@ public class LocalChatActivity extends Activity {
      * 给一堆 rate/pitch 滑杆等于把调音台的活儿丢回给他。这里只给「选一档 + 试听」。
      */
     private void showVoiceSheet() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -9614,7 +9586,7 @@ public class LocalChatActivity extends Activity {
     }
 
     private void pickTextDocument() {
-        if (activeTurn != null || textImportTarget != null) {
+        if (textImportTarget != null) {
             Toast.makeText(this, "请等当前操作结束后再导入", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -9813,7 +9785,7 @@ public class LocalChatActivity extends Activity {
     }
 
     private void previewImportedText(Session target, String text) {
-        if (isFinishing() || isDestroyed() || target != activeSession || activeTurn != null) return;
+        if (isFinishing() || isDestroyed() || target != activeSession) return;
         int end = text.offsetByCodePoints(0, Math.min(600, text.codePointCount(0, text.length())));
 
         /**
@@ -9865,7 +9837,7 @@ public class LocalChatActivity extends Activity {
         insert.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
         insert.setOnClickListener(v -> {
             closeSheet();
-            if (target != activeSession || activeTurn != null) return;
+            if (target != activeSession) return;
             if (input.length() > 0) input.append("\n\n");
             input.append(text);
             input.setSelection(input.length());
@@ -11188,9 +11160,9 @@ public class LocalChatActivity extends Activity {
                     + "每次截屏都要过系统授权框、录屏图标常驻，这是安卓防偷看的设计，别想着静默看屏。"
                     /* 【2026-12-31 加·主人令「解决这个问题/定时手势」】看屏→读屏→动手→确认的操作链。 */
                     + "动手操作链（ui_* 工具，无障碍没开会如实拒绝并引导主人去开）："
-                    + "ui_screen_text 读整屏控件文字（带可点标记和中心坐标），ui_click_text 按文字点按钮/入口，"
+                    + "ui_screen_text 读整屏控件文字（带可点标记、中心坐标、bounds、clickable/scrollable、类名）；界面结构复杂、点不准时用 ui_dump_tree 看完整控件树（层级+bounds+id）；ui_click_text 按文字点按钮/入口（优先无障碍 ACTION_CLICK，父链找可点容器，不成才退坐标），"
                     + "ui_tap/ui_swipe 按真实像素坐标点/滑（截图是缩放过的，先 ui_screen_size 拿真实分辨率换算），"
-                    + "ui_type 往焦点输入框打字（发送要主人确认，不替主人发），ui_back/ui_home 全局键。"
+                    + "ui_type 往输入框打字（传 target 就先点中那个控件再输，微信搜索框这类更稳；发送要主人确认，不替主人发），ui_back/ui_home 全局键。"
                     + "帮主人玩游戏/操作别的 App 的循环就是：截屏看 → ui_screen_text/读屏确认 → ui_tap/ui_swipe 动手 → 再截屏确认结果。"
                     + "【截屏授权框只能在小鱼界面前台弹出】要跨 App 操作（开微信等）：先在小鱼前台调一次 screen_capture（把授权窗建好，auto/live 30 分钟内复用不再弹框），"
                     + "再 open_app/ui_* 切过去；已经切走再 trigger 截屏会被安卓拦并立刻返回失败——照它的提示请主人把我切回前台，别死等。"
@@ -12097,7 +12069,9 @@ public class LocalChatActivity extends Activity {
          * 真正会冲突的动作（切换会话 / 新建 / 删除）各自在入口里拦一句提示。
          */
         drawerBtn.setEnabled(true);
-        modelBtn.setEnabled(!busy);
+        /* 【2027-01-01 改·主人令「运行中不能点开的按钮都审一遍」】模型切换同思考档位：
+         * 本轮 url/body 在发送时已固化（new Turn 拍好），改会话 override 只影响下一句，不动在途请求 */
+        modelBtn.setEnabled(true);
         /* 【2027-01-01 改·主人报「干活过程中不能换思考档位」】随时可换：选择只写会话 override，下一句生效，不动在途请求 */
         thinkingBtn.setEnabled(true);
     }
@@ -16572,6 +16546,8 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
         /** 当前授权档（semi/auto/live），semi 截完即关。 */
         String mode = "";
         boolean callbackSet;
+        /** 【2027-01-01 加】注册到 MediaProjection 的回调（关窗时 unregisterCallback 用） */
+        android.media.projection.MediaProjection.Callback callback;
     }
 
     private volatile ScreenCap cap;
@@ -16642,6 +16618,7 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
         if (c == null) return;
         try { if (c.display != null) c.display.release(); } catch (Throwable ignored) {}
         try { if (c.reader != null) c.reader.close(); } catch (Throwable ignored) {}
+        try { if (c.callback != null && c.projection != null) c.projection.unregisterCallback(c.callback); } catch (Throwable ignored) {}
         try { if (c.projection != null) c.projection.stop(); } catch (Throwable ignored) {}
     }
 
@@ -16773,6 +16750,28 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
             int w = dm.widthPixels, h = dm.heightPixels, dpi = dm.densityDpi;
             if (w <= 0 || h <= 0) { w = 1080; h = 1920; dpi = 320; }
+
+            /* 旧窗先收（正常不会有：每次要新授权都是无窗或过期时；防御性收干净） */
+            if (cap != null) closeCaptureWindow();
+
+            final ScreenCap c = new ScreenCap();
+            c.projection = proj;
+            c.width = w; c.height = h; c.dpi = dpi;
+            c.mode = mode;
+            c.windowUntil = System.currentTimeMillis() + CAP_WINDOW_MS;
+            /* 【2027-01-01 修·Android 14+ 强制】媒体投屏必须在 createVirtualDisplay 之前
+             * registerCallback，否则系统必抛「Must register a callback before starting capture,
+             * to manage resources in response to MediaProjection states.」（手机小鱼在 auto/semi
+             * 两档必现、截屏彻底用不了）。回调存进 ScreenCap，关窗时 unregisterCallback 再 stop。 */
+            c.callback = new android.media.projection.MediaProjection.Callback() {
+                @Override public void onStop() {
+                    if (cap == c) closeCaptureWindow();
+                    com.xiaoyu.agent.mobile.net.ScreenCaptureService.invalidate();
+                }
+            };
+            proj.registerCallback(c.callback, ui);
+            c.callbackSet = true;
+
             android.media.ImageReader reader = android.media.ImageReader.newInstance(
                     w, h, android.graphics.PixelFormat.RGBA_8888, 2);
             android.hardware.display.VirtualDisplay vd = proj.createVirtualDisplay(
@@ -16780,33 +16779,15 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
                     reader.getSurface(), null, null);
             if (vd == null) {
                 try { reader.close(); } catch (Throwable ignored) {}
+                try { if (c.callback != null) proj.unregisterCallback(c.callback); } catch (Throwable ignored) {}
                 try { proj.stop(); } catch (Throwable ignored) {}
                 com.xiaoyu.agent.mobile.net.ScreenCaptureService.end(this);
                 failPendingCapture("投屏显示面建不起来（系统拒绝了）");
                 return;
             }
-
-            /* 旧窗先收（正常不会有：每次要新授权都是无窗或过期时；防御性收干净） */
-            if (cap != null) closeCaptureWindow();
-
-            ScreenCap c = new ScreenCap();
-            c.projection = proj;
             c.display = vd;
             c.reader = reader;
-            c.width = w; c.height = h; c.dpi = dpi;
-            c.mode = mode;
-            c.windowUntil = System.currentTimeMillis() + CAP_WINDOW_MS;
             cap = c;
-            /* 系统中途作废授权（旋转/切模式）时回调：关窗，下次自动重问 */
-            if (!c.callbackSet) {
-                c.callbackSet = true;
-                proj.registerCallback(new android.media.projection.MediaProjection.Callback() {
-                    @Override public void onStop() {
-                        if (cap == c) closeCaptureWindow();
-                        com.xiaoyu.agent.mobile.net.ScreenCaptureService.invalidate();
-                    }
-                }, ui);
-            }
 
             if ("semi".equals(mode)) {
                 /* 半自动：当场截一张 → 落盘回填 → 立刻关窗（授权用完即弃） */

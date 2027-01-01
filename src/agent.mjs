@@ -4,7 +4,7 @@ import { streamChat, modelNameForSession, hasSessionModel, stripThinkTags } from
 // 这里漏了 import 整整一周没暴露（标识符自检是 569320e 才加上的，
 // 而这次是它第一次指出它），因为走的是「调一次不存在的函数就抛」那条路，
 // 抛出来又被上层的 try 当「这轮压缩算了」吞掉了 —— 见下面 537 行那段注释。
-import { contextWindowOf } from './rates.mjs';
+import { contextWindowOf, windowIsKnown } from './rates.mjs';
 // activeEndpoint / endpointFor：连不上模型时报错要说清是哪个地址，得能拿到当前生效的那套参数。
 import { activeEndpoint, endpointFor } from './models.mjs';
 // getOverride：会话里临时切过模型的话，报错要报那一套的地址，不是全局默认那套。
@@ -16,13 +16,18 @@ import { drainSteps, drainTurns } from './inbox.mjs';
 // 得当场把图变成多模态 content 递给模型。只给路径她看不见图 —— 会去 read_file 读 PNG
 // 读成乱码，然后如实说「一片糊」。她没撒谎，是真的没看见。
 import { inflateHistory, readImageDataUrl, composeUserMessage } from './attach.mjs';
+/* 【2026-12-27 加】工具结果里的图（尤其 video_sheet 的 4 张图版 PNG）编码前先量一下：
+ * 单张超「窗口一半」的话 stripImages 会把它压成文字、模型根本看不见。
+ * 先缩一档（同 read_image 那套）再进上下文，别让她对着看不见的图反复调。 */
+import { shrinkImageForContext } from './borrowed-tools.mjs';
 import { slimRoundMessages, measureMessages } from './turn-slim.mjs';
 import { toolSchemas, enabledToolSchemas, runTool, setToolContext, beginOutbox, ctxNow } from './tools.mjs';
 /* 【2026-11-19 加】工具「正在跑」的账 —— 中途被杀时，续跑得知道自己调过什么 */
 import { beginTool } from './tool-journal.mjs';
-import { config } from './config.mjs';
+import { config, get } from './config.mjs';
 /* 瘦身暴涨时要把那一条落到 .state/slim-spike.log（打包版没有控制台） */
 import { appendFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { buildSystemPrompt, setToolLister, isNarratorSession } from './persona.mjs';
 import { narratorStylefix } from './narrator.mjs';
@@ -49,6 +54,10 @@ import { currentIdentity, retargetOwnerText, retargetOwnerWords } from './identi
 import { adminPromptBlock } from './admin-mode.mjs';
 // 办事模式：主智能体不自己动手，只派活/检查/验收/压上下文。
 import { taskOn, KEEP_TOOLS as TASK_KEEP_TOOLS } from './task-mode.mjs';
+/* 【2026-12-28 加·持续模式（从 Codex persistent mode 移植）】按会话开关，开着才拼规矩块。 */
+import { persistBlock } from './persist.mjs';
+/* 【2026-12-27 加·Claude Code 用户级记忆】~/.claude/CLAUDE.md（没有文件时是空串，零影响） */
+import { claudeMemoryBlock } from './claude-memory.mjs';
 import { plan as planToolLayers } from './harness/scheduler.mjs';
 /* 【2026-11-27 修·identifiers 抓到的真 bug】appendJournal 用了却没导入 —— 截断记账那条路会 ReferenceError。 */
 import { appendJournal } from './harness/journal.mjs';
@@ -66,14 +75,15 @@ import {
   executeBatch,
   createTurnMeter,
   noteCompaction,
-  checkRepeat,
-  noteToolResult,
-  noteUserMessage,
+  noteRepairSkipped,
   auditPrefix,
   roughSchemaTokens,
   classifyToolError,
+  connectHintFor,
+  missingPathHint,
   DEADLINES,
 } from './harness/index.mjs';
+import { workspaceFor } from './workspace.mjs';
 import {
   compressHistory, estimateTokens, noteRealTokens,
   compressBreakerOpen, noteCompressFailure, noteCompressSuccess, compressBreakerState,
@@ -83,13 +93,16 @@ import {
 import { lastSelfNote, saveSelfNote, selfCompressHint, makeSelfNoteGate, clearSelfNote } from './self-compress.mjs';
 /* 【2026-12-06 加】上下文实况：让她每轮都看得见「用了多少 / 窗口多大 / 压过几次」。
  * 这个模块只管**记账**和**拼文案**，绝不改历史、绝不发请求 —— 所以放在这里无所谓同步。 */
-import { noteUsage, realUsageOf, freshUsageOf, noteCompress, ctxLiveText, compressLogOf } from './ctx-live.mjs';
+import { noteUsage, realUsageOf, freshUsageOf, noteCompress, ctxLiveText, compressLogOf, batterySeg, readBatteryNow } from './ctx-live.mjs';
+/* 【2026-12-30 加·#786】GitHub 更新注记顺路投递：只取 update-check.mjs 排队的那一条，
+ * 本文件不发请求、不判版本。投递口径与下面既有 _sysNote 插入点完全一致（context+_sysNote）。 */
+import { takePendingUpdateNote } from './update-check.mjs';
 /* 这一轮的压缩水位（自动档按模型窗口算，主人也可以关掉/写死）。 */
 import { effectiveContextLimit } from './settings.mjs';
 // 【2026-11 全面重做压缩】内核：到线就动手，不再等我看见提示才想起来压。
 // 老的那套 `thinHistory`（trim-tools.mjs）不再用了 —— 它只在「这一轮的工具过程」里擦，
 // 历史里几百条旧工具结果碰都不碰，而后者才是大头。slimHistory 是它的超集。
-import { planTurnCompact, slimHistory, sweepDeadPointers, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages } from './compact-core.mjs';
+import { planTurnCompact, slimHistory, sweepDeadPointers, estTokens, buildRescueNote, CRITICAL_RATIO, stripImages, decideCompact } from './compact-core.mjs';
 import { currentSegId } from './folded.mjs';
 import { projectDocsBlock } from './harness/project-docs.mjs';
 // 清单：压缩记忆里要带「做到第几步」，所以得把清单读进来。
@@ -150,6 +163,26 @@ const TOOL_MAX_MS = DEADLINES.toolMaxMs;
  * 那句报平安（见下面 withTimeout 那段注释）。常量留着是因为 deadline.mjs 还导出它，
  * 检查脚本也在断言它的存在；哪天真要用（比如改成只写进日志）直接接上就行。 */
 const TOOL_NOTICE_MS = DEADLINES.toolNoticeMs;
+
+/**
+ * 【显式恢复表 · 关口组①】这张表只是**声明**，不接管任何判断：
+ * 八路续跑（截断/静默超时/断流/坏形状/429/插话/来信/敷衍）的计数键与上限
+ * 仍在各自原处逐字判断（trunc 读表、其余注释互指），以后改上限改表一处、
+ * 再同步对应判断行。各路逻辑一个字不动。
+ * drop 项：本批不接 recovery 总预算（createRecoveryPolicy 尚未接线，见
+ * harness/recovery.mjs 头注订正），仅声明现状——无计数硬上限，靠退避封顶 8s
+ * 与 config.maxRounds 收口。
+ */
+export const RECOVERY_TABLE = Object.freeze({
+  trunc: Object.freeze({ key: 'trunc', limit: 8, onExhaust: 'stop-continuation' }),
+  timeout: Object.freeze({ key: 'timeout', limit: 1, onExhaust: 'throw' }),
+  drop: Object.freeze({ key: 'drop', limit: null, onExhaust: 'retry-forever-capped-8s' }),
+  badshape: Object.freeze({ key: 'badshape', limit: 1, onExhaust: 'throw' }),
+  ratelimit429: Object.freeze({ key: '', limit: 3, onExhaust: 'handoff' }),
+  steer: Object.freeze({ key: 'steer', limit: null, onExhaust: 'continue-no-count' }),
+  mail: Object.freeze({ key: 'mail', limit: null, onExhaust: 'continue-no-count' }),
+  filler: Object.freeze({ key: 'filler', limit: 1, onExhaust: 'give-up' }),
+});
 
 /**
  * Some OpenAI-compatible gateways drop `system` messages entirely (verified against the
@@ -305,6 +338,54 @@ export function takeFreshToolCalls(list, sessionId, roundKey) {
 const CONTEXT_PREAMBLE = '下面是本次对话的设定与规则，从现在起一直有效，直到我明确要求更换。接下来才是我要说的话。';
 
 /**
+ * 【1.1.125 修·设定副本锚点身份判据（实测事故：队尾设定被当主人发言）】
+ *
+ * 旧写法只认 role=user + context + !summary + !_ws —— 把带 context:true 的程序注记
+ * （自动接续提示「别回我在」、量线提醒、汇报投递等）也当成了头部设定副本：
+ *   · 压缩把真正的设定锚点折掉后，下一轮 ws-diff / 补锚点分支找到的第一条
+ *     「context 且非摘要」其实是队尾那条自动接续提示 → 把它的正文整段覆盖成
+ *     22945 字的设定 → 模型最后看到一条 user 消息全是设定规则 → 回了「主人，小鱼在」。
+ *   · 历史里也留着好几条这种被挤到队尾的设定副本（会话 idx 6/10/12），每轮都被
+ *     当成主人刚说的话读一遍。
+ * 现在：① 正文必须以 CONTEXT_PREAMBLE 开头（程序注记不是）；② 只认头部框架区
+ * （第一条真对话消息之前：system / 摘要 / context 注记都算框架，设定副本只可能在这里）；
+ * ③ 被挤到非头部区的设定残骸由 stripMisplacedCtxSettings 清掉。
+ */
+export function isCtxSettingsMessage(m) {
+  return Boolean(m && m.role === 'user' && m.context && !m.summary && !m._ws
+    && typeof m.content === 'string' && m.content.trimStart().startsWith(CONTEXT_PREAMBLE));
+}
+function headZoneEnd(messages) {
+  let i = 0;
+  while (i < messages.length) {
+    const m = messages[i];
+    if (!m) { i++; continue; }
+    if (m.role === 'system') { i++; continue; }
+    if (m.context) { i++; continue; }
+    if (m.role === 'user' && (m.resumeNote || m._prelude || m._turnStartHint)) { i++; continue; }
+    break;
+  }
+  return i;
+}
+/** 头部框架区里真正的设定副本下标（不在头部区就返回 -1 —— 绝不把队尾注记当锚点）。 */
+export function findCtxAnchorIndex(messages) {
+  if (!Array.isArray(messages)) return -1;
+  const end = headZoneEnd(messages);
+  for (let i = 0; i < end; i++) if (isCtxSettingsMessage(messages[i])) return i;
+  return -1;
+}
+/** 清掉被挤到非头部区的设定副本残骸（旧 bug 留下、会被当主人发言的）；返回删掉条数。 */
+export function stripMisplacedCtxSettings(messages) {
+  if (!Array.isArray(messages)) return 0;
+  const end = headZoneEnd(messages);
+  let n = 0;
+  for (let i = messages.length - 1; i >= end; i--) {
+    if (isCtxSettingsMessage(messages[i])) { messages.splice(i, 1); n++; }
+  }
+  return n;
+}
+
+/**
  * The rules text, framed for delivery as a user-role context message.
  *
  * 为什么要把规则发两遍（system 一遍、user 一遍）：很多网关会悄悄丢掉 system，
@@ -352,6 +433,11 @@ export function planBlockedCalls(toolCalls, markOf) {
   });
   return out;
 }
+
+/* 【1.1.77】contextMessage 的分节暂存：整串照旧拼（门禁守着），同时把同一次
+ * 计算的各块原文按节存下（WeakMap 以 opts 估计数字为键不够稳，改单槽：contextMessage
+ * 只在每轮开头被调用一次，紧接着 refreshSystem 就取走——单槽足够且无串话面）。 */
+let _ctxSectionsStash = null;
 
 export function contextMessage(sessionId = 'default', opts = {}) {
   const rules = buildSystemPrompt({ sessionId, ...opts });
@@ -680,7 +766,169 @@ export function contextMessage(sessionId = 'default', opts = {}) {
     try { console.warn('[ctx-live] 实况块拼失败（不影响这一轮）：' + String((e && e.message) || e)); } catch {}
     _ctxLive = '';
   }
-  return [_head, _tail, _silent, _docs, _memT, _plan, _now, _ctxLive].filter(Boolean).join('\n\n');
+  /* 【2026-12-28 加·持续模式规矩块】没开就是空串（不影响任何既有缓存断言）；
+   * 开了才拼，放在【现在】之前（【现在】必须是最后一块，门禁 check-context-cache 守着）。 */
+  let _persist = '';
+  try { _persist = persistBlock(sessionId); } catch { _persist = ''; }
+  /* 【1.1.43 加·Claude Code 用户级记忆】~/.claude/CLAUDE.md：放在项目说明之后、记忆本之前。
+   * 没有文件时是空串（filter 滤掉），不影响既有上下文与缓存断言。 */
+  let _umem = '';
+  try { _umem = claudeMemoryBlock(); } catch { _umem = ''; }
+  /* 【1.1.77】同一次计算里把各块原文留给差分渲染（见 contextSections），
+   * 整串返回值一个字不变——门禁 check-context-cache 守的还是它。 */
+  _ctxSectionsStash = {
+    head: _head, tail: _tail, silent: _silent, docs: _docs,
+    umem: _umem, mem: _memT, plan: _plan, persist: _persist, now: _now, ctxlive: _ctxLive,
+  };
+  return [_head, _tail, _silent, _docs, _umem, _memT, _plan, _persist, _now, _ctxLive].filter(Boolean).join('\n\n');
+}
+
+/**
+ * 【1.1.77 · 世界状态分节（对标 Codex WorldStateSection）】
+ *
+ * contextMessage 上面那段整串拼接一字不动（门禁守着它逐字节稳定）；这里只是
+ * 按**同一顺序**把同样的块拆成分节表，供差分渲染用——每节带稳定 ID 与
+ * 放置策略（prefix=开头锚定节 / mergeable=可追加更新节），与 Codex 的
+ * WorldStateSection（ID + Snapshot + render_diff）同构。
+ *
+ * 为什么要拆：Codex 每步建 WorldState，变了才发差分、没变一字不发，历史
+ * 只追加不回写（context/world_state/mod.rs 的 render_diff）。小鱼原来每轮
+ * 把整串原地重写进 messages[1]，时钟/记忆/清单一变，整段前缀缓存全废。
+ * 差分渲染后：前缀节不变时整段前缀逐字节不动；易变节只在内容变化时于
+ * 队尾追加一小节（带取代头指明以最新一节为准），旧节由瘦身程序当压缩
+ * 素材处理——机制与 Codex「快照存 rollout、片段进历史」一致，小鱼的
+ * 快照从历史现推（扫 _ws 节取最近一节哈希），不另立第二份状态。
+ */
+export const WS_SECTIONS = [
+  { id: 'head', placement: 'prefix' },
+  { id: 'rules', placement: 'prefix' },
+  { id: 'silent', placement: 'prefix' },
+  { id: 'docs', placement: 'prefix' },
+  { id: 'umem', placement: 'mergeable' },
+  { id: 'mem', placement: 'mergeable' },
+  { id: 'plan', placement: 'mergeable' },
+  { id: 'persist', placement: 'mergeable' },
+  { id: 'now', placement: 'volatile' },
+  { id: 'ctxlive', placement: 'volatile' },
+];
+const WS_BY_ID = new Map(WS_SECTIONS.map((s) => [s.id, s]));
+
+/** 一节内容的稳定指纹（Codex WorldStateHash 同口径：sha1 十六进制，空节同理记空哈希）。 */
+export function wsHash(text) {
+  try {
+    return createHash('sha1').update('xy-ws-v1\0' + String(text || ''), 'utf8').digest('hex');
+  } catch { return 'h' + String(text || '').length; }
+}
+
+/**
+ * 取当前分节表：优先用 contextMessage 同一次计算的块暂存（refreshSystem 里
+ * 刚调过 contextMessage，正文逐字节同一份）；没有暂存（外部直接调用本函数）
+ * 就自己整串算一遍作兜底——旧锚点切分只在这里兜底用，正常路径不经它。
+ * 节划分（与 WS_SECTIONS 对齐）：head/tail→rules/silent/docs/umem/mem/plan/
+ * persist/now/ctxlive。tail 里焊着 _adm（管理员块，开关切换才变）——同属
+ * rules 节，管理员开关一拨指纹变化、原地刷新即可（小块，缓存代价天然小）。
+ */
+export function contextSections(sessionId = 'default', opts = {}) {
+  /* 先刷新暂存再取：单槽暂存只保证「同一次计算」同源，跨调用直接取会吃到
+   * 上次的旧块（清单节为此红过：先 contextMessage 再改 plan 再 contextSections
+   * 拿到空 plan）。contextMessage 是纯读盘拼接，多算一遍是毫秒级，正确性优先。 */
+  contextMessage(sessionId, opts);
+  const st = _ctxSectionsStash;
+  const mk = (id, text) => ({
+    id, text: String(text || '').trim(),
+    placement: (WS_BY_ID.get(id) || {}).placement || 'mergeable',
+    hash: wsHash(String(text || '').trim()),
+  });
+  if (st) {
+    return [
+      mk('head', st.head), mk('rules', st.tail), mk('silent', st.silent),
+      mk('docs', st.docs), mk('umem', st.umem), mk('mem', st.mem),
+      mk('plan', st.plan), mk('persist', st.persist),
+      mk('now', st.now), mk('ctxlive', st.ctxlive),
+    ];
+  }
+  /* 兜底：自己算一遍整串，再按锚点切（块头是各节独一无二的标题） */
+  const full = contextMessage(sessionId, opts);
+  const at = (a) => full.indexOf(a);
+  const iSilent = at('\n\n【压缩不许出声】'), iDocs = at('\n\n【项目说明'), iNow = at('\n\n【现在】');
+  const iCtx = at('\n\n【上下文实况】'), iPlan = at('\n\n【正在办');
+  const _pEnd = full.indexOf(CONTEXT_PREAMBLE) + CONTEXT_PREAMBLE.length;
+  const seg = (from, to) => (from >= 0 ? full.slice(from + 2, to > from ? to : undefined) : '');
+  const midStart = iDocs >= 0 ? iDocs : (iSilent >= 0 ? iSilent + 2 : _pEnd);
+  const midEnd = [iPlan, iNow, iCtx].filter((x) => x > midStart).sort((a, b) => a - b)[0];
+  return [
+    mk('head', _pEnd > 0 ? full.slice(0, _pEnd) : ''),
+    mk('rules', _pEnd > 0 ? full.slice(_pEnd, [iSilent, iDocs, iNow, iCtx, iPlan].filter((x) => x > _pEnd).sort((a, b) => a - b)[0]) : ''),
+    mk('silent', seg(iSilent, [iDocs, iNow, iCtx].filter((x) => x > iSilent).sort((a, b) => a - b)[0])),
+    mk('docs', seg(iDocs, [iNow, iCtx].filter((x) => x > iDocs).sort((a, b) => a - b)[0])),
+    mk('umem', ''),
+    mk('mem', (iDocs >= 0 || iSilent >= 0) ? full.slice(midStart, midEnd).replace(/^\n\n/, '') : ''),
+    mk('plan', seg(iPlan, [iNow, iCtx].filter((x) => x > iPlan).sort((a, b) => a - b)[0])),
+    mk('persist', ''),
+    mk('now', seg(iNow, iCtx > iNow ? iCtx : -1)),
+    mk('ctxlive', seg(iCtx, -1)),
+  ];
+}
+
+/** 取代提示头：追加节开头写明它取代哪节的上一版，防止模型把多版当并存事实。 */
+export function wsSupersedeHead(id) {
+  return '【' + id + '·最新】下面这节取代同名上一节，冲突时以本节为准（上面同名旧节作废）：';
+}
+
+/**
+ * 从历史现推世界状态基线（每节最近一节的哈希）—— Codex 的 world_state_baseline
+ * 存的是 rollout 快照，小鱼不另存：_ws 节本身就躺在历史里，扫一遍即得，
+ * 进程重启 / 压缩后照样能恢复（压缩后基线清空、靠强制重渲染重建，见调用方）。
+ * @returns {Map<string,string>} id -> 最近一节哈希
+ */
+export function wsBaselineFromHistory(messages) {
+  const base = new Map();
+  if (!Array.isArray(messages)) return base;
+  for (const m of messages) {
+    if (!m || !m._ws || typeof m._ws.id !== 'string') continue;
+    base.set(m._ws.id, String(m._ws.hash || ''));
+  }
+  return base;
+}
+
+/**
+ * 差分渲染（Codex render_diff 的 JS 版，纯函数）：
+ * 入参 = 当前分节 + 历史基线（Map id→hash）→ 出要刷头/要追加的节列表。
+ *   · prefix 节：基线缺失（首轮）或哈希变 → 原地刷新建议（调用方就地改头部
+ *     锚点消息的正文；锚点不存在才退追加）。空→非空、非空→空都算变化。
+ *   · mergeable/volatile 节：基线缺失且节非空才出追加（首轮整段已在头部
+ *     消息里，再追加=重复）；基线有且哈希变 → 追加取代版（含清空小节）。
+ *   · forceAll（压缩后）：基线按「无」处理——prefix 刷头、易变节全量追加。
+ * @returns {{headUpdates: Array, appends: Array}}
+ */
+export function wsDiff(sections, baseline, opts = {}) {
+  const forceAll = opts.forceAll === true;
+  const headUpdates = [];
+  const appends = [];
+  const get = (id) => (baseline && typeof baseline.get === 'function' ? baseline.get(id) : undefined);
+  for (const s of sections || []) {
+    const prev = forceAll ? undefined : get(s.id);
+    if (s.placement === 'prefix') {
+      if (prev === undefined || prev !== s.hash) headUpdates.push(s);
+      continue;
+    }
+    if (prev === undefined) { if (s.text || forceAll) appends.push(s); continue; }
+    if (prev !== s.hash) appends.push(s);
+  }
+  return { headUpdates, appends };
+}
+
+/** 追加节的线格式：取代头 + 标记 + 正文（标记让基线可从历史现推）。 */
+export function wsAppendMessage(section) {
+  const body = section.text
+    ? wsSupersedeHead(section.id) + '\n' + section.text
+    : '【' + section.id + '·已清空】这一节现在没有内容了，上一版作废，不再适用。';
+  return {
+    role: 'user',
+    content: body,
+    context: true,
+    _ws: { id: section.id, hash: section.hash },
+  };
 }
 
 /**
@@ -827,12 +1075,27 @@ export function turnStateOf(sessionId) {
       const oldest = TURN_STATE.keys().next();
       if (!oldest.done) TURN_STATE.delete(oldest.value);
     }
-    s = { fillerRetried: false, toolCallCount: 0, turnChars: 0 };
+    s = { fillerRetried: false, greetRetried: false, toolCallCount: 0, turnChars: 0 };
     TURN_STATE.set(k, s);
   }
   return s;
 }
 
+/**
+ * 【2027-01-01 加·程序注记被当成主人开口时蹦出的纯招呼】
+ * 现场：量线提醒（程序注记）之后，模型回「小鱼在呢，主人。（轻轻摆尾巴）」——
+ * 主人一个字没说，屏幕上却冒出一句鱼在打招呼。
+ * 只在「最新一条 user 是程序注记（_sysNote/context）」时才用这个判据（见调用点），
+ * 主人真的点名「在吗」回「在的」是对的，绝不拦。
+ */
+export const isGreetingOnly = (s) => {
+  const t = String(s || '')
+    .replace(/[（(][^）)]{0,30}[）)]/g, '')
+    .replace(/[\s，,。.！!~～…、？?]/g, '')
+    .replace(/主人/g, '');
+  if (!t || t.length > 12) return false;
+  return /^(小鱼|我)?(在呢|在呀|在的|在啦|在吗|在|来了|来啦|来咯|到了|到|嗯+|哦+|好+|收到|你好|您好|嗨|哈喽)+$/i.test(t);
+};
 export async function runAgent({
   messages,
   signal,
@@ -935,8 +1198,6 @@ const _truncIds = new Map();
    * usageTotal 是累加值（这一轮一共灌进去多少），lastUsage 是最后那一次
    * （当前上下文多大）。两个数意思不同，都得留着 —— 界面上要分开写清楚。
    */
-  /* 【2026-11-27 恢复】主人发了新话：重复计数从 0 开始（同一轮内的重试才累加）。 */
-  try { noteUserMessage(sessionId); } catch { /* 记账失败不影响干活 */ }
   let lastUsage = null;
 
   setToolContext(sessionId, snap, signal);
@@ -983,56 +1244,100 @@ const _truncIds = new Map();
        * 摘要则是「过去的账」，两码事。
        */
       const isSummary = (m) => Boolean(m && m.summary);
-      if (messages[1]?.role === 'user' && messages[1].context && !isSummary(messages[1])) {
-        messages[1].content = ctx;
+      /* 【1.1.77 起·世界状态差分渲染（对标 Codex WorldState）】
+       *
+       * 原逻辑：messages[1]（或重建分支插在摘要后）那条设定副本每轮原地整段
+       * 重写——人设/记忆/清单/时钟全焊在一条里，任何一块一变，从那一位起的
+       * 前缀缓存全废。Codex 的地基相反：每节各自对快照 render_diff，没变不发、
+       * 变了只发变化量，历史只追加不回写（baseline 从历史现推）。
+       *
+       * 现在：① 头部锚点消息只承载 prefix 节（head/rules/silent/docs），
+       * 哈希没变逐字节不动、变了才就地刷（小改动，缓存代价天然小）；
+       * ② mergeable/volatile 节（记忆/清单/持续/现在/实况）哈希变了才在队尾
+       * 追加一小节（带 _ws 标记与取代头），没变一个字不发；③ 摘要/前情/
+       * 开场/续跑/_sysNote 的存活判据一字不改（下面那行 filter 是门禁
+       * check-context-after-compact 直接从源码抽出来跑的，动它先改门禁）。
+       *
+       * 兼容：老存档的设定副本没有 _ws 标记——第一轮把它当「legacy 头」认领：
+       * 基线用它自己的分节哈希播种（wsSeedOf），于是那一轮差分为空、什么都不
+       * 追加，模型看到的东西和以前逐字节相同；之后每轮按差分走。头部消息
+       * 的形状（system 之后第一条 context、摘要在场时插摘要前）保持不变，
+       * 前端投影/合流/落盘对 context 消息的处理全不用改。 */
+      const _wsSecs = contextSections(sessionId, { safeMode, safeWord, agentId, estimate: _estForCtx });
+      const _wsById = new Map(_wsSecs.map((s) => [s.id, s]));
+      const _wsPrefixText = () =>
+        ['head', 'rules', 'silent', 'docs'].map((id) => (_wsById.get(id) || {}).text || '').filter(Boolean).join('\n\n');
+      const _wsBaseline = (msgs) => {
+        const base = wsBaselineFromHistory(msgs);
+        /* legacy 头播种：老存档的设定副本整段是一个冻结全量（head+rules+…+现在
+         * 全焊在一条里）。把它当「一整节」记基线哈希：当前 prefix 节集合的
+         * 拼接文本哈希同口径比对，不等就刷一次头（刷成新形状后，后续轮走
+         * 正常差分）。易变节在基线里记「未知」——首轮差分会全量追加一遍，
+         * 新旧两份并存几轮，取代头保证以最新为准；这是迁移期一次性代价，
+         * 换基线全对（不用拿切分猜各节哈希，切分偏一字就误判全量重刷）。 */
+        const _hI = findCtxAnchorIndex(msgs || []);
+        const headMsg = _hI >= 0 ? msgs[_hI] : null;
+        if (headMsg && typeof headMsg.content === 'string') {
+          if (!base.has('__legacyHead__')) base.set('__legacyHead__', wsHash(headMsg.content));
+          if (!base.has('head')) base.set('head', wsHash(CONTEXT_PREAMBLE));
+        }
+        return base;
+      };
+      const _wsApply = (msgs, baseline) => {
+        const diff = wsDiff(_wsSecs, baseline);
+        /* ① prefix 节原地刷：找头部锚点消息（第一条非摘要、非 _ws 的 context），
+         *    哈希全没变就一个字不动——那正是缓存要的逐字节不变。
+         *    legacy 头（__legacyHead__ 在基线里）第一轮无条件刷成新分节形状：
+         *    锚点文本换成 prefix 节拼接，易变节留待下面差分追加补齐（基线里
+         *    易变节未知 → 全量追加一遍，取代头兜底）。 */
+        const headIdx = findCtxAnchorIndex(msgs);
+        const headChanged = diff.headUpdates.length > 0 || baseline.has('__legacyHead__');
+        if (headIdx >= 0 && headChanged) {
+          msgs[headIdx].content = _wsPrefixText();
+          /* 迁移后锚点不再是 legacy 全量：删掉播种标记，下轮走正常差分 */
+          baseline.delete('__legacyHead__');
+        }
+        /* ② 易变节追加：队尾 push（latest-complete 语义，取代头指明以最新为准）。 */
+        for (const s of diff.appends) msgs.push(wsAppendMessage(s));
+        return { headIdx, headChanged, appended: diff.appends.length };
+      };
+      /* 头部锚点在不在决定走哪条：没有锚点（首轮/全压掉）→ 建锚点（全量 prefix
+       * 文本）+ 基线按 legacy 播种走差分（易变节首轮不重复追加，因为锚点文本里
+       * 不含易变节——首轮追加靠这里显式补一遍，见下）；老存档有锚点 → 原地差分。 */
+      /* 【1.1.125】先把旧 bug 挤到队尾的设定残骸清掉（它们不是主人发言），
+       * 再只在头部框架区找锚点 —— 绝不把队尾的程序注记（自动接续提示等）当锚点覆盖。 */
+      try { stripMisplacedCtxSettings(messages); } catch {}
+      const _headIdx = findCtxAnchorIndex(messages);
+      const _headNow = _headIdx >= 0 ? messages[_headIdx] : null;
+      if (_headNow) {
+        _wsApply(messages, _wsBaseline(messages));
       } else {
-        // First run (or the history was trimmed): (re)insert the context message right after system.
+        /* 首轮/无锚点：先把锚点建起来（全量：prefix 节 + 当前易变节末尾段，
+         * 与 contextMessage 整串逐字节一致），再用它当基线对齐，最后走一次
+         * 差分（此时差分应为空，易变节不重复）；摘要在场时锚点插在摘要之后
+         * 的第一个非摘要位置之前——与旧逻辑「摘要后」一致，形状不变。 */
         const rest = messages.filter((m) => m !== messages[0] || m.role !== 'system');
         const sys = messages[0]?.role === 'system' ? [{ role: 'system', content: text }] : [];
-        // 只摘掉「旧的那条 context 副本」（每轮重算，留着就是重复）；
-        // 摘要不在此列 —— 它是旧对话压出来的账，摘掉就真丢了。
-        /* 【2026-11-19 修·续跑警告从来没送到模型过（实测挖出来的）】
-         * runAgent 一进来就重建 system + context，用的是 `!m.context` 这条判据 ——
-         * 而「上一轮被打断 / 有个工具没等到结果」那段警告也是 role:'user' + context:true，
-         * 于是被当成「旧副本」整条踢掉。实测：账本明明记着 run_command 在跑，
-         * 提示也拼进了 wire，模型收到的 messages 里就是没有它 → 她又把命令跑了一遍。
-         * 现在给这类「这一轮才生成的临时说明」一个专属标记，重建时放过。 */
-        /**
-         * 【2026-11-29 修·已压缩的会话每轮静默丢掉前情和开场提示】
-         *
-         * `withoutCtx` 只放行「摘要」和「续跑警告」，别的 context 消息一律当旧副本摘掉。
-         * 这在**未压缩**会话里没问题 —— 那种会话 messages[1] 是上轮的设定副本，
-         * 走上面那个「只覆盖 content」的分支，数组原样不动。
-         *
-         * 但**已压缩**的会话 messages[1] 是摘要，走的是 else 这条重建分支，
-         * 于是另外两条同样是 context:true 的活消息被一起干掉：
-         *   · 前情（prelude，server 拼的「之前聊过的对话」）
-         *   · 开场提示（`_turnStartHint`，「判断闲聊还是工作」「该起名了」都在里面）
-         * 实测（隔离复现）：未压缩会话前情/开场都在；已压缩会话两条全丢，
-         * 只留下摘要 —— 也就是说这个会话一旦压过，之后每轮都在**没有前情、
-         * 没有开场定调**的状态下跑，而且一句日志都不打。
-         *
-         * 修法跟 resumeNote 同一套：给它们各自一个专属标记，重建时放行。
-         * 标记在生成处打（server.mjs 的 prelude / 开场提示），不在这里猜。
-         */
-        /* 【2026-12-06 加·`_sysNote` 要跟着重建活下来】
-         *
-         * 主人要求：「AI 能看到的系统提示、系统提醒要像上下文一样可以落盘，
-         * 但也要像上下文一样可被压缩」。
-         *
-         * 光让 sessions-core 读回来还不够 —— 这里是**每一轮开头**把 messages 清空重拼，
-         * 判据是 `!m.context`。`_sysNote` 全都带 context:true（前端不画成主人说的话），
-         * 于是哪怕读回来了，这一轮一开头又整条踢掉，等于白落盘。
-         *
-         * 所以放行它。放行之后它就跟普通历史一样：一直在上下文里，
-         * 直到压缩把它折进摘要（compress.mjs 那边同步放开了 _sysNote 的素材资格）。
-         */
         const withoutCtx = rest.filter((m) => !m.context || isSummary(m) || (m && m.resumeNote === true)
           || (m && m._prelude === true)
           || (m && m._turnStartHint === true)
-          || (m && m._sysNote === true));
+          || (m && m._sysNote === true)
+          || (m && m._ws && typeof m._ws === 'object'));
+        /* 易变节在本轮首建时一并进锚点文本（保持与旧整串同构），基线播种认领它们 */
         messages.length = 0;
-        messages.push(...sys, { role: 'user', content: ctx, context: true }, ...withoutCtx);
+        const _anchorMsg = { role: 'user', content: ctx, context: true };
+        messages.push(...sys, _anchorMsg, ...withoutCtx);
+        /* 建好的锚点基线 = 本轮各节哈希（_wsSecs 本身），差分自然为空——
+         * 但要防「withoutCtx 里残留的老 _ws 节比锚点还新」：残留 _ws 直接删，
+         * 第一轮以锚点全量为准（和旧行为「重建丢旧副本」同义）。按身份删，
+         * 不动锚点本身（无 system 时锚点在下标 0，位置数不清）。 */
+        for (let _i = messages.length - 1; _i >= 0; _i--) {
+          const _m = messages[_i];
+          /* 【1.1.125 修】只删真正的世界状态追加节（_ws = {id,hash}）；
+           * 主人消息/正常消息被服务端挂过空占位 `_ws: {}`，按真值判会把主人原话删掉！ */
+          if (_m && _m !== _anchorMsg && _m._ws && typeof _m._ws === 'object'
+            && typeof _m._ws.id === 'string') messages.splice(_i, 1);
+        }
       }
     }
   }
@@ -1049,15 +1354,27 @@ const _truncIds = new Map();
    * 主人说删了 —— 回落就回落，别每轮弹这句。回落逻辑本身不变，只是不出声了。 */
 
   /**
-   * 【这一轮已经压过一次了，就别再压】
+   * 【这一轮压过还能不能再压 —— 不是「一轮只一次」，是「涨回来一大截才再压」】
    *
-   * 压缩是写在 for-round 里的：每一轮调模型前都量一次历史。
-   * 可万一压完还超（或者摘要很短、尾巴又长），下一 round 又会压一次 ——
-   * 实测「小鱼说话」那个会话一轮里被压了 41 次，越压越碎，人话都被压没了。
+   * 原来是一刀切的布尔：压过一次就整轮锁死。
+   * 2026-11-01 加它是为了拦「一轮里被压 41 次、越压越碎」——方向对，
+   * 可它把长轮也一起锁死了：裙摆鱼那一轮 1000 多条工具往返，开路压回 2.6 万 token
+   * 之后再也没压过，一路涨到 35 万（窗口 2.77 倍）还在跑。
    *
-   * 一轮只压一次就够了。这一轮真还不够，下一轮（主人再说话）自然会再压。
+   * 现在改成：压过之后允许再压，但必须同时满足
+   *   ① 离上次压成功过了冷却（COMPRESS_AGAIN_COOLDOWN_MS；
+   *      防止「压完还超 → 下一秒又压」的来回折腾、白花摘要钱）；
+   *   ② 历史比「上次压完那一刻」又涨出至少 max(8000, 窗口 25%) token。
+   * 两个条件缺一不可：刚压完就超线不会再压，老老实实等下一轮；
+   * 真干出活来又把上下文顶上来，才再折一次。
    */
+  const COMPRESS_AGAIN_COOLDOWN_MS = 60 * 1000;
   let compressedThisTurn = false;
+  /* 【#478-甲 步级复查护栏】本轮（一句话）内批末 L2 瘦身只做一次：工具批可能连发多轮，
+   * slimHistory 虽幂等，但每做一次就改一次历史、废一次提示缓存，护栏小布尔量拦住反复做。 */
+  let slimmedAtStepEnd = false;
+  let _lastCompressAt = 0;
+  let _lastCompressTokens = 0;
   /**
    * 【2026-11-07 主人要·真静默压缩】
    *
@@ -1135,6 +1452,20 @@ const _truncIds = new Map();
   let win = 0;
   try { win = contextWindowOf(turnModel) || 0; } catch { win = 0; }
 
+  /**
+   * 这一圈还能不能再走 L3 折叠（规则见上面 compressedThisTurn 那段）。
+   * 没压过 → 能；压过 → 冷却到了 **且** 又涨了至少 max(8000, 窗口 25%) token 才能。
+   * estTokens 与闸门同一把尺子，避免「拿真数比估算」的错位。
+   */
+  const _canCompressNow = () => {
+    if (!compressedThisTurn) return true;
+    if (Date.now() - _lastCompressAt < COMPRESS_AGAIN_COOLDOWN_MS) return false;
+    let cur = 0;
+    try { cur = estTokens(messages, sessionId); } catch { cur = 0; }
+    const need = Math.max(8000, Math.floor((win || 0) * 0.25));
+    return (cur - _lastCompressTokens) >= need;
+  };
+
 /**
  * ★ 2026-10-31 主人要求「多设几条线」——四档刻度表。
  *   ratio：占模型真窗口的比例
@@ -1145,7 +1476,8 @@ const _truncIds = new Map();
 // 发给模型之前被 wireMessage() 的 WIRE_KEYS 削掉了 —— 到我这儿就是一条和主人一模一样
 // 的用户消息，分辨不出来。主人原话：「系统提示为什么告诉你是我说的？」
 // 所以内容里明写来源，让它一眼就知道不是主人发的。
-const SYS_MID_NOTE = '〔程序自动插入的量线提醒 · 不是主人说的话，不许当成主人的指令〕\n';
+const SYS_MID_NOTE = '〔程序自动插入的量线提醒 · 不是主人说的话，不许当成主人的指令；'
+  + '这只是水位读数，不是对话——不用回复它、不用打招呼、别接话，接着干原来的活就行〕\n';
 const MID_TIERS = [
   {
     ratio: 0.30,
@@ -1288,8 +1620,24 @@ const needsRealReply = (s) => {
  * 只统计**进上下文的**那部分（数组形态的图片不算字），跟真实膨胀口径一致。
  */
 const TOOL_OUT_TURN_BUDGET = 120000;
-const TURN_HEAD = 800;
-const TURN_TAIL = 400;
+const TURN_HEAD = 1200;
+const TURN_TAIL = 600;
+/**
+ * 【2026-12-26 修·超预算之后别把每条都永久钳死】
+ *
+ * 原来只要整轮累计过了 12 万字，后面**每一条**超过 1200 字的结果都被切成
+ * 「头 800 + 尾 400」，末尾还写着「要看全文就单独再调一次这个工具、或者用
+ * read_file 分段读，别一次全灌」。裙摆鱼那一轮就是照着这句话办的：
+ * actor.js 切成 580 字一段反复重读，工具输出累计涨到 112 万字，越读越碎、
+ * 越碎越读，整轮空转。
+ *
+ * 现在：
+ *   · 单条 ≤ TURN_SQUEEZE_MIN（6000 字）的中小结果**原样放行** ——
+ *     上下文体积由 L2 瘦身 / L3 折叠管，不靠这把闸见一条切一条；
+ *   · 只有单条本身就很大的才保留头尾；
+ *   · 提示语只陈述事实（中间省了多少、本条已压缩），**不再教她重读**。
+ */
+const TURN_SQUEEZE_MIN = 6000;
 
 /**
  * 【2026-11-30 修·三个「本轮计数器」是模块级的，并发会话互相清零】
@@ -1328,13 +1676,14 @@ function squeezeToolContent(content, name, turnChars) {
   } else {
     return content;
   }
-  if (text.length <= TURN_HEAD + TURN_TAIL) return content;
+  if (text.length <= Math.max(TURN_HEAD + TURN_TAIL, TURN_SQUEEZE_MIN)) return content;
   const cut = text.length - TURN_HEAD - TURN_TAIL;
   const out = text.slice(0, TURN_HEAD)
     + '\n\n…（这一轮工具输出总字数已超预算，本条中间省略 ' + cut + ' 字）…\n\n'
     + text.slice(-TURN_TAIL)
     + '\n\n【整轮预算闸】这一轮所有工具结果累计 ' + Number(turnChars || 0) + ' 字，超过 ' + TOOL_OUT_TURN_BUDGET
-    + ' 字。本条（' + name + '）已压缩。要看全文就单独再调一次这个工具、或者用 read_file 分段读，别一次全灌。';
+    + ' 字。本条（' + name + '）只保留了头尾，中间省略的 ' + cut + ' 字没有进上下文；'
+    + '用你已经看到的内容接着干活，不要为了补这段把同一份东西再读一遍。';
   if (isArray) {
     /* 【2026-11-17 关键·图片一张都不许丢】
      * 原来这里写的是 `return [{ type: 'text', text: out }]` —— 把整条压成纯文字，
@@ -1360,6 +1709,7 @@ function squeezeToolContent(content, name, turnChars) {
  * 原来是模块级三兄弟，并发会话一开跑就把别人的清了（见上面 TURN_STATE 那段）。 */
 const __turn = turnStateOf(sessionId);
 __turn.fillerRetried = false;
+__turn.greetRetried = false;
 __turn.toolCallCount = 0;
 __turn.turnChars = 0;
 
@@ -1418,6 +1768,9 @@ for (let round = 0; round < config.maxRounds; round++) {
        */
       try { void Promise.resolve(onRoundTick({ round, messages })).catch(() => {}); } catch {}
     }
+    /* 【删·空转/重复拦截】主人判定判空转误杀正常轮询（plan/list_dir 同参第 3 次就拦），
+     * 故按主人原话整道删掉：重复守卫模块、导出、接线全拆，不拦单次、不自动停轮。
+     * 真卡死由单工具 30 分钟、等模型 8 分钟与下面 3 小时时间闸兜底。 */
     // 时间闸：这一轮跑太久就别再转了（见上面 TURN_WALL_LIMIT_MS 的说明）
     if (Date.now() - turnStartedAt > TURN_WALL_LIMIT_MS) {
       const mins = Math.round((Date.now() - turnStartedAt) / 60000);
@@ -1428,7 +1781,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       return { text: note, usage: usageTotal, lastUsage, files: outbox };
     }
     // 每轮调模型前都量一下历史；超了就把旧对话折成摘要。没超就什么都不做（不额外花钱）。
-    // 一轮只压一次（见上面 compressedThisTurn 的说明）
+    // 压过之后涨回来一大截才能再压（见上面 compressedThisTurn 的说明）
     const noCompress = { compressed: false, before: 0, after: 0 };
     // 【压缩改成我自己挑 —— 2026-10-30】
     // 主人原话：「我要求压缩是当前会话的ai自己手动压缩（决定哪些该删，哪些留一句话就够），
@@ -1468,16 +1821,17 @@ for (let round = 0; round < config.maxRounds; round++) {
      *   · 幂等：瘦过的带标记，下一轮不会再动它 —— 历史不变，提示缓存就不白废。
      */
     /**
-     * 【图片永不进上下文】2026-11-01
+     * 【工具回图预算护栏】（原名「图片永不进上下文」2026-11-01，1.1.62 改叙事）
      *
-     * 这一条**不看闸门**：不管现在占了多少窗口，图都先落到 .state/images/ 去，
-     * 上下文里只留一行「图在哪儿、多大」。
+     * 2026-12-27 复核：当年生图结果把 base64 当正文灌进来这条病已在生成侧修好——
+     * gen-image.mjs 落盘存文件、媒体轮只挂路径，内联 base64 的模型还有流式收集器
+     * +落盘前剥离挡着；主人发的图本来就只存路径、发送前现场编码，都不经这条闸。
+     * 现在唯一现场制造大 base64 的是工具回图（read_image / video_sheet / 截图），
+     * 仍需这道预算护栏：本轮按预算留给模型看，超预算和历史图落盘成指针。
+     * 函数名 stripImages 与三支图片门禁（maxchars / protect-window / turn-budget）
+     * 守的都是这层预算，整删会复活 12-03/12-27 修过的三个坑，故只改注释不改行为。
      *
-     * 为什么不并进下面的 slimHistory：那个只在超 55% 时才跑。
-     * 生图那个会话 8 条消息 601K token、99% 是 base64 图 —— 等它涨到 55% 再清，
-     * 等于让超载车先上路再卸货，中途随便一次请求就撞 400。
-     *
-     * 失败只记一笔、绝不连累这一轮（图片多是「刚才画的那张」，清不掉顶多费点钱）。
+     * 失败只记一笔、绝不连累这一轮（清不掉顶多费点钱）。
      */
     try {
       const _img = stripImages(messages, sessionId);
@@ -1670,6 +2024,26 @@ for (let round = 0; round < config.maxRounds; round++) {
         }
       }
     }
+    /* 【2026-12-30 加·#786 GitHub 更新注记投递】
+     * 启动异步检测（server.mjs listen 回调后 kickoff，不阻塞启动、失败静默）若查到新版，
+     * update-check.mjs 会把注记排队在本模块状态里；这里在每轮组装上下文时顺路取走投递——
+     * 走与上面自压工作单完全一致的 {role:'user', context:true, _sysNote:true} 口径：
+     * 模型看得见（正在运行的 AI 当场就能按注记的自更新流程处理），前端按 _sysNote 不画
+     * 主人气泡（#761 两道窄闸不动，本处不新加任何路径）。取走即清，只递一次；
+     * 历史里已有同款注记时不重复递（check-update-sources 门禁守这三行）。 */
+    try {
+      const _updNote = takePendingUpdateNote();
+      if (_updNote) {
+        const _updSeen = messages.some(
+          (m) => m && m._sysNote === true && typeof m.content === 'string'
+            && m.content.includes('GitHub 上游有新版了'),
+        );
+        if (!_updSeen) {
+          messages.push({ role: 'user', content: _updNote, context: true, _sysNote: true });
+          console.log('[update-check] GitHub 上游新版注记已递给运行中会话（_sysNote，不冒充主人）');
+        }
+      }
+    } catch { /* 更新注记投递失败不挡这一轮 */ }
     /**
      * 【2026-11 重做 · L3 真折叠，三个条件全满足才动】
      *
@@ -1681,7 +2055,7 @@ for (let round = 0; round < config.maxRounds; round++) {
      *     以后谁照着名字改它，只会改出第三种行为。
      *
      * 现在由闸门说了算，三个条件缺一不可：
-     *   ① 这一轮还没压过（compressedThisTurn）—— 一轮最多压一次，不然来回折腾；
+     *   ① 这一圈还能压（没压过，或者压过但冷却已到且又涨回来一大截 —— 看 _canCompressNow）；
      *   ② 我亲手写了 selfNote —— 模型一个字都不许代笔（主人 2026-10-30 的原话）；
      *   ③ L2 瘦完还占着 80% 窗口 —— 没到线就别白花这次钱的。
      *
@@ -1717,7 +2091,7 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 不再死等 93%。93% 那道紧急线仍然保留（更早、更急地救）。
      */
     let _rescueNote = '';
-    const _needFold = _gate.shouldFold && !selfNote && !compressedThisTurn;
+    const _needFold = _gate.shouldFold && !selfNote && _canCompressNow();
     if (_needFold) {
       try {
         _rescueNote = buildRescueNote(messages, { planText });
@@ -1757,7 +2131,7 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 所以「不压」不等于「放任它涨死」。
      */
     const _breakerOpen = (() => { try { return compressBreakerOpen(sessionId); } catch { return false; } })();
-    if (_breakerOpen && _gate.shouldFold && !compressedThisTurn) {
+    if (_breakerOpen && _gate.shouldFold && _canCompressNow()) {
       try {
         const st = compressBreakerState(sessionId);
         const left = Math.max(0, Math.round((st.openUntil - Date.now()) / 60000));
@@ -1770,7 +2144,16 @@ for (let round = 0; round < config.maxRounds; round++) {
         });
       } catch { /* 提示发不出去不影响干活 */ }
     }
-    if (!compressedThisTurn && _noteToUse && _gate.shouldFold && !_breakerOpen) {
+    if (_canCompressNow() && _noteToUse && _gate.shouldFold && !_breakerOpen) {
+      /* 【1.1.111·压缩中提示·主人新令】开压前亮灯。旧「真静默」口径作废——
+       * 主人要和 WorkBuddy 一样在对话流尾部看到「正在压缩上下文…」。
+       * 灯只亮到 compressed/done/aborted/error 为止（前端灭灯 + 120s 保险）。
+       * onEvent 在这一层是 try 包着的，亮灯失败绝不挡压缩本身。 */
+      try { onEvent({ type: 'compressing' }); } catch { /* 亮灯失败不挡压缩 */ }
+      /* 【1.1.111 补漏用】这轮主压有没有已经发过 compressed 灭灯事件：
+       * 抛错支（下面 catch）、连败刚熔断支（accounting 里 justOpened）各发一条。
+       * 剩下「试过了但没压成」的静默支如果一条不发，灯就只能靠 done 兜底灭。 */
+      let _mainLightOffSent = false;
       try {
         compressed = await compressHistory({
           messages,
@@ -1786,6 +2169,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       } catch (e) {
         console.warn('[compress] 压缩抛了，这一轮照常答（原文一条不动）：', String(e?.message ?? e));
         compressed = { ...noCompress, error: String(e?.message ?? e) };
+        _mainLightOffSent = true;
         onEvent({ type: 'compressed', before: 0, after: 0, removed: 0, error: String(e?.message ?? e) });
       }
       /* 【2026-11-27 加·压缩观测】只写指标文件，不产生任何界面事件（静默要求不变）。
@@ -1824,6 +2208,7 @@ for (let round = 0; round < config.maxRounds; round++) {
             if (justOpened) {
               console.warn('[compress] 连续 ' + COMPRESS_BREAKER_FAILS + ' 次没压成 → 熔断 '
                 + Math.round(COMPRESS_BREAKER_COOLDOWN_MS / 60000) + ' 分钟，这期间只做 L2 瘦身');
+              _mainLightOffSent = true;
               onEvent({
                 type: 'compressed', before: 0, after: 0, removed: 0, breaker: true,
                 error: '压缩连续失败 ' + COMPRESS_BREAKER_FAILS + ' 次，暂停 L3 折叠 '
@@ -1833,6 +2218,21 @@ for (let round = 0; round < config.maxRounds; round++) {
           }
         }
       } catch { /* 记账失败不影响干活 */ }
+      /* 【1.1.111 补漏·静默不压也要灭灯】
+       * 这一轮确实试过压缩（上面发过 compressing），但 compressHistory 返回
+       * compressed:false —— 例：预置自写笔记没被认领 → rescueNote → 直接返回
+       * no-self-note-keep-original，有 error 也算不压成。抛错支、连败刚熔断支
+       * 已经发过 compressed，这轮不重复发；真压成支在下面 if(compressed.compressed)
+       * 里发。这里补一条：before/after/removed 归零（没折成东西，别冒充压成），
+       * error 透传返回值自带的那句；返回值没 error 就用中性说明，这轮未折叠。 */
+      if (compressed && !compressed.compressed && !_mainLightOffSent) {
+        try {
+          onEvent({
+            type: 'compressed', before: 0, after: 0, removed: 0,
+            error: compressed.error || '这轮未折叠',
+          });
+        } catch { /* 灭灯失败不影响干活，done 仍会兜底灭灯 */ }
+      }
     }
     /**
      * 【2026-11-27 加·「截断过」必须留痕，且不许冒充「压成了」】
@@ -1860,6 +2260,32 @@ for (let round = 0; round < config.maxRounds; round++) {
      * 但它没有摘要 —— 别把「这份笔记用掉了」写死：那会让下一段历史没有笔记可用。 */
     if (compressed.compressed) {
       compressedThisTurn = true;
+      /* 【1.1.77·压缩后强制重渲染（对标 Codex compaction_replacement）】
+       * 压缩把历史头部折掉了，差分基线里可能还躺着已被折走的 _ws 节——不清
+       * 就永远以为「没变过」。Codex 的做法：替换时易变节从基线里摘掉、下一
+       * 步强制重渲染。这里：把本轮各节当基线喂给 wsDiff(forceAll)，prefix
+       * 节原地刷锚点（锚点还在就刷、被折没了就在队尾补全量锚点——形状对齐
+       * 旧逻辑「摘要后建锚点」），易变节全量追加一节恢复最新状态。 */
+      try {
+        const _postSecs = contextSections(sessionId, { safeMode, safeWord, agentId, estimate: 0 });
+        const _postById = new Map(_postSecs.map((s) => [s.id, s]));
+        const _emptyBase = new Map();
+        const _pdiff = wsDiff(_postSecs, _emptyBase, { forceAll: true });
+        try { stripMisplacedCtxSettings(messages); } catch {}
+        const _pIdx = findCtxAnchorIndex(messages);
+        const _pText = ['head', 'rules', 'silent', 'docs'].map((id) => (_postById.get(id) || {}).text || '').filter(Boolean).join('\n\n');
+        if (_pIdx >= 0) {
+          if (_pdiff.headUpdates.length) messages[_pIdx].content = _pText;
+        } else {
+          /* 锚点被折没了：摘要之后第一个非摘要位置前补一条（与旧重建同位） */
+          const _sumIdx = messages.findIndex((m) => m && m.summary);
+          messages.splice(_sumIdx >= 0 ? _sumIdx + 1 : (messages[0]?.role === 'system' ? 1 : 0), 0,
+            { role: 'user', content: _pText, context: true });
+        }
+        for (const _s of _pdiff.appends) messages.push(wsAppendMessage(_s));
+      } catch { /* 重渲染失败不影响已压成的压缩本身：下一轮轮首差分会自愈 */ }
+      _lastCompressAt = Date.now();
+      try { _lastCompressTokens = estTokens(messages, sessionId); } catch { _lastCompressTokens = 0; }
       /* 【2026-11-16 晚】压完了就把那句工作单摘掉 —— 不摘她会一直以为还有一份没写。 */
       dropCompressOrders();
       /**
@@ -1917,12 +2343,12 @@ for (let round = 0; round < config.maxRounds; round++) {
         }
       }
     }
-    /* 【2026-11-07 主人要·真静默压缩】原来这里要 pair 一条 tool_end 收掉「压缩中」那条条。
-     * 现在上面根本不推 tool_start 了，这里也不推任何事件。
-     * compressed / before / after 这些数字照旧走 console 和指标，界面静默。 */
+    /* 【1.1.111 改口径·原 2026-11-07「真静默压缩」作废】主人新令：压缩时要有
+     * 「正在压缩上下文…」提示（对标 WorkBuddy）。开压前的 compressing 事件已在
+     * 上面发出，这里 compressed 事件照常推（前端据此灭灯），数字仍走 console/指标。 */
     if (compressed?.compressed) {
       try {
-        console.log('[compress] 静默压完：'
+        console.log('[compress] 压缩完成：'
           + (compressed.before ?? '?') + ' → ' + (compressed.after ?? '?') + ' token');
       } catch {}
     }
@@ -2041,6 +2467,7 @@ for (let round = 0; round < config.maxRounds; round++) {
     resetStreak(sessionId + ':drop');
 
     for (let attempt = 0; ; attempt++) {
+      assertTopology(messages, 'attempt-top', sessionId);
       try {
         /**
          * 回合内瘦身：把「更早那几圈的工具结果」压成摘要形态再发出去。
@@ -2058,7 +2485,22 @@ for (let round = 0; round < config.maxRounds; round++) {
          * 落盘的历史必须完整，主人回来看的时候得跟当时看到的一样。
          */
         const slimmed = slimRoundMessages(messages, { from: turnStart });
-        const sendMessages = slimmed.changed ? slimmed.messages : messages;
+        let sendMessages = slimmed.changed ? slimmed.messages : messages;
+        /* 【1.1.74】上一轮被中断的那条尾巴（_stopReason=interrupted）发请求前追加一条
+         * 程序提示在它后面：把中断原因说死——不是主人按了停止。这条只进 wire、不进
+         * 真历史（messages 不动），且只在「中断是最后一条」时加一次，防重复。 */
+        {
+          const _lm = sendMessages[sendMessages.length - 1];
+          if (_lm && _lm._stopReason === 'interrupted' && !_lm._stopNotified) {
+            _lm._stopNotified = true;
+            sendMessages = sendMessages.concat([{
+              role: 'user',
+              content: '（程序提示：上一轮是被上游断流/系统打断的，不是主人点的停止。'
+                + '不要说「你按了停止」；主人没按。接着把没干完的干完。）',
+              context: true, _sysNote: true,
+            }]);
+          }
+        }
 
         /**
          * 【2026-11-07 加·暴涨时无条件留痕】
@@ -2110,6 +2552,14 @@ for (let round = 0; round < config.maxRounds; round++) {
           tools: toolsForTurn(sessionId),
           signal,
           sessionId, // 让「会话级模型/思考强度」生效
+          /* 【1.1.111·溢出救援压缩中提示】llm 内部因上下文溢出再压一次时
+           * 回调到这里亮灯；不传的子 Agent 调用方不受影响（llm 侧可选回调）。 */
+          onCompressing: (on) => {
+            try {
+              if (on === false) onEvent({ type: 'compressed', before: 0, after: 0, removed: 0, rescue: true });
+              else onEvent({ type: 'compressing' });
+            } catch { /* 亮/灭灯失败不挡救援 */ }
+          },
         })) {
           if (ev.type === 'text') {
             /* 【2026-11-15 修·压缩记忆走岔路】push 只回"能给她看的那部分"；
@@ -2187,8 +2637,8 @@ for (let round = 0; round < config.maxRounds; round++) {
          * 上限 8 次 —— 真有那种「每次都顶满上限」的超长输出，8 段拼起来也够长了；
          * 再多就该是模型抽风，硬续只会白烧钱。 */
         if (_truncated && String(text).trim() && !(toolCalls && toolCalls.length)) {
-          const _tn = bumpStreak(sessionId + ':trunc');
-          if (_tn > 8) {
+          const _tn = bumpStreak(sessionId + ':' + RECOVERY_TABLE.trunc.key);
+          if (_tn > RECOVERY_TABLE.trunc.limit) {
             onEvent({ type: 'notice', text: '\n\n（连续 8 次都说到一半被掐断，先停在这儿。已经说出来的都留着。）\n\n' });
           } else {
             messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId) });
@@ -2318,7 +2768,7 @@ for (let round = 0; round < config.maxRounds; round++) {
            * 主人实测那家网关（丸子）一轮能断十几次，30 次很快就撞上 ——
            * 撞上就是「她说着说着没了」，之前跑的全白费。
            *
-           * 现在改成：**不设硬上限**。
+           * 现在改成：**不设硬上限**（现状见 RECOVERY_TABLE 的 drop 项：limit=null，本批不接 recovery 总预算、仅声明现状）。
            *   · 断得多就退避久一点（封顶 8 秒，别把网关打爆）；
            *   · 但永远不停 —— 除非主人自己点停止（signal.aborted 在更上面就返回了）。
            * 代价是可能长时间耗在一次请求上，收益是「断了必续、绝不失忆」，
@@ -2536,7 +2986,7 @@ for (let round = 0; round < config.maxRounds; round++) {
       const _liveNote = String(_noteGate.note || '').trim();
       if (_liveNote && _liveNote !== _noteSavedRaw) {
         const _sidNow = sessionId || ctxNow()?.sessionId || '';
-        const _saved = saveSelfNote(_sidNow, _liveNote);
+        const _saved = saveSelfNote(_sidNow, _liveNote, { messages });
         if (_saved && _saved.ok) {
           _noteSavedRaw = _liveNote;
           try { console.log('[compress] 压缩记忆已落本子（' + _liveNote.length + ' 字），这一轮不用再写'); } catch {}
@@ -2592,6 +3042,7 @@ for (let round = 0; round < config.maxRounds; round++) {
             messages.splice(insertAt, 0, { role: 'assistant', content: _narratorize(scrubNarration(text), sessionId) });
           }
           try { onEvent({ type: 'steer', count }); } catch { /* 同上 */ }
+          assertTopology(messages, 'steer', sessionId);
           continue;
         }
       }
@@ -2621,12 +3072,43 @@ for (let round = 0; round < config.maxRounds; round++) {
           // 【2026-11-15】takeMail 不再删信箱文件了（只标记占用）。这里只是把信拼进本轮历史，
           // 历史还没落盘，所以还不算签收 —— 真签收在 server 那侧 saveSession 之后。
           // 这一轮要是被掐断，信箱里的原文还在，下一轮会重投。
+          assertTopology(messages, 'mail', sessionId);
           onEvent({
             type: 'peer_mail',
             count: mails.length,
             from: mails.map((m) => m.from),
           });
           continue;
+        }
+      }
+      /**
+       * 【招呼闸·2027-01-01 加】主人这一轮没开口（最近一条 user 是程序注记），
+       * 模型却蹦出一句纯招呼（「小鱼在呢，主人。（轻轻摆尾巴）」）——
+       * 不落历史、不上屏，催她接着干活（只催一次；再犯整句吞掉）。
+       */
+      {
+        let _tailUser = null;
+        for (let _i = messages.length - 1; _i >= 0; _i -= 1) {
+          const _m = messages[_i];
+          if (_m && _m.role === 'user') { _tailUser = _m; break; }
+        }
+        const _unprompted = Boolean(_tailUser && (_tailUser._sysNote === true || _tailUser.context === true));
+        if (_unprompted && isGreetingOnly(text)) {
+          if (!__turn.greetRetried) {
+            __turn.greetRetried = true;
+            try { console.log('[greet-gate] 程序注记后蹦出招呼「' + String(text).slice(0, 24).replace(/\n/g, ' ') + '」→ 不落历史，催她接着干'); } catch (e) {}
+            messages.push({
+              role: 'user',
+              context: true,
+              _sysNote: true,
+              content: '（程序提示：你刚才那句是在跟主人打招呼，可主人这一轮没有说话——你上一条收到的只是程序插的提示/读数，不是主人开口。'
+                + '这句招呼不算回复，也不会写进记录。别打招呼，直接从没打勾那步接着干；活已经干完就直接给一句结论。）',
+            });
+            assertTopology(messages, 'greet-gate', sessionId);
+            continue;
+          }
+          /* 催过一次还这样：整句吞掉，不收尾也不落历史 */
+          text = '';
         }
       }
       /**
@@ -2637,7 +3119,8 @@ for (let round = 0; round < config.maxRounds; round++) {
         let _lastUser = '';
         for (let _i = messages.length - 1; _i >= 0; _i -= 1) {
           const _m = messages[_i];
-          if (!_m || _m.role !== 'user' || _m.context) continue;
+          /* 【2027-01-01 修】程序注记（_sysNote）不是主人说的，不能当「主人刚才的话」拿去重问 */
+          if (!_m || _m.role !== 'user' || _m.context || _m._sysNote) continue;
           _lastUser = String(_m.content || '');
           break;
         }
@@ -2650,11 +3133,17 @@ for (let round = 0; round < config.maxRounds; round++) {
             role: 'user',
             context: true,
             _sysNote: true,
-            content: '（刚才那句「我在」是敷衍，不算回答，别写进记录。\n'
-              + '主人刚刚说的是：' + _lastUser.replace(/\s+/g, ' ').slice(0, 300) + '\n'
+            /* 【2026-12-27 改·口吻】原来正文写「主人刚刚说的是：…」——
+             * 这条是 role:'user'，模型看到的就是「主人刚开口说了这句」，
+             * 于是它把程序的重问当成了主人又催了一遍。
+             * 现在统一「（程序提示：」开头，写「你刚刚收到的那句」。
+             * 注意这里不能把用户的话直接抹掉：她得知道自己要接哪句话。 */
+            content: '（程序提示：你刚才那句「我在」是敷衍，不算回答，别写进记录。\n'
+              + '你刚刚收到的那句是：' + _lastUser.replace(/\s+/g, ' ').slice(0, 300) + '\n'
               + '现在正面接这句话：问什么答什么，要干活就去干。'
               + '不许再用「我在」「你继续说」这类占位话。）',
           });
+          assertTopology(messages, 'filler', sessionId);
           continue;
         }
       }
@@ -2673,7 +3162,7 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 判据（只吞**纯递话**，别误伤正经汇报）：
        *   · 这一轮调过的工具里有 ask_peer / list_peers（递话类）；
        *   · 且**没有**任何别的工具（一调文件/命令就说明她在干活，正文必须留）；
-       *   · 且正文里确实是「我已经递过去了」这类复述（下面 RELAY_ECHO_RE）。
+       *   · 且正文通篇没有给主人的正经新信息（复述/预告/确认，或整段就是递话回声）。
        * 三条同时成立才吞。少一条都不动 —— 宁可多留一句废话，也不许把
        * 「活干完了，结果是这样」这种正经正文吃掉。
        */
@@ -2710,7 +3199,23 @@ for (let round = 0; round < config.maxRounds; round++) {
             + '(?:回|递)(?:过去|回去|给[^\\s，,。]{1,10}|话|了)'
             + '[了话。！!，,：:]?',
           );
-          return RELAY_ECHO_RE.test(t);
+          if (RELAY_ECHO_RE.test(t)) return true;
+          /* 【2026-12-29 放宽·主人钦定】纯递话轮整段静默：
+           * 这一轮只调了递话类工具、正文又没有给主人的正经新信息时整段吞掉。
+           * 覆盖两类漏网：
+           *   ① 预告句——「我回个话给检查鱼那边」「我去给搭建鱼递个话」：
+           *      开头认「我+(去|回|给…)?(递|回)(个)?(话|消息)」之类，且整段不长。
+           *   ② 寒暄确认——「知道了」「收到」这类对递话的回声（对方第②条规矩）。
+           * 守门：整段超过 120 字不吞（正经汇报不会这么短且只调递话工具）；
+           * 含明显交付词（改/跑/文件/验/结论/完成/失败/报错）不吞。宁漏勿误伤。 */
+          if (t.length > 120) return false;
+          if (/改了|跑了|文件|验证|验过|结论|完成|失败|报错|已修|已改|已跑/.test(t)) return false;
+          const RELAY_ANNOUNCE_RE = /^(?:[（(][^）)，,]{1,12}[）)]\s*)?我(?:去|来|再|先)?\s*(?:回|递|发|传|捎)\s*(?:个\s*)?(?:话|消息|信)/.test(t)
+            || /^(?:[（(][^）)，,]{1,12}[）)]\s*)?我(?:去|来)?给[^\s，,。]{1,12}(?:递|回|发|传|捎)(?:个\s*)?(?:话|消息|信)/.test(t);
+          if (RELAY_ANNOUNCE_RE) return true;
+          const RELAY_ECHO2_RE = /^(?:[（(][^）)，,]{1,12}[）)]\s*)?(?:好的?|收到(?:了)?|明白了|知道了|嗯好的?|好嘞)[。！!]?$/.test(t);
+          if (RELAY_ECHO2_RE) return true;
+          return false;
         } catch {
           return false;
         }
@@ -2729,6 +3234,35 @@ for (let round = 0; round < config.maxRounds; round++) {
       }
       /* 【2026-11-27 恢复·P2-7】无工具收尾这条也要带 model（最容易漏的一条）；_at 是落盘时刻，只给人看。 */
       if (String(text || '').trim() && !isFillerReply(text) && !_isPureRelayTurn) messages.push({ role: 'assistant', content: _narratorize(scrubNarration(text), sessionId), _at: Date.now(), model: turnModel });
+      /**
+       * 【1.1.111·「说发了实际没发」军规】正文声称已发/已在屏幕上，但本轮 outbox
+       * 里一件都没登记 —— 这种谎话必须当场纠正并写进历史，下一轮她自己能看见。
+       *
+       * 现场：检查鱼调 mcp__blender__look，工具只回了一句文字占位、图没落盘也没
+       * 上屏；她正文却写「已在你屏幕上跑通」「主人可见图」—— 主人屏幕上一张卡都
+       * 没有。根因是上游回图被丢（mcp.mjs 已在本版修好落盘+登记），但仍要堵模型
+       * 自己编的「已发」：凡正文出现这类断言且本轮 outbox 为空，收尾补一条纠正
+       * 消息（role:user + _sysNote，模型下一轮看得见、主人屏幕上是系统提示条）。
+       *
+       * 误伤守门：只认明确的「已发/已经发出/已在屏幕上/已上屏/可见图」类断言；
+       * 本轮只要登记过哪怕一件文件（outbox 非空）就放行（那是真发了）；
+       * 纯递话轮（_isPureRelayTurn）已整段吞掉不落库，这条不重复处理；
+       * 工具批轮（带 tool_calls 的 _process 话）正文走不了这条路，不在此拦。
+       */
+      try {
+        const _finalText = String(text || '');
+        const _claimedSent = /(已经|已)?(发给|发出|送到|递到|挂到|上屏|在你屏幕|在主人屏幕|到主人手上)|图已经|文件已经|已发出去|已在屏幕|屏幕上跑通|主人可见图|现在应当能看见|聊天里会看到|聊天里能看到卡片|图片已经直接发|已经直接发给主人/.test(_finalText);
+        const _hasFiles = Array.isArray(outbox) && outbox.length > 0;
+        if (_claimedSent && !_hasFiles && !_isPureRelayTurn) {
+          const _fix = '【程序纠正·刚才那句“图/文件已发”不成立】这一轮登记在案的文件是 0 件，聊天里没有任何卡片挂上去，'
+            + '主人屏幕上看不到你刚说的那张图/那份文件。以后只有当工具返回明确写了“已经交到主人手上/已挂到聊天卡片”'
+            + '（或本轮确有 send_file/generate_image 登记）时才可以说“已发/在屏幕上”；凡工具只回了图片占位文字'
+            + '（如「[图片：…]」）或只给了路径没登记上屏时，只能如实说“图在工具结果里、还没有发到聊天里”，'
+            + '需要主人看见就亲自补一句 send_file（或等工具出口登记后回执写明已挂卡）。';
+          messages.push({ role: 'user', content: _fix, _sysNote: true });
+          console.log('[sent-claim] 正文声称已发但本轮 outbox 为空，已插入纠正 · ' + _finalText.slice(0, 60).replace(/\n/g, ' '));
+        }
+      } catch { /* 纠正失败绝不连累收尾 */ }
       /**
        * 【2026-11-04 修「压缩死循环」的最后一环 · 写进去】
        *
@@ -2749,7 +3283,7 @@ for (let round = 0; round < config.maxRounds; round++) {
          * 不比对的话同一份会被写第二遍，本子里一条摘要占两格。 */
         if (_noteRaw && _noteRaw !== _noteSavedRaw) {
           const sid = sessionId || ctxNow()?.sessionId || '';
-          const saved = saveSelfNote(sid, _noteRaw);
+          const saved = saveSelfNote(sid, _noteRaw, { messages });
           if (saved && saved.ok) _noteSavedRaw = _noteRaw;
           if (!saved?.ok && process.env.COMPRESS_DEBUG) {
             console.log('[compress] 这条压缩记忆没收：' + saved?.reason);
@@ -2779,18 +3313,13 @@ for (let round = 0; round < config.maxRounds; round++) {
         type: 'function',
         function: { name: tc.name, arguments: tc.arguments || '{}' },
       })),
-      /* 【2026-11-16 主人要求·过程话别刷主人屏幕】
-       * 主人原话：「工作过程中有时候重启时屏幕上会显示密密麻麻的你做了什么的话，
-       * 我希望是仅你自己可见的系统提示形式，不要直接发在我屏幕上让我看见。」
-       *
-       * 病根：这一圈我说的话（"正在修改 plan.mjs；先补上…"这类）和工具调用一起
-       * 被塞进同一条 assistant 消息。一轮几十圈，这些中间话全留在历史里，
-       * 重启/补回草稿时前端一次性画成一大坨「我说的话」铺满屏幕。
-       *
-       * 做法：带工具调用的这条 assistant 消息，content 里的字是**过程旁白**，
-       * 打上 _process: true，前端把它画成灰字系统提示（或干脆折叠），
-       * 不再冒充「我对主人说的话」。content 本身照旧留着 ——
-       * 下一圈模型还要看得见自己上一圈说了什么，历史语义不变。 */
+      /* 【2026-12-30 #825/#824 P0-1 展示投影与历史分离】
+       * 选「落盘保留字段、展示默认不按它隐藏」：_process:true 只记录数据语义
+       * （这条 assistant 带工具调用，正文是工具循环中间的过程旁白），落盘与 wire 照旧，
+       * 下一圈模型照常看得见自己说过什么。
+       * 屏幕显隐不再由本字段一刀切写死：前端 items.js / SysNote.jsx 统一按显式
+       * 「闭嘴开关」isQuietProcessEnabled() 决定（默认关 = 全部作为正常正文气泡显示，
+       * 历史已存 _process:true 的旧消息同样恢复显示；主人显式开闭嘴模式才隐藏）。 */
       ...(String(text || '').trim() ? { _process: true } : {}),
     };
     /**
@@ -2890,21 +3419,11 @@ for (let round = 0; round < config.maxRounds; round++) {
      * （否则批里那几条在 executeBatch 内部就跑掉了，循环里拦不住）。 */
     const _truncMarkOf = (call, i) => _truncIds.get(String(call && call.id)) ?? _truncIds.get('#i' + i) ?? '';
     const _blockedCalls = planBlockedCalls(assistantMsg.tool_calls, _truncMarkOf);
+
     const parallelLayers = new Map(planToolLayers(assistantMsg.tool_calls)
       .map((layer) => layer.filter((c) => !_blockedCalls.has(String(c.id))))
       .filter((layer) => layer.length > 1)
       .map((layer) => [layer[0], layer]));
-
-    /**
-     * 【2026-11-27 恢复·P1-3】数一遍本批调用：有没有同一组「工具 + 参数」在反复重来。
-     * 只收集提示，**绝不否决**任何调用 —— 下面工具一个都不少跑（本模块硬契约）。
-     * 提示不在这里 push：等这批跑完、下一轮请求之前再塞。
-     */
-    const _repeatHits = [];
-    for (const _c of assistantMsg.tool_calls) {
-      const _r = checkRepeat(sessionId, _c.function.name, _c.function.arguments);
-      if (_r && _r.hit && _r.message) _repeatHits.push(_r.message);
-    }
 
     for (const call of assistantMsg.tool_calls) {
       const layer = parallelLayers.get(call);
@@ -3096,9 +3615,32 @@ for (let round = 0; round < config.maxRounds; round++) {
       let imgGot = 0;
       if (ok && output && typeof output === 'object' && Array.isArray(output.images) && output.images.length) {
         const parts = [{ type: 'text', text: String(output.text ?? '') }];
+        /* 【2026-12-27 修】单张图超过「窗口一半」就缩一档再塞。
+         * 以前直接 readImageDataUrl 原样编码 —— video_sheet 的图版是 445 KB PNG，
+         * base64 60~74 万字符，远超单张上限（131072×0.5×3.5＝229,376 字符），
+         * stripImages 只能把它压回文字，模型一张都看不见。 */
+        const _cfgCap = Math.round((Number(process.env.CONTEXT_LIMIT) || 131072) * 0.5 * 3.5);
         for (const p of output.images) {
           try {
-            const img = readImageDataUrl(p);
+            let img = readImageDataUrl(p);
+            if (typeof img.dataUrl === 'string' && img.dataUrl.length > _cfgCap) {
+              let small = null;
+              try { small = await shrinkImageForContext(p); } catch { small = null; }
+              let shrunkOk = false;
+              if (small && small.path) {
+                try {
+                  const _si = readImageDataUrl(small.path);
+                  if (typeof _si.dataUrl === 'string' && _si.dataUrl.length <= _cfgCap) { img = _si; shrunkOk = true; }
+                } catch { /* 缩完读不了就走下面落盘说明 */ }
+              }
+              /* 【1.1.62 修·缩不进去就别塞】原来缩完仍超上限也照塞 image_url，
+               * 随后被 stripImages 当场落盘成指针、图没进上下文，模型却以为已给。
+               * 现在缩不进上限就只留路径说明（指向原文件），不塞超限图段。 */
+              if (!shrunkOk) {
+                parts.push({ type: 'text', text: '\n[这张图超过本轮单图上限（约窗口 50%），没有进上下文。原图路径：' + String(p) + '。要用它：用 read_image 或 read_file 打开这个路径（会先缩一档再给）；若仍超限，说明这张图实在太大，只能看到落盘指针——别猜图里画了什么。]' });
+                continue;
+              }
+            }
             parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
             imgGot += 1;
           } catch { /* 这一张读不了就算了，文字部分还在 */ }
@@ -3108,6 +3650,41 @@ for (let round = 0; round < config.maxRounds; round++) {
         // 兜底：万一哪个工具返回了对象却没 images，别把 [object Object] 喂给模型
         toolContent = String(output.text ?? JSON.stringify(output));
       }
+      /**
+       * 【1.1.65 加·主观能动性】连不上/服务没起来类报错，贴脸补一句排查提示。
+       *
+       * 现场：Blender MCP 连不上，报错原文写明「Make sure Blender is open」，
+       * 她没查进程/端口、也没试着开 Blender，直接绕走。提示词那段（AUTONOMY_BLOCK）
+       * 是长上下文里的软规矩，这一句跟着报错一起回来，最不容易被冲淡。
+       * 只认连接类（connectHintFor 判据），不往 ENOENT 等参数错上乱贴。
+       */
+      try {
+        const _ch = connectHintFor(typeof toolContent === 'string'
+          ? toolContent
+          : (Array.isArray(toolContent) ? toolContent.map((x) => (x && x.text) || '').join('\n') : ''));
+        if (_ch) {
+          if (typeof toolContent === 'string') toolContent += _ch;
+          else if (Array.isArray(toolContent)) toolContent.push({ type: 'text', text: _ch });
+        }
+      } catch { /* 提示失败不影响工具结果 */ }
+      /**
+       * 【1.1.67 加】路径不存在（ENOENT/目录不存在）类报错：把「本会话工作区在哪、
+       * 该用哪个相对路径」直接贴回报错。现场：她照抄摘要里的旧绝对路径
+       * D:\WhaleMeadow 连撞 ENOENT，真实文件就在工作区相对路径 WhaleMeadow/...
+       * 光说「不存在」她看不出来，贴脸给出相对路径和安装点才治得住。
+       */
+      try {
+        const _errText = typeof toolContent === 'string'
+          ? toolContent
+          : (Array.isArray(toolContent) ? toolContent.map((x) => (x && x.text) || '').join('\n') : '');
+        let _ws = '';
+        try { _ws = workspaceFor(sessionId); } catch { _ws = ''; }
+        const _ph = missingPathHint(_errText, _ws);
+        if (_ph) {
+          if (typeof toolContent === 'string') toolContent += _ph;
+          else if (Array.isArray(toolContent)) toolContent.push({ type: 'text', text: _ph });
+        }
+      } catch { /* 路径提示失败不影响工具结果 */ }
       /**
        * 【2026-11-08 根治·干完活不列清单】
        *
@@ -3144,11 +3721,50 @@ for (let round = 0; round < config.maxRounds; round++) {
           } catch { /* 压不动就用原样，别因为预算闸把这一轮搞挂 */ }
         }
       }
+      /* 【工具后上下文实况·主人要求每调用一次工具都知道】工具结果先原样成文，
+       * 随后在末尾挂一行程序尾巴（不新加消息、不动工具正文）：当前占用与模型窗口。
+       * 优先用本轮仍有效的网关真数；刚压过导致真值过期时改用本地估算并明写「估」，
+       * 绝不拿旧真值冒充当前值。量不出来跳过，绝不因这行尾巴打断干活。算它时本条
+       * tool 消息还没 push，先按现有历史+本条正文估，误差只是一行固定开销。 */
+      try {
+        const _ctxWin = (() => { try { return contextWindowOf(turnModel) || 0; } catch { return 0; } })();
+        if (_ctxWin > 0) {
+          let _ctxUsed = 0;
+          let _ctxReal = false;
+          try {
+            const _fu = freshUsageOf(sessionId);
+            if (_fu && _fu.tokens > 0 && lastUsage && Number(lastUsage.prompt_tokens) > 0) {
+              _ctxUsed = _fu.tokens; _ctxReal = true;
+            }
+          } catch { /* 落回估算 */ }
+          if (!_ctxReal) {
+            try { _ctxUsed = estimateTokens([...messages, { role: 'tool', content: toolContent }], sessionId); } catch { _ctxUsed = 0; }
+          }
+          if (_ctxUsed > 0) {
+            const _known = (() => { try { return windowIsKnown(turnModel); } catch { return false; } })();
+            const _fmt = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+            const _pct = Math.round((_ctxUsed / _ctxWin) * 100);
+            /* 【#802·电量段】与 ctxLiveLine 同口径：组装那一刻现算（≤500ms），
+             * 取不到标「电量未知」绝不编数；≤20% 且放电追加「低电量，长任务先跟主人说一声」。 */
+            const _batSeg = (() => {
+              try { return batterySeg(readBatteryNow()); }
+              catch { return '电量未知'; }
+            })();
+            const _tail = '\n\n〔程序实况·工具后〕当前上下文约 ' + _fmt(_ctxUsed) + ' token'
+              + (_ctxReal ? '（真数：上次网关回执）' : '（本地估算）')
+              + ' / 模型窗口 ' + _fmt(_ctxWin) + ' token'
+              + (_known ? '（官方标注）' : '（认不出，按兜底估，不是真值）')
+              + '，已用约 ' + _pct + '%。 ' + _batSeg + '。';
+            if (typeof toolContent === 'string') toolContent += _tail;
+            else if (Array.isArray(toolContent)) toolContent.push({ type: 'text', text: _tail });
+          }
+        }
+      } catch { /* 实况尾巴失败不影响工具结果 */ }
       /* 【2026-11-27 恢复·工具耗时】起点在 tool_start 那一刻；这里算完就删账（别让它长）。 */
       const _durMs = Math.max(0, Date.now() - (toolStartedAt.get(call.id) || Date.now()));
       try { toolStartedAt.delete(call.id); } catch { /* 删不掉最多多留一条账 */ }
       const journalToken = journalTokens.get(call.id);
-      messages.push({
+      insertAgentToolResult(messages, {
         role: 'tool',
         tool_call_id: call.id,
         content: toolContent,
@@ -3157,8 +3773,6 @@ for (let round = 0; round < config.maxRounds; round++) {
         ...(_durMs ? { _durMs } : {}),
       });
       onEvent({ type: 'tool_end', id: call.id, name: call.function.name, ok, output, images: imgGot, ms: _durMs });
-      /* 【2026-11-27 恢复】把这次成败记进重复检测：近似循环的判据是「失败之后改一点点再试」。 */
-      try { noteToolResult(sessionId, call.function.name, Boolean(ok)); } catch { /* 记账失败不影响干活 */ }
       /**
        * 一个工具跑完就检查一次「是不是被叫停了」。
        *
@@ -3170,189 +3784,266 @@ for (let round = 0; round < config.maxRounds; round++) {
        * 于是磁盘上永远只有主人那句话，看起来像「她什么都没回」。
        * 现在跑完手上这一个就停，已经说过的话照样进 finally 落盘。
        */
-      /**
-       * ★ 2026-10-31 主人选 B：一轮还没结束的时候也要量。
-       *
-       * 以前只在「轮边界」（每轮调模型前）量一次线，于是一条超长一轮里
-       * 工具连甩几十次、消息撑爆了没人吭声，撑到最后直接报错或者把老对话挤掉。
-       * 现在每跑完一个工具就本地估一次 token（estimateTokens 是纯本地累加，
-       * 不联网、不花钱）。
-       *
-       * ★ 主人又说「别只设 30% 一条线，多设几条提醒」——所以这里分四档：
-       *   30% 提一句（宽裕，先别忘了有这么回事）
-       *   40% 催（该动手了）
-       *   50% 逼（再不动就要挤掉老对话了）
-       *   60% 快爆了（剩下的活先别干，把结论落下来）
-       *   70% 极限（什么都别干了，先写完压缩记忆）
-       * 每档只响一次（midWarned 记的是已经响到第几档），几十个工具不会刷屏。
-       * 线一律按真窗口算（第 553 行的 win = contextWindowOf(turnModel)），
-       * 不用 config.contextLimit —— 那是旧 config.mjs 的 128000，跟模型真窗口两码事。
-       */
-      /**
-       * 【2026-11-01 主人揪出的第二处哑火】
-       *
-       * 原来这里是 `midWarned < MID_TIERS.length`：
-       * 70% 那档一响，midWarned 就等于 5，这条件不成立 ——
-       * **整个量线检查被整个跳过**，后面压到多少都不再量、不再喊，
-       * 一路静默到 100 万当场撑死。改我上面内层逻辑根本白改，进都进不来。
-       *
-       * 现在判的是「窗口量出来没有」，跟「响过几档」脱钩：
-       * 每跑完一个工具都进来量一次，响不响由内层的档位/水位决定。
-       */
-      if (win > 0) {
-        try {
-          /**
-           * 【2026-12-06 改·量线先用真数，估的只当兜底】
-           *
-           * 原来一律 `estimateTokens(messages, sessionId)` —— 纯本地按字符估。
-           * 校准系数（calibRatio）就是为了补这个偏差才存在的，实测同一份历史
-           * 估算 47,439 而网关报 76,603（差 1.6 倍）。估算偏一点没关系，
-           * 偏了还在**每档边界**上判「该不该喊」，就会喊错：
-           * 明明 68% 报成 70%（白喊一次「极限」），或者 72% 报成 65%（一句不吭）。
-           * 主人报的「系统连续提醒压缩了好几次还提醒压缩」，一半是这个来的。
-           *
-           * 现在：这一轮只要拿到过**仍然有效**的网关回执，就用那条真实
-           * prompt_tokens 当水位（它**就是**当前上下文大小）；否则用估算。
-           *
-           * 【2026-12-07 补·必须用 freshUsageOf，不能用 realUsageOf】
-           * 真值回答的是「上一次请求发出去多大」。压缩之后 messages 已经小了，
-           * 真值还是压前那个大数 —— 压成功会把档位清成 0，紧接着这一行又拿旧真值
-           * 量一次，**当场再喊一遍「70% 极限」**。主人点名的病就是这个。
-           * freshUsageOf 在「历史被压过」时返回 null，自然回落到估算。
-           */
-          let _realNow = 0;
-          try {
-            const _fresh = freshUsageOf(sessionId);
-            if (_fresh && _fresh.tokens > 0 && lastUsage && Number(lastUsage.prompt_tokens) > 0) {
-              _realNow = _fresh.tokens;
-            }
-          } catch { _realNow = 0; }
-          const midTokens = _realNow > 0 ? _realNow : estimateTokens(messages, sessionId);
-          /**
-           * 【2026-11-01 修·压缩完必须能重新提醒】
-           *
-           * 上一版只把「响到第几档」挂到跨轮，压完不归零 ——
-           * 那等于「响过一次，以后永不再响」：压到 8 万之后，
-           * 哪天再涨回 70 万也一声都不吭。这是把提醒废掉了，不是修好。
-           *
-           * 所以这里加一道复位：水位比上次响的时候明显低下来了
-           * （真压过一轮才会这样），就把档位和水位一起清零，
-           * 以后再涨上去照样从 30% 一路提醒下来。
-           */
-          const _prevAt = warnedRec.at;
-          if (_prevAt > 0 && midTokens < _prevAt * MID_WARN_RESET_DROP) {
-            warnedRec.tier = 0;
-            warnedRec.at = 0;
-            midWarned = 0;
-            if (process.env.COMPRESS_DEBUG) {
-              console.log('[compress] 水位降下来了（' + midTokens + ' 远低于 ' + _prevAt
-                + '），量线档位已复位');
-            }
-          }
-          // 从高档往低档找：已经撑到 55% 就直接报 50% 那档，不补报 30%/40%
-          for (let ti = MID_TIERS.length - 1; ti >= 0; ti--) {
-            const tier = MID_TIERS[ti];
-            const lineAt = Math.floor(win * tier.ratio);
-            if (midTokens < lineAt) continue;
-            /**
-             * 【2026-11-01 主人指出的致命漏洞：压缩没压下去，就一路静默到死】
-             *
-             * 上一版是「每档只响一次」：70% 响过之后，就算上下文一路涨到 100 万
-             * 也一声不响，会话当场终态（code:11115 prompt is too long）再也救不回来。
-             * 主人原话：「压缩后还是 70% 以上，是不是也不会再响了？然后直到超 100 万上下文？」
-             * —— 是的，那一版确实会。已经用 repro-warn-death.mjs 复现过。
-             *
-             * 现在分两种档：
-             *   · 低档（30~60%）：还是每档只响一次，别啰嗦；
-             *   · 最高档（70% 极限）：**没压下去就一直喊**，每再涨 5% 窗口喊一次，
-             *     直到真的压下来为止。会话快死了的时候，宁可吵，不能哑。
-             */
-            const isTop = ti === MID_TIERS.length - 1;
-            /**
-             * 【2026-11-01 补第三处漏洞：跨档不能被水位闸卡住】
-             *
-             * 复现出来的：32 万时响了 30% 档（水位记 32 万），
-             * 后来涨到 43 万 —— 已经过了 40% 的线，可只涨了 11 万 < 12 万，
-             * 被水位闸挡掉，40% 那档一声不吭。档位跳过去了就永远补不回来。
-             *
-             * 所以：**第一次响这一档**（tier < ti+1）不受水位闸限制，到线就响；
-             * 水位闸只管「同一档重响」，防止来回刷。
-             */
-            const firstTimeThisTier = midWarned < ti + 1;
-            if (!firstTimeThisTier && !isTop) continue;   // 低档响过了就不重响
-            if (!firstTimeThisTier) {
-              // 同一档重响（只可能发生在最高档）：要真涨出一截才许再喊
-              const gap = Math.floor(win * 0.05);
-              /**
-               * 【2026-11-01 严检揪出的哑火漏洞】
-               *
-               * 水位基准 warnedRec.at 是「上次响的时候多大」。压缩如果只把
-               * 98 万压到 92 万（没压干净），复位条件（跌到 90% 以下）不成立，
-               * at 还停在 98 万 —— 于是要涨到 103 万才允许再响，
-               * 可窗口只有 100 万，会话早就死了。这就是「一路静默到死」。
-               *
-               * 兜底：不管水位基准多高，只要**已经涨过窗口的 95%**，
-               * 就必须再响一次。宁可多喊一嗓子，也不许静默到爆。
-               */
-              const _hardCap = Math.floor(win * 0.95);
-              const _overHardCap = midTokens >= _hardCap;
-              if (!_overHardCap && warnedRec.at > 0 && midTokens < warnedRec.at + gap) continue;
-            }
-            midWarned = ti + 1;                          // 记到这一档
-            warnedRec.tier = ti + 1;                     // 跨轮记住：这一档响过了
-            warnedRec.at = midTokens;                    // 跨轮记住：响的时候多大
-            /**
-             * 【2026-11-01 严检揪出：提醒自己会变成新的膨胀源】
-             *
-             * 最高档没压下去时会反复重响，每响一次就往 messages 里 push 一条。
-             * 那些是**真消息**，会一直留在历史里 —— 攒上十几条，
-             * 「提醒你别撑爆」的这段话自己先把上下文撑大了。荒唐。
-             *
-             * 所以插新的之前，先把同类旧提醒整条摘掉：历史里永远只保留最新那一条，
-             * 既不会丢提示，也不会叠罗汉。别的 _sysNote（比如压缩工作单）不动。
-             */
-            for (let mi = messages.length - 1; mi >= 0; mi--) {
-              const mm = messages[mi];
-              if (mm && mm._sysNote === true && typeof mm.content === 'string'
-                  && mm.content.indexOf('〔量线') !== -1) {
-                messages.splice(mi, 1);
-              }
-            }
-            messages.push({
-              role: 'user',
-              content: SYS_MID_NOTE + tier.say(midTokens, lineAt, Math.round(tier.ratio * 100)),
-              // 量线提醒是程序自己插的，不是主人说的：打上标记，界面只当系统小字画，
-              // 不冒充「主人」说话，也不许被当成主人的话存进会话记录。
-              _sysNote: true,
-            });
-            if (process.env.COMPRESS_DEBUG) {
-              console.log('[compress] 中途第 ' + (ti + 1) + ' 档（' + Math.round(tier.ratio * 100) + '%）：' + midTokens + ' / ' + lineAt);
-            }
-            // 【2026-10-31 主人原话：不想看到任何压缩有关的显示】
-            // 所以这档只在我自己的上下文里记一笔（上面那条 _sysNote），
-            // 不再往屏幕上冒气泡，也不许说「压缩好了」这种话。
-            break;                                       // 一次只报一档，别连珠炮
-          }
-        } catch { /* 量不出来就算了，别打断干活 */ }
-      }
 
       if (signal?.aborted) {
+        /* 【#832】工具在中断后才跑完：结果虽已贴回 owner 段，但模型本圈已不会再被调用，
+         * 而下一轮 llm.mjs flattenOldToolTurns 会抹掉更早工具段的纯文字 tool 结果。
+         * 补一条模型可见、落盘可压缩、界面不画主人气泡的 _sysNote 回执（不带 context 标记，
+         * 免被 effectiveIndexes 过滤出模型 wire），把真结果原文递给下一轮，防重做副作用。 */
+        try { assertTopology(messages, 'abort-tool-tail', sessionId); } catch {}
+        try {
+          const _rawOut = (typeof output === 'string' ? output : String(output?.text ?? toolContent ?? '')).slice(0, 6000);
+          messages.push({
+            role: 'user', _sysNote: true,
+            content: '〔中断前已执行完的工具回执·防副作用重做〕以下工具在中断前已实际跑完并返回结果（当时还没送交模型看），请勿当作没发生而原样重跑：\n'
+              + '- ' + String(call.function.name || '') + '（call_id=' + String(call.id || '') + '）返回：\n' + _rawOut,
+          });
+        } catch {}
         onEvent({ type: 'aborted' });
         return { text, usage: usageTotal, aborted: true, files: outbox };
       }
     }
+
     /**
-     * 【2026-11-27 恢复·P1-3】重复调用的提示在这里塞（工具已经全跑完，不影响执行）。
-     * 一次性形制：先摘上一批 _dropRetryHint，再 push 本批；提示自带 _internal + _dropRetryHint。
+     * 【#819 路线A · 批末统一插量线】原本这段挂在「每跑完一个工具」的循环体内，
+     *   并行批第 1 条结果回填后就 push 一条 role:user 的 _sysNote，直接劈开未齐的
+     *   assistant(tool_calls) → tool×N 组：agent.mjs dedupeToolCalls 向上只跳过连续
+     *   tool，撞见 _sysNote 就把后两条真结果当孤儿删；llm.mjs flattenOldToolTurns
+     *   见尾是 _sysNote 又把整段工具往返抹平、normalizeToolPairing 补「没有回传」占位，
+     *   主历史只剩「三调用→第1条结果→_sysNote」。现统一挪到整批工具结果全部回填后
+     *   只查/插一次：批内逐工具不再 push，量线对模型可见、_sysNote 仍不上主人屏幕，
+     *   工具后实况尾巴（ctxLiveLine / 程序实况·工具后）照旧拼在 tool 正文里一字不丢。
+     *
+     * ★ 2026-10-31 主人选 B：一轮还没结束的时候也要量。
+     *
+     * 以前只在「轮边界」（每轮调模型前）量一次线，于是一条超长一轮里
+     * 工具连甩几十次、消息撑爆了没人吭声，撑到最后直接报错或者把老对话挤掉。
+     * 【#819 改】现在每批工具结果全部回填后本地估一次 token（estimateTokens 是纯本地累加，
+     * 不联网、不花钱），批内逐工具不再 push _sysNote。
+     *
+     * ★ 主人又说「别只设 30% 一条线，多设几条提醒」——所以这里分四档：
+     *   30% 提一句（宽裕，先别忘了有这么回事）
+     *   40% 催（该动手了）
+     *   50% 逼（再不动就要挤掉老对话了）
+     *   60% 快爆了（剩下的活先别干，把结论落下来）
+     *   70% 极限（什么都别干了，先写完压缩记忆）
+     * 每档只响一次（midWarned 记的是已经响到第几档），几十个工具不会刷屏。
+     * 线一律按真窗口算（第 553 行的 win = contextWindowOf(turnModel)），
+     * 不用 config.contextLimit —— 那是旧 config.mjs 的 128000，跟模型真窗口两码事。
      */
-    if (_repeatHits.length) {
+    /**
+     * 【2026-11-01 主人揪出的第二处哑火】
+     *
+     * 原来这里是 `midWarned < MID_TIERS.length`：
+     * 70% 那档一响，midWarned 就等于 5，这条件不成立 ——
+     * **整个量线检查被整个跳过**，后面压到多少都不再量、不再喊，
+     * 一路静默到 100 万当场撑死。改我上面内层逻辑根本白改，进都进不来。
+     *
+     * 现在判的是「窗口量出来没有」，跟「响过几档」脱钩：
+     * 每跑完一个工具都进来量一次，响不响由内层的档位/水位决定。
+     */
+    if (win > 0) {
       try {
-        for (let _i = messages.length - 1; _i >= 0; _i -= 1) {
-          if (messages[_i] && messages[_i]._dropRetryHint) messages.splice(_i, 1);
+        /**
+         * 【2026-12-06 改·量线先用真数，估的只当兜底】
+         *
+         * 原来一律 `estimateTokens(messages, sessionId)` —— 纯本地按字符估。
+         * 校准系数（calibRatio）就是为了补这个偏差才存在的，实测同一份历史
+         * 估算 47,439 而网关报 76,603（差 1.6 倍）。估算偏一点没关系，
+         * 偏了还在**每档边界**上判「该不该喊」，就会喊错：
+         * 明明 68% 报成 70%（白喊一次「极限」），或者 72% 报成 65%（一句不吭）。
+         * 主人报的「系统连续提醒压缩了好几次还提醒压缩」，一半是这个来的。
+         *
+         * 现在：这一轮只要拿到过**仍然有效**的网关回执，就用那条真实
+         * prompt_tokens 当水位（它**就是**当前上下文大小）；否则用估算。
+         *
+         * 【2026-12-07 补·必须用 freshUsageOf，不能用 realUsageOf】
+         * 真值回答的是「上一次请求发出去多大」。压缩之后 messages 已经小了，
+         * 真值还是压前那个大数 —— 压成功会把档位清成 0，紧接着这一行又拿旧真值
+         * 量一次，**当场再喊一遍「70% 极限」**。主人点名的病就是这个。
+         * freshUsageOf 在「历史被压过」时返回 null，自然回落到估算。
+         */
+        let _realNow = 0;
+        try {
+          const _fresh = freshUsageOf(sessionId);
+          if (_fresh && _fresh.tokens > 0 && lastUsage && Number(lastUsage.prompt_tokens) > 0) {
+            _realNow = _fresh.tokens;
+          }
+        } catch { _realNow = 0; }
+        const midTokens = _realNow > 0 ? _realNow : estimateTokens(messages, sessionId);
+        /**
+         * 【2026-11-01 修·压缩完必须能重新提醒】
+         *
+         * 上一版只把「响到第几档」挂到跨轮，压完不归零 ——
+         * 那等于「响过一次，以后永不再响」：压到 8 万之后，
+         * 哪天再涨回 70 万也一声都不吭。这是把提醒废掉了，不是修好。
+         *
+         * 所以这里加一道复位：水位比上次响的时候明显低下来了
+         * （真压过一轮才会这样），就把档位和水位一起清零，
+         * 以后再涨上去照样从 30% 一路提醒下来。
+         */
+        const _prevAt = warnedRec.at;
+        if (_prevAt > 0 && midTokens < _prevAt * MID_WARN_RESET_DROP) {
+          warnedRec.tier = 0;
+          warnedRec.at = 0;
+          midWarned = 0;
+          if (process.env.COMPRESS_DEBUG) {
+            console.log('[compress] 水位降下来了（' + midTokens + ' 远低于 ' + _prevAt
+              + '），量线档位已复位');
+          }
         }
-      } catch { /* 摘旧提示失败不影响这一轮 */ }
-      for (const _m of _repeatHits) {
-        messages.push({ role: 'user', content: String(_m.content || ''), _internal: true, _dropRetryHint: true, _sysDropped: true, context: true });
+        // 从高档往低档找：已经撑到 55% 就直接报 50% 那档，不补报 30%/40%
+        for (let ti = MID_TIERS.length - 1; ti >= 0; ti--) {
+          const tier = MID_TIERS[ti];
+          const lineAt = Math.floor(win * tier.ratio);
+          if (midTokens < lineAt) continue;
+          /**
+           * 【2026-11-01 主人指出的致命漏洞：压缩没压下去，就一路静默到死】
+           *
+           * 上一版是「每档只响一次」：70% 响过之后，就算上下文一路涨到 100 万
+           * 也一声不响，会话当场终态（code:11115 prompt is too long）再也救不回来。
+           * 主人原话：「压缩后还是 70% 以上，是不是也不会再响了？然后直到超 100 万上下文？」
+           * —— 是的，那一版确实会。已经用 repro-warn-death.mjs 复现过。
+           *
+           * 现在分两种档：
+           *   · 低档（30~60%）：还是每档只响一次，别啰嗦；
+           *   · 最高档（70% 极限）：**没压下去就一直喊**，每再涨 5% 窗口喊一次，
+           *     直到真的压下来为止。会话快死了的时候，宁可吵，不能哑。
+           */
+          const isTop = ti === MID_TIERS.length - 1;
+          /**
+           * 【2026-11-01 补第三处漏洞：跨档不能被水位闸卡住】
+           *
+           * 复现出来的：32 万时响了 30% 档（水位记 32 万），
+           * 后来涨到 43 万 —— 已经过了 40% 的线，可只涨了 11 万 < 12 万，
+           * 被水位闸挡掉，40% 那档一声不吭。档位跳过去了就永远补不回来。
+           *
+           * 所以：**第一次响这一档**（tier < ti+1）不受水位闸限制，到线就响；
+           * 水位闸只管「同一档重响」，防止来回刷。
+           */
+          const firstTimeThisTier = midWarned < ti + 1;
+          if (!firstTimeThisTier && !isTop) continue;   // 低档响过了就不重响
+          if (!firstTimeThisTier) {
+            // 同一档重响（只可能发生在最高档）：要真涨出一截才许再喊
+            const gap = Math.floor(win * 0.05);
+            /**
+             * 【2026-11-01 严检揪出的哑火漏洞】
+             *
+             * 水位基准 warnedRec.at 是「上次响的时候多大」。压缩如果只把
+             * 98 万压到 92 万（没压干净），复位条件（跌到 90% 以下）不成立，
+             * at 还停在 98 万 —— 于是要涨到 103 万才允许再响，
+             * 可窗口只有 100 万，会话早就死了。这就是「一路静默到死」。
+             *
+             * 兜底：不管水位基准多高，只要**已经涨过窗口的 95%**，
+             * 就必须再响一次。宁可多喊一嗓子，也不许静默到爆。
+             */
+            const _hardCap = Math.floor(win * 0.95);
+            const _overHardCap = midTokens >= _hardCap;
+            if (!_overHardCap && warnedRec.at > 0 && midTokens < warnedRec.at + gap) continue;
+          }
+          midWarned = ti + 1;                          // 记到这一档
+          warnedRec.tier = ti + 1;                     // 跨轮记住：这一档响过了
+          warnedRec.at = midTokens;                    // 跨轮记住：响的时候多大
+          /**
+           * 【2026-11-01 严检揪出：提醒自己会变成新的膨胀源】
+           *
+           * 最高档没压下去时会反复重响，每响一次就往 messages 里 push 一条。
+           * 那些是**真消息**，会一直留在历史里 —— 攒上十几条，
+           * 「提醒你别撑爆」的这段话自己先把上下文撑大了。荒唐。
+           *
+           * 所以插新的之前，先把同类旧提醒整条摘掉：历史里永远只保留最新那一条，
+           * 既不会丢提示，也不会叠罗汉。别的 _sysNote（比如压缩工作单）不动。
+           */
+          for (let mi = messages.length - 1; mi >= 0; mi--) {
+            const mm = messages[mi];
+            if (mm && mm._sysNote === true && typeof mm.content === 'string'
+                && mm.content.indexOf('〔量线') !== -1) {
+              messages.splice(mi, 1);
+            }
+          }
+          const _midNote = {
+            role: 'user',
+            content: SYS_MID_NOTE + tier.say(midTokens, lineAt, Math.round(tier.ratio * 100)),
+            // 量线提醒是程序自己插的，不是主人说的：打上标记，界面只当系统小字画，
+            // 不冒充「主人」说话，也不许被当成主人的话存进会话记录。
+            /* 【2027-01-01 修·主人报「什么都没说，她却冒一句小鱼在呢」】
+             * 现场（修复鱼 smy8q2mzgye8w 17:13:02）：量线提醒只带 _sysNote、没带 context，
+             * 全库一堆「是不是主人开口」的判据都只看 role==='user' && !m.context：
+             *   · 模型把它当主人开口 → 回了「小鱼在呢，主人。（轻轻摆尾巴）」；
+             *   · 服务端收 turnTexts 时见裸 user 就 break → 本轮正文收成空 → 误判静默轮，
+             *     又多插一条自动接续提示（diag 09:13:08 auto-continue-silent-turn）。
+             * 补 context:true，与自动接续提示/汇报投递等程序注记同一口径
+             * （llm wire 只认 WIRE_KEYS，context 不进报文，模型照样读得到内容）。 */
+            context: true,
+            _sysNote: true,
+          };
+          /* #819：插在整批结果全部回填之后（批尾）；llm.mjs flattenOldToolTurns
+           * 对「齐组 + 尾部 _sysNote」放行，保证这一组不被误判成旧轮抹平。 */
+          messages.push(_midNote);
+          if (process.env.COMPRESS_DEBUG) {
+            console.log('[compress] 中途第 ' + (ti + 1) + ' 档（' + Math.round(tier.ratio * 100) + '%）：' + midTokens + ' / ' + lineAt);
+          }
+          // 【2026-10-31 主人原话：不想看到任何压缩有关的显示】
+          // 所以这档只在我自己的上下文里记一笔（上面那条 _sysNote），
+          // 不再往屏幕上冒气泡，也不许说「压缩好了」这种话。
+          break;                                       // 一次只报一档，别连珠炮
+        }
+      } catch { /* 量不出来就算了，别打断干活 */ }
+    }
+    /**
+     * 【#478-甲 步级水位复查 · 只在工具批末尾瘦 L2】
+     *
+     * 为什么只在批末：轮首（1610 起）那段量纲在 round 开头，本轮工具批跑完后，
+     * 本批结果已全部 push 进 messages（3270），此时 tool 配对齐全——这时做 L2
+     * （只把旧工具结果内容替换成占位行，不改条数/顺序/id）安全且不破坏配对；
+     * 批中做 L3 折叠会动条数、且可能要调模型生成摘要，配对没齐会直接被网关拒，
+     * 所以红线：批末绝不跑 L3 compressHistory，只瘦 L2，L3 留给下一 round 轮首原路。
+     *
+     * 为什么每轮只查一次（slimmedAtStepEnd 护栏）：一个 turn 内可能连发很多工具批
+     * （每次模型回 tool_calls 就一轮 round），水位过 SOFT 的每一批都触发瘦身的话，
+     * 虽然 slimHistory 幂等（瘦过的跳过），但每做一次都会改历史、废提示缓存、
+     * 多一次落盘 IO——护栏保证一轮最多批末瘦一次，轮首下一 round 仍照常复查。
+     *
+     * 水位口径与轮首完全一致：先用 freshUsageOf 的真值（须 lastUsage 仍代表当前历史，
+     * 与 _freshTokensForGate 同判据：回执之后历史没被改小过才算真值），
+     * 拿不到就 estTokens 估算；ratio 分母用 win（contextWindowOf(turnModel)，真窗口，
+     * 与轮首 planTurnCompact 的 limit 同口径）；判 tier 走 decideCompact 单份判据
+     * （ratio≥0.45 或 abs≥120000 → slim 才动手）。本轮保护区沿用 slimHistory 自身
+     * turnStart 豁免（1329 起），本段不另造保护逻辑。
+     *
+     * 瘦完 changed 了必须立刻落盘：沿用轮首 onCompressed 回调（server.mjs:14430
+     * commitCompression + saveSession），否则这一轮中途退出，磁盘上还是瘦前那坨。
+     * try/catch 全吞：复查只是「早一点瘦身」的优化路径，量不准/瘦不动最多多背一轮
+     * 旧正文，绝不能因为这一步把正在干活的主循环带崩（沿用本文件 slimHistory 失败
+     * 只 warn 不抛的既有风格，见 1626-1628）。
+     */
+    if (!slimmedAtStepEnd && !signal?.aborted) {
+      slimmedAtStepEnd = true;
+      try {
+        let _stepReal = 0;
+        try {
+          if (lastUsage && Number(lastUsage.prompt_tokens) > 0) {
+            const _f = freshUsageOf(sessionId);
+            if (_f && _f.tokens > 0) _stepReal = _f.tokens;
+          }
+        } catch { _stepReal = 0; }
+        const _stepTokens = _stepReal > 0 ? _stepReal : estTokens(messages, sessionId);
+        const _stepRatio = win > 0 ? _stepTokens / win : 0;
+        const _stepTier = decideCompact({ ratio: _stepRatio, absTokens: _stepTokens }).tier;
+        if (_stepTier === 'slim' || _stepTier === 'hard') {
+          const _ss = slimHistory(messages, { sessionId });
+          if (_ss && _ss.changed > 0) {
+            console.log('[compact] 批末步级 L2 瘦身 ' + _ss.changed + ' 处：'
+              + _ss.before + ' → ' + _ss.after + ' tok，原文本在 .state/slim/');
+            if (typeof onCompressed === 'function') {
+              try { await onCompressed(_ss); } catch (e) {
+                console.warn('[compact] 批末瘦身落盘失败：', String(e?.message ?? e));
+              }
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[compact] 批末步级复查失败（不影响这一轮）：', String(e?.message ?? e));
       }
     }
   }
@@ -3392,6 +4083,28 @@ for (let round = 0; round < config.maxRounds; round++) {
  */
 const MISSING_TOOL_RESULT = '（这次调用没等到结果 —— 进程在结果回来之前退出了。'
   + '它可能已经生效，也可能没做完，别假设它没发生；需要的话先查清楚实际效果，再决定要不要重做。）';
+
+function missingToolResultContent(tc, tag = '被中断/未执行完成') {
+  const nm = String(tc?.function?.name || tc?.name || '').trim();
+  return nm ? MISSING_TOOL_RESULT + '（工具：' + nm + '，' + tag + '）' : MISSING_TOOL_RESULT + '（' + tag + '）';
+}
+
+/** 【#832】工具回填时紧贴 owner 连续 tool 段插入，避免跨 user/_sysNote 盲 push。 */
+function insertAgentToolResult(messages, msg) {
+  if (!Array.isArray(messages) || !msg) return;
+  const id = String(msg.tool_call_id || '');
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === 'assistant' && Array.isArray(m.tool_calls)
+      && m.tool_calls.some((tc) => tc && String(tc.id || '') === id)) {
+      let p = i + 1;
+      while (p < messages.length && messages[p] && messages[p].role === 'tool') p++;
+      messages.splice(p, 0, msg);
+      return;
+    }
+  }
+  messages.push(msg);
+}
 
 export function repairHistory(messages, out) {
   /* 【2026-11-19 加·被砍掉的工具调用得留个名】
@@ -3470,18 +4183,57 @@ export function repairHistory(messages, out) {
         continue;
       }
       for (const tc of missing) {
-        messages.push({ role: 'tool', tool_call_id: tc.id, content: MISSING_TOOL_RESULT });
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: missingToolResultContent(tc) });
       }
       continue;
     }
-    // assistant 带着 tool_calls 但后面一条 tool 结果都没有 —— 这组是不齐的，砍掉
+    // 【#832 P1-1】零结果尾组：保留 assistant(tool_calls)，为每个未回 id 补带工具名的占位
     if (last.role === 'assistant' && last.tool_calls?.length) {
-      _drop(last.tool_calls);
-      messages.pop();
+      const missing = last.tool_calls.filter((tc) => tc && tc.id);
+      _drop(missing);
+      if (!missing.length) { messages.pop(); continue; }
+      for (const tc of missing) {
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: missingToolResultContent(tc, '被中断/未执行完成') });
+      }
       continue;
     }
     // 到这里尾部是正常的 user / 干净的 assistant，没什么要修的
     return messages;
+  }
+  return messages;
+}
+
+/**
+ * 【拓扑关口 · 关口组②】每次发请求前先把历史洗一遍，保住 tool 配对拓扑。
+ *
+ * 为什么不把 dropped 明细接进续跑提示：关口只保拓扑，明细仍归 server 那条
+ * out={dropped:[]} 链（server.mjs 续跑提示不动）；这里只用本地计数拿总数
+ * 喂 noteRepairSkipped（关口组③）。repairHistory 本身不返回 duplicated/
+ * orphaned 分项计数（只回洗好的数组），所以只记 dropped 总数，不硬造拆分。
+ * 抛错直接穿透到 runAgent 外层既有兜底，不吞。
+ *
+ * 接入点：① attempt 顶部一处收口（覆盖断流/坏形状/429 回 attempt 的所有路径，
+ * 防新增续跑路漏关口，故不逐个 continue 挂）；② round 级 steer/mail/filler
+ * 三路 continue 前。repairHistory 幂等清洗，正常历史零改动。
+ */
+const _topologyDropLogKeys = new Set();
+function assertTopology(messages, where, sessionId) {
+  const _out = { dropped: [] };
+  try { repairHistory(messages, _out); } catch (e) { throw e; }
+  const dropped = _out.dropped.length;
+  if (dropped > 0) {
+    noteRepairSkipped({ sessionId: sessionId || undefined, where, dropped });
+    try {
+      const key = String(sessionId || '') + '|' + String(where || '') + '|'
+        + _out.dropped.map((d) => String(d.id || '') + ':' + String(d.name || '')).join(',');
+      if (!_topologyDropLogKeys.has(key)) {
+        if (_topologyDropLogKeys.size > 500) _topologyDropLogKeys.clear();
+        _topologyDropLogKeys.add(key);
+        console.warn('[topology-repair] session=' + String(sessionId || '') + ' where=' + String(where || '')
+          + ' dropped=' + dropped + ' detail(<=10): '
+          + _out.dropped.slice(0, 10).map((d) => String(d.name || '?') + '(' + String(d.id || '?') + ')').join(', '));
+      }
+    } catch { /* 诊断日志失败不影响拓扑修复 */ }
   }
   return messages;
 }
@@ -3518,6 +4270,7 @@ function dedupeToolCalls(messages, floor = 0, onDrop = null) {
   const ownerIndex = new Map();   // tool_call id → 第一次认领它的消息下标
   const drop = new Set();         // 要整条丢掉的 assistant 下标
   const replacedOk = new Set();   // 被「只剩人话」替代掉的那些下标
+  const zeroResultFills = [];     // 【#832 P1-1】零结果组保留 assistant，drop 清理后统一补占位
 
   // —— 第一趟：认领 id，标记重复 ——
   for (let i = floor; i < messages.length; i++) {
@@ -3641,22 +4394,31 @@ function dedupeToolCalls(messages, floor = 0, onDrop = null) {
       if (owned && okTool.has(owned)) { hasFollowing = true; break; }
     }
     if (hasFollowing) continue;   // 还有结果在，交给下一轮判断，不在这儿拆
-    /* 【2026-11-19 加·这一句最容易把模型骗一遍】
-     * 到这里 = 这些调用一个结果都没回来，接下来要把 tool_calls 剥掉。
-     * 人话还留着（它要说「我先写个文件」，模型就真以为自己只是说了一句），
-     * 所以必须把被剥掉的调用名报上去，让续跑提示点名。 */
+    /* 【#832 P1-1】零结果组不再剥 tool_calls 或 pop：模型需要看见自己刚发起过什么调用。
+     * 仍记 onDrop（供遥测与续跑提示点名），并在 drop 索引清理完成后统一补 MISSING_TOOL_RESULT。 */
     if (onDrop) onDrop(m.tool_calls.filter((tc) => tc && tc.id && !okTool.has(String(tc.id))));
-    const said = typeof m.content === 'string' ? m.content.trim() : '';
-    if (said) {
-      messages[i] = { role: 'assistant', content: m.content, ...(m._at ? { _at: m._at } : {}) };
-    } else {
-      drop.add(i);
-    }
+    zeroResultFills.push(m);
   }
 
-  if (!drop.size) return messages;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (drop.has(i)) messages.splice(i, 1);
+  if (drop.size) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (drop.has(i)) messages.splice(i, 1);
+    }
+  }
+  for (const owner of zeroResultFills) {
+    const oi = messages.indexOf(owner);
+    if (oi < 0) continue;
+    const tcs = Array.isArray(owner.tool_calls) ? owner.tool_calls : [];
+    if (!tcs.length) continue;
+    let p = oi + 1;
+    const haveIds = new Set();
+    while (p < messages.length && messages[p] && messages[p].role === 'tool') {
+      haveIds.add(String(messages[p].tool_call_id || ''));
+      p++;
+    }
+    const add = tcs.filter((tc) => tc && tc.id && !haveIds.has(String(tc.id)))
+      .map((tc) => ({ role: 'tool', tool_call_id: tc.id, content: missingToolResultContent(tc) }));
+    if (add.length) messages.splice(p, 0, ...add);
   }
   return messages;
 }

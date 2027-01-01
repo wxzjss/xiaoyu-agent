@@ -1,5 +1,22 @@
 # 变更记录
 
+## 1.1.141（2027-01-01）
+
+双端同号 1.1.141（手机 versionCode 160）。
+
+- **电脑版修「主人什么都没说，她却莫名冒一句『小鱼在呢，主人。（轻轻摆尾巴）』」**（修复鱼 smy8q2mzgye8w 17:13:02 现场）：
+  根因＝程序在中途插的「量线提醒」只带 `_sysNote`、没带 `context:true`，一堆「是不是主人开口」的判据只看 `role==='user' && !m.context`：模型把它当主人说话回了招呼；服务端收 `turnTexts` 时见裸 user 就 break → 本轮正文收成空 → 误判静默轮多插一条自动接续提示（diag 09:13:08）。
+  修：① 量线提醒补 `context:true`（与自动接续提示等程序注记同口径；wire 只认 WIRE_KEYS，模型照样读得到）；② 前缀写明「只是水位读数，不用回复、不用打招呼」；③ 新增招呼闸：最近一条 user 是程序注记、模型却回纯招呼 → 不落历史、不上屏，催一次接着干（`isGreetingOnly`，再犯整句吞掉）；④ 服务端 `turnTexts` 收集跳过 `_sysNote`/`context`；⑤ 敷衍闸扫「主人原话」跳过 `_sysNote`。门禁 `check-greet-gate.mjs`（本地假 SSE 上游跑真 agent 循环：程序注记后招呼被吞并继续干；主人真说「在吗」回招呼照常放行；注入红→恢复绿）。
+- **手机版：截屏彻底用不了（Android 14+ 强制 `registerCallback`）**（手机小鱼报：screen_capture 的 auto/semi 每次必现「Must register a callback before starting capture, to manage resources in response to MediaProjection states.」）：
+  根因＝建投屏会话时 `proj.registerCallback(...)` 写在 `createVirtualDisplay(...)` **之后**，Android 14+ 系统直接抛异常——截屏永远出不来。修：`registerCallback` 挪到 `createVirtualDisplay` 之前（回调对象存进 `ScreenCap.callback`），关窗 `closeCaptureWindow` 里先 `unregisterCallback` 再 `stop()`，避免复用/重复授权出问题。
+- **手机版无障碍增强（点得准 + 看得清结构）**：
+  ① `ui_click_text` 优先用无障碍动作 `performAction(ACTION_CLICK)`——沿父链（≤8 层）找可点的容器（微信里文字节点本身常不可点、clickable 挂在父/祖父），动作不成才退回按可点容器 bounds 中心发手势；`findByText` 不再要求节点自身 `isClickable`；
+  ② `ui_screen_text` 每行补 `bounds=[l,t][r,b]`、`clickable/scrollable` 布尔、类名（并保留中心坐标与 [可点] 标记）；
+  ③ 新工具 `ui_dump_tree`：按层级缩进输出完整控件树（类名/text/desc/resource-id/bounds/clickable/scrollable/editable，默认 6000 字上限），分析父子包含关系用；
+  ④ `ui_type` 新增可选 `target`：先找到并点中该控件（ACTION_CLICK 优先）等 350ms 让焦点落进去，再 `SET_TEXT`（微信搜索框这类不抢焦点的更稳）；提示词同步教了 bounds/ui_dump_tree/ui_type target。
+  门禁 `check_ui847.py`（12 项，注入红→恢复绿）。
+- **手机版：运行中（activeTurn != null）点不开的按钮全量审计**：本轮请求 `url/key/body` 在发送时已固化（`new Turn` 拍好），只影响「下一句」的设置类入口没必要在忙时锁死——放开相册选图/拍照（进 `pendingImages`，轮末自动发）、导入文件/记忆导入（只插草稿）、设置、人设（会话/全局）、语音档、她的本事、会话模型、思考档位（并修 1.1.138 漏掉的：选中行与探完重画仍被 `activeTurn` 吞掉，忙时实际改不了档）。仍保留拦截（单活引擎/动运行中历史）：切会话、新建会话、删/清空会话、删消息、重生成、录音、重试。门禁 `check_ui846.py` + `check_ui116.py` 同步新口径（注入红→恢复绿）。
+
 ## 1.1.140（2027-01-01）
 
 双端同号 1.1.140（手机 versionCode 159）。

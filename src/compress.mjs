@@ -1,7 +1,7 @@
 // Context compression: when the history gets too long, fold the old turns into one summary
 // message and keep the recent tail verbatim. Nothing is deleted from disk — only the prompt
 // gets shorter. The summary is itself merged into later summaries, so it rolls forward.
-import { mkdirSync, writeFileSync, appendFileSync, readdirSync, existsSync, renameSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, appendFileSync, readdirSync, existsSync, renameSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { chat } from './llm.mjs';
 import { config } from './config.mjs';
@@ -13,17 +13,203 @@ import { effectiveContextLimit } from './settings.mjs';
 // 那两条门槛（哪几档走得通、条数太少不压）留着没删，只是永远不会命中 ——
 // 删它们要动不少行，而留着不可能再出错，就先留着。
 // 自动档的「拿不准」地带交给小鲸判断（带冷却，不每轮花钱）
-import { autoRatioVerdict, contextWindowOf } from './rates.mjs';
-/* 【2026-11-27 加·C-1 第二半】统一判据的桥（默认关，COMPACT_UNIFIED=1 才切）。 */
-import { autoVerdictFromCompact } from './compact-core.mjs';
+import { autoRatioVerdict, autoLimitFor, contextWindowOf, windowIsKnown, shrunkWindowOf, shrinkFactorForFails, SHRINK_FLOOR_WINDOW } from './rates.mjs';
+/* P0-3：压缩判据收敛为 compact-core 的 compactDecision 单一导出函数。 */
+import { autoVerdictFromCompact, compactDecision, planTurnCompact } from './compact-core.mjs';
+import { contextOverflowSize } from './thinking.mjs';
+export { compactDecision, planTurnCompact };
 import { askWhaleCompress } from './whale-judge.mjs';
 // 折掉的原文存盘（见 folded.mjs 顶部）。存盘失败不影响压缩，只是少一层保险。
+// 【1.1.111 恢复存档·主人新令】被压段只读落盘 .state/folded/，供前端触顶解锁画回给人看；
+// 绝不注回模型上下文（上下文仍只有摘要+尾巴）。存盘失败只报 impede 工单、不挡压缩。
 import { saveSegment, currentSegId } from './folded.mjs';
 // 压缩后「刚才看过哪些文件」的提示（见 read-track.mjs 顶部说明）
 import { restoreHint } from './read-track.mjs';
 
 /** 摘要消息的标记（只在本地用，不进 API 请求体）。 */
 const SUMMARY_FLAG = 'summary';
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 【#825 C 线·③ 未知窗口自适应收缩账（本文件内闭环，不改 agent.mjs）】
+ *
+ * 状态文件：<config.dataDir>/.state/window-shrink.json（原子写：tmp + rename，读坏容忍）。
+ * 顶层以 model 名为 key，每条记录字段：
+ *   fails          连续收缩触发次数（1 次 ×0.5、2+ 次 ×0.25，下限 32000）
+ *   at             最近一次收缩时间戳（ms）
+ *   baseWindow     记录时的查表兜底窗口（通常 FALLBACK_WINDOW=128000）
+ *   factor         当前收缩系数（观测字段，计算时以 fails 重算）
+ *   window         收缩后有效窗口（若 trueWindow>0 再取 min）
+ *   reason         触发来源：stream-drop / overflow-400 / overflow-rescue / still-over-limit
+ *   trueWindow     上游 400 明确报出的真实窗口上限（0 = 未报明）
+ *   cooldownUntil  被动收缩冷却截止（防连续几轮把窗口一路压到地板）
+ *   expiresAt      TTL 到期时间（默认 6h，可用 WINDOW_SHRINK_TTL_MS 覆盖）——到期自动复位
+ *
+ * 判据纪律：
+ *   · 只对 windowIsKnown(model) === false 的模型记收缩账；windowIsKnown 一旦为真
+ *     （例如模型换成查表认识的模型）立即清掉该 key 的旧账并返回原查表窗口；
+ *   · 模型更换天然隔离：账按 model 分 key，别的模型不受影响；
+ *   · 正常非窗口类 400 一律不清账也不加账：只有 contextOverflowSize 认出是窗口溢出
+ *     才记/更新收缩（报明上限时记 trueWindow 并把有效窗口压到不超过它），不拿任意 400 当证据；
+ *   · 确认窗口恢复可显式 clearWindowShrink(model)，或由 TTL 到期自动复位。
+ * ════════════════════════════════════════════════════════════════════════ */
+const SHRINK_LEDGER_FILE = 'window-shrink.json';
+const WINDOW_SHRINK_TTL_MS = (() => {
+  const v = Number(process.env.WINDOW_SHRINK_TTL_MS);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : 6 * 60 * 60 * 1000;
+})();
+const WINDOW_SHRINK_COOLDOWN_MS = (() => {
+  const v = Number(process.env.WINDOW_SHRINK_COOLDOWN_MS);
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 5 * 60 * 1000;
+})();
+const _seenDropHints = new WeakSet();
+
+function shrinkLedgerPath() { return join(config.dataDir, '.state', SHRINK_LEDGER_FILE); }
+function readShrinkLedger() {
+  try {
+    const j = JSON.parse(readFileSync(shrinkLedgerPath(), 'utf8'));
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return {};
+    return { ...j };
+  } catch { return {}; }
+}
+function writeShrinkLedger(led) {
+  const dir = join(config.dataDir, '.state');
+  const file = shrinkLedgerPath();
+  const tmp = file + '.' + process.pid + '.' + Date.now() + '.tmp';
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(tmp, JSON.stringify(led, null, 2), 'utf8');
+    renameSync(tmp, file);
+    return true;
+  } catch {
+    try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* 忽略临时文件清理失败 */ }
+    return false;
+  }
+}
+function _shrinkWindowForRec(key, fails, trueWindow = 0) {
+  const base = contextWindowOf(key) || SHRINK_FLOOR_WINDOW;
+  let w = shrunkWindowOf(base, fails);
+  if (Number(trueWindow) > 0) w = Math.min(w, Math.floor(Number(trueWindow)));
+  return Math.max(4096, w);
+}
+export function windowShrinkOf(model, now = Date.now()) {
+  const key = String(model ?? '').trim();
+  if (!key) return null;
+  let known = false;
+  try { known = windowIsKnown(key); } catch { known = false; }
+  if (known) {
+    /* 窗口恢复成真标注：顺手清掉历史旧账，不污染已确认窗口 */
+    const led = readShrinkLedger();
+    if (Object.prototype.hasOwnProperty.call(led, key)) {
+      delete led[key];
+      writeShrinkLedger(led);
+    }
+    return null;
+  }
+  const led = readShrinkLedger();
+  const rec = led[key];
+  if (!rec || !(Number(rec.fails) > 0)) return null;
+  const expiresAt = Number(rec.expiresAt) || (Number(rec.at) + WINDOW_SHRINK_TTL_MS);
+  if (expiresAt > 0 && Number(now) >= expiresAt) {
+    delete led[key];
+    writeShrinkLedger(led);
+    return null;
+  }
+  const fails = Math.floor(Number(rec.fails));
+  const factor = shrinkFactorForFails(fails);
+  const win = _shrinkWindowForRec(key, fails, Number(rec.trueWindow) || 0);
+  return {
+    model: key,
+    fails,
+    at: Number(rec.at) || 0,
+    factor,
+    window: win,
+    baseWindow: Number(rec.baseWindow) || contextWindowOf(key) || 0,
+    trueWindow: Number(rec.trueWindow) || 0,
+    reason: String(rec.reason || 'stream-drop'),
+    cooldownUntil: Number(rec.cooldownUntil) || 0,
+    expiresAt,
+    floor: SHRINK_FLOOR_WINDOW,
+  };
+}
+export function effectiveWindowOf(model) {
+  const base = contextWindowOf(model) || 0;
+  const rec = windowShrinkOf(model);
+  return rec && rec.window > 0 ? Math.min(base || rec.window, rec.window) : base;
+}
+function _bumpShrinkRecord(key, { reason = 'stream-drop', trueWindow = 0, now = Date.now(), respectCooldown = false } = {}) {
+  const led = readShrinkLedger();
+  const prev = led[key] && Number(led[key].fails) > 0 ? led[key] : null;
+  const prevActive = prev && !(Number(prev.expiresAt) > 0 && now >= Number(prev.expiresAt)) ? prev : null;
+  if (respectCooldown && prevActive && Number(prevActive.cooldownUntil) > now) {
+    const cur = windowShrinkOf(key, now);
+    return cur ? { fails: cur.fails, factor: cur.factor, window: cur.window, cooled: true } : null;
+  }
+  const fails = (prevActive ? Math.floor(Number(prevActive.fails)) : 0) + 1;
+  const tw = Number(trueWindow) > 0 ? Math.floor(Number(trueWindow)) : (Number(prevActive?.trueWindow) || 0);
+  const base = contextWindowOf(key) || 128000;
+  const rec = {
+    fails,
+    at: now,
+    baseWindow: base,
+    factor: shrinkFactorForFails(fails),
+    window: _shrinkWindowForRec(key, fails, tw),
+    reason: String(reason || 'stream-drop'),
+    trueWindow: tw,
+    cooldownUntil: now + WINDOW_SHRINK_COOLDOWN_MS,
+    expiresAt: now + WINDOW_SHRINK_TTL_MS,
+  };
+  led[key] = rec;
+  writeShrinkLedger(led);
+  return { fails: rec.fails, factor: rec.factor, window: rec.window, trueWindow: rec.trueWindow };
+}
+export function noteStreamDropForModel(model, opts = {}) {
+  const key = String(model ?? '').trim();
+  if (!key) return null;
+  if (windowIsKnown(key)) { clearWindowShrink(key); return null; }
+  return _bumpShrinkRecord(key, { reason: 'stream-drop', now: Number(opts?.now) || Date.now(), respectCooldown: opts?.respectCooldown === true });
+}
+/**
+ * 记录/核对窗口类 400（或溢出窗口值）：
+ *   noteWindowOverflowForModel(model, status, text)  → 非窗口 400 返回 null 且绝不动旧账
+ *   noteWindowOverflowForModel(model, trueWindow)    → 已知上游窗口上限的溢出救援
+ */
+export function noteWindowOverflowForModel(model, statusOrWin, text = '', opts = {}) {
+  const key = String(model ?? '').trim();
+  if (!key) return null;
+  if (windowIsKnown(key)) { clearWindowShrink(key); return null; }
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  let trueWindow = 0;
+  if (typeof statusOrWin === 'number' && (statusOrWin === 400 || statusOrWin === 413 || statusOrWin === 422)) {
+    const over = contextOverflowSize(statusOrWin, String(text ?? ''));
+    if (over === null) return null; // 非窗口类 400：不清账、不加账
+    if (over > 0) trueWindow = Math.floor(over);
+  } else if (Number(statusOrWin) > 0) {
+    trueWindow = Math.floor(Number(statusOrWin));
+  } else {
+    trueWindow = 0;
+  }
+  return _bumpShrinkRecord(key, {
+    reason: String(o.reason || (trueWindow > 0 ? 'overflow-400' : 'overflow-rescue')),
+    trueWindow,
+    now: Number(o.now) || Date.now(),
+    respectCooldown: o.respectCooldown === true,
+  });
+}
+export function clearWindowShrink(model) {
+  try {
+    const led = readShrinkLedger();
+    if (model === undefined || model === null || model === '') {
+      if (!Object.keys(led).length) return;
+      writeShrinkLedger({});
+      return;
+    }
+    const key = String(model).trim();
+    if (Object.prototype.hasOwnProperty.call(led, key)) {
+      delete led[key];
+      writeShrinkLedger(led);
+    }
+  } catch { /* 清账失败不影响压缩 */ }
+}
 
 const SUMMARY_BLOCK_TAG = /^\s*(主人原话|主人要什么|已经做完|已完成|还没做完|未做完|待办|关键约束|结论|约束|现状|进度|背景|目标|备注)\s*[:：]/;
 const SUMMARY_FACT_LINE = /\d|[\\/][\w.-]+|`[\w.]+`|[\w-]+\.(mjs|js|json|md|html|ts|py|exe|ps1|txt)\b/;
@@ -279,6 +465,42 @@ function headLength(messages) {
 }
 
 /**
+ * 【2026-12-07·当前轮硬底线】最后一条「真实主人消息」的位置（找不到则 -1）。
+ *
+ * 这是 Codex compact.rs 的核心保法（COMPACT_USER_MESSAGE_MAX_TOKENS）：压缩只
+ * 换窗、绝不把当前轮正在进行的那段对话折掉 —— 切点最多只能落在当前轮起点，
+ * 当前轮的 user 原文、assistant 的 tool_calls、tool 结果一条都不动。
+ *
+ * 此前 findCut / clampCut / 削尾循环只守三条（不吃头部、至少留几条、不拆工具
+ * 对），唯独没守这一条：主人刚发完消息、她刚调完第一批工具、下一轮轮首就
+ * 触发压缩时，切点若落在当前轮 user 之前（或削尾循环按条数 floor 一路删
+ * 到只剩 8 条、而当前轮一条 user 加一次工具调用已不止一条数），当前轮的
+ * user 与进行中的 tool_calls 就被整轮吞掉 —— 模型下一轮拿不到任务输入，
+ * 只能空转收尾或因孤儿 tool 结果被网关 400 终止，体感就是「刚开始回答
+ * 就被压缩了，消息和工具调用都吞了，自动停了」。
+ *
+ * 判据与 slimHistory / stripImages 同口径（compact-core.mjs 的 turnStart）：
+ *  - summary 消息 = 上一段折叠的产物，它之后的第一个真实 user 才是当前轮起点；
+ *  - 真实 user = role==='user' 且 !context && !_sysNote && !_internal && !summary。
+ *    context:true 是人设/规矩副本与摘要，_sysNote 是一次性工作单，都不算
+ *    「当前轮起点」—— 若把工作单当起点，摘要/工作单之后的真实任务正文会被
+ *    误折，等于换了个入口吞消息。
+ * 【诚实边界】压缩落在「两个真实 user 之间」（中间只剩 assistant/tool 的旧
+ * 残片，如上一轮尾部没有图的那种）时，最后一块仍归当前轮 —— 这与 slim/
+ * stripImages 的口径一致；Codex 是按预算从最新往旧保留真实 user 原文多条，
+ * 我们只保最末一轮，多轮更早的真实 user 仍可进摘要，这是本轮不顺手改的。
+ */
+function lastRealUserIndex(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.summary) return i + 1 < messages.length ? i + 1 : i;
+    if (m.role === 'user' && !m.context && !m._sysNote && !m._internal) return i;
+  }
+  return -1;
+}
+
+/**
  * 从尾部往前攒够 keepTokens，得到候选切点，再往前挪到安全位置。
  * 安全 = 不把 assistant(tool_calls) 和它的 tool 结果拆开。
  */
@@ -482,35 +704,83 @@ export function forgetOversize(sessionId) {
   return true;
 }
 
-function findCut(messages, start, keepTokens, sessionId) {
+/* 【#825 C 线·② 切点工具组与 _sysNote 自防护】
+ * _sysNote（role:user 且 _sysNote:true）是跟随前一工具组的附属块，不是真实主人插话。
+ * 安全切点 c（折 [0,c)、留 [c,n)）必须同时满足：
+ *   1) c 左侧的每个 assistant(tool_calls) 的所有 tool 响应也都在 c 左侧；
+ *   2) c 不落在 tool 上、不紧跟在 assistant(tool_calls) 后；
+ *   3) c 不把紧跟工具组的连续 _sysNote 切给尾巴（注记跟随其工具组一起折/留）；
+ *   4) c 不落在一串 _sysNote 与紧随其后的 tool 之间。
+ * openToolBefore 预计算每条位置左侧尚未闭合的 tool 调用数，使检查 O(1)。 */
+function isSysNoteMsg(m) { return !!(m && m.role === 'user' && m._sysNote === true); }
+function hasToolCalls(m) { return !!(m && m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length); }
+function openToolBefore(messages) {
+  const n = messages.length;
+  const arr = new Array(n + 1).fill(0);
+  const ids = new Set();
+  let unnamed = 0;
+  for (let i = 0; i < n; i++) {
+    arr[i] = ids.size + unnamed;
+    const m = messages[i];
+    if (hasToolCalls(m)) {
+      ids.clear(); unnamed = 0;
+      for (const tc of m.tool_calls) {
+        if (tc && tc.id) ids.add(String(tc.id));
+        else unnamed++;
+      }
+    } else if (m && m.role === 'tool') {
+      const id = m.tool_call_id != null ? String(m.tool_call_id) : '';
+      if (id && ids.has(id)) ids.delete(id);
+      else if (!id && unnamed > 0) unnamed--;
+      else if (!id && ids.size > 0) ids.delete(ids.keys().next().value);
+    } else if (isSysNoteMsg(m)) {
+      /* 附属注记透明：既不让工具组提前闭合，也不劈开未齐批次 */
+    } else {
+      ids.clear(); unnamed = 0;
+    }
+  }
+  arr[n] = ids.size + unnamed;
+  return arr;
+}
+function splitsToolGroupAt(messages, c, openBefore = null) {
+  if (!Array.isArray(messages) || c <= 0 || c >= messages.length) return true;
+  const at = messages[c];
+  const prev = messages[c - 1];
+  if (!at || !prev) return true;
+  if (at.role === 'tool' || hasToolCalls(prev)) return true;
+  const ob = openBefore || openToolBefore(messages);
+  if (ob[c] > 0) return true;
+  if (isSysNoteMsg(at)) {
+    let j = c - 1;
+    while (j >= 0 && isSysNoteMsg(messages[j])) j--;
+    if (j >= 0 && (messages[j]?.role === 'tool' || hasToolCalls(messages[j]))) return true;
+  }
+  return false;
+}
+
+function findCut(messages, start, keepTokens, sessionId, notBefore = -1) {
   // 至少留最后一个来回：keepTokens 再小也不能把尾巴删空。
-  // 以前专业模式把预算夹到 0 的时候，这里返回 start，整段历史全没了 ——
-  // 模型拿到的是一个空上下文，等于当场失忆，活干不下去。
-  //
-  // 【2026-10-27 补：可压缩的消息本来就不到 4 条时，别再硬留 4 条】
-  // 真踩过：历史是「system + context + 一条 68 万字符的巨型 user 消息 + 两句短的」，
-  // 可压缩的只有 3 条，min(4, 3) = 3 → 循环刚开始 taken 是 0，小于 3，
-  // 于是一路把三条全吃进 keep，最后切点落到头部 → 返回 -1 → 上层报
-  // nothing-safe-to-drop，那条巨型消息原样留着，下一次照样撞窗，永远压不动。
-  // 切点只需守两条规矩：至少留 floor 条、且不拆工具对。floor 得服从
-  // 「真有那么多东西可留吗」—— 可留的不足 4 条就让一步，留 1 条也算压过了。
   const compressible = Math.max(1, messages.length - start);
+  // 【1.1.111·当前轮硬底线】切点不得越过 notBefore（当前轮最后一条真实 user 下标）。
+  const floorIdx = Math.max(start, Math.min(notBefore >= 0 ? notBefore : start, messages.length - 1));
   const floor = Math.max(1, Math.min(4, compressible - 1 || 1));
+  const openBefore = openToolBefore(messages);
   let acc = 0;
   let cut = messages.length;
   let taken = 0;
-  for (let i = messages.length - 1; i >= start; i--) {
+  for (let i = messages.length - 1; i >= floorIdx; i--) {
     if (acc >= keepTokens && taken >= floor) break;
     acc += estimateTokens([messages[i]], sessionId);
     cut = i;
     taken++;
   }
-  while (cut > start) {
-    const at = messages[cut];
-    const prev = messages[cut - 1];
-    const splitsTool = at?.role === 'tool' || (prev?.role === 'assistant' && prev?.tool_calls?.length);
-    if (!splitsTool) return cut;
-    cut--;
+  while (cut > floorIdx && splitsToolGroupAt(messages, cut, openBefore)) cut--;
+  // 【#825 ① 轮首降级切点】预算攒不够（cut 退到 floorIdx）时，只要 floorIdx>start
+  // 且切点两侧工具组完整、_sysNote 不被劈开，就允许折 floorIdx 之前的全部旧历史、
+  // 保留当前轮 user 段。真无可折（floorIdx<=start 或轮首边界本身会劈开跨线工具组）
+  // 才返回 -1（上层报 nothing-safe-to-drop）。
+  if (cut >= floorIdx && cut > start && !splitsToolGroupAt(messages, cut, openBefore)) {
+    return cut;
   }
   return -1;
 }
@@ -772,7 +1042,7 @@ function renderForSummary(messages) {
      *      那不是对话内容，是被误当素材抄进来的。
      */
     let one = String(body ?? '');
-    for (const mark of ['\n下面是本次对话的设定与规则', '\n【这个会话的记忆本子】', '\n【会话记忆本】', '\n# 会话记忆']) {
+    for (const mark of ['\n下面是本次对话的设定与规则', '\n【这个会话的记忆本子】', '\n【会话记忆本】', '\n# 会话记忆', '\n【工作本】', '\n# 工作本', '\n【记忆本】']) {
       const at = one.indexOf(mark);
       if (at > 0) one = one.slice(0, at);
     }
@@ -982,12 +1252,31 @@ export async function compressHistory({
    * 只有「这条回执之后历史没被改小过」时才该传 —— 见下面 before 那段注释。
    */
   realTokens = 0,
+  /** 工具 schema 固定开销：调用方传 token 数或字符数（或传 tools 数组本函数自量）。 */
+  schemaTokens = 0,
+  schemaChars = 0,
+  tools = null,
+  /** 溢出救援可选：上游明确报出的真实窗口 token 数（llm 400 救援路径也可经 cap 识别）。 */
+  overflowWindow = 0,
 } = {}) {
   const originalMessages = Array.isArray(messages) ? structuredClone(messages) : [];
   if (signal?.aborted) return { compressed: false, before: estimateTokens(messages, sessionId), after: estimateTokens(messages, sessionId), reason: 'aborted' };
 
+  /* llm 溢出救援调 compressHistory 时不传 model/sessionId、只传 limit(=真窗口×0.85)。
+   * 识别这条路径并解析当前生效模型名，让收缩账能落在真实 model 键上并在本函数内读账。 */
+  const _isOverflowRescueCall = !String(model || '').trim() && !String(sessionId || '').trim()
+    && limit !== undefined && Number.isFinite(Number(limit)) && Number(limit) > 0;
+  let effModel = String(model || '').trim();
+  if (!effModel) {
+    try {
+      const { activeEndpoint } = await import('./models.mjs');
+      effModel = String(activeEndpoint()?.model || '').trim();
+    } catch { effModel = ''; }
+  }
+  const lookupModel = effModel || model;
+
   // 没显式给 limit 就去设置里问（带上模型名，自动档才能算对）
-  const cap = limit === undefined ? effectiveContextLimit(model) : limit;
+  const cap = limit === undefined ? effectiveContextLimit(lookupModel) : limit;
   /**
    * 【2026-12-07 加·允许调用方给「仍然有效的真数」】
    *
@@ -1002,11 +1291,78 @@ export async function compressHistory({
    * 不然「压完剩多少」会凭空继承一个外部数字，越传越偏。
    */
   const _realIn = Number(realTokens);
+  const _hasRealIn = Number.isFinite(_realIn) && _realIn > 0;
   const _estimatedBefore = estimateTokens(messages, sessionId);
-  let before = Number.isFinite(_realIn) && _realIn > 0 ? _realIn : _estimatedBefore;
+  let before = _hasRealIn ? _realIn : _estimatedBefore;
   const beforeOrigin = before;
+
+  /* ③ 收缩账闭环输入：历史里新出现的 _dropRetryHint（agent 断流重试临时指令）→ 记流断账；
+   * llm 溢出救援（或未显式传 model/sessionId 的小 cap 救援调用）→ 记溢出收缩账。 */
+  if (lookupModel && !windowIsKnown(lookupModel)) {
+    let freshDrops = 0;
+    for (const m of messages || []) {
+      if (m && m._dropRetryHint === true && typeof m === 'object' && !_seenDropHints.has(m)) {
+        _seenDropHints.add(m);
+        freshDrops++;
+      }
+    }
+    if (freshDrops > 0) {
+      for (let i = 0; i < Math.min(freshDrops, 4); i++) noteStreamDropForModel(lookupModel);
+    }
+  }
+  let _shrink = (() => { try { return windowShrinkOf(lookupModel); } catch { return null; } })();
+  let _effWin = (() => { try { return effectiveWindowOf(lookupModel) || contextWindowOf(lookupModel) || 0; } catch { return contextWindowOf(lookupModel) || 0; } })();
+  if (lookupModel && Number(overflowWindow) > 0) {
+    try {
+      noteWindowOverflowForModel(lookupModel, Number(overflowWindow), '', { reason: 'overflow-rescue' });
+      _shrink = windowShrinkOf(lookupModel);
+      _effWin = effectiveWindowOf(lookupModel) || _effWin;
+    } catch { /* 记账失败不挡压缩 */ }
+  } else if (_isOverflowRescueCall && lookupModel && _shrink === null && !windowIsKnown(lookupModel)) {
+    try {
+      /* 只有历史明显压不进这个救援 cap 时才把它当超窗证据（普通小上限试探不算断流） */
+      if (Number(cap) < (_estimatedBefore * 0.9)) {
+        const _reported = Math.max(4096, Math.round(Number(cap) / 0.85));
+        noteWindowOverflowForModel(lookupModel, _reported, '', { reason: 'overflow-rescue' });
+        _shrink = windowShrinkOf(lookupModel);
+        _effWin = effectiveWindowOf(lookupModel) || _effWin;
+      }
+    } catch { /* 容忍 */ }
+  }
+
+  /* ④ schema 占比观测：不自动砍工具 schema，只把固定开销占比标清。 */
+  let _schemaChars = Number(schemaChars) > 0 ? Math.floor(Number(schemaChars)) : 0;
+  let _schemaTok = Number(schemaTokens) > 0 ? Math.floor(Number(schemaTokens)) : 0;
+  if (Array.isArray(tools) && tools.length) {
+    try {
+      const txt = JSON.stringify(tools);
+      if (!_schemaChars) _schemaChars = txt.length;
+      if (!_schemaTok) {
+        let cjk = 0, ascii = 0;
+        for (const ch of txt) { if (ch.charCodeAt(0) > 0x2e7f) cjk++; else ascii++; }
+        _schemaTok = Math.round(cjk + ascii / 3.5);
+      }
+    } catch { /* 序列化失败按已有数值 */ }
+  }
+  if (!_schemaTok && _schemaChars > 0) _schemaTok = Math.round(_schemaChars / 3.5);
+  const _schemaRatio = before > 0 && _schemaTok > 0 ? _schemaTok / before : 0;
+  const _schemaOverweight = _schemaTok > 0 && _schemaRatio >= 0.35;
+  const _schemaHint = _schemaOverweight
+    ? '工具定义占大头，折历史收效有限（schema 占比约 ' + (Math.round(_schemaRatio * 1000) / 10) + '%），未动任何工具定义'
+    : '';
+  const schemaInfo = () => ({
+    schemaChars: _schemaChars,
+    schemaTokens: _schemaTok,
+    schemaRatio: Math.round(_schemaRatio * 10000) / 10000,
+    schemaOverweight: _schemaOverweight,
+    ...(_schemaOverweight ? { schemaHint: _schemaHint, hint: _schemaHint } : {}),
+  });
+  if (_schemaOverweight) {
+    try { console.warn('[compress] ' + _schemaHint); } catch { /* 日志失败不影响压缩 */ }
+  }
+
   if (!Number.isFinite(cap) || cap <= 0) {
-    return { compressed: false, before, after: before, reason: 'disabled' };
+    return { compressed: false, before, after: before, estBefore: _estimatedBefore, estAfter: _estimatedBefore, reason: 'disabled', ...schemaInfo() };
   }
   /**
    * 触发线。
@@ -1048,7 +1404,8 @@ export async function compressHistory({
    * 一旦拿它当落地目标，落盘前那个循环就永远不满足，一路丢到只剩 4 条。
    */
   let targetAfter = 0;
-  if (pureNow && !(Math.abs(cap - Math.floor(contextWindowOf(model) * 0.7)) <= 1)) {
+  let _autoDecision = null;
+  if (pureNow && !(Math.abs(cap - Math.floor(contextWindowOf(lookupModel) * 0.7)) <= 1)) {
     /**
      * 专业模式 + 主人显式填了上限数字 → 「填多少压多少」，到线就压。
      *
@@ -1065,74 +1422,91 @@ export async function compressHistory({
     /* 显式填了数字：填多少压多少 —— 但要把「输出预留 + 头顶余量」扣掉。 */
     trigger = computeTrigger(cap, resolveReservedCompletion(process.env.MAX_OUTPUT_TOKENS));
     judgeLine = trigger;
-  } else if (Math.abs(cap - Math.floor(contextWindowOf(model) * 0.7)) <= 1) {
-    // 自动档：按比例判断
-    const autoVerdict = autoRatioVerdict(model, before);
-    /**
-     * 【2026-11-27 加·C-1 第二半：统一判据（默认关）】
-     *
-     * 两套判据现在并排算：autoVerdict（窗口 30%/45%）与 unified（cap 0.45/0.70，走 decideCompact）。
-     *   · COMPACT_DUAL=1 → 把三态结论并排记下来（不一致时打一行，带窗口与比例）；
-     *   · COMPACT_UNIFIED=1 → 真的改用统一判据（默认**关**，先靠双跑日志攒样本再切）。
-     * 已知分歧带：窗口 45%~49% —— 旧判据 act、新判据 critical（问小鲸）。
-     */
+  } else if (Math.abs(cap - Math.floor(contextWindowOf(lookupModel) * 0.7)) <= 1
+    || Math.abs(cap - autoLimitFor(lookupModel)) <= 1
+    || (_shrink && _effWin > 0 && Math.abs(cap - Math.max(32000, Math.floor(_effWin * 0.7))) <= Math.max(1, Math.floor(_effWin * 0.02)))) {
+    // 自动档：判据统一收敛到 compactDecision（与 planTurnCompact 同一导出函数）。
+    const autoVerdict = autoRatioVerdict(lookupModel, before);
+    const _judgeWin = _shrink && _effWin > 0 ? _effWin : (autoVerdict.window || contextWindowOf(lookupModel));
     const _unified = autoVerdictFromCompact({ absTokens: before, window: autoVerdict.window });
-    if (process.env.COMPACT_DUAL && _unified.verdict !== autoVerdict.verdict) {
+    _autoDecision = compactDecision({ absTokens: before, window: _judgeWin });
+    if (process.env.COMPACT_DUAL && (_unified.verdict !== autoVerdict.verdict || _autoDecision.verdict !== autoVerdict.verdict)) {
       try {
         console.warn('[compact-unify] 三态分歧：旧=' + autoVerdict.verdict + ' 新=' + _unified.verdict
-          + '（窗口 ' + autoVerdict.window + '，占 ' + Math.round(autoVerdict.ratio * 1000) / 10 + '%，'
-          + ' 新判据档=' + _unified.tier + '/' + _unified.reason + '）');
+          + ' 收敛=' + _autoDecision.verdict
+          + '（窗口 ' + _judgeWin + '，占 ' + Math.round((_judgeWin > 0 ? before / _judgeWin : 0) * 1000) / 10 + '%）');
       } catch { /* 日志失败不影响判断 */ }
     }
     const _unifiedOn = String(process.env.COMPACT_UNIFIED ?? '') === '1';
-    const _verdict = _unifiedOn ? _unified.verdict : autoVerdict.verdict;
-    trigger = Math.floor(autoVerdict.window * 0.3); // 低于舒适线就一定不压
-    judgeLine = trigger; // 判定基准：舒适线（不受下面 trigger=0 影响）
-    // 压完想落到多大：按窗口的 15%。小鲸说「压」只代表允许动手，
-    // 不代表要压到只剩零头 —— 这一点必须和下面的 trigger 分开记（见 targetAfter）。
-    targetAfter = Math.floor(autoVerdict.window * 0.15);
+    void _unifiedOn; // 历史开关仅保留双跑观测兼容；正式判线唯一走 _autoDecision
+    const _verdict = _autoDecision.verdict;
+    trigger = _autoDecision.foldTrigger;
+    judgeLine = _autoDecision.judgeLine;
+    targetAfter = _autoDecision.targetAfter;
     if (_verdict === 'critical') {
-      // 拿不准 —— 问小鲸。冷却期内沿用上次结论，不重复花钱。
-      const judge = await askWhaleCompress({
-        sessionId,
-        model,
-        before,
-        window: autoVerdict.window,
-        ratio: autoVerdict.ratio,
-        signal,
-      });
-      if (!judge.decide) {
-        return {
-          compressed: false,
-          before,
-          after: before,
-          limit: cap,
-          trigger,
-          reason: `whale-says-hold(${judge.source})`,
-        };
-      }
-      trigger = 0; // 她说压 —— 直接压
+      // slim 档只交 L2 瘦身，L3 折叠与 planTurnCompact.shouldFold 保持一致
+      trigger = _autoDecision.foldTrigger;
     } else if (_verdict === 'comfortable') {
       trigger = Math.floor(cap); // 等价于「别压」
     }
-    // verdict === 'act'：trigger 保持 30% 线，before 早已超过，会往下压
   } else {
     /* 显式填了数字：填多少压多少 —— 扣掉输出预留与头顶余量（同 pureNow 分支）。 */
     trigger = computeTrigger(cap, resolveReservedCompletion(process.env.MAX_OUTPUT_TOKENS));
     judgeLine = trigger;
+  }
+  const _underTrigger = (t) => _autoDecision
+    ? !compactDecision({ absTokens: t, window: _autoDecision.window }).shouldFold
+    : t <= trigger;
+  /* dryPlan 纯探线：在触发线早退之前统一给出同判据结论，且不改动 messages（连超窗截断都不做）。 */
+  if (dryPlan && !pureNow) {
+    const t = before;
+    const startDry = headLength(messages);
+    const dryCap = (_shrink && _autoDecision && _effWin > 0) ? Math.max(8192, Math.floor(_effWin * 0.7)) : cap;
+    const keepDry = resolveKeepTokens({ keepTokens, limit: dryCap, model: lookupModel });
+    const turnStartDry = lastRealUserIndex(messages);
+    const cutDry = findCut(messages, startDry, keepDry, sessionId, turnStartDry);
+    const foldCount = Math.max(0, cutDry - startDry);
+    const _judgeWinDry = _shrink && _effWin > 0 ? _effWin : (contextWindowOf(lookupModel) || 0);
+    const _shouldFoldDry = foldCount > 0 && !_underTrigger(t);
+    return {
+      compressed: false,
+      before: t,
+      after: t,
+      limit: dryCap,
+      trigger,
+      dryRun: true,
+      shouldFold: _shouldFoldDry,
+      tier: _autoDecision ? _autoDecision.tier : (_shouldFoldDry ? 'hard' : (_underTrigger(t) ? 'none' : 'slim')),
+      needSelfCompress: _shouldFoldDry,
+      foldCount,
+      segId: currentSegId(messages, sessionId) || ('seg-' + (sessionId || 'x') + '-' + Date.now()),
+      window: _judgeWinDry,
+      effectiveWindow: _effWin || contextWindowOf(lookupModel) || 0,
+      windowShrink: _shrink,
+      ratio: _judgeWinDry ? t / _judgeWinDry : 0,
+      kept: messages.length - (cutDry >= 0 ? cutDry : messages.length),
+      start: startDry,
+      cut: cutDry,
+      ...schemaInfo(),
+    };
   }
   // 专业模式：历史条数太少也不压（压完只剩摘要，等于开局失忆）
   const PURE_MIN_MSGS = 8;
   if (pureNow && messages.length <= PURE_MIN_MSGS) {
     return {
       compressed: false, before, after: before, limit: cap, trigger,
-      reason: 'too-few-messages(' + messages.length + ')',
+      reason: 'too-few-messages(' + messages.length + ')', ...schemaInfo(),
     };
-  }  if (before <= trigger) {
+  }  if (_underTrigger(before)) {
     if (process.env.COMPRESS_DEBUG) {
       console.log('[compress] 不到线：before=' + before + ' trigger=' + trigger + ' cap=' + cap + ' 条数=' + messages.length);
     }
-    return { compressed: false, before, after: before, limit: cap, trigger, reason: 'under-trigger' };
+    return {
+      compressed: false, before, after: before, estBefore: _estimatedBefore, estAfter: _estimatedBefore,
+      limit: cap, trigger, reason: 'under-trigger',
+      effectiveWindow: _effWin || contextWindowOf(lookupModel) || 0,
+      ...schemaInfo(),
+    };
   }
 
   const start = headLength(messages);
@@ -1150,11 +1524,12 @@ export async function compressHistory({
    * 用 reason='head-too-big' 交回去，让上层提示主人把上限调大，
    * 而不是在后台无声无息地空转。
    */
-  if (Number.isFinite(cap) && cap > 0 && headTokens >= cap) {
+  const effCap = (_shrink && _autoDecision && _effWin > 0) ? Math.max(8192, Math.floor(_effWin * 0.7)) : cap;
+  if (Number.isFinite(effCap) && effCap > 0 && headTokens >= effCap) {
     if (process.env.COMPRESS_DEBUG) {
-      console.log('[compress] 头部就超窗口：headTokens=' + headTokens + ' cap=' + cap + '（system ' + (start > 0 ? '在' : '不在') + '）');
+      console.log('[compress] 头部就超窗口：headTokens=' + headTokens + ' cap=' + effCap + '（system ' + (start > 0 ? '在' : '不在') + '）');
     }
-    return { compressed: false, before, after: before, limit: cap, trigger, reason: 'head-too-big', headTokens };
+    return { compressed: false, before, after: before, limit: effCap, trigger, reason: 'head-too-big', headTokens, ...schemaInfo() };
   }
 
   /**
@@ -1175,8 +1550,8 @@ export async function compressHistory({
    * 但头部吃掉窗口九成以上时，「保持 8 条」就是压不下去的唯一原因 ——
    * 那种情况下留 1 条尾巴，把总量压到线下，比留 8 条超线更好。
    */
-  const hardTail = Number.isFinite(cap) && cap > 0 && headTokens > cap * 0.9;
-  const budget = Math.max(1, Math.min(cap, Number.isFinite(cap) ? cap : 0) - headTokens);
+  const hardTail = Number.isFinite(effCap) && effCap > 0 && headTokens > effCap * 0.9;
+  const budget = Math.max(1, Math.min(effCap, Number.isFinite(effCap) ? effCap : 0) - headTokens);
   /**
    * 尾巴预算：专业/快速模式**不再另算**，跟人设模式同一套（2026-10-28）。
    *
@@ -1197,9 +1572,9 @@ export async function compressHistory({
    * 「budget - SUMMARY_RESERVE」这层额外惩罚去掉了：摘要真占多少，
    * 后面那个 while 循环会按 estimateTokens 实际裁，不需要在这儿先扣一遍。
    */
-  const wantKeep = resolveKeepTokens({ keepTokens, limit: cap });
+  const wantKeep = resolveKeepTokens({ keepTokens, limit: effCap });
   // cap 自己比下限还窄时，以 cap 的 40% 为限（总得给摘要和头部留点位置）
-  const floorKeep = Math.min(CONTEXT_KEEP_FLOOR, Math.max(1, Math.floor(cap * 0.4)));
+  const floorKeep = Math.min(CONTEXT_KEEP_FLOOR, Math.max(1, Math.floor(effCap * 0.4)));
   const wantWithFloor = Math.max(wantKeep, floorKeep);
   const keepTarget = clampKeep(wantWithFloor, Math.max(1, budget));
 
@@ -1224,7 +1599,7 @@ export async function compressHistory({
    * 注意作用域：必须声明在这个 `{ }` 块**外面**（下面的返回语句都在块外）。 */
   let _trimmedCount = 0;
   {
-    const windowTok = Number.isFinite(cap) && cap > 0 ? cap : budget + headTokens;
+    const windowTok = Number.isFinite(effCap) && effCap > 0 ? effCap : budget + headTokens;
     const hardCap = Math.max(2000, Math.floor(windowTok * 0.85));
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i];
@@ -1304,20 +1679,28 @@ export async function compressHistory({
     before = beforeAfterTrim;
   }
   // 截断已经压到线内了，就不用再丢旧对话 —— 那会把近况也削掉
-  if (before <= trigger) {
+  if (_underTrigger(before)) {
     if (process.env.COMPRESS_DEBUG) {
       console.log("[compress] 截断后已在线内：before=" + before + " trigger=" + trigger);
     }
-    auditCompress(sessionId, { before, after: before, body: 0, es: 0, compressed: true, reason: "trimmed-oversize" });
-    return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
+    auditCompress(sessionId, { estBefore: _estimatedBefore, estAfter: beforeAfterTrim, before, after: before, realTokens: _hasRealIn ? _realIn : 0, body: 0, es: 0, compressed: true, reason: "trimmed-oversize", ...schemaInfo() });
+    return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before, after: before, estBefore: _estimatedBefore, estAfter: beforeAfterTrim, limit: effCap, trigger, reason: "trimmed-oversize", kept: messages.length, effectiveWindow: _effWin || 0, ...schemaInfo() };
   }
+  // 【2026-12-07·当前轮硬底线（Codex 式）】
+  // 压缩只换窗，不能动当前轮：最后一条真实主人消息起（连同其后助手回复、
+  // tool_calls、tool 结果）整段永不进折叠区。findCut / clampCut / 尾巴兜底 /
+  // 落盘前削尾循环全部认这条线；当前轮本身已超预算时就只能压它之前的旧
+  // 对话，压不到线内就维持现状（见下面 needTurnGuard），绝不先吞当前轮再停机。
+  // 这条线在 compressHistory 本体内算，llm.mjs 的溢出救援再压走同一入口、
+  // 同样受保护，不用只改 agent.mjs 调用点。
+  const _turnStart = lastRealUserIndex(messages);
+  const __myCutMs = String(selfNote ?? "").match(/切点\s*[=:：]\s*(\d+)/);
   // 【2026-10-31 · 我自己定切点】
   // 我写的摘要里只要有一行「切点=N」，就按我说的 N 切，不信程序的预算（边界照样守）。
-  const __myCutMs = String(selfNote ?? "").match(/切点\s*[=:：]\s*(\d+)/);
   const myCut = __myCutMs ? Number(__myCutMs[1]) : -1;
-  let cut = findCut(messages, start, keepTarget, sessionId);
+  let cut = findCut(messages, start, keepTarget, sessionId, _turnStart);
   if (myCut > 0) {
-    const guarded = clampCut(messages, start, myCut, MIN_KEEP_MSGS, false);
+    const guarded = clampCut(messages, start, myCut, MIN_KEEP_MSGS, false, _turnStart);
     if (guarded !== cut) console.log("[compress] 按我指定的切点: 要 " + myCut + "，夹回 " + guarded + "（程序算的是 " + cut + "）");
     cut = guarded;
   }
@@ -1357,10 +1740,17 @@ export async function compressHistory({
   if (cut <= start) {
     // 兜底：实在没得切，返回 trimmed 的结果而不是谎报 nothing-safe-to-drop
     if (beforeAfterTrim < beforeOrigin) {
-      auditCompress(sessionId, { before: beforeAfterTrim, after: before, body: 0, es: 0, compressed: true, reason: "trimmed-oversize-no-cut" });
-      return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before: beforeAfterTrim, after: before, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length };
+      auditCompress(sessionId, { estBefore: _estimatedBefore, estAfter: beforeAfterTrim, before: beforeAfterTrim, after: before, realTokens: _hasRealIn ? _realIn : 0, body: 0, es: 0, compressed: true, reason: "trimmed-oversize-no-cut", ...schemaInfo() });
+      return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before: beforeAfterTrim, after: before, estBefore: _estimatedBefore, estAfter: beforeAfterTrim, limit: effCap, trigger, reason: "trimmed-oversize", kept: messages.length, ...schemaInfo() };
     }
-    return { compressed: false, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount, before, after: before, limit: cap, trigger, reason: "nothing-safe-to-drop" };
+    return {
+      compressed: false, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount,
+      before, after: before, estBefore: _estimatedBefore, estAfter: _estimatedBefore, limit: effCap, trigger,
+      reason: "nothing-safe-to-drop",
+      note: '当前轮起点之前没有完整可折的对话段（切点守住当前轮 user 与工具组/_sysNote 完整性）',
+      effectiveWindow: _effWin || contextWindowOf(lookupModel) || 0,
+      ...schemaInfo(),
+    };
   }
 
   /**
@@ -1381,17 +1771,17 @@ export async function compressHistory({
     // 现在最多退到「除了留 1 条什么都别留」为止。
     const tailCap = Math.max(1, messages.length - start);
     const wantTail = hardTail ? 1 : Math.min(MIN_KEEP_MSGS, Math.max(1, tailCap - 1 || 1));
-    while (keepCount < wantTail && probe > start) {
+    // 1.1.111：兜底往前挪也不能越过当前轮起点（probe 最低只能退到 _turnStart）
+    const _probeFloor = _turnStart >= 0 ? Math.max(start, _turnStart) : start;
+    while (keepCount < wantTail && probe > _probeFloor) {
       let back = probe - 1;
-      // 不拆工具对：往前挪时如果 probe 是 tool 或前一条是带 tool_calls 的 assistant，就继续往前
-      while (back > start) {
-        const at = messages[back];
-        const prev = messages[back - 1];
-        const splitsTool = at?.role === 'tool' || (prev?.role === 'assistant' && prev?.tool_calls?.length);
-        if (!splitsTool) break;
+      if (back < _probeFloor) back = _probeFloor;
+      // 不拆工具对/_sysNote 附属块：往回挪到切点两侧工具组完整为止
+      const _openBeforeBack = openToolBefore(messages);
+      while (back > _probeFloor && splitsToolGroupAt(messages, back, _openBeforeBack)) {
         back--;
       }
-      if (back <= start) break;
+      if (back <= _probeFloor) break;
       probe = back;
       keepCount = messages.length - probe;
     }
@@ -1399,7 +1789,30 @@ export async function compressHistory({
   }
 
   const old = messages.slice(start, cut);
-  const tail = messages.slice(cut);
+  /* ④ schema 超重且可折旧历史太小（折掉的量还不到 schema 开销的 1/4）时：
+   * 不把纯历史硬折成一张薄摘要替 schema 背锅，明确标 schema-overweight-low-yield 交回观测。 */
+  const _oldTokensForSchema = estimateTokens(old, sessionId);
+  if (!dryPlan && _schemaOverweight && _oldTokensForSchema < Math.max(400, _schemaTok * 0.25)) {
+    const _reason = 'schema-overweight-low-yield';
+    auditCompress(sessionId, { estBefore: _estimatedBefore, estAfter: _estimatedBefore, before: _estimatedBefore, after: _estimatedBefore, realTokens: _hasRealIn ? _realIn : 0, body: 0, es: 0, compressed: false, reason: _reason, ...schemaInfo() });
+    return {
+      compressed: false, before, after: before, estBefore: _estimatedBefore, estAfter: _estimatedBefore,
+      limit: effCap, trigger, reason: _reason, hasSummary: false, ...schemaInfo(),
+    };
+  }
+  /* 【1.1.77·世界状态节不进折叠尾巴】_ws 节是差分追加的易变状态切片
+   *（时钟/记忆/清单最新值）——折叠后 agent.mjs 会用 forceAll 全量重渲染
+   * 一份最新的，这里把尾巴里残留的旧 _ws 节整批摘掉：留着只会让基线从
+   * 历史现推时读到折叠前的旧哈希、误判「没变过」而漏发更新。被折走的
+   * 原文仍在 folded/ 存档里，一字不丢。 */
+  /* 【1.1.139 修·压缩后主人刚发的那条消息凭空消失】
+   * 原来这里用真值判 `!(m && m._ws)` 过滤「世界状态追加节」——但 server.mjs:14719
+   * 在开跑前给**当前主人消息**挂了 `_ws = {}`（回退用的写文件快照，空对象也是真值！）。
+   * 压缩一落盘，当前 user 消息就被当 _ws 节从 tail 里滤掉，后面重写成
+   * [system, 摘要, 尾巴] → 主人刚说的话既不在历史也没进摘要，模型只能答非所问。
+   * 真 _ws 节（agent.mjs wsAppendMessage）形状是 {_ws:{id,hash}}，只认有 id 的。 */
+  const tail = messages.slice(cut).filter((m) => !(m && m._ws && typeof m._ws === 'object'
+    && typeof m._ws.id === 'string'));
 
   /**
    * 【让她自己写摘要 —— 2026-10-30】
@@ -1444,35 +1857,7 @@ export async function compressHistory({
   const __selfNoteApplied = myNote.length >= 40 && __segMatch(myNote, messages, sessionId);
 
 
-  if (dryPlan) {
-    const t = estimateTokens(messages, sessionId);
-    const startDry = headLength(messages);
-    const keepDry = resolveKeepTokens({ keepTokens, limit: cap, model });
-    const cutDry = findCut(messages, startDry, keepDry, sessionId);
-    const foldCount = Math.max(0, cutDry - startDry);
-    return {
-      compressed: false,
-      before: t,
-      after: t,
-      limit: cap,
-      trigger,
-      dryRun: true,
-      needSelfCompress: foldCount > 0 && t >= Math.max(1, trigger),
-      foldCount,
-      // 存档编号先按「真压时会发生的样子」报出去：会话-段号-时间戳，
-      // 这样我写记忆时能直接引用，folded_list 里翻得到。
-      //
-      // 【2026-11-05 改】换成稳定指纹 —— 原来是 Date.now()，每次调用都是新号，
-      // 于是"按段号校验摘要是不是这一段的"根本无从谈起。指纹只看
-      // 「段从哪开始 + 开头那句话」，dryPlan 和真压算出来必定一致。
-      segId: currentSegId(messages, sessionId) || ('seg-' + (sessionId || 'x') + '-' + Date.now()),
-      window: contextWindowOf(model) || 0,
-      ratio: contextWindowOf(model) ? t / contextWindowOf(model) : 0,
-      kept: messages.length - cutDry,
-      start: startDry,
-      cut: cutDry,
-    };
-  }
+  /* dryPlan 已前置到触发线闸门之后统一处理（不再因 under-trigger 提前返回裸对象）。 */
 
   const HER_SUMMARY_SYSTEM = [
     '你是一台档案机。你的唯一工作是把一段已经结束的旧对话压成一份事实档案，交给过几天回来接着干活的人看。',
@@ -1497,8 +1882,14 @@ export async function compressHistory({
     '- 尽量短。够后面接着干就行。宁可少写，也不要破坏上面这个格式。',
   ].join('\n');
 
-  /** 这一轮摘要用哪份提示词：她自己那份（默认）还是老死提示词。 */
-  const summarySystem = process.env.COMPRESS_HER_SUMMARY === '0' ? SUMMARY_SYSTEM : HER_SUMMARY_SYSTEM;
+  /** 【2026-12-29 主人令：必须自己写、不许外包给模型 —— 外包摘要选择已显式停用】
+   *  HER_SUMMARY_SYSTEM（本函数）与 SUMMARY_SYSTEM（模块级）的选择逻辑已删：
+   *  主压缩路径永不选外包摘要，只认她亲手写的压缩记忆（下方 __selfNoteApplied
+   *  分支；没有就 no-self-note-keep-original 原文不动）。两个常量保留仅作历史
+   *  档案（scripts/check-compress-verbatim.mjs 仍按源文本钉五标签口径），
+   *  不得再接回任何选择/调用路径。 */
+  const summarySystem = null;
+  void summarySystem;
 
   let summaryText = '';
   /**
@@ -1562,15 +1953,24 @@ export async function compressHistory({
    * 原文一条不动。原来那「问摘要模型 + 两次重试」全删了 —— 那是外包。
    */
   if (!__selfNoteApplied) {
+    /* 已经发生过单条超窗截断（messages 已被原地缩小）但还没拿到可折摘要时，
+     * 如实返回 compressed:true, hasSummary:false 的 trimmed-oversize —— 不能报
+     * compressed:false 让外层以为历史没动过，也不能把已缩小的成果丢掉去报折段失败。 */
+    if (_trimmedCount > 0 && beforeAfterTrim < beforeOrigin) {
+      auditCompress(sessionId, { estBefore: _estimatedBefore, estAfter: beforeAfterTrim, before: beforeAfterTrim, after: beforeAfterTrim, realTokens: _hasRealIn ? _realIn : 0, body: 0, es: 0, compressed: true, reason: "trimmed-oversize", ...schemaInfo() });
+      return { compressed: true, trimmed: true, trimmedCount: _trimmedCount, hasSummary: false, before: beforeAfterTrim, after: beforeAfterTrim, estBefore: _estimatedBefore, estAfter: beforeAfterTrim, limit: cap, trigger, reason: "trimmed-oversize", kept: messages.length, ...schemaInfo() };
+    }
     return {
       compressed: false,
       before,
       after: before,
       limit: cap,
+      trigger,
       reason: 'no-self-note-keep-original',
       trimmed: _trimmedCount > 0,
       trimmedCount: _trimmedCount,
       hasSummary: false,
+      ...schemaInfo(),
       error: '自动摘要已停用：这一轮没有我亲手写的压缩记忆，原文一条不动',
     };
   }
@@ -1723,6 +2123,7 @@ export async function compressHistory({
       trimmed: _trimmedCount > 0,
       trimmedCount: _trimmedCount,
       hasSummary: false,
+      ...schemaInfo(),
       error: error || '这一轮没有我亲手写的压缩记忆，原文不动',
     };
   }
@@ -1799,15 +2200,26 @@ function sameSolid(after, before) {
  * 会话、压前/压后 token、摘要正文多少字、走的是哪条路。
  * 以后再出空壳，一眼就能看出是「哪一次、压前多少、洗完剩多少」。
  */
-function auditCompress(sessionId, info) {
+function auditCompress(sessionId, info = {}) {
   try {
     mkdirSync(join(config.dataDir, '.state'), { recursive: true });
+    /* ⑤ 同源口径：before/after 主列直接用成对本地估算 estBefore/estAfter，避免
+     * 「before=真数、after=估算」比出假负功；真实 prompt_tokens 另作 realTokens 字段单列。 */
+    const estB = info.estBefore ?? info.before ?? '-';
+    const estA = info.estAfter ?? info.after ?? '-';
+    const realTok = Number(info.realTokens);
+    const realTxt = Number.isFinite(realTok) && realTok > 0 ? Math.floor(realTok) : '-';
+    const sChars = info.schemaChars ?? 0;
+    const sRatio = info.schemaRatio ?? 0;
     appendFileSync(
       join(config.dataDir, '.state', 'compress-audit.log'),
       new Date().toISOString() + ' sid=' + String(sessionId || '-')
-      + ' before=' + (info.before ?? '-') + ' after=' + (info.after ?? '-')
+      + ' before=' + estB + ' after=' + estA
+      + ' estBefore=' + estB + ' estAfter=' + estA + ' realTokens=' + realTxt
       + ' body=' + (info.body ?? '-') + ' es=' + (info.es ?? '-')
-      + ' compressed=' + (info.compressed ? 1 : 0) + ' reason=' + (info.reason || '-') + '\n',
+      + ' compressed=' + (info.compressed ? 1 : 0) + ' reason=' + (info.reason || '-')
+      + ' schemaChars=' + sChars + ' schemaRatio=' + sRatio
+      + ' schemaOverweight=' + (info.schemaOverweight ? 1 : 0) + '\n',
       'utf8',
     );
   } catch { /* 留痕失败绝不能影响压缩 */ }
@@ -1832,17 +2244,20 @@ function auditCompress(sessionId, info) {
    */
   const __summaryBody = cleanSummary(summaryText);
   if (!__summaryBody) {
-    auditCompress(sessionId, { before, after: before, body: 0, es: String(summaryText || '').length, compressed: false, reason: 'summary-body-empty-keep-original' });
+    auditCompress(sessionId, { estBefore: _estimatedBefore, estAfter: _estimatedBefore, before, after: before, realTokens: _hasRealIn ? _realIn : 0, body: 0, es: String(summaryText || '').length, compressed: false, reason: 'summary-body-empty-keep-original', ...schemaInfo() });
     return {
       compressed: false,
       before,
       after: before,
+      estBefore: _estimatedBefore,
+      estAfter: _estimatedBefore,
       limit: cap,
       trigger,
       reason: 'summary-body-empty-keep-original',
       trimmed: _trimmedCount > 0,
       trimmedCount: _trimmedCount,
       hasSummary: false,
+      ...schemaInfo(),
       error: error || '摘要正文洗完是空的 —— 这轮不压，原文一条不动（压下去等于把历史换成一张空壳）',
     };
   }
@@ -1874,6 +2289,9 @@ function auditCompress(sessionId, info) {
         + (filesHint ? `\n\n${filesHint}` : ''),
       context: true,
       [SUMMARY_FLAG]: true,
+      /* P0-3 显式压缩边界标记：本地持久化字段，wireMessage 白名单不带出、
+       * server.mjs 按 summary+context 投成 csum 时忽略它，正文既有标签原样不动。 */
+      compact_boundary: true,
     };
   };
 
@@ -1932,7 +2350,25 @@ function auditCompress(sessionId, info) {
  * 8 条大约是「最后一两个来回」，既省地方又不至于断片。
  */
 const KEEP_FLOOR_MIN = 8;
-const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
+/** 【1.1.111·当前轮硬底线·条数版】keep 里「当前轮从哪一条开始」。
+ *
+ * keep = tail.slice()，tail 在上面切点处取尾（messages.slice(cut) 去 _ws），
+ * 所以 keep[0] 在原 messages 里的下标不是 start+cunto… 而是 messages.indexOf(keep[0])
+ * —— 直接用对象身份找：_turnStart 是 messages 的下标，keep 全部是 messages
+ * 对象的引用（slice/filter 不造新对象），找得到位置即当前轮在 keep 里的起点。
+ * 找不到（当前轮已被 _ws 过滤等）按 0 处理，老行为。
+ *
+ * 【为什么守这里也要守当前轮】事故路径：findCut 已经把切点守住（不越当前轮），
+ * 可落盘前这个循环还要按 landAt 从 keep 最前一路删到 keepFloor=8 —— 当前轮
+ * 在 keep 里的起点（例如 3）小于 8 时，循环会把当前轮的 user + tool_calls
+ * 一并删掉再停，只剩孤儿 tool 结果或 nothing。削尾循环必须与切点同守一条线。
+ */
+const _keepTurnIdx = _turnStart >= 0 ? keep.findIndex((m) => m === messages[_turnStart]) : -1;
+const _keepFloorByTurn = _keepTurnIdx >= 0 ? Math.max(1, keep.length - _keepTurnIdx) : 1;
+const keepFloor = Math.max(
+  _keepFloorByTurn,
+  Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length)),
+);
   while (guard++ < 200) {
     const next = withSummary(keep);
     // 【2026-10-27 补】这里不能拿 trigger 当目标。
@@ -1945,17 +2381,18 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
       : (trigger > 0 ? trigger : Math.floor(cap * 0.15));
     if (estimateTokens(next, sessionId) <= landAt) break;
     if (keep.length <= keepFloor) break;
-    // 一次至少丢一条；保持工具调用和它的结果不拆开
+    // 【1.1.111·当前轮硬底线】keepFloor 已经吸收当前轮条数，这里仍不能把
+    // cutAt 扩大到吃进当前轮：cutAt 只准删 keep[0..当前轮起点) 这一段，
+    // 删不进就跳出（压完仍超线就下轮带着当前轮再压，宁超不少删）。
+    const _maxDroppable = keep.length - keepFloor;
+    if (_maxDroppable <= 0) break;
+    // 一次至少丢一条；保持工具调用、tool 结果与 _sysNote 附属块同侧完整
+    const _openKeep = openToolBefore(keep);
     let cutAt = 1;
-    while (cutAt < keep.length) {
-      const at = keep[cutAt];
-      const prev = keep[cutAt - 1];
-      const splitsTool = at?.role === 'tool' || (prev?.role === 'assistant' && prev?.tool_calls?.length);
-      if (!splitsTool) break;
-      cutAt++;
-    }
-    // 别一下丢掉超过「留够底线」的量
-    cutAt = Math.min(cutAt, keep.length - keepFloor);
+    while (cutAt < keep.length && splitsToolGroupAt(keep, cutAt, _openKeep)) cutAt++;
+    // 别一下丢掉超过「留够底线/当前轮」的量；夹完后若落在组内再往前退到完整边界
+    cutAt = Math.min(cutAt, _maxDroppable);
+    while (cutAt > 0 && splitsToolGroupAt(keep, cutAt, _openKeep)) cutAt--;
     if (cutAt <= 0) break;
     keep = keep.slice(cutAt);
     dropped += cutAt;
@@ -1977,82 +2414,36 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
    * 摘要本身不用存（它是替换品，不是被替换的），尾巴还在上下文里。
    */
   /** 这一轮真正落盘的折叠存档（让返回值能把编号带出去，见文件末尾的 return） */
-  let segInfo = null;
-
+  /* 【1.1.111 恢复·触顶解锁存档】1.1.79 删过存盘（摘要接管窗口、原文不留盘），主人报
+   * 「压缩后滚轮触顶只能看摘要、以前消息全没了」。恢复：覆盖前把被折段（[start,cut)
+   * 的真消息 + 削尾循环丢的那截尾巴）存进 folded/，段号写进摘要消息尾行
+   * 【存档段·seg-…】——服务端投影抠它、前端触顶解锁拉它（只画不进上下文）。
+   * 存不上只 console.warn，照压不挡（见 folded.mjs 头注释）。 */
+  let _archiveEntry = null;
   try {
-    /**
-     * 【2026-10-29 修 · lost 圈错了范围】
-     *
-     * 改这里之前，循环是：for (i = 0; i < messages.length; i++)，
-     * 再拿 keptText 筛。问题是 messages 里还挂着两段根本不是"这次被折掉"的东西：
-     *   · [0, start) 头部（system + 规则副本）—— 它们会被 withSummary 原样保留
-     *   · [cut, ...) 尾巴里被 keep 收下的那部分
-     * 于是 lost 从下标 0 一路圈到末尾，fromIndex 恒为 0，
-     * 每压一次就往 folded/ 里存一份"整份历史"，索引上看着像"把全部历史都折了"。
-     *
-     * 实测（2057 条的修鱼会话）：8 条折叠记录全是 from=0、count 占历史 96%~98%，
-     * 而真正被折掉的只是中间那段。
-     *
-     * 现在只扫 [start, cut)：头部没动、尾巴还在上下文里，都不用存。
-     */
-    const keptText = new Set(keep);
-    const lost = [];
-    for (let i = start; i < cut; i++) {
-      const m = messages[i];
-      if (keptText.has(m)) continue;
-      // 上一轮的摘要不用再存一遍；但「自刨兜底」的摘要要重新摘 ——
-      // 它只是模型没写出来时的代班，留着就把正式摘要堵在门外了（2026-10-30）。
-      if (m?.summary && !m.fallbackSummary) continue;
-      lost.push({ msg: m, at: i });
-    }
-    if (lost.length && sessionId) {
-      /**
-       * token 数：这里不能用 `before - after` —— `after` 在下面才算出来，
-       * 此时还是个暂时性死区里的变量（真踩了：Cannot access 'after' before initialization）。
-       * 直接按丢掉的原文自己估一个，估的本来就是「这段原文原来多重」，反而更准。
-       */
-      const seg = saveSegment({
+    const _lostOld = old.filter((m) => m && !m[SUMMARY_FLAG] && !m.context);
+    const _lostTail = tail.slice(0, Math.max(0, dropped || 0)).filter((m) => m && !m[SUMMARY_FLAG] && !m.context);
+    const _archiveMsgs = [..._lostOld, ..._lostTail];
+    if (_archiveMsgs.length && sessionId) {
+      const _fromIdx = messages.indexOf(_archiveMsgs[0]);
+      const _toIdx = messages.indexOf(_archiveMsgs[_archiveMsgs.length - 1]);
+      _archiveEntry = saveSegment({
         sessionId,
-        fromIndex: lost[0].at,
-        toIndex: lost[lost.length - 1].at + 1,
-        messages: lost.map((x) => x.msg),
-        tokens: estimateTokens(lost.map((x) => x.msg), sessionId),
-        summary: summaryText,
-      fallbackSummary: fallbackUsed,
-        reason: String(trigger || 'compress'),
+        fromIndex: _fromIdx >= 0 ? _fromIdx : start,
+        toIndex: _toIdx >= 0 ? _toIdx + 1 : cut + (_lostTail.length || 0),
+        messages: _archiveMsgs,
+        tokens: estimateTokens(_archiveMsgs, sessionId),
+        summary: __summaryBody,
+        reason: String(trigger ?? ''),
       });
-      if (seg) {
-        segInfo = seg;
-        console.log('[compress] 折掉的 ' + lost.length + ' 条原文已存盘：' + seg.id);
-      } else {
-        messages.length = 0;
-        messages.push(...originalMessages);
-        return {
-          compressed: false,
-          before,
-          after: before,
-          limit: cap,
-          trigger,
-          reason: 'archive-failed-keep-original',
-        };
+      if (_archiveEntry && summaryMsg) {
+        summaryMsg.content = String(summaryMsg.content || '')
+          .replace(/\n?【存档段·[^\n】]*】/g, '') + '\n【存档段·' + _archiveEntry.id + '】';
       }
     }
-  } catch (err) {
-    console.warn('[compress] 存折叠原文出错了（保留原文）：', String(err?.message ?? err));
-    if (lost.length && sessionId) {
-      messages.length = 0;
-      messages.push(...originalMessages);
-      return {
-        compressed: false,
-        before,
-        after: before,
-        limit: cap,
-        trigger,
-        reason: 'archive-failed-keep-original',
-      };
-    }
+  } catch (e) {
+    try { console.warn('[compress] 被压段存档失败（本次照压）：', String((e && e.message) || e)); } catch {}
   }
-
   messages.length = 0;
   messages.push(...next);
 
@@ -2089,17 +2480,26 @@ const keepFloor = Math.max(1, Math.min(KEEP_FLOOR_MIN, keep.length));
    * 结果：外面想知道「这一轮压出的存档是哪一份、切点在哪」只能去 grep 日志。
    * 现在补齐；start 就是切点（历史里第几条之后被折掉）。
    */
-  auditCompress(sessionId, { before, after, body: __summaryBody.length, es: String(summaryText || '').length, compressed: true, reason: trigger });
+  const _finalReason = after > judgeLine ? 'still-over-limit' : undefined;
+  auditCompress(sessionId, { estBefore: _estimatedBefore, estAfter, before, after, realTokens: _hasRealIn ? _realIn : 0, body: __summaryBody.length, es: String(summaryText || '').length, compressed: true, reason: _finalReason || trigger, ...schemaInfo() });
+  /* ③ 未知窗口压完仍超判线：记一笔收缩（带冷却防连续压小），下次主压/子压读本账自动下调窗口。 */
+  if (lookupModel && !windowIsKnown(lookupModel) && after > judgeLine) {
+    try { noteWindowOverflowForModel(lookupModel, 0, '', { reason: 'still-over-limit', respectCooldown: true }); } catch { /* 忽略 */ }
+  }
+  const _shrinkAfter = (() => { try { return windowShrinkOf(lookupModel); } catch { return _shrink; } })();
   return {
     compressed: true, trimmed: _trimmedCount > 0, trimmedCount: _trimmedCount, hasSummary: true, before, after, limit: cap, trigger,
-    /* 【2026-12-07】同一把尺子的成对值 —— 拿去判「压了降多少」只能用这两个。
-     * before/after 里 before 可能是外部真数，直接相除不代表任何真实比例。 */
     estBefore: _estimatedBefore, estAfter,
+    realTokens: _hasRealIn ? _realIn : 0,
     removed: old.length + dropped, kept: keep.length,
-    ...(segInfo ? { segId: segInfo.id } : {}),
     start: cut,
+    compact_boundary: true,
+    effectiveWindow: _shrinkAfter?.window || _effWin || contextWindowOf(lookupModel) || 0,
+    windowShrink: _shrinkAfter,
+    archiveSegId: _archiveEntry ? _archiveEntry.id : '',
+    ...schemaInfo(),
     ...(thin ? { thinTail: keep.length } : {}),
-    ...(after > judgeLine ? { reason: 'still-over-limit' } : {}),
+    ...(_finalReason ? { reason: _finalReason } : {}),
     ...(error ? { error } : {}),
   };
 }
@@ -2156,15 +2556,21 @@ function clampKeep(want, max) {
  * @param {number} want 她提的切点
  * @param {number} minKeep 尾巴至少留几条
  * @param {boolean} hardTail 是否是「必须压掉超大单条」的硬兜底
+ * @param {number} notBefore 当前轮硬底线（最后真实 user 下标）：可选参数，
+ *   缺省 -1 = 不启用（老调用方行为不变）。给出时切点最多只能落在这里，
+ *   她指定的「切点=N」也越不过这一条（见 lastRealUserIndex 的事故说明）。
  * @returns {number} 夹好之后的切点
  */
-export function clampCut(messages, start, want, minKeep = 8, hardTail = false) {
+export function clampCut(messages, start, want, minKeep = 8, hardTail = false, notBefore = -1) {
   const total = messages.length;
   let c = Math.floor(Number(want));
   if (!Number.isFinite(c)) return start;
 
   // ① 不吃头部
   if (c < start) c = start;
+  // ①b 当前轮硬底线：她指定的切点若落在当前轮 user 之后（cut > notBefore），
+  //    整段当前轮都会被折掉 —— 夹回 notBefore（最多只动当前轮之前的旧对话）。
+  if (notBefore >= 0 && c > notBefore) c = Math.max(start, notBefore);
 
   // ② 尾巴不能太薄（硬兜底除外 —— 那种情况就是要压掉大段）
   if (!hardTail) {
@@ -2177,14 +2583,16 @@ export function clampCut(messages, start, want, minKeep = 8, hardTail = false) {
   // ③ 不拆工具对：如果 c 落在 tool 上，或 c 前面那条是带 tool_calls 的 assistant，
   //    就往回退到这一对的起点（宁可多折一点，也不能留半对）。
   let guard = 0;
-  while (c > start && guard++ < 500) {
-    const at = messages[c];
-    const prev = messages[c - 1];
-    const splitsTool = at?.role === 'tool' || (prev?.role === 'assistant' && prev?.tool_calls?.length);
-    if (!splitsTool) break;
+  const openBefore = openToolBefore(messages);
+  while (c > start && guard++ < 500 && splitsToolGroupAt(messages, c, openBefore)) {
     c--;
   }
 
+  // 【当前轮硬底线·方向定规】③是「往回退保护工具对」：切点变小 = 少折，是安全方向，
+  // 退过 notBefore 只会多留当前轮 user 与其工具对，绝不能像初版严检那样顶回 notBefore——
+  // 那会把前面 ②「尾巴至少留几条」的 maxCut 顶掉（实测 6 条小数组：②已经夹到2，顶回3就是
+  // 把当前轮 user 头一条折进摘要，底线被自己的补丁破掉）。守底线只需 ①b 那道右夹；
+  // 退过头有下面「不比 start 大就放弃她的切点」兜住。
   // 退过头了就退回原判 —— 让调用方用程序算的那个，别交出个明显不对的数
   if (c <= start) return start;
   return c;
@@ -2209,6 +2617,9 @@ export const __for_test_quality = {
   SUMMARY_INPUT_MAX,
   frameSummaryInput,
 };
+
+/** 【只给门禁用的切点守卫出口】生产代码请走 compressHistory / clampCut。 */
+export const __for_test_cut = { findCut, splitsToolGroupAt, openToolBefore };
 
 
 // ── 摘要清洗（2026-11-17 从 compressHistory 里提到模块顶层） ──────────
@@ -2454,7 +2865,7 @@ export function __resetCompressBreaker() {
  * 真失败是这几类：摘要被洗空、摘要请求失败、该压却没有摘要、压完还超。
  * 熔断只该数真失败，否则「水位正常、每轮都不用压」会被误判成连败，把 L3 关掉。
  */
-const COMPRESS_SKIP_REASON_RE = /^(aborted|disabled|under-trigger|too-few-messages|head-too-big|nothing-safe-to-drop|whale-says-hold)/;
+const COMPRESS_SKIP_REASON_RE = /^(aborted|disabled|under-trigger|too-few-messages|head-too-big|nothing-safe-to-drop|whale-says-hold|schema-overweight)/;
 
 export function isCompressSkipReason(reason) {
   return COMPRESS_SKIP_REASON_RE.test(String(reason || '').trim());

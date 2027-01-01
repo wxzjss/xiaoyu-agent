@@ -423,7 +423,7 @@ public final class NetTools {
      * 「Cannot convert argument to a ByteString」，而且是建请求阶段就抛，
      * 表现为「所有网址都打不开」。
      */
-    private static String get(String url, String referer) throws Exception {
+    static String get(String url, String referer) throws Exception {
         return decode(fetchBytes(url, referer, 4 * 1024 * 1024));
     }
 
@@ -438,7 +438,7 @@ public final class NetTools {
         return fetchBytes(url, null, maxBytes);
     }
 
-    private static byte[] fetchBytes(String url, String referer, int maxBytes) throws Exception {
+    static byte[] fetchBytes(String url, String referer, int maxBytes) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try {
             c.setRequestMethod("GET");
@@ -484,7 +484,7 @@ public final class NetTools {
      * 不少中文站点还是 GBK/GB2312 的（尤其搜索结果的跳转中转页），一律按 UTF-8 解会乱码。
      * 这里先看 BOM，再看页面自己声明的 charset，最后按「UTF-8 解出来有没有替换符」兜底。
      */
-    private static String decode(byte[] bytes) {
+    static String decode(byte[] bytes) {
         if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB
                 && (bytes[2] & 0xFF) == 0xBF) {
             return new String(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8);

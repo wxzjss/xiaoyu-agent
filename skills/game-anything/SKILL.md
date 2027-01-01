@@ -3,6 +3,7 @@ name: game-anything
 description: Game-Anything 总说明：ga CLI 建游戏/验证/打包与 43 份子技能（ga- 前缀）路由。
 when: 要在 Game-Anything 里新建/验证/打包一个游戏，或找某环节子技能时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能依赖 Node/npm 与 ga CLI（HKUDS/Game-Anything）。无 npm 或 ga 未装时如实说「做不了」，不要假装跑过 ga。常用命令口径：ga init 建游戏、ga serve 起服务预览、ga verify 真玩一遍自检、ga pack/ga export 打包交付。43 份子技能已摘录成独立技能（ga- 前缀），按名直读。
 

@@ -3,6 +3,7 @@ name: filee
 description: Filee 文件转换：319 种格式互转、拖放即转、目录监听自动转换的桌面本体驱动说明。
 when: 要批量转换文件格式、或监听目录自动转换时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能依赖 .NET 运行时与 Filee 本体（KnifeLemon/Filee，桌面应用）。本机无 .NET 时如实说「做不了」，不要假装转换成功。319 格式互转、拖放转换、watch 监听目录变化自动转换都靠本体进程，本技能只负责按 SKILL.md 的驱动口径调用它。
 

@@ -3,6 +3,7 @@ name: openmaic
 description: OpenMAIC 课堂编排 SOP：幻灯片、测验、PBL、白板、语音的互动课堂管线说明（本体独立子进程）。
 when: 要生成互动课堂/课件管线，且本机已装 OpenMAIC 本体时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能依赖 OpenMAIC 本体以独立子进程方式运行（THU-MAIC/OpenMAIC，课堂管线：幻灯片+测验+PBL+白板+TTS/ASR）。本机未装本体或缺其运行时时如实说「做不了，产物回电脑出」，不要假装已生成课堂。本技能只写 SOP 编排口径，不替代本体。
 

@@ -3,6 +3,7 @@ name: agent-reach
 description: Agent-Reach CLI 说明：14 渠道统一只读读取（doctor 自检 + read 读取），桌面 Python 前提。
 when: 要读 B站/小红书等登录渠道内容，或先自检渠道可用性时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能依赖桌面 Python 与 Agent-Reach CLI 本体（14 渠道统一只读）。无 Python 或未装 CLI 时如实说「做不了」，改走已有 web_search/fetch_url 并说明差距。登录渠道（B站/小红书等）需先跑 agent-reach doctor 自检登录态，失败就如实说读不到，不许编造内容。
 

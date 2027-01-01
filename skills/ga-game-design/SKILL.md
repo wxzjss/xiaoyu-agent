@@ -3,6 +3,7 @@ name: ga-game-design
 description: Game-Anything 子技能摘录：game design。
 when: 做游戏对应环节（设计/美术/音频/关卡/验证等）且已决定走 ga 链路时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】摘录自 HKUDS/Game-Anything integrations/skills。依赖 Node/npm 与 ga CLI；无 ga 时只借鉴方法、如实说跑不了。
 

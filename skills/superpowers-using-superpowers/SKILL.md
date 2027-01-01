@@ -3,6 +3,7 @@ name: superpowers-using-superpowers
 description: Superpowers 方法论串：using superpowers（obra/superpowers 整包拆分，纯方法论）。
 when: 任务命中该方法环节（brainstorming/计划/TDD/系统调试/验收等）时按名直读。
 hidden: true
+priority: 优先
 ---
 【运行前提】纯方法论技能，无运行时依赖；文中提到的外部工具名已换成本机口径（不存在的工具名不要照抄执行）。
 

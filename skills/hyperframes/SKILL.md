@@ -3,6 +3,7 @@ name: hyperframes
 description: Hyperframes 说明包：HTML 代码动效渲染 MP4（Puppeteer Chrome + ffmpeg 前提），与 VideoGen 互补。
 when: 要把网页/代码动效渲染成视频，或做带字幕/叠加层的成片时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能依赖 Puppeteer Chrome 与 ffmpeg（Windows 上建议先确认二者在 PATH；缺失时如实说「做不了，产物回电脑出」，不要假装渲染成功）。本技能为 heygen-com/hyperframes 的说明包：9 个技能面里，源码未取证的逐项标注「未取证」，不许编造其内部实现。它与内置 VideoGen 互补不替代——VideoGen 是文生视频，hyperframes 是 HTML 代码动效渲染成 MP4。
 

@@ -3,6 +3,7 @@ name: humanizer
 description: Remove signs of AI-generated writing from text. Use when editing or reviewing te
 hidden: true
 source: workbuddy-merge
+priority: 优先
 ---
 
 # Humanizer: Remove AI Writing Patterns

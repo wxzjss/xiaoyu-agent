@@ -3,6 +3,7 @@ name: openui-increment
 description: OpenUI 增量两点：HTML→React/Svelte 转换步骤 + 实时预览独立 Python 进程（:7878）。
 when: 已生成 HTML 界面要转 React/Svelte，或要起实时预览服务时用。
 hidden: true
+priority: 按需
 ---
 【运行前提】本技能只补 openui 的两点增量（wandb/openui，Apache-2.0），不装本体。涉及实时预览服务时需独立 Python 进程；无 Python 时该步做不了、产物回电脑出。盘上已有 UI 生成技能（frontend-design/impeccable/web-design-engineer）覆盖生成面，本技能不重复。
 

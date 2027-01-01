@@ -3,6 +3,7 @@ name: method-learn-harness
 description: 四步自适应教学法（借鉴 learnharness）：Measure→Plan→Teach→Practice 的学习闭环。
 when: 主人要学一个新东西、需要被带着学且要验真懂时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能为机制级借鉴条（来源见正文），不含任何上游代码。AGPL 代码一律不抄、不搬、不改名搬。
 

@@ -3,6 +3,7 @@ name: career-ops
 description: 求职管线模式包：扫岗、A-H 评估、ATS 简历、投递跟踪（modes 模式文件）。
 when: 主人要找工作/评估岗位/改简历/跟踪投递时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能为模式文件包（扫岗→A-H 评估→ATS 简历→投递跟踪）。联网扫岗依赖 web_search/fetch 能力；纯本地评估模式无需运行时。modes 原文在 references/modes/，顶层只留路由与评估框架。
 

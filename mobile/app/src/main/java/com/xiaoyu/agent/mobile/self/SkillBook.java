@@ -69,6 +69,8 @@ public final class SkillBook {
         public String dirName = "";    // 目录名（英文，也是 use_skill 的入参）
         public String description = "";
         public String when = "";
+        /** 【2027-01-01 加】frontmatter priority：优先 / 按需 / 借鉴（索引里标在名字后） */
+        public String priority = "";
         public long mtime;
     }
 
@@ -92,7 +94,41 @@ public final class SkillBook {
 
     /* ─────────────────────── 扫描 ─────────────────────── */
 
+    /** 【2027-01-01 加】出厂商技能（assets/skills/<dir>/SKILL.md）种进手机私有目录：
+     *  只补缺的、绝不覆盖（用户 save_skill 改过的保留）。每种进程只跑一次。 */
+    private static volatile boolean seeded = false;
+
+    public static void ensureSeeded(Context c) {
+        if (seeded || c == null) return;
+        seeded = true;
+        try {
+            String[] names = c.getAssets().list("skills");
+            if (names == null) return;
+            File base = dir(c);
+            for (String n : names) {
+                if (safeName(n).isEmpty()) continue;
+                File d = new File(base, n);
+                File f = new File(d, "SKILL.md");
+                if (f.isFile()) continue; /* 已有（含用户改过的）不覆盖 */
+                try {
+                    java.io.InputStream in = c.getAssets().open("skills/" + n + "/SKILL.md");
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[16 * 1024];
+                    int k;
+                    while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
+                    in.close();
+                    if (!d.exists()) d.mkdirs();
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(f);
+                    fo.write(bo.toByteArray());
+                    fo.close();
+                } catch (Exception ignored) { /* 单份坏不连累别的 */ }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static List<Skill> list(Context c) {
+        ensureSeeded(c);
         List<Skill> out = new ArrayList<>();
         File base = dir(c);
         File[] kids = base.listFiles();
@@ -114,6 +150,7 @@ public final class SkillBook {
                 s.dirName = dn;
                 s.description = clip(meta.optString("description", "").trim(), 160);
                 s.when = clip(meta.optString("when", "").trim(), 120);
+                s.priority = meta.optString("priority", "").trim();
                 s.mtime = f.lastModified();
                 out.add(s);
             } catch (Exception ignored) {
@@ -237,6 +274,13 @@ public final class SkillBook {
 
     /* ─────────────────────── 拼进 system 的索引 ─────────────────────── */
 
+    private static int rank(String pr) {
+        if ("优先".equals(pr)) return 0;
+        if ("按需".equals(pr)) return 1;
+        if ("借鉴".equals(pr)) return 3;
+        return 2;
+    }
+
     public static String indexBlock(Context c) {
         List<Skill> all;
         try {
@@ -249,7 +293,16 @@ public final class SkillBook {
         sb.append("【你自己攒下的本事（按需翻）】\n")
                 .append("下面这些是「怎么做某件事」的经验，不是现成工具。\n")
                 .append("要做的时候先 use_skill 把正文读进来，别凭名字猜。\n");
+        /* 【2027-01-01 改·优先级标注】〔优先〕排最前、名字前带标注 */
+        try {
+            all = new ArrayList<>(all);
+            all.sort((a, b) -> rank(a.priority) - rank(b.priority) != 0
+                    ? rank(a.priority) - rank(b.priority)
+                    : a.name.compareToIgnoreCase(b.name));
+        } catch (Throwable ignored) {
+        }
         for (Skill s : all) {
+            if (!s.priority.isEmpty()) sb.append("〔").append(s.priority).append("〕");
             sb.append("- ").append(s.name);
             if (!s.description.isEmpty()) {
                 sb.append("：");

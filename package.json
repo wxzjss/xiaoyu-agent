@@ -1,6 +1,6 @@
 {
   "name": "xiaoyu-mini-agent",
-  "version": "1.1.135",
+  "version": "1.1.137",
   "private": true,
   "description": "小鱼Agent —— 一个自用的极简 Agent 平台：Electron 桌面版 + OpenAI 兼容 API + 工具循环",
   "main": "electron/main.cjs",
@@ -43,7 +43,7 @@
     "productName": "小鱼Agent",
     "copyright": "小鱼Agent",
     "directories": {
-      "output": "dist/installer",
+      "output": "dist/installer-136",
       "buildResources": "assets"
     },
     "files": [
@@ -138,7 +138,8 @@
       ],
       "category": "public.app-category.productivity",
       "artifactName": "XiaoyuAgent-${version}-macOS-${arch}.${ext}"
-    }
+    },
+    "electronDist": "node_modules/electron/dist"
   },
   "dependencies": {
     "docx": "^9.15.3",

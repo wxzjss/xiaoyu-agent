@@ -3,6 +3,7 @@ name: caveman
 description: 超压缩沟通模式：去除废话保留技术精度，节省约 75% token
 hidden: true
 source: workbuddy-merge
+priority: 按需
 ---
 
 # caveman

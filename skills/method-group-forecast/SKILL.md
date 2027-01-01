@@ -3,6 +3,7 @@ name: method-group-forecast
 description: 群体推演预测法（借鉴 MiroFish 步骤）：种子材料→图谱→多角色沙盘→预测报告。
 when: 要对一个局势做多角色推演/预测分析时用。
 hidden: true
+priority: 按需
 ---
 【运行前提】本技能为机制级借鉴条（来源见正文），不含任何上游代码。AGPL 代码一律不抄、不搬、不改名搬。
 

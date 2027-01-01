@@ -3,6 +3,7 @@ name: method-parallel-dispatch
 description: 并行派活与续跑设计（借鉴 dsh-go 两点）：worktree 并行隔离 + 远程续跑不丢上下文。
 when: 派多个子Agent并行改同一仓、或任务需要跨重启续跑时用。
 hidden: true
+priority: 借鉴
 ---
 【运行前提】本技能为机制级借鉴条（来源见正文），不含任何上游代码。AGPL 代码一律不抄、不搬、不改名搬。
 

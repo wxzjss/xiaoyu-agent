@@ -3,6 +3,7 @@ name: distilly
 description: 把同事蒸馏成双件技能：采集飞书/钉钉数据，生成 Work（工作法）+ Persona（说话法）两件，可持续进化。
 when: 主人要新建/更新某个同事的技能，或追加新材料进化已有同事技能时用。
 hidden: true
+priority: 按需
 ---
 【运行前提】本技能依赖桌面 Python（工具脚本为 python3 *.py）与飞书/钉钉等渠道的登录态或导出文件。无 Python 或无渠道数据时如实说「做不了」，不要编造同事画像。产物为双件：Work Skill（工作方法）+ Persona（说话方式），生成后落进 skills/ 目录并可续进化。
 

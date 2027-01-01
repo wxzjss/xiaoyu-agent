@@ -3,6 +3,7 @@ name: sculta
 description: 无头脚本3D建模（Sculta-Pipe）：文本脚本生成可校验的零件模型、预览图与 CAD 文件，无需 Blender/GPU；几何与工业零件默认走它。
 when: 做几何建模、工业零件、法兰/支架/齿轮等脚本化建模，或要 eval/inspect/tx/export 四工具时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能依赖 Node 18+（或原生二进制）与 npm 包 sculta-3d。桌面端 MCP registered 走 .state/mcp.json（见下方三通道）；缺 Node 时如实说「做不了」，不要假装出件。几何/工业零件类建模默认走本技能（底线句已在 settings），其余建模走 Blender。
 

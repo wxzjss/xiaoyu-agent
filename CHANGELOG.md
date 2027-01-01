@@ -1,5 +1,24 @@
 # 变更记录
 
+## 1.1.137（2027-01-01）
+
+双端同号 1.1.137（手机 versionCode 156）。本版含 1.1.136 全部改动（截屏 FGS 死锁崩溃根治/后台秒回/读屏优先不截屏）+ 手机技能包。
+
+- **手机版带全套技能**：309 份 SKILL.md（22 份 GitHub 技能带 priority + 117 份融合技能 + 其余本地技能）打进 APK `assets/skills/`；`SkillBook.ensureSeeded` 首启把缺的种到手机私有目录 `xiaoyu-skills/`（不覆盖用户改过的）。手机小鱼从此 list_skills/use_skill 看得到全部技能。
+- **双端索引显示优先级**：frontmatter `priority:`（优先/按需/借鉴）由桌面 `skillIndexBlock` 与手机 `SkillBook.indexBlock` 标在名字前（如〔优先〕ppt-master-pro），「优先」类排最前。
+- 22 份 GitHub 技能 frontmatter 已全部标 priority（优先：ppt-master-pro/hyperframes/graphify/game-anything/ga-game-design/sculta/humanizer/diagram-design/method-learn-harness/superpowers-using-superpowers/agent-reach/career-ops/filee/openmaic；借鉴：method-parallel-dispatch/dsh-go；其余按需）。
+
+## 1.1.136（2027-01-01）
+## 1.1.136（2027-01-01）
+
+双端同号 1.1.136（手机 versionCode 155）。修「她切屏去微信后像挂了」。
+
+- **崩溃根治（主人贴出崩溃栈）**：`ForegroundServiceDidNotStartInTimeException(ScreenCaptureService)`——1.1.132 把 `begin()+awaitForegroundStarted` 写在主线程，await 卡住主线程导致 `onStartCommand` 没机会 `startForeground`，3 秒必超时、系统 5 秒杀进程（自切屏后回来看到启动动画、她停了）。修：begin 照发，await 挪工作线程，挂好再回主线程建会话。
+- **截屏省着用**：watchCap 写明纯文字控件界面（微信发消息这类）用 `ui_screen_text + ui_click_text/ui_type` 就够，不必先截屏（截屏要授权、贵）；只在看图/游戏画面/读不到文字时才 screen_capture。
+- **截屏授权框后台死等死因修复**：她切到微信后要弹屏授权框——小鱼在后台，安卓拦后台起 Activity（BAL），授权框弹不出来，工具线程白等 120 秒→界面静悄悄像挂了。修：requestProjectionAndWait 入口先查 TurnService.isForeground()，不在前台立刻秒回人话（「截屏授权框只能在小鱼界面前台弹出…请主人先把我切回前台再调一次，或切走前先在前台截一张把授权窗建好（30 分钟内复用）」），不再无声等待。
+- **提示词同步**：watchCap 写明「截屏授权框只能前台弹：跨 App 操作先在前台调一次 screen_capture 建好授权窗，再 open_app/ui_* 切过去；已切走会立刻失败，照提示请主人切回，别死等」。
+- 门禁：新探针 check_ui840.py 6 断言（入口闸注入红 1 挂→还原绿）；回归 ui839 13/0、ui838 24/0、ui837 48/0、ui836 43/0。
+
 ## 1.1.135（2027-01-01）
 
 双端同号 1.1.135（手机 versionCode 154）。补四项技能上游升级（主人令「补」）。

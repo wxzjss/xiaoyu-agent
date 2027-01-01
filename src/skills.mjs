@@ -198,6 +198,8 @@ export function listSkills({ force = false } = {}) {
           dir,
           description: String(meta.description || '').slice(0, 160),
           when: String(meta.when || '').slice(0, 120),
+          /* 【2027-01-01 加·主人令「每个技能都加优先级标注」】frontmatter priority: 优先/按需/借鉴 */
+          priority: String(meta.priority || '').trim(),
           size: st.size,
           mtime: st.mtimeMs,
         });
@@ -313,9 +315,12 @@ export function skillIndexBlock() {
   /* 【2026-11-05 收短】索引里每条只给 80 字。5 条技能原本吃掉 411 字，
    * system 只剩 25 字余量 —— 再多两个技能就顶到预算闸了。
    * 描述是"要不要翻它"的判断依据，80 字够说明白；细节本来就在正文里。 */
-  const rows = all.map((s) => {
+  /* 【2027-01-01 改·优先级标注展示】每份技能名后标〔优先〕/〔按需〕/〔借鉴〕，「优先」排最前；
+   * 没标 priority 的老技能不显示标、排按需后面（不打乱原有名字序）。 */
+  const _prRank = (x) => (x === '优先' ? 0 : x === '按需' ? 1 : x === '借鉴' ? 3 : 2);
+  const rows = all.slice().sort((a, b) => _prRank(a.priority) - _prRank(b.priority)).map((s) => {
     const d = String(s.description || '');
-    return '- ' + s.name + (d ? '：' + (d.length > 80 ? d.slice(0, 80) + '…' : d) : '');
+    return '- ' + (s.priority ? '〔' + s.priority + '〕' : '') + s.name + (d ? '：' + (d.length > 80 ? d.slice(0, 80) + '…' : d) : '');
   });
   return [
     '【你还会这些（按需翻）】',

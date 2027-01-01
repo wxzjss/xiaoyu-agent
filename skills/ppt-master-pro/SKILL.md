@@ -3,6 +3,7 @@ name: ppt-master-pro
 description: 上游 ppt-master 原生管线（hugohe3 v8.4.0）：SVG 设计稿转原生可编辑形状课件，187 图形/48 转场/203 动画。
 when: 要做原生可编辑 PPT（非 HTML 投屏版）且确认走 SVG→形状管线时用。
 hidden: true
+priority: 优先
 ---
 【运行前提】本技能为上游 hugohe3/ppt-master v8.4.0 的融入版（SVG→原生形状管线），与盘上既有 ppt-master（workbuddy 融合版 HTML 管线）是两条不同管线，互不覆盖。依赖 Python；其中 PyMuPDF（fitz）为 AGPL，仅 pdf_to_md 子路径使用，合规边界：不得把 PyMuPDF 代码并入本仓分发，缺 fitz 时该子路径如实跳过、其余管线照常。路由（routing）与归属保护（attribution_guard）步骤如实保留在正文，不得跳过。
 

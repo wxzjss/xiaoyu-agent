@@ -11105,7 +11105,11 @@ public class LocalChatActivity extends Activity {
                     + "ui_screen_text 读整屏控件文字（带可点标记和中心坐标），ui_click_text 按文字点按钮/入口，"
                     + "ui_tap/ui_swipe 按真实像素坐标点/滑（截图是缩放过的，先 ui_screen_size 拿真实分辨率换算），"
                     + "ui_type 往焦点输入框打字（发送要主人确认，不替主人发），ui_back/ui_home 全局键。"
-                    + "帮主人玩游戏/操作别的 App 的循环就是：截屏看 → ui_screen_text/读屏确认 → ui_tap/ui_swipe 动手 → 再截屏确认结果。";
+                    + "帮主人玩游戏/操作别的 App 的循环就是：截屏看 → ui_screen_text/读屏确认 → ui_tap/ui_swipe 动手 → 再截屏确认结果。"
+                    + "【截屏授权框只能在小鱼界面前台弹出】要跨 App 操作（开微信等）：先在小鱼前台调一次 screen_capture（把授权窗建好，auto/live 30 分钟内复用不再弹框），"
+                    + "再 open_app/ui_* 切过去；已经切走再 trigger 截屏会被安卓拦并立刻返回失败——照它的提示请主人把我切回前台，别死等。"
+                    + "【读屏优先·能读就不截】默认手段是 ui_screen_text 读无障碍控件树——只要它能读到界面文字，就用它 + ui_click_text/ui_type/ui_tap 直接操作，**不要截屏**；纯文字界面（微信聊天/发消息/设置/点按钮这类）一律读屏办。"
+                    + "只有要看图/游戏画面/视频、或控件树读不到文字时才 screen_capture（截屏要授权、也贵）。";
             systemContext += (systemContext.isEmpty() ? "" : "\n\n") + watchCap;
             /**
              * 【1.1.11 加·输出格式规矩】发代码必须进 ``` 围栏，聊天里会画成能复制/放大/预览的代码框；
@@ -12907,7 +12911,7 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
             @Override public String name() { return "screen_capture"; }
             @Override public org.json.JSONObject definition() {
                 return com.xiaoyu.agent.mobile.net.ToolRegistry.define("screen_capture",
-                        "截主人手机屏幕的一张/一组截图，截图会直接附成图片给你看。"
+                        "截主人手机屏幕的一张/一组截图（读不到文字的界面/游戏/图片才用；**默认先 ui_screen_text 读屏——能读到文字就别截屏**，截屏要授权、慢、费 token）。截图会直接附成图片给你看。"
                         + "mode 三档：semi=半自动，每次都要主人在系统框里点「立即开始」，截一张就结束；"
                         + "auto=全自动，授权一次后这个会话里随时调随时截（录屏图标一直亮着提醒主人）；"
                         + "live=必须实时看着，授权窗口内按间隔连截几帧（定帧序列，不是真视频流）。"
@@ -16470,6 +16474,14 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
         if (isFinishing() || isDestroyed()) {
             return "失败：现在截不了屏（聊天界面不在）——回聊天页再让她截。";
         }
+        /* 【2027-01-01 修·主人实测：她切到微信后要让安卓弹截屏授权框→后台弹不出→死等120秒像挂了】
+         * 截屏授权框只能在小鱼界面前台弹出；切走后 android 会拦后台起 Activity（BAL）。
+         * 这里立刻识别并秒回人话，不让工具线程白等两分钟。 */
+        if (!com.xiaoyu.agent.mobile.net.TurnService.isForeground()) {
+            return "失败：截屏授权框只能在小鱼界面前台弹出——现在小鱼在后台（你切去别的应用了），安卓拦了后台弹框。"
+                    + "别死等：请主人先把我切回前台再调一次 screen_capture；"
+                    + "或者切走之前先在小鱼前台截一张（授权成功后 30 分钟内 auto/live 复用窗口不再弹框）。";
+        }
         java.util.concurrent.CountDownLatch latch;
         synchronized (this) {
             if (pendingCapLatch != null && pendingCapLatch.getCount() > 0) {
@@ -16530,24 +16542,40 @@ reg.addAll(com.xiaoyu.agent.mobile.video.VideoTools.tools(this, this::askAllFile
      * 必须立刻把 ScreenCaptureService 挂前台（安卓 14 硬规矩），然后才建 VirtualDisplay。
      */
     private void onProjectionGranted(Intent data) {
-        String mode = pendingCapMode == null || pendingCapMode.isEmpty() ? "auto" : pendingCapMode;
+        final String mode = pendingCapMode == null || pendingCapMode.isEmpty() ? "auto" : pendingCapMode;
+        final android.media.projection.MediaProjectionManager mpm;
         try {
-            android.media.projection.MediaProjectionManager mpm =
-                    (android.media.projection.MediaProjectionManager)
-                            getSystemService(MEDIA_PROJECTION_SERVICE);
-            if (mpm == null) { failPendingCapture("这台手机没有截屏服务"); return; }
-            /* 【2026-12-31 修·顺序反了】主人真机实测：建会话稳定报
-             * "Media projections require a foreground service of type
-             * ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION"。
-             * Android 14 硬规矩：getMediaProjection 之前必须已有挂上前台的
-             * mediaProjection 服务——原代码先建会话再 begin()，顺序正好反了。
-             * 现在：先 begin → 等服务真挂上前台（最多 3 秒）→ 再建会话。 */
-            com.xiaoyu.agent.mobile.net.ScreenCaptureService.begin(this);
-            if (!com.xiaoyu.agent.mobile.net.ScreenCaptureService.awaitForegroundStarted(3000)) {
-                com.xiaoyu.agent.mobile.net.ScreenCaptureService.end(this);
-                failPendingCapture("前台服务没挂上（Android 14 要求先有 mediaProjection 前台服务才能建投影会话）——再试一次通常能过");
-                return;
-            }
+            mpm = (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+        } catch (Throwable e) {
+            failPendingCapture("截屏建会话失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            return;
+        }
+        if (mpm == null) { failPendingCapture("这台手机没有截屏服务"); return; }
+        /* 【2026-12-31 修·顺序】先有 mediaProjection 前台服务再 getMediaProjection（Android 14 硬规矩）。
+         * 【2027-01-01 修·FGS 死锁崩溃】主人真机崩溃栈：ForegroundServiceDidNotStartInTimeException
+         * (ScreenCaptureService)——1.1.132 把 begin+awaitForegroundStarted 写在了主线程（本方法由
+         * onActivityResult 主线程回调）：await 卡住主线程 → onStartCommand（也需主线程）跑不了
+         * startForeground → 3 秒必超时、系统 5 秒判「前台服务没起来」直接杀进程（主人回来看到
+         * 启动动画、她停了）。现在：begin 照旧在这发；await 挪到工作线程（主线程去跑 onStartCommand），
+         * 挂好后再 ui.post 回主线程建会话——不会死等、不会崩。 */
+        com.xiaoyu.agent.mobile.net.ScreenCaptureService.begin(this);
+        final Intent fData = data;
+        new Thread(() -> {
+            final boolean fgOk = com.xiaoyu.agent.mobile.net.ScreenCaptureService.awaitForegroundStarted(3000);
+            ui.post(() -> {
+                if (!fgOk) {
+                    com.xiaoyu.agent.mobile.net.ScreenCaptureService.end(this);
+                    failPendingCapture("前台服务没挂上（Android 14 要求先有 mediaProjection 前台服务才能建投影会话）——再试一次通常能过");
+                    return;
+                }
+                finishProjectionGranted(mpm, fData, mode);
+            });
+        }, "xiaoyu-cap-fg-wait").start();
+    }
+
+    /** 【2027-01-01 抽】前台服务确认挂好后的建会话主体（原 onProjectionGranted 后半段，逻辑未动）。 */
+    private void finishProjectionGranted(android.media.projection.MediaProjectionManager mpm, Intent data, String mode) {
+        try {
             android.media.projection.MediaProjection proj = mpm.getMediaProjection(RESULT_OK, data);
             if (proj == null) { failPendingCapture("系统没给出截屏授权"); return; }
 

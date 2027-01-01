@@ -3,6 +3,7 @@ name: cli-anything
 description: CLI-Anything 说明：把桌面应用生成可调用 CLI 的 hub/harness 七阶段方法（桌面 Python 前提）。
 when: 要把某个桌面软件桥接成命令行工具、或生成它的 Agent 技能时用。
 hidden: true
+priority: 按需
 ---
 【运行前提】本技能依赖 Python 与 CLI-Anything 的 cli-hub 生成器/harness（HKUDS/CLI-Anything，Apache-2.0）。无 Python 或未装 hub 时如实说「做不了」。本机 src/skills.mjs 已能解析其生成的 SKILL.md 的 YAML 折叠块，本技能补的是「生成器」这一半：把桌面应用桥接成可被 Agent 调用的 CLI。
 

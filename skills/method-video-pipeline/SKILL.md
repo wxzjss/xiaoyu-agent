@@ -3,6 +3,7 @@ name: method-video-pipeline
 description: 视频上层编排流水线（借鉴 OpenMontage 结构）：研究→脚本→分镜→合成→自检的分工口径。
 when: 做多段视频成片、需要端到端编排而非单段生成时用。
 hidden: true
+priority: 按需
 ---
 【运行前提】本技能为机制级借鉴条（来源见正文），不含任何上游代码。AGPL 代码一律不抄、不搬、不改名搬。
 

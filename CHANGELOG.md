@@ -1,10 +1,18 @@
 # 变更记录
 
+## 1.1.143（2027-01-01）
+
+双端同号 1.1.143（手机 versionCode 162）。
+
+- **手机版修：包名被当成可点链接、连前面的中文也被划进链接**：`applyChatLinks` 原来用 Android `Linkify(WEB_URLS)`，它把裸域名也当网址（`.mm` / `.mobile` 恰好是真顶级域），`com.tencent.mm`、`com.xiaoyu.agent.mobile` 就被识别成链接，边界还会把前面的中文并进来。改成自己扫，只认显式 `http(s)://` 或 `www.` 开头（`www.` 补 `http://`），剥句尾标点/右括号；包名不再可点、中文不误伤；markdown 链接已有 ClickableSpan 覆盖的同段不重复挂。门禁 `check_ui848.py`（10 项，含正则样例动态断言）+ `check_ui836.py` 同步新口径。
+- **电脑版修：子Agent 已经停了/收工了，主智能体还以为它在干活、还给它补话**：现场 `smy8q2mzgye8w` 21:13——`#1 验收鱼` 21:12:27 已 `reported`，主智能体仍调 `tell_worker`（先认名字报错，再认编号成功），`sendWorkerMail` 不看状态就塞信箱并回「已递到信箱，下一轮就能吃到」，信烂在名册里没人吃。修：`sendWorkerMail` 只给 `running` 的 worker 投递（reported/stalled/stopped/failed/interrupted 一律拒绝、不塞信箱、回执写明状态）；`tell_worker` 另用 `findStalledWorkers` 挡「名册还挂 running 其实已卡死」的；`list_workers` 输出实时「在跑 N 个（实时）」+ 中文状态（在跑/已收工/卡死/叫停…）+ 全停时提醒别补话；`watch_worker` 中文状态 + 不在跑时标注别补话；工具描述同步。门禁 `check-worker-mail-dead.mjs`（13 项，注入红→恢复绿）。
+
 ## 1.1.142（2027-01-01）
 
 双端同号 1.1.142（手机 versionCode 161）。
 
 - 双端重新打包（带 1.1.142 的电脑安装包与手机 APK），把 1.1.141 发布后才做的「40 份 WorkBuddy 专属技能清理」打进包里（1.1.141 的 APK/Setup 里还带着那 40 份 hidden 技能）。
+- **技能上游更新**（2027-01-01 巡检）：①`skills/ppt-master-pro` 正文升到官方 hugohe3/ppt-master **v8.5.2**（上游自 v8.4.1 只改 frontmatter 版本号 + 第 4 步 preflight 提示补 `--require pdf-reference` 用法规矩，已逐行并入；本地 description/运行前提的版本字样同步改 v8.5.2，`_update-sources.json` 登记版改 v8.5.2）；②`skills/hyperframes` 上游 v0.10.85 的 `skills/hyperframes/SKILL.md` 与 v0.10.84 逐字节一致（无正文改动），只把本地标注与登记版改 0.10.85。两个 SKILL.md 更新前各留 `.bak-20270101`。
 - 顺手修老探针 `check_ui162.py`：版本号断言不再写死 1.1.111/137，改成动态核对 `build.gradle` 与 `package.json` 同步 + `versionCode` 正整数。
 
 

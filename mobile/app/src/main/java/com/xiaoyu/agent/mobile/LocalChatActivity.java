@@ -4719,22 +4719,39 @@ public class LocalChatActivity extends Activity {
      */
     /**
      * 【2026-12-31 加·链接可点开】主人报：她发的链接在手机上点不了，得复制到浏览器才能开。
-     * 桌面端气泡是 HTML（浏览器自己处理 &lt;a&gt;），手机端这里是 TextView —— 补齐同一体验：
-     *   · Linkify 探测正文里的网址，探测在**副本**上做，再把探到的 URLSpan 合并回
-     *     ChatMd.render 的原 span（直接对原文 addLinks 会把加粗等 markdown span 冲掉）；
-     *   · 已有可点 span 整段覆盖的同一段（markdown 链接 [字](网址)）不重复挂；
-     *   · 只放行 http/https（别的 scheme 一律不挂，防 intent 花活）；
-     *   · 挂上后 setMovementMethod(LinkMovementMethod)，点网址直接开浏览器；
+     * 桌面端气泡是 HTML（浏览器自己处理 &lt;a&gt;），手机端这里是 TextView —— 补齐同一体验。
+     *
+     * 【2027-01-01 修·主人报：包名被当成链接可点，连前面的中文也被划进链接】
+     * 原来用 `Linkify.addLinks(probe, WEB_URLS)`：它把裸域名也当网址（`.mm` / `.mobile` 恰好
+     * 是真 TLD），`com.tencent.mm` 就被识别成链接，边界还会把前面的中文并进去。
+     * 现在改成只认显式协议或 `www.` 开头：`https://…` / `http://…` / `www.…`
+     *   · 包名（com.xxx.yyy）没有协议、也不是 www. 开头 → 永远不上链接；
+     *   · 只扫正文文本，不另建副本；markdown 链接已有 ClickableSpan 覆盖的同一段不重复挂；
+     *   · 只放行 http/https（防 intent 花活），点网址走 LinkMovementMethod 开浏览器；
      *     没探到链接的气泡完全不动 —— 不影响 SelTextView 的选字与滚动让行。
      */
     private void applyChatLinks(TextView tv) {
         try {
             CharSequence cs = tv.getText();
-            if (cs == null || cs.length() < 5) return;
-            android.text.SpannableString probe = android.text.SpannableString.valueOf(cs);
-            if (!android.text.util.Linkify.addLinks(probe, android.text.util.Linkify.WEB_URLS)) return;
-            android.text.style.URLSpan[] found = probe.getSpans(0, probe.length(), android.text.style.URLSpan.class);
-            if (found == null || found.length == 0) return;
+            if (cs == null || cs.length() < 8) return;
+            String s = cs.toString();
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "(?:https?://|www\\.)[^\\s<>\"'，。；：！？、（）【】「」『』《》]+",
+                    java.util.regex.Pattern.CASE_INSENSITIVE).matcher(s);
+            java.util.List<int[]> hits = new java.util.ArrayList<>();
+            java.util.List<String> urls = new java.util.ArrayList<>();
+            while (m.find()) {
+                int st = m.start(), en = m.end();
+                /* 剥掉句尾标点 / 右括号（链接后面常跟「。」或「)」） */
+                while (en > st && ".,;:!?)]}>\"'，。；：！？、）】」』》".indexOf(s.charAt(en - 1)) >= 0) en--;
+                if (en - st < 5) continue;
+                String raw = s.substring(st, en);
+                String url = raw.regionMatches(true, 0, "www.", 0, 4) ? "http://" + raw : raw;
+                if (!(url.startsWith("http://") || url.startsWith("https://"))) continue;
+                hits.add(new int[]{st, en});
+                urls.add(url);
+            }
+            if (hits.isEmpty()) return;
             android.text.Spannable sp;
             if (cs instanceof android.text.Spannable) {
                 sp = (android.text.Spannable) cs;
@@ -4743,21 +4760,19 @@ public class LocalChatActivity extends Activity {
                 tv.setText(sp);
             }
             int added = 0;
-            for (android.text.style.URLSpan u : found) {
-                int st = probe.getSpanStart(u), en = probe.getSpanEnd(u);
-                if (st < 0 || en <= st) continue;
-                String url = u.getURL();
-                if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) continue;
+            for (int i = 0; i < hits.size(); i++) {
+                int st = hits.get(i)[0], en = hits.get(i)[1];
                 boolean covered = false;
                 for (android.text.style.ClickableSpan e0
                         : sp.getSpans(st, en, android.text.style.ClickableSpan.class)) {
                     if (sp.getSpanStart(e0) <= st && sp.getSpanEnd(e0) >= en) { covered = true; break; }
                 }
                 if (covered) continue;
-                sp.setSpan(new android.text.style.URLSpan(url), st, en, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sp.setSpan(new android.text.style.URLSpan(urls.get(i)), st, en, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 added++;
             }
-            if (added > 0) tv.setText(sp);
+            if (added == 0) return;
+            tv.setText(sp);
             tv.setMovementMethod(android.text.method.LinkMovementMethod.getInstance());
             tv.setHighlightColor(0x337788ff);
         } catch (Throwable ignored) { /* 链接点不开是小事，绝不能连累正文渲染 */ }

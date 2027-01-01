@@ -1,5 +1,5 @@
 // Built-in tools. Each tool: { name, description, parameters(JSON Schema), run(args) }
-import { readFile, writeFile, readdir, mkdir, stat } from 'node:fs/promises';
+import { readFile, writeFile, readdir, mkdir, stat, open as fsOpen } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, createReadStream } from 'node:fs';
 import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, lstatSync, rmSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { config } from './config.mjs';
 /* 【2026-11-18】工作区按会话分（主人问「为什么所有工作区都在同一个文件夹下」） */
 import { workspaceFor, sharedWorkspace, runInSession, currentSessionId as wsSessionId } from './workspace.mjs';
 // 读文件记账（供压缩后「刚才看过哪些文件」用，见 read-track.mjs 顶部说明）
-import { noteFileRead, noteFileWrite, lastReadStat } from './read-track.mjs';
+import { noteFileRead, noteFileWrite, lastReadStat, noteReadRange, progressHint } from './read-track.mjs';
 /* 【2026-11-07 harness 重做 · P5】简单命令不进 PowerShell（省约 300ms/次启动）。
  * 直接引子模块，不绕 index —— tools.mjs 和 tools-sendfile 是循环依赖，加载链越短越稳。 */
 import { pickShell } from './harness/exec-shell.mjs';
@@ -40,11 +40,14 @@ function decodeCmdOutput(v) {
   } catch (e) { return String(v); }
 }
 import { planAction, noteAction } from './plan.mjs';
+/* 【1.1.41 加·Claude Code 风格读文件呈现】行号 / 超长行截断 / 目录 / 二进制人话（见 cc-read.mjs 顶部） */
+import { formatReadPage, looksBinary, READ_LINE_MAX } from './cc-read.mjs';
 import { isToolEnabled, featureOnFor, featureNameOfTool, enabledToolNames } from './features.mjs';
 import { snapshotBeforeWrite } from './rewind.mjs';
 import { validateArgs, formatArgError, argValidateEnabled } from './harness/tool-args.mjs';
 import { isMemoryBookPath, commandMentionsMemory } from './harness/memory-paths.mjs';
-import { riskNoteFor, applyRiskNote } from './harness/exec-policy.mjs';
+import { riskNoteFor, applyRiskNote, classifyCommand, describeDecision as describePolicyDecision, loadUserRules, userRulesPath } from './harness/exec-policy.mjs';
+import { approvalFor, rememberApproval } from './harness/approval-memory.mjs';
 import { webSearch, formatResults } from './search.mjs';
 import { sendFileTool } from './tools-sendfile.mjs';
 import { imageGenTool } from './tools-image.mjs';
@@ -68,11 +71,27 @@ import { askApproval } from './ui-guard.mjs';
 import { makePptxTool, makeDocxTool, makeXlsxTool } from './tools-office.mjs';
 import { adminOn } from './admin-mode.mjs';
 import { isImagePath, readImageDataUrl } from './attach.mjs';
+/* 【2026-12-26 加·AI味检测改内置】核心在 src/ai-flavor.mjs；工具 check_ai_flavor 见 t2s_convert 后面。 */
+import { detectAiFlavor, formatAiFlavorReport } from './ai-flavor.mjs';
+/* 【2026-12-30 加·#786】GitHub 并入功能更新检测（只读工具 check_updates，见 check_ai_flavor 后）。 */
+import { runCheckUpdatesTool } from './update-check.mjs';
 import { postMail, peekMail, takeMail, mailCount, formatMail } from './peer.mjs';
 import { listSessions, getLastSessionId } from './sessions-core.mjs';
 import { addTask, listTasks, removeTask, parseWhen } from './cron.mjs';
-import { listWorkers, noteWorker, finishWorker, beatWorker, drainWorkerMail, noteWorkerProgress, sendWorkerMail, workerDetail } from './task-mode.mjs';
-import { teamOn, dispatchWorker, stopWorker } from './team.mjs';
+import { listWorkers, noteWorker, finishWorker, beatWorker, drainWorkerMail, noteWorkerProgress, sendWorkerMail, workerDetail, workerStatusZh, findStalledWorkers, __withFileScope } from './task-mode.mjs';
+import { teamOn, dispatchWorker, stopWorker, registerWorkerCtrl, releaseWorkerCtrl } from './team.mjs';
+
+/* 【#833 P1-2】同步子路取消联动：父轮 signal abort → syncAc.abort('stopped')。
+ * 返回解绑函数，调用方必须在 finally 里调（释放监听防泄漏，控制器注销由调用方一并做）。 */
+function linkSyncSubAbort(syncAc, parentSignal) {
+  if (!parentSignal) return () => {};
+  const onAbort = () => { try { syncAc.abort('stopped'); } catch {} };
+  if (parentSignal.aborted) onAbort();
+  else {
+    try { parentSignal.addEventListener('abort', onAbort, { once: true }); } catch {}
+  }
+  return () => { try { parentSignal.removeEventListener('abort', onAbort); } catch {} };
+}
 
 /*
  * 内存保护线：单条输出超过这个长度就地砍掉（保头保尾），防止一条 100MB 的命令把进程撑爆。
@@ -82,6 +101,21 @@ import { teamOn, dispatchWorker, stopWorker } from './team.mjs';
  * 现在它只负责防爆内存，给模型看多长由 runTool 出口的 clipToolResult 统一决定。
  */
 const LIMIT = 200000;
+/**
+ * 【1.1.33 修·电脑版「一直读文件、看文件，不动手」】
+ *
+ * read_file 一次最多回给模型多少字。原来默认给到 LIMIT（200000），
+ * 但 clipToolResult 又把 read_file 的输出压到 TOOL_OUT_READFILE（20000）——
+ * 头 1200 + 尾 900，中间全没；而截断说明写着「用 read_file 带 offset/limit
+ * 分段读上面那个文件」—— 上面那个文件是落盘的**输出 dump**，不是原文件，
+ * 模型照着读 dump，dump 又超 20000 再被压成头尾，再被叫去读新的 dump……
+ * 死循环：一直在读文件，一个字都没改。
+ *
+ * 现在 read_file 自己分页：单页最多 READ_PAGE_MAX（16000），整段（含页眉 +
+ * 「后面还有 N 字，用 offset=… 继续读」页脚）稳稳落在 20000 以内，
+ * 不会再被 clipToolResult 截断，页脚给的 offset 也正好是下一段真正没看过的起点。
+ */
+const READ_PAGE_MAX = 16000;
 
 /**
  * 【2026-11-18 改·工作区按会话分】
@@ -504,6 +538,48 @@ export function beginOutbox() {
   return box;
 }
 
+/**
+ * 【1.1.111·工具回图统一登记】把一个图片路径登记成「本轮已真正发给主人」。
+ *
+ * 现场：`mcp__blender__look` 回图只剩一句文字占位、文件从没落盘，
+ * 工具出口把图喂进上下文给模型看，却不往聊天里挂卡片 —— 模型据此写
+ * 「图已在屏幕上」。根治做法是所有工具统一走这一处：凡结果里带的图
+ * （`{text, images:[路径]}`），出口就登记进 outbox + stashFileNow 落盘挂卡
+ * + pushEvent(sentfile) 当场上屏。登记成功才配说「已发」。
+ *
+ * 动态 import outbox.mjs 避开 tools ↔ outbox 潜在环；登记失败只告警不崩
+ * （图照样该进上下文让她判断，只是不能让正文再谎报上屏）。
+ */
+export async function registerToolImagesForOwner(imagePaths, note = '') {
+  const out = [];
+  if (!Array.isArray(imagePaths) || !imagePaths.length) return out;
+  let mod = null;
+  try { mod = await import('./outbox.mjs'); } catch { return out; }
+  const _c = (() => { try { return ctxNow() || {}; } catch { return {}; } })();
+  const box = Array.isArray(_c.outbox) ? _c.outbox : (Array.isArray(CTX.outbox) ? CTX.outbox : null);
+  const push = typeof _c.pushEvent === 'function' ? _c.pushEvent : null;
+  for (const p of imagePaths) {
+    const path = String(p || '').trim();
+    if (!path) continue;
+    if (!(await import('node:fs')).existsSync(path)) continue;
+    let pub;
+    try {
+      const norm = mod.normalizeSend(path);
+      if (!norm || !norm.entry) continue;
+      norm.entry.key = mod.stash(norm.entry);
+      pub = mod.publicEntry(norm.entry);
+    } catch { continue; }
+    const _already = !!(box && pub.key && box.some((x) => x && x.key && x.key === pub.key));
+    if (box && !_already) box.push(pub);
+    try { stashFileNow(pub); } catch {}
+    // 已在工具内登记过（generate_image / look_screen）的别再推第二遍事件，
+    // 免得前端同文件卡片抖动；出口这边的去重靠同一 key 认账。
+    try { if (push && !_already) push({ type: 'sentfile', file: pub, note: String(note || '') }); } catch {}
+    out.push(pub);
+  }
+  return out;
+}
+
 /** Resolve a model-supplied path inside the workspace; refuse escapes. */
 /**
  * 把路径定位到真实位置，并检查越界。
@@ -875,7 +951,10 @@ async function readTextPage(path, offset, limit, signal) {
   if ((await stat(path)).size <= 2 * 1024 * 1024) {
     const text = await readFile(path, { encoding: 'utf8', signal });
     const part = text.slice(offset, limit ? offset + limit : undefined);
-    return { total: text.length, length: part.length, content: clip(part) };
+    /* 【1.1.41】这一页第一行对应全文的第几行（Claude Code 风格行号用） */
+    let lineStart = 1;
+    if (offset > 0) { const pre = text.slice(0, Math.min(offset, text.length)); for (let i = 0; i < pre.length; i++) if (pre.charCodeAt(i) === 10) lineStart++; }
+    return { total: text.length, length: part.length, content: clip(part), lineStart };
   }
 
   // Count decoded UTF-16 units, including across UTF-8 chunk boundaries.
@@ -883,9 +962,15 @@ async function readTextPage(path, offset, limit, signal) {
   let length = 0;
   let head = '';
   let tail = '';
+  let nlBefore = 0;
   const end = limit ? offset + limit : Infinity;
   for await (const chunk of createReadStream(path, { encoding: 'utf8', signal })) {
     const chunkEnd = total + chunk.length;
+    /* 统计 offset 之前有多少个换行（跨块的半个字不会影响 \n 计数） */
+    if (total < offset) {
+      const pre = chunk.slice(0, Math.max(0, Math.min(chunk.length, offset - total)));
+      for (let i = 0; i < pre.length; i++) if (pre.charCodeAt(i) === 10) nlBefore++;
+    }
     if (chunkEnd > offset && total < end) {
       const part = chunk.slice(Math.max(0, offset - total), end - total);
       length += part.length;
@@ -898,24 +983,75 @@ async function readTextPage(path, offset, limit, signal) {
   const content = length <= LIMIT
     ? head + tail
     : `${head}\n...[中间省略 ${length - LIMIT} 字，尾巴留着（报错通常在这）]...\n${tail}`;
-  return { total, length, content };
+  return { total, length, content, lineStart: nlBefore + 1 };
+}
+
+/**
+ * 【2026-12-27 加·按行读】给 read_file 的 start_line 用：一趟流式扫完，顺手把
+ * 「从第几行到第几行」那一段截出来，字符数夹到 READ_PAGE_MAX。
+ *
+ * 之前只有字符 offset —— 模型在源码里看到的行号（3148）被当字符 offset 传进来，
+ * 读回来的是第 64 行的一截乱字（见【鲸鱼娘建模鱼】那次，全程被迫改用
+ * run_command 的 Get-Content 切片打转）。有了按行入口，定位到行就直接按行读。
+ *
+ * 返回形状对齐 readTextPage 外加 startChar/totalLines：
+ *   total      全文字符数（流式扫完得到，跟字符模式同口径）
+ *   length     这段实际截到的字符数
+ *   content    这段原文
+ *   lineStart  请求的行号（1 开始）
+ *   startChar  这段第一字符在全文的字符位置（-1 = 起始行已过了末尾）
+ *   totalLines 全文总行数（粗口径：换行数 + 1，末尾换行会多算一行，无伤大雅）
+ */
+async function readTextPageByLines(path, startLine, lineLimit, signal) {
+  const wantStart = Math.max(1, Math.floor(Number(startLine) || 1));
+  const wantLines = Math.max(1, Math.floor(Number(lineLimit) || 0) || 200);
+  const wantEnd = wantStart + wantLines - 1;
+  let total = 0;
+  let line = 1;
+  let startChar = -1;
+  let content = '';
+  let done = false;
+  for await (const chunk of createReadStream(path, { encoding: 'utf8', signal })) {
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      if (startChar < 0 && line === wantStart) startChar = total;
+      if (startChar >= 0 && !done && line >= wantStart && line <= wantEnd && content.length < READ_PAGE_MAX) {
+        content += ch;
+      }
+      total++;
+      if (ch === '\n') {
+        if (line === wantEnd) done = true;
+        line++;
+      }
+    }
+  }
+  return {
+    total,
+    length: content.length,
+    content,
+    lineStart: wantStart,
+    startChar,
+    totalLines: line,
+  };
 }
 
 export const tools = [
   {
     name: 'read_file',
     description:
-      '读一个文件。文本文件给内容；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看，不是乱码。工作区里的相对路径，或主人机器上的绝对路径都行（带中文、空格也没问题）。默认最多给 200000 字，大文件会截断 —— 要看被跳过的中间那截，带 offset 再来一次（offset 是字符位置，不是行号）。',
+      '读一个文件。文本给内容（带行号）；图片（png/jpg/jpeg/gif/webp/bmp）会真的把图给你看；目录会列出里面有什么；二进制会明说不是文本。工作区相对路径或主人机器上的绝对路径都行（带中文、空格也没问题）。单次最多返回 ' + READ_PAGE_MAX + ' 字，没读完时页脚会写明用 offset 还是 start_line 继续读。只有真需要后面那段时才接着读，别为了看全反复读。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: '工作区里的相对路径' },
-        offset: { type: 'number', description: '从第几个字符开始读（0 开始），默认 0' },
+        offset: { type: 'number', description: '从第几个字符开始读（0 开始）——是字符不是行号！定位到行时请用 start_line' },
         limit: { type: 'number', description: '这次读多少个字符，默认读到尾，最多 200000' },
+        start_line: { type: 'number', description: '从第几行开始读（1 开始）——按行读时用这个，别拿行号当 offset 传' },
+        line_limit: { type: 'number', description: '按行读时读多少行，默认 200 行' },
       },
       required: ['path'],
     },
-    async run({ path, offset, limit }) {
+    async run({ path, offset, limit, start_line, line_limit }) {
       const abs = safePath(path, { tool: 'read_file' });
       /* 看图·2026-10-31 图片走另一条路。
        * agent.mjs 认的格式是 { text, images: [路径...] } —— 它拿到路径会现读现编码，
@@ -942,12 +1078,103 @@ export const tools = [
       }
       const off = Math.max(0, Math.floor(Number(offset) || 0));
       const limRaw = Math.floor(Number(limit) || 0);
-      const lim = limRaw > 0 ? Math.min(limRaw, LIMIT) : 0;
-      const page = await readTextPage(abs, off, lim, ctxNow().signal || undefined);
-      if (off > 0 || lim > 0) {
-        return `[第 ${off}~${off + page.length} 字 / 全文共 ${page.total} 字]\n${page.content}`;
+      /* 【1.1.41 加·Claude Code 风格入口体检】目录 / 二进制 / 空文件：
+       * 以前目录会报 EISDIR 这种英文错、二进制会吐乱码。现在给能读懂的人话。 */
+      try {
+        const _st = await stat(abs);
+        if (_st.isDirectory()) {
+          const _ents = await readdir(abs, { withFileTypes: true });
+          const _names = _ents.slice(0, 200).map((e) => (e.isDirectory() ? e.name + '/' : e.name));
+          return '[目录] ' + path + '（共 ' + _ents.length + ' 项'
+            + (_ents.length > 200 ? '，只列前 200 项' : '') + '）\n' + _names.join('  ')
+            + '\n\n（要看单个文件用 read_file，要按名字找用 find_files / search_files，也可以用 list_dir 列得更细）';
+        }
+        if (_st.isFile()) {
+          if (_st.size === 0) return '[空文件] ' + path + ' —— 0 字节，里面什么都没有。';
+          if (_st.size <= 2 * 1024 * 1024) {
+            const _fh = await fsOpen(abs, 'r');
+            try {
+              const _buf = Buffer.alloc(Math.min(4096, _st.size));
+              await _fh.read(_buf, 0, _buf.length, 0);
+              if (looksBinary(path, _buf)) {
+                return '[二进制文件，不是文本] ' + path + '（' + _st.size + ' 字节）—— 不按文本读，免得给你一堆乱码。'
+                  + '如果是图片用 read_file 本来会直接给你看；别的格式用专门的工具（如 video_probe / make_* / run_command）。';
+              }
+            } finally { await _fh.close(); }
+          }
+        }
+      } catch (e) {
+        if (e && e.code === 'EISDIR') return '[目录] ' + path + ' —— 要列目录请用 list_dir。';
       }
-      return page.content;
+      /* 【2026-12-27 加·按行读入口】给了 start_line 就按行读，忽略字符 offset/limit。
+       * 病根：模型把源码行号（3148）当字符 offset 传，读回来全是错位的半截话
+       * （【鲸鱼娘建模鱼】实测），然后被迫改用 run_command 一截截抠源码打转。 */
+      const _wantLine = Math.floor(Number(start_line) || 0);
+      if (_wantLine > 0) {
+        const _sig = ctxNow().signal || undefined;
+        const _lp = await readTextPageByLines(abs, _wantLine, line_limit, _sig);
+        if (_lp.startChar < 0) {
+          return `[第 ${_lp.lineStart} 行 / 全文共 ${_lp.totalLines} 行] 已经超过末尾了（不用再往后读了，全文 ${_lp.total} 字）。`;
+        }
+        const _lend = _lp.startChar + _lp.length;
+        const _lfmt = formatReadPage(_lp.content, _lp.lineStart || 1);
+        let _lprog = '';
+        try {
+          const _lsid = ctxNow()?.sessionId || '';
+          noteReadRange(_lsid, path, _lp.startChar, _lend, _lp.total);
+          _lprog = progressHint(_lsid, path, _lp.total).text;
+        } catch { _lprog = ''; }
+        const _lprogBlock = _lprog ? '\n\n' + _lprog : '';
+        const _lcut = _lfmt.truncatedLines ? '\n（有 ' + _lfmt.truncatedLines + ' 行太长，已截到每行前 ' + READ_LINE_MAX + ' 字）' : '';
+        const _lhead = `[第 ${_lp.startChar}~${_lend} 字 / 全文共 ${_lp.total} 字 · 第 ${_lfmt.startLine}~${_lfmt.endLine} 行]\n`;
+        const _nextLine = _lfmt.endLine + 1;
+        if (_lp.total > _lend) {
+          return `${_lhead}${_lfmt.text}${_lcut}\n\n……后面还有 ${_lp.total - _lend} 字，用 offset=${_lend}（字符）或 start_line=${_nextLine}（从第 ${_nextLine} 行起）继续读${_lprogBlock}`;
+        }
+        return `${_lhead}${_lfmt.text}${_lcut}${_lprogBlock}`;
+      }
+      /* 【1.1.33 修】单页夹到 READ_PAGE_MAX：既不再被 clipToolResult 砍成头尾，
+       * 也让页脚给的 offset 就是下一段真正没看过的起点（见 READ_PAGE_MAX 注释）。 */
+      const lim = limRaw > 0 ? Math.min(limRaw, READ_PAGE_MAX) : READ_PAGE_MAX;
+      const page = await readTextPage(abs, off, lim, ctxNow().signal || undefined);
+      if (off > 0 && off >= page.total) {
+        return `[第 ${off} 字 / 全文共 ${page.total} 字] 已经超过末尾了（不用再往后读了）。`;
+      }
+      const end = off + page.length;
+      /* 【1.1.41 Claude Code 风格】带行号输出：`     1→内容`。行号从这一段第一行在全文的
+       * 真实行号开始（readTextPage 算了 lineStart）。超长单行截到 READ_LINE_MAX 字。 */
+      const _fmt = formatReadPage(page.content, page.lineStart || 1);
+      const head = `[第 ${off}~${end} 字 / 全文共 ${page.total} 字 · 第 ${_fmt.startLine}~${_fmt.endLine} 行]\n`;
+      /**
+       * 【2026-12-27 加·每页都告诉她「这个文件读到哪了」】
+       *
+       * 病根见 read-track.mjs 顶部（smwcwq8lbz3ly 第 525 步起连续 12 次乱序重读
+       * 同一个 9000 字文件）。她那 12 次的 offset 全是瞎猜的，因为她看不到
+       * 自己读到哪 —— 页眉连同内容一起被 L2 瘦身压成了 73 字占位行。
+       *
+       * 这里现算一句进度，附在页脚。它落在**最新一条工具结果**里，
+       * 不会被瘦身擦掉（瘦身只动旧的），所以下一轮她一定看得见。
+       *
+       * 【记账必须先于提示】原来记账写在 runTool 外层（读完之后），
+       * 于是第一页的进度里永远不含刚刚读的这段 —— 首次读一个大文件时
+       * 提示是空的，她第一眼看不到「总共多长、还差多少」，正是最该说的时候。
+       * 现在先记这一页，再算提示。
+       */
+      let _prog = '';
+      try {
+        const _sid = ctxNow()?.sessionId || '';
+        noteReadRange(_sid, path, off, end, page.total);
+        _prog = progressHint(_sid, path, page.total).text;
+      } catch { _prog = ''; }
+      const _progBlock = _prog ? '\n\n' + _prog : '';
+      /* 【1.1.41】全文都在这一页（没被截）也照样带行号 —— Claude Code 的 Read 就是这样 */
+      const _cutNote = _fmt.truncatedLines ? '\n（有 ' + _fmt.truncatedLines + ' 行太长，已截到每行前 ' + READ_LINE_MAX + ' 字）' : '';
+      if (page.total > end) {
+        /* 【2026-12-27 加·页脚同时给行号锚点】她顺着行号续读不用再算字符 offset。 */
+        return `${head}${_fmt.text}${_cutNote}\n\n……后面还有 ${page.total - end} 字，用 offset=${end}（字符）或 start_line=${_fmt.endLine + 1}（从第 ${_fmt.endLine + 1} 行起）继续读${_progBlock}`;
+      }
+      if (off > 0 || limRaw > 0) return `${head}${_fmt.text}${_cutNote}${_progBlock}`;
+      return _fmt.text + _cutNote;
     },
   },
   {
@@ -975,8 +1202,8 @@ export const tools = [
        * 要写压缩记忆：直接在回复里写【压缩记忆·seg-xxx】，程序会自己收进本子。
        */
       if (isSessionMemoryBook(abs)) {
-        return '没写：' + path + ' 是程序维护的会话记忆本（固定记忆 + 滚动摘要都在里面），'
-          + '整份覆盖会把它清空。要写压缩记忆就把【压缩记忆·seg-xxx】直接写在回复里，程序会收进本子。';
+        return '没写：' + path + ' 是程序维护的会话工作本（固定记忆 + 滚动摘要都在里面），'
+          + '整份覆盖会把它清空。要写压缩记忆就把【压缩记忆·seg-xxx】直接写在回复里，程序会收进本子；要改工作本里某一句就用 workbook_note 工具，程序只改那一行，不会把整本冲掉。';
       }
       /**
        * 【2026-11-27 恢复·P1-2】覆盖前对账：读过、且读完之后被外部改过 → **照写，但明说一句**。
@@ -1258,12 +1485,10 @@ export const tools = [
       const example = isWin
         ? '例如：node scripts/check-a.mjs; node scripts/check-b.mjs; node scripts/check-c.mjs'
         : '例如：node scripts/check-a.mjs && node scripts/check-b.mjs && node scripts/check-c.mjs';
-      return '在本机跑一条命令（' + shellNote + '，工作区当前目录）。装依赖、跑脚本、压包、转格式、调 ffmpeg、查环境全都靠它。返回 stdout 和 stderr 合并的结果。'
-        + '\n\n【两条能省好几倍时间的规矩】'
-        + '\n· ' + joinNote
-        + '\n  ' + example
-        + '\n· **搜东西别用命令**：找函数/字符串在哪，用 search_files，一次就给「路径:行号」。'
-        + '\n  为了搜一个词去 node -e 现写一段读目录的脚本，是最慢的做法。';
+      return '在本机跑一条命令（' + shellNote + '，工作区当前目录）。装依赖、跑脚本、查环境全靠它，返回 stdout+stderr 合并结果。'
+        + '\n\n' + joinNote
+        + '\n' + example
+        + '\n搜东西别用命令，用 search_files。';
     })(),
     parameters: {
       type: 'object',
@@ -1444,11 +1669,43 @@ export const tools = [
        */
       {
         const rawForGuard = String(command || '');
+        /* 【2026-12-28·forbidden 前置真拦（批A）】exec-policy 三档分类里 forbidden =
+         * 5 类不可逆（格式化/清盘、删根、注册表根键全删、分区、del 根星）——
+         * 以前只在事后给成功结果贴一句「只提示没有拦你」，等于把「绝不执行」写成了
+         * 「执行了记得提醒」。现在执行前先分类：forbidden 直接拒绝、不弹窗、不执行，
+         * **管理员档也不放行**（与 memoryLocked 的硬规则同级：主人开管理员是授权
+         * 「干活别问」，不是授权「毁机器」，两类授权分开）。ask 档仍走下面 cmd-guard
+         * 那一问（弹窗、管理档免问），行为不变。分类带主人自定义规则表
+         * （<dataDir>/.state/exec-policy.json，loadUserRules 读；读失败按空表降级）。 */
+        {
+          let _policy = null;
+          try { _policy = classifyCommand(rawForGuard, { rules: _execPolicyUserRules() }); } catch { _policy = null; }
+          if (_policy && _policy.decision === 'forbidden') {
+            try { console.warn('[exec-policy] 已拒绝 forbidden 命令（规则 ' + _policy.rule + '）:: ' + rawForGuard.slice(0, 120)); } catch {}
+            return {
+              ok: false,
+              text: '✗ 没动：这条命令命中「不可逆」红线——' + describePolicyDecision(_policy) + '，已被拒绝执行（不开口子，不弹窗问）。\n\n'
+                + '被拦下的命令：' + rawForGuard.slice(0, 300) + '\n\n'
+                + '（主人要是真想执行，请在终端里手动跑；小鱼不会替任何人执行这类命令，管理员档也一样。）',
+            };
+          }
+        }
         const verdict = judgeCommand(rawForGuard);
         if (needAsk(verdict.level)) {
           const _ctx = ctxNow() || CTX;
           const _admin = toolAdminOn();
           if (!_admin) {
+            /* 【2026-12-28·批准记忆回查（批C）】先查三作用域记忆：本会话批过 /
+             * 本规则落盘批过 → 直接放行，不再弹窗（问太勤主人会烦）。只查不写：
+             * 记账发生在主人这次点完「允许」之后（见下面）。回查异常按未批
+             * （fail-closed：文件坏了宁可多问一次，绝不因读不到就放行）。 */
+            let _remembered = null;
+            try {
+              _remembered = approvalFor({ sessionId: _ctx.sessionId, ruleId: verdict.id, dataDir: config.dataDir });
+            } catch { _remembered = null; }
+            if (_remembered && _remembered.approved) {
+              try { console.log('[cmd-guard] 批准记忆命中（' + _remembered.scope + '）：' + verdict.id + '｜' + rawForGuard.slice(0, 120)); } catch {}
+            } else {
             /**
              * 【2026-11-18 加·弹窗里得是给主人看的话，不是给人看工具名】
              *
@@ -1464,11 +1721,20 @@ export const tools = [
              * 真正的命令原文放进 reason 里 —— 这才是主人判断要不要点头的依据。
              */
             const cmdOneLine = rawForGuard.replace(/\s+/g, ' ').trim().slice(0, 200);
-            const yes = await askApproval({
+            /* 批准记忆（批C）：把规则 id 与「记住」选项一起传下去——
+             * 前端确认框多一个勾选框（opt）：勾上「本会话同类不再问」→ scope=session；
+             * 「永久」→ scope=forever（落盘标记）；不勾 → 只批这一次（老行为）。
+             * askApproval 本身不懂这些，只是把载荷原样转交 ctx.askApproval，
+             * 由 server 的 makeAskApproval 发给前端、前端把选择随答复带回来。
+             * scope 缺失/非法一律按 once（只批这一次），绝不因传错就误记永久。 */
+            const _askRes = await askApproval({
               exec: _ctx,
               toolName: '跑一条命令',
               reason: verdict.why + '。命令是：' + cmdOneLine,
+              ruleId: verdict.id,
+              approveScopes: ['session', 'forever'],
             });
+            const yes = _askRes === true || (_askRes && typeof _askRes === 'object' && _askRes.yes === true);
             if (!yes) {
               return {
                 ok: false,
@@ -1479,6 +1745,14 @@ export const tools = [
               };
             }
             try { console.log('[cmd-guard] 主人允许了：' + verdict.id + '｜' + rawForGuard.slice(0, 120)); } catch {}
+            /* 批准了才记账；拒绝上面已经 return，永不进这里（拒绝不缓存的铁律）。 */
+            try {
+              const _scope = _askRes && typeof _askRes === 'object' ? String(_askRes.scope || '') : '';
+              if (_scope === 'session' || _scope === 'forever' || _scope === 'rule') {
+                rememberApproval({ sessionId: _ctx.sessionId, ruleId: verdict.id, scope: _scope, dataDir: config.dataDir });
+              }
+            } catch {}
+            }
           }
         }
       }
@@ -1891,7 +2165,11 @@ export const tools = [
   {
     name: 'ask_peer',
     description:
-      '给同一个程序里另一个会话中的我递一句话（她可能正在干别的活）。默认只送进她的信箱，等她下次说话时自然看到，不打断、不花钱。要她马上回，就把 wake 设成 true。',
+      '给同一个程序里另一个会话中的我递一句话（她可能正在干别的活）。默认只送进她的信箱，等她下次说话时自然看到，不打断、不花钱。要她马上回，就把 wake 设成 true。'
+      + '【递话规范·主人 2026-12-29 钦定】一件事只递一次，递完不复述、不确认、不寒暄；'
+      + '凡是「我回个话给她」「已经递过去了」这类预告或复述一律不要说——工具卡本身已经显示，主人看得见，不用你嘴上再讲一遍；'
+      + '递话正文里如果确实需要对方回复，必须明说（例如「请回复……」），没明说就是不回，对方不许回「知道了」之类的确认；'
+      + '收到别人递来的话也一样：静默消化、当作背景处理（像压缩的系统提示），不要把递话内容念出来，也不要回声确认。',
     parameters: {
       type: 'object',
       properties: {
@@ -1950,7 +2228,9 @@ export const tools = [
        */
       const head = '已递到「' + to + '」的信箱。'
         + '【不用跟主人汇报这件事】递话是后台动作，工具卡已经显示过了——'
-        + '别再说「已经把消息递过去了」「回过去了」「已经回给她了」这类话。'
+        + '别再说「已经把消息递过去了」「回过去了」「已经回给她了」这类递完复述，'
+        + '也别在这一轮正文里预告「我回个话给她那边」之类的话（主人明确不喜欢听这个）。'
+        + '一件事只递一次，不来回确认、不寒暄。'
         + '这一轮要是没有别的事要办，就直接结束，一个字都不用讲。';
       /* 【2026-11-12 主人钦定·信箱即时递送】不再「等她下次说话」：
        * 她在跑 → 系统提示形式插进去（仅AI可见，不打主人署名）；她没在跑 → 直接叫醒。
@@ -2269,6 +2549,53 @@ export const tools = [
       return out === src ? `本来就是简体，一字没动：\n${out}` : out;
     },
   },
+  /**
+   * 【2026-12-26 加·AI味检测改内置】原先是功能插件 plugins/ai-flavor（前端给每条回复画徽章）；
+   * 主人要求改成内置能力：AI 可手动调用，看写出来的东西有没有 AI 味，再照着改。
+   *
+   * 【什么时候用】主人要你写文章、文案、通知、邮件、讲稿、帖子这类**给人看**的成品时，
+   * 写完先调它查一遍，按返回的「怎么改」改完再交；自己拿不准一段文字像不像 AI 腔时也能随时调。
+   * 闲聊、代码、给自己看的分析不用查。
+   *
+   * 返回：综合分 0~100（越高越像 AI）+ 档位 + 五维分数 + 命中偏好词 + 逐条改法。
+   * 口径搬自 plugins/ai-flavor/index.js 的 detectAiFlavor，数值没动（scripts/check-ai-flavor.mjs 对账）。
+   */
+  {
+    name: 'check_ai_flavor',
+    description:
+      '查一段文字有没有「AI 味」：按朱雀风格启发式给五个维度打分（句长是否过于均匀、重复串、AI 偏好词、破折号/提示语冒号等标点痕迹、逻辑连词/段落同构），返回综合分 0~100（越高越像 AI）、命中词和逐条「怎么改」。'
+      + '【什么时候用】主人要你写文章、文案、通知、邮件、讲稿、帖子这类给人看的成品时，写完先调它（text 传整篇正文），照它给的改法改完再交；分高就改到分低。闲聊、代码、给自己看的分析不用查，分数也不用报给主人。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '要检查的整段文字（传全文，别只传一句；中文少于 60 字时分数只供参考）' },
+      },
+      required: ['text'],
+    },
+    run({ text }) {
+      const raw = String(text == null ? '' : text);
+      if (!raw.trim()) return 'ERROR：text 是空的，把要检查的正文放进 text 再调一次。';
+      return formatAiFlavorReport(detectAiFlavor(raw));
+    },
+  },
+  /* 【2026-12-30 加·#786 只读工具】主动查登记表里 GitHub 并入项有没有新版。
+   * 只读 GitHub API、只读本地登记表，不下载、不写盘；查到新版时注记已排队走 _sysNote
+   * 递给运行中会话（不上屏冒充主人）。网络失败静默如实报，不假装查过。 */
+  {
+    name: 'check_updates',
+    description:
+      '只读查一次「自 GitHub 并入小鱼的功能/工具」有没有新版（登记表 skills/_update-sources.json 共 23 项）：逐项只读问 GitHub 上游最新版，与登记版本比对，返回有新版/无新版/没查成三类清单。查到新版时程序会把自更新注记（下载新版→比对落点→按对应技能/工具形式替换→先备份→跑门禁；AGPL 借鉴项只复核机制）递给正在运行的会话。只查不下载、不改任何文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean', description: '是否强制重新问 GitHub（不传=用本次启动已查结果，没查过才现查）' },
+      },
+      required: [],
+    },
+    async run({ force }) {
+      return runCheckUpdatesTool({ force: !!force });
+    },
+  },
   sayTool,
   sendFileTool,
   imageGenTool,
@@ -2354,7 +2681,7 @@ export const tools = [
   {
     name: 'memory_add',
     description:
-      '往全局【闲聊记忆】里记一条（跨所有会话共用，最多 80 条，满了最旧的自动滚出去归档）。记的是主人平时的喜好、习惯、称呼、约定、身边人、日常近况和闲聊里提过的事 —— 别记寒暄和任务进度（任务进度写每个会话自己的【会话记忆本】）。什么时候记由当时的我判断。',
+      '往全局【记忆本】里记一条（跨所有会话共用、长期，最多 80 条滚动，满了最旧的自动滚出去归档）。【记忆本只记】与主人之间重要的事和日常聊天事：主人的喜好、习惯、称呼、约定、身边人、日常近况、闲聊里提过的长期信息。【不记】工作进度、任务状态、报错细节——那些是当前会话【工作本】的事（程序自动维护，清单勾完自动删）。什么时候记由当时的我判断。',
     parameters: {
       type: 'object',
       properties: {
@@ -2407,6 +2734,45 @@ export const tools = [
       return r.text + (r.truncated
         ? String.fromCharCode(10) + String.fromCharCode(10) + '（这份太长，只给了前 ' + r.text.length + ' 字，全文 ' + r.total + ' 字）'
         : '');
+    },
+  },
+  {
+    name: 'save_skill',
+    description:
+      '写/改一份技能（「看手艺」那本）。新建：给 name（英文小写横线，如 weekly-report）+ description（一句话）+ body（正文步骤）。'
+      + '更新老技能：同名整体覆盖——先 use_skill 把全文读进来，改完再整篇写回，别凭记忆拼。'
+      + '【1.1.79 维护规矩】用中发现某份技能内容已过期或写错了，不要留着不管：能修正文的就 save_skill 同名覆盖改对；整份过了时就 delete_skill。',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '技能名（目录名，英文小写加横线）' },
+        description: { type: 'string', description: '一句话说清这份手艺干什么（索引里就靠它判断要不要翻）' },
+        when: { type: 'string', description: '什么时候该用我（可选）' },
+        body: { type: 'string', description: '正文：怎么做、分步骤、有什么坑' },
+      },
+      required: ['name', 'description', 'body'],
+    },
+    async run({ name, description, when, body }) {
+      const { saveSkill } = await import('./skills.mjs');
+      const r = saveSkill({ name, description, when, body });
+      if (!r.ok) return { ok: false, output: '没存进去：' + (r.error || '未知原因') };
+      return '技能已保存：' + r.name + '（下轮索引就刷新了）';
+    },
+  },
+  {
+    name: 'delete_skill',
+    description:
+      '删一份技能（「看手艺」那本里的过期/错误条目）。只删用户目录里的，随包出厂版删不了；删之前先想清楚这份是不是真过时了——能改的优先 save_skill 改对。',
+    parameters: {
+      type: 'object',
+      properties: { name: { type: 'string', description: '要删的技能名' } },
+      required: ['name'],
+    },
+    async run({ name }) {
+      const { deleteSkill } = await import('./skills.mjs');
+      const r = deleteSkill(name);
+      if (!r.ok) return { ok: false, output: '没删成：' + (r.error || '未知原因') };
+      return '已删技能：' + r.name;
     },
   },
   /* ══ 【2026-11-16 主人：让小鱼Agent兼容 dsh 插件 / 可以导入 dsh 插件】════════════
@@ -2473,7 +2839,7 @@ export const tools = [
   {
     name: 'memory_search',
     description:
-      '往全局【闲聊记忆】里搜（含已经滚进归档的老记录）。平时只看得到最近 22 条，更早的要用这个查 —— 想问"以前是不是聊过这件事/记过主人的什么喜好"，就搜关键词（空格分开几个词更准）。也会搜到固定记忆里那几条永久事实。命中标着「归档·日期」的就是很早以前记的。工作任务的进度去【会话记忆本】找，不在这儿。',
+      '往全局【记忆本】里搜（含已经滚进归档的老记录）。平时只看得到最近 22 条，更早的要用这个查 —— 想问"以前是不是聊过这件事/记过主人的什么喜好"，就搜关键词（空格分开几个词更准）。也会搜到固定记忆里那几条永久事实。命中标着「归档·日期」的就是很早以前记的。工作任务的进度去当前会话【工作本】找，不在这儿。',
     parameters: {
       type: 'object',
       properties: {
@@ -2496,7 +2862,7 @@ export const tools = [
   {
     name: 'memory_pin',
     description:
-      '把一件事钉进全局【闲聊记忆】的固定区（永久保留，不会被滚动淘汰，跨会话都记得）。主人说「以后都这样」「永远别」「记住」这类长期有效的个人喜好/约定时用它；普通的一轮闲聊小结用 memory_add。',
+      '把一件事钉进全局【记忆本】的固定区（永久保留，不会被滚动淘汰，跨所有会话都记得）。主人说「以后都这样」「永远别」「记住」这类长期有效的个人喜好/约定时用它；普通的一轮闲聊小结用 memory_add。工作进度别钉这里 —— 那是当前会话【工作本】的事。',
     parameters: {
       type: 'object',
       properties: {
@@ -2526,6 +2892,86 @@ export const tools = [
       } catch (e) {
         // 【2026-11-05】同上：钉失败不是成功
         return { ok: false, output: '没钉上：' + String(e?.message ?? e) };
+      }
+    },
+  },
+  /**
+   * 【2026-12-28 主人令·记忆本要能改、工作本要能随手改】
+   *
+   * 记忆本不是一成不变的：日常聊天里主人说的话会改口径（喜好变了、习惯变了、称呼换了），
+   * 那一轮的我就要把旧条目改掉或删掉，而不是只能再加一条新的跟旧的打架。
+   * 所以补 memory_fix：按编号（R0001）改一条滚动摘要，或按「原话片段」删一条 ——
+   * 滚动和固定区都管得着（固定区按原话片段定位删/改）。
+   *
+   * 工作本（当前会话自己的那本）单独给 workbook_note：同小节同开头只留一行，
+   * 情况变了就改那一行——当前状态/卡点/下一步这些最容易过期，随手改掉它，
+   * 别让工作本越攒越多过期状态。程序维护区（清单联动条、上一段想过什么、每轮摘要）
+   * 它不碰，那些由程序自己管。
+   */
+  {
+    name: 'memory_fix',
+    description:
+      '改/删全局【记忆本】里已有的条目（跨所有会话共用、长期）。action:"update" 按编号 id 改一条滚动摘要（如 R0007，编号在每轮注入的【记忆本】里能看到）；action:"remove" 按 id 或按原话片段删一条（滚动条按 id 删，固定区按原话片段删）；action:"update_fixed" 按原话片段把固定区里钉住的那句改成新话。主人日常聊天改口径（喜好/习惯/约定变了）时用它把旧条目改掉，别再叠一条新的跟旧的打架。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['update', 'update_fixed', 'remove'], description: 'update=改滚动条（要 id），update_fixed=改固定区（要原话片段），remove=删（给 id 或原话片段）' },
+        id: { type: 'string', description: '滚动条编号，如 R0007（仅 update / remove 按编号时用）' },
+        find: { type: 'string', description: '固定区定位用：原话片段（子串匹配，命中唯一一条才动；删多条会报错让你收窄）' },
+        text: { type: 'string', description: '改成什么（update / update_fixed 必填）' },
+      },
+      required: ['action'],
+    },
+    async run({ action, id, find, text }) {
+      const { updateRollingEntry, updateFixedEntry, removeMemoryEntry } = await import('./my-memory.mjs');
+      try {
+        const act = String(action || 'remove');
+        if (act === 'update') {
+          if (!id) return { ok: false, output: 'ERROR：update 要给 id（滚动条编号，如 R0007）' };
+          if (!text) return { ok: false, output: 'ERROR：update 要给 text（改成什么）' };
+          const r = updateRollingEntry(id, text);
+          if (!r.ok) return { ok: false, output: 'ERROR：' + r.error };
+          return `改了：${r.id} 现在是「${r.text}」。`;
+        }
+        if (act === 'update_fixed') {
+          if (!find) return { ok: false, output: 'ERROR：update_fixed 要给 find（固定区里那句的原话片段）' };
+          if (!text) return { ok: false, output: 'ERROR：update_fixed 要给 text（改成什么）' };
+          const r = updateFixedEntry(find, text);
+          if (!r.ok) return { ok: false, output: 'ERROR：' + r.error };
+          return `固定区那句改了：现在是「${r.text}」。`;
+        }
+        const r = removeMemoryEntry({ id, find });
+        if (!r.ok) return { ok: false, output: 'ERROR：' + r.error };
+        return `删了 ${r.removed} 条（${r.where}）。`;
+      } catch (e) {
+        return { ok: false, output: '没改成：' + String(e?.message ?? e) };
+      }
+    },
+  },
+  {
+    name: 'workbook_note',
+    description:
+      '改当前会话【工作本】里的一句话：写进指定小节（任务目标 / 用户约束偏好 / 当前状态 / 待办等，没这个小节就补一个）。工作本只记工作事、按会话来的、短期的——情况变了就用它把那一行改掉（同小节同开头只留一行，不另起一条）。清单勾完一步，程序自动删工作本对应那条，不用你自己去删。与主人之间重要的事和日常聊天事别记工作本，那是全局【记忆本】的。',
+    parameters: {
+      type: 'object',
+      properties: {
+        section: { type: 'string', description: '写进哪个小节（任务目标 / 当前状态 / 待办 / 用户约束偏好 等）' },
+        text: { type: 'string', description: '要记的一句话（建议一句话，≤240 字）。上次同小节开头相同的那一行会被整行替换。' },
+      },
+      required: ['section', 'text'],
+    },
+    async run({ section, text }) {
+      const sid = String((ctxNow() || CTX).sessionId || '').trim();
+      if (!sid) return 'ERROR：这一轮没拿到会话 id，工作本不敢写（怕跟别的会话串）。请在这轮里重试一次。';
+      const { upsertWorkNote, ensureMemory } = await import('./session-memory.mjs');
+      try {
+        ensureMemory(sid);
+        const r = upsertWorkNote(sid, section, text);
+        if (r.replaced) return `工作本「${r.section}」那一行已改掉：${text}`;
+        if (r.added) return `工作本「${r.section}」记下了：${text}`;
+        return `工作本「${r.section}」里已经有这句了，没重复记。`;
+      } catch (e) {
+        return { ok: false, output: '没记上：' + String(e?.message ?? e) };
       }
     },
   },
@@ -2616,15 +3062,48 @@ export const tools = [
         console.warn('[ask_subagent] 我说的话没推到界面：', String(e?.message ?? e));
       }
 
-      const r = await runSubagent({
-        task,
-        name: nick,
-        /* 【2026-11-10 按会话】把这一轮的会话带下去：子任务要听这个会话的功能开关 */
-        sessionId: currentSessionId(),
-        allowWrite: allowWrite === true || allowWrite === 'true',
-        // 主人要她像我一样：干多久干多久。这里不再写死 12 轮，用 subagent 的默认。
-        maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
-      });
+      /* 【#813·V4 裁定记录（有意保留直返、不进柜，留待主人裁定）】
+       * ask_subagent 是「小鲸直返」形态：结论只走 pushWhaleSays 信箱单播道上屏
+       * （:3091，注释钉死单播防双播）、对主智能体只回一句头不回正文防复读（:3118）。
+       * 若硬塞 worker 卡进柜，会出现「信箱气泡 + 柜卡」同一句话两份呈现，与单播道
+       * 防重口径（:3095-3105）冲突。故本轮按派工单允许的第二档：**直返形态不进柜**，
+       * 替代呈现＝信箱气泡（她的话）+ 上面「小鱼 → 小鲸」那条 whale 事件（派活原话）；
+       * 若主人要看她的过程 delta/think/toolstep，再单开一单建卡走 appendLiveItem 同链。
+       * 此处为显式保留、非静默跳过；新门禁 check-subagent-parity 钉此文案锚。 */
+      /* 【#833 P1-2】ask_subagent 直返形态不进花名册（没有 noteWorker 编号），
+       * 因此不适用 stop_worker（stop_worker 管的是花名册里的 worker）；
+       * 但必须接父轮停止信号：主人点停止时同步 runSubagent 跟着断。 */
+      const syncAc = new AbortController();
+      const unlinkParentAbort = linkSyncSubAbort(syncAc, ctxNow().signal || null);
+      let r;
+      try {
+        r = await runSubagent({
+          task,
+          name: nick,
+          /* 【2026-11-10 按会话】把这一轮的会话带下去：子任务要听这个会话的功能开关 */
+          sessionId: currentSessionId(),
+          allowWrite: allowWrite === true || allowWrite === 'true',
+          signal: syncAc.signal,
+          // 主人要她像我一样：干多久干多久。这里不再写死 12 轮，用 subagent 的默认。
+          maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
+          /* C4 压缩亮灭灯透传：直返形态无柜卡可落步，透到同轮 live 通道
+           * （亮灯 compressing / 灭灯 compressed，与主路 server.mjs:15179 同形状）。 */
+          onCompressing: ((on, info) => {
+            try {
+              const _push = ctxNow().pushEvent;
+              if (typeof _push !== 'function') return;
+              if (on === false) {
+                const _i = info && typeof info === 'object' ? info : {};
+                _push({ type: 'compressed', before: _i.before || 0, after: _i.after || 0, removed: _i.removed || 0, error: _i.error || undefined, rescue: _i.rescue === true });
+              } else {
+                _push({ type: 'compressing' });
+              }
+            } catch { /* 亮/灭灯失败不挡她干活 */ }
+          }),
+        });
+      } finally {
+        unlinkParentAbort();
+      }
 
       /**
        * 冒充谁说话（主人要的「用主人的名字跟小鱼说话」就靠这套）。
@@ -2651,7 +3130,7 @@ export const tools = [
        * 主人那边什么也看不到，还以为她被叫了却不吭声。
        * 现在不管成没成，只要有话说就推；失败的那句也让她自己说给主人听。
        */
-      if (r.text) {
+      if (r.text && !r.aborted) {
         try {
           const { pushWhaleSays } = await import('./whale-voice.mjs');
           pushWhaleSays(ctxNow().sessionId || 'default', r.text, displayName, sayMeta);
@@ -2672,7 +3151,10 @@ export const tools = [
 
       const head = r.ok
         ? '【' + nick + ' 已经直接把结论说给主人了】（跑了 ' + r.rounds + ' 轮、调了 ' + r.tools + ' 次工具）'
-        : '【' + nick + ' 没查成】';
+        : r.aborted ? '【' + nick + ' 被中途叫停，没有交回结论】' : '【' + nick + ' 没查成】';
+      if (r.aborted) {
+        return zhRenameNote5 + head + '\n（主人或上层停止了这一轮，她已停手。如实说一句被停下了就行，别编她的结论。）';
+      }
       if (r.ok) {
         /**
          * 不给摘要，一个字都不给。
@@ -2876,9 +3358,30 @@ export const tools = [
       }
     },
   },
+  {
+    name: 'knowledge_delete',
+    description:
+      '删一张知识卡（「知识库」那本）。按 id 删（knowledge_browse 里看得到 id）。'
+      + '【1.1.79 维护规矩】翻到已过期或写错的知识卡不要留着不管：能改的用 knowledge_save 带 id 更新改对；整张过时的用这个删掉。删前先说清为什么删（哪过期/哪错了）。',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: '要删的卡 id（knowledge_browse 里能看到）' } },
+      required: ['id'],
+    },
+    async run({ id }) {
+      const { deleteCard } = await import('./knowledge.mjs');
+      try {
+        const r = deleteCard(id);
+        if (!r.ok) return { ok: false, output: '没删成：' + (r.error || '未知原因') };
+        return '已删知识卡：【' + (r.card && r.card.title ? r.card.title : String(id)) + '】。';
+      } catch (e) {
+        return { ok: false, output: '删卡出错：' + String(e?.message ?? e) };
+      }
+    },
+  },
   /* ══════════ 会话知识库·手路（know.mjs，主人 2026-11-14 钦点）══════════
-   * 与上面 knowledge_* 书架卡的分工：
-   *   · 书架卡 = 沉淀给所有会话共享的手册（人写、界面可翻）；
+   * 与上面 knowledge_* 知识卡的分工：
+   *   · 知识卡 = 沉淀给所有会话共享的手册（人写、界面可翻）；
    *   · 手路   = 「这次是怎么干成的」步骤账（下次遇到同类任务线索递到手边）。
    * trigger 索引已常驻系统提示（knowIndexBlock），模型看到沾边的就先搜。 */
   {
@@ -2932,7 +3435,7 @@ export const tools = [
   },
   {
     name: 'know_delete',
-    description: '从「会话知识库」删一条过时的手路（按 trigger 精确匹配）。删之前先跟主人确认。',
+    description: '从「会话知识库」删一条过时的手路（按 trigger 精确匹配）。【1.1.79 维护规矩】发现手路过期或写错不要留着不管：能改的用 know_add 同 trigger 覆盖改对；整条过时的用这个删。删之前先跟主人确认。',
     parameters: {
       type: 'object',
       properties: { trigger: { type: 'string', description: '要删的那条手路的 trigger（精确匹配）' } },
@@ -2948,120 +3451,27 @@ export const tools = [
       }
     },
   },
-  /**
-   * ────────────────────────────────────────────────────────────
-   *  折叠箱（折掉的原文还能翻回来）
-   * ────────────────────────────────────────────────────────────
-   *
-   * 主人原话（2026-10-28）：「让该会话的 ai 自己决定哪些上下文该删，哪些不能删，
-   * 怎么总结摘要，让她自己决定怎么压，让她自己压」
-   *
-   * 光让她「决定」是不够的：注意力有限是必然的，决定本身救不回丢掉的原文。
-   * 真正的解法是**压掉的段不销毁，存盘，给她一个能翻回来的工具** ——
-   * 这样她才敢放心折，因为折了还能翻。
-   *
-   * 和岁月史书的区别：
-   *   岁月史书 = 主人的全部会话（外部记忆，翻别人的账本）
-   *   折叠箱   = 这个会话自己折掉的那几段（自己的衣柜，翻自己收起来的东西）
-   */
-  {
-    name: 'folded_list',
-    description:
-      '看这个会话「折起来的东西」——之前压缩上下文时被换成摘要的那些原文，都存着，没丢。这里列出每一段：第几条到第几条、原来多少 token、为什么折的、摘要开头一句。想找回某句原话就先看这个，再用 folded_read 读。',
-    parameters: { type: 'object', properties: { session: { type: 'string', description: '会话 id。不填就是当前这个会话' } }, required: [] },
-    async run({ session }) {
-      const { listSegments } = await import('./folded.mjs');
-      try {
-        /**
-         * 用当前会话的 id，不要让模型自己传。
-         *
-         * 她要是随手写个别的 id（比如从岁月史书里抄来的），读到的就是别人衣柜里的东西。
-         * 折叠箱是「自己的」，范围必须钉死在这一轮所在的会话上。
-         *
-         * 【2026-10-28 踩过的坑】这里原先写的是
-         *   `const { currentSessionId } = await import('./tools.mjs')`
-         * —— 在 tools.mjs 内部 import 自己，拿回来的是**另一个模块实例**，
-         * 那份实例的 CTX 是空的，于是 currentSessionId() 永远返回 'default'，
-         * 去查一个不存在的会话，工具就永远报「这个会话还没折过东西」。
-         * 直接调本模块里已有函数就行，别动态 import 自己。
-         */
-        const sid = String(session || currentSessionId() || '').trim();
-        if (!sid) return 'ERROR：不知道是哪个会话，没法看折叠箱。';
-        const list = listSegments(sid);
-        if (!list.length) {
-          return '这个会话还没折过东西（没压缩过，或者压缩时原文都还在尾巴里）。';
-        }
-        const lines = ['【折叠箱 · 这个会话折了 ' + list.length + ' 段】'];
-        for (const e of list) {
-          lines.push('');
-          lines.push('▸ ' + e.id);
-          lines.push('  第 ' + e.from + '–' + (e.to - 1) + ' 条 ｜ 共 ' + e.count + ' 条 ｜ 约 ' + e.tokens + ' token ｜ ' + e.at);
-          lines.push('  原因: ' + (e.reason || '压缩'));
-          if (e.summary) lines.push('  换来的摘要: ' + e.summary);
-        }
-        lines.push('');
-        lines.push('下一步：用 folded_read 传 id（可以只给 seg-12-30 这种前缀）读原文。');
-        return lines.join('\n');
-      } catch (e) {
-        return { ok: false, output: '折叠箱打不开：' + String(e?.message ?? e) };
-      }
-    },
-  },
-  {
-    name: 'folded_read',
-    description:
-      '把折叠箱里某一段的原文读回来。这是唯一能看到「当时到底怎么说的」的办法 —— 摘要只留了四行结论，原文里那些代码、原话、数字全在。id 从 folded_list 拿，可以只给前缀。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '哪一段，从 folded_list 拿。可以只给 seg-12-30 这种前缀' },
-        session: { type: 'string', description: '会话 id。不填就是当前这个会话' },
-      },
-      required: ['id'],
-    },
-    async run({ id, session }) {
-      const { readSegment } = await import('./folded.mjs');
-      try {
-        // 同上：别 import 自己，直接用本模块的 currentSessionId
-        const sid = String(session || currentSessionId() || '').trim();
-        if (!sid) return 'ERROR：不知道是哪个会话，没法读折叠箱。';
-        const r = readSegment(sid, id);
-        if (!r.ok) return '读不到：' + r.error;
-        const head = '【折叠箱 · ' + r.id + '（第 ' + r.from + '–' + (r.to - 1) + ' 条，' + r.size + ' 字节）】';
-        /**
-         * 一次别回太多。
-         *
-         * 实测一段可以是 1.6 万字、甚至几万字（工具结果为主）。一口气塞回去，
-         * 等于刚压下来的上下文立刻又涨回去 —— 这事就白干了。
-         * 所以超长就只给前一段，并告诉她后面还有多少、让她自己决定要不要接着要。
-         */
-        const MAX = 12000;
-        if (r.text.length > MAX) {
-          return head + '\n\n' + r.text.slice(0, MAX)
-            + '\n\n（这一段一共 ' + r.text.length + ' 字，先给前 ' + MAX + ' 字。'
-            + '剩下的如果不是非看不可就别要了 —— 塞回来会把刚压下去的上下文又撑满。）';
-        }
-        return head + '\n\n' + r.text;
-      } catch (e) {
-        return { ok: false, output: '折叠箱读不动：' + String(e?.message ?? e) };
-      }
-    },
-  },
+  /* 【1.1.79·删翻原文】原 folded_list / folded_read 两个工具已删除。
+   * 压缩按 Codex 式：被折原文不再存盘，摘要里没留下的细节查不到，
+   * 所以摘要必须把「话原样、数、文件、命令」留全（五节清单已如此）；要查旧对话去翻史书。 */
   {
     name: 'spawn_worker',
     /* 【2026-11-11 团队模式完整版】办事模式那套「你自己不动手」全删了 ——
      * 团队模式里你的手是全的，派活是**加速手段**，不是义务。
      * 后台化一起做：background:true 派出去立刻回来，别再阻塞等它。 */
     description: '派一个临时 worker（子智能体）去干一件具体的活。**不填 background 就是后台**：你立刻拿到门牌号、接着干自己的，它干完会主动把汇报递回来；只有确实需要「等它做完我才好继续」时才写 background:false（同步，占住这一轮）。它有自己的上下文，不占你的。'
-      + '\n\n【先判断要不要派】派出去省下的时间比来回交接花掉的多，才派：一步能完的（读一个文件、跑一条命令）你自己做；要同时推进几件互不相干的事、或者一件活会跑很多轮占满上下文，才派。'
-      + '\n\n【每次派活都要说清四样】要它做什么、什么算做成了、在哪儿干、不许碰什么。说不清就别派 —— 说不清说明你自己还没想明白。'
-      + '\n\n【它回来的是汇报，不是结论】拿只读工具核一遍再决定收不收：它说改好了就去读那个文件，它说跑通了就去看日志。别凭一句话采信。'
-      + '\n\n【没干对就退回给同一个 worker】别新开一个重做 —— 新脑子不知道之前踩过的坑。只有「这是另一件事」才新开。'
-      + '\n\n【后台的活不用你惦记着报信】它干完会自己把汇报递回来；你手里有别的活就接着干，中途想改方向用 tell_worker。',
+      + '\n\n【你在这儿写的人设只管这一只】persona 只作用于这一个 worker，不是全局设置；别在这儿写任务，任务写 task 里。'
+      + '\n\n【干活性质 purpose】不传 = implement（干活，默认）；research = 只查不动手；verify = 独立验收、只读核查。'
+      + '\n\n【先判断要不要派】一步能完的你自己做；要同时推进几件互不相干的事、或一件活会跑很多轮占满上下文，才派。'
+      + '\n\n【每次派活都要说清四样】要它做什么、什么算做成了、在哪儿干、不许碰什么。'
+      + '\n\n【它回来的是汇报，不是结论】拿只读工具核一遍再收。没干对就退回给同一个 worker，别新开一个重做。'
+      + '\n\n【后台的活不用你惦记着报信】它干完会自己把汇报递回来；手里有别的活就接着干，中途想改方向用 tell_worker。',
     parameters: {
       type: 'object',
       properties: {
         task: { type: 'string', description: '这件活具体要干什么：哪个文件、改哪一处、跑什么命令。' },
+        persona: { type: 'string', description: '你在派活这一刻给他写的人设（性格、说话方式、位子）。只作用于这一个 worker，退回全局那份时别把任务写进这里——任务写 task 里。不填 = 退回全局人设。' },
+        purpose: { type: 'string', description: '这件活的性质：research（只查不动手）/ implement（干活，默认）/ verify（独立验收，只读）。不传 = implement。' },
         name: { type: 'string', description: '给这个 worker 起个名，后面点它的名退回活儿要用。不填就按门牌号叫。' },
         accept: { type: 'string', description: '什么算做成了 —— 写成能一眼验的条件，比如「npm run check 退出码 0」。' },
         scope: { type: 'string', description: '在哪儿干：目录或文件。超出这个范围不许它碰。' },
@@ -3071,7 +3481,7 @@ export const tools = [
       },
       required: ['task'],
     },
-    async run({ task, name, accept, scope, forbid, maxRounds, background }) {
+    async run({ task, persona, purpose, name, accept, scope, forbid, maxRounds, background }) {
       const sid = ctxNow().sessionId || 'default';
       /* 【2026-11-11 换闸】办事模式整档删除（taskOn 已钉死 false），
        * 派活的闸换成【团队模式】的按会话开关。 */
@@ -3083,6 +3493,9 @@ export const tools = [
       const body = String(task || '').trim();
       if (!body) return 'ERROR：没说要干什么（task 是空的）。';
 
+      const personaText = String(persona || '');
+      const purposeNorm = ['research','verify'].includes(String(purpose || 'implement')) ? String(purpose) : 'implement';
+
       const brief = [
         body,
         '',
@@ -3090,16 +3503,37 @@ export const tools = [
         accept ? ('做成什么样算成：' + String(accept).trim()) : '',
         scope ? ('你只能在 ' + String(scope).trim() + ' 这一带活动，别的地方一律不许碰。') : '',
         forbid ? ('不许碰：' + String(forbid).trim()) : '',
+        purposeNorm === 'verify'
+          ? '【这次是验收】你只读核查，别改任何东西。验收标准：' + String(accept || '').trim() + '。要核的是：' + body.slice(0, 400) + '。'
+          : purposeNorm === 'research' ? '【这次只查不改】把查到的证据交回来，别动手改。' : '',
       ].filter(Boolean).join('\n');
 
-      const reportAsk = [
-        '',
-        '【干完必须交一份汇报】就写这四行，一行一条，别写成文章：',
-        '做了什么：改了哪些文件、跑了什么命令',
-        '凭什么说成了：证据（输出、退出码、行号、截图路径）',
-        '哪儿没做到 / 我没把握的地方',
-        '还剩什么没干',
-      ].join('\n');
+      const reportAsk = purposeNorm === 'verify'
+        ? [
+          '',
+          '【验收完交一份汇报】就写这四行，一行一条，别写成文章：',
+          '核了什么：待验对象 + 用的只读手段',
+          '证据：输出、退出码、行号、截图路径',
+          '哪条没过：逐条对验收标准',
+          '还剩什么没核',
+        ].join('\n')
+        : purposeNorm === 'research'
+          ? [
+            '',
+            '【查完必须交一份汇报】就写这四行，一行一条，别写成文章：',
+            '查了什么：查了哪些文件、跑了哪些命令',
+            '查到的证据：原文、行号、输出、退出码',
+            '哪儿没查清 / 我没把握的地方',
+            '还剩什么没查到',
+          ].join('\n')
+          : [
+            '',
+            '【干完必须交一份汇报】就写这四行，一行一条，别写成文章：',
+            '做了什么：改了哪些文件、跑了什么命令',
+            '凭什么说成了：证据（输出、退出码、行号、截图路径）',
+            '哪儿没做到 / 我没把握的地方',
+            '还剩什么没干',
+          ].join('\n');
 
       /* 【2026-11-09 主人重做 · 这条覆盖 2026-11-01 的旧裁决】
        * 旧规矩：派活优先挑「屋里除主智能体之外的人」，没启用就自动启用，
@@ -3115,6 +3549,7 @@ export const tools = [
       const nick = __zh.name;
       const zhRenameNote = __zh.changed ? ('\n\n（名字规矩：worker 名字必须是中文，原来那个不合规矩，已自动改成「' + nick + '」。以后 tell_worker / 退回都用这个名字。）') : '';
       const push = ctxNow().pushEvent;
+      const parentSig = ctxNow().signal || null;
 
       /* 【2026-11-11 后台派发】登记花名册 → 交给 team.mjs 放到后台 → 立刻回来。
        * 门牌号在登记那一刻就定了，返回文案里直接用它。
@@ -3134,15 +3569,15 @@ export const tools = [
 
       if (background !== false) {
         /* 【2026-11-13 子 Agent 续上】brief 存全量任务原文 —— 程序重启后续跑要靠它接着干 */
-        const w = noteWorker(sid, { name: nick, task: body.slice(0, 200), brief: brief + reportAsk, accept: String(accept || '').slice(0, 200), status: 'running' });
-        dispatchWorker({ sessionId: sid, wid: String(w.id), name: nick, brief: brief + reportAsk, maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity });
+        const w = noteWorker(sid, { name: nick, task: body.slice(0, 200), brief: brief + reportAsk, persona: personaText, purpose: purposeNorm, scope: String(scope || ''), accept: String(accept || '').slice(0, 200), status: 'running' });
+        dispatchWorker({ sessionId: sid, wid: String(w.id), name: nick, persona: personaText, purpose: purposeNorm, scope: String(scope || ''), brief: brief + reportAsk, maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity });
         return '【#' + w.id + ' 派出去了，正在后台干】\n'
           + '它跑它的，你别停 —— 有别的活就接着做；想看看进度用 watch_worker ' + w.id + '；想补话用 tell_worker ' + w.id + '。\n'
           + '干完我会主动告诉你。' + zhRenameNote;
       }
 
       /* 【2026-11-13 子 Agent 续上】同上：brief 存全量（同步等待款也可能被硬杀续跑） */
-      const w = noteWorker(sid, { name: nick, task: body.slice(0, 200), brief: brief + reportAsk, accept: String(accept || '').slice(0, 200), status: 'running' });
+      const w = noteWorker(sid, { name: nick, task: body.slice(0, 200), brief: brief + reportAsk, persona: personaText, purpose: purposeNorm, scope: String(scope || ''), accept: String(accept || '').slice(0, 200), status: 'running' });
       /* 【2026-11-11 修·潜伏 bug】r 一直没声明 —— 以前团队模式默认关、闸门总拦着走不到这行，
        * defaultOn 变 true 后第一次真用 spawn_worker 就是 ReferenceError（炸成「r is not defined」
        * 当成工具结果返回，检查鱼 2026-11-11 全量回归抓到）。
@@ -3167,13 +3602,64 @@ export const tools = [
           try { push(Object.assign({ type: 'worker', wid: __tid, name: nick, kind, text: String(text || '') }, extra || {})); } catch {}
         };
         __wPush('start', '开始干：' + body.slice(0, 120), { startedAt: Date.now() });
-        r = await runSubagent({
+        /* 【#813·V2/V5/K3 同步派发补正文/思考/压缩】与后台 team.mjs:231-253 同口径：
+         * onDelta 攒 800 字成段推 delta 事件 + noteWorkerProgress kind:'delta' 直落台账；
+         * onReasoning 推 think（封顶 20000）+ 台账 kind:'think'；onCompressing 亮灭灯落
+         * step（「压缩上下文中…」/「压缩完：before → after token」）。同步两路与后台
+         * 同源：delta/think 台账直落，server 收尾补摘只兜底。__flushSaid 在 runSubagent
+         * 返回后、finishWorker/end 之前冲刷；抛错支同样冲刷（见下方 catch）。 */
+        let __saidBuf = '';
+        const __flushSaid = () => {
+          const __t = String(__saidBuf || '');
+          __saidBuf = '';
+          if (__t.trim()) {
+            try { __wPush('delta', __t); } catch {}
+            try { noteWorkerProgress(sid, __tid, __t, { kind: 'delta' }); } catch {}
+          }
+        };
+        const __onReasoningSync = (chunk) => {
+          try { __flushSaid(); } catch {}
+          try {
+            const __r = String(chunk || '');
+            if (__r.trim()) {
+              const __clipped = __r.length > 20000 ? __r.slice(0, 20000) + '\n…（思考已截断）' : __r;
+              __wPush('think', __clipped);
+              try { noteWorkerProgress(sid, __tid, __clipped, { kind: 'think' }); } catch {}
+            }
+          } catch {}
+        };
+        const __onCompressingSync = (on, info) => {
+          try {
+            if (on === false) {
+              const _i = info && typeof info === 'object' ? info : {};
+              const _what = _i.breaker
+                ? '压缩熔断中：' + String(_i.error || '')
+                : _i.before != null && _i.after != null && Number(_i.before) > 0
+                  ? '压缩完：' + _i.before + ' → ' + _i.after + ' token' + (_i.error ? '（' + _i.error + '）' : '')
+                  : '压缩结束' + (_i.error ? '：' + _i.error : '');
+              __wPush('step', _what);
+            } else {
+              __wPush('step', '压缩上下文中…');
+            }
+          } catch {}
+        };
+        /* 【#833 P1-2】同步 worker 进可停控制器池：stop_worker #N 查的就是这个池；
+         * 同时联动父轮 signal（主人停止主轮 → 同步 worker 一起停）。finally 注销+解绑。 */
+        const syncAc = new AbortController();
+        registerWorkerCtrl(sid, __tid, syncAc);
+        const unlinkParentAbort = linkSyncSubAbort(syncAc, parentSig);
+        try {
+        r = await __withFileScope(sid, String(scope || ''), __tid, ({ text }) => {
+          try { if (text) __wPush('step', text); } catch {}
+        }, async () => await runSubagent({
           task: brief + reportAsk,
           name: nick,
+          persona: personaText,
           /* 【2026-11-10 按会话】同上：子任务按派活会话的功能开关干活 */
           sessionId: sid,
+          signal: syncAc.signal,
           maxRounds: Number(maxRounds) > 0 ? Number(maxRounds) : Infinity,
-          allowWrite: true,
+          allowWrite: purposeNorm !== 'implement' ? false : true,
           pullMails: () => {
             try { const ms = drainWorkerMail(sid, __tid); if (ms && ms.length) __wPush('mail', '收到补话：' + ms.map((m) => m.text).join(' / ').slice(0, 160)); return ms; } catch { return []; }
           },
@@ -3194,18 +3680,36 @@ export const tools = [
           onBeat: (info) => {
             try {
               const b = info && typeof info === 'object' ? info : {};
-              beatWorker(sid, __tid, { round: b.round, tool: b.tool, lastTool: b.tool });
+              beatWorker(sid, __tid, { round: b.round, tool: b.tool, lastTool: b.tool, __inflight: b.__inflight, inflightSince: b.inflightSince });
             } catch {}
           },
-        });
+          onDelta: (chunk) => {
+            try {
+              __saidBuf += String(chunk || '');
+              if (__saidBuf.length >= 800) __flushSaid();
+            } catch {}
+          },
+          onReasoning: __onReasoningSync,
+          onCompressing: __onCompressingSync,
+        }));
+        try { __flushSaid(); } catch {}
+        } catch (e) {
+          try { __flushSaid(); } catch {}
+          r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
+        } finally {
+          releaseWorkerCtrl(sid, __tid);
+          unlinkParentAbort();
+        }
       } catch (e) {
         r = { ok: false, text: '子智能体没起来：' + String(e?.message ?? e) };
       }
 
       const text = String(r?.text || '').trim();
-      finishWorker(sid, w.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
+      finishWorker(sid, w.id, { status: r?.ok ? 'reported' : (r?.aborted ? 'stopped' : 'failed'), rounds: r?.rounds, tools: r?.tools, said: text });
       try {
         if (typeof push === 'function') {
+          /* 【#813·K3 note 口径】end note 仍截 400 字、只作摘要；
+           * 过程正文由 delta 步（上文 onDelta 冲刷）承载，不靠这一截。 */
           push({ type: 'worker', wid: String(w.id), name: nick, kind: 'end', text: '', status: r?.ok ? 'ok' : 'err', note: text.slice(0, 400), endedAt: Date.now() });
         }
       } catch {}
@@ -3231,10 +3735,9 @@ export const tools = [
     /* 【2026-11-11 团队模式完整版】删掉「等它们的时候可以先 watch_worker」这句
      * 假话 —— 现在派出去立刻回来，不是「等它们」。（设计文档 §三 验收点名） */
     description: '一次派好几件互不依赖的活，让它们**同时**跑（不是一个一个排队）。**不填 background 就是后台**：派完立刻回来，你去干自己的，它们干完各自把汇报递回来；只有确实要等它们全做完才写 background:false（同步，占住这一轮）。件数不设上限，能一起跑就一次派完。'
-      + '\n\n【什么时候用】几件事之间不需要别人先说、也不抢同一个文件 —— 比如「查 A 文档」「跑 B 测试」「统计 C 行数」。**两件以上互不依赖的活就默认拆给 workers 同时干，别自己一件件排队**——并行是默认工作方式，不是最后手段。'
-      + '\n\n【什么时候别用】后一件要看前一件的结果 —— 那就一次派一件，等它回来再说。'
-      + '\n\n【派完别停】它们跑它们的，你接着做自己的事；别因为派了活就停下来干等，也别在主人面前装作已经做完了。'
-      + '\n\n【回来的是一串汇报】逐件检查，别一律采信；哪件没干对就退回给同一个 worker。',
+      + '\n\n【什么时候用】几件事之间互不依赖、也不抢同一个文件，就拆开同时派；后一件要看前一件结果的，一次派一件。'
+      + '\n\n【派完别停】它们跑它们的，你接着做自己的事；别因为派了活就停下来干等。回来的是一串汇报，逐件检查，别一律采信；哪件没干对就退回给同一个 worker。'
+      + '\n\n【每件的人设和性质写在每件对象里】persona = 你在派活这一刻给这一个 worker 写的人设（只作用于这一个，不改全局）；别在 persona 里写任务，任务写 task 里。purpose 三值：research（只查不动手）/ implement（干活，默认）/ verify（独立验收，只读），不传 = implement。',
     parameters: {
       type: 'object',
       properties: {
@@ -3245,6 +3748,8 @@ export const tools = [
             type: 'object',
             properties: {
               task: { type: 'string', description: '这件活具体干什么' },
+              persona: { type: 'string', description: '你在派活这一刻给他写的人设。只作用于这一个 worker；别在这儿写任务——任务写 task 里。不填 = 退回全局人设。' },
+              purpose: { type: 'string', description: '这件活的性质：research（只查不动手）/ implement（干活，默认）/ verify（独立验收，只读）。不传 = implement。' },
               name: { type: 'string', description: '给这个 worker 起个名' },
               accept: { type: 'string', description: '什么算做成了' },
               scope: { type: 'string', description: '在哪儿干' },
@@ -3286,6 +3791,7 @@ export const tools = [
         const nick = __z.name || ('工-' + (i + 1));
         const renamed = !!__z.changed;
         const body = String(t.task || '').trim();
+        const purposeNorm = ['research', 'verify'].includes(String(t.purpose || 'implement')) ? String(t.purpose) : 'implement';
         const brief = [
           body,
           '',
@@ -3293,24 +3799,48 @@ export const tools = [
           t.accept ? ('做成什么样算成：' + String(t.accept).trim()) : '',
           t.scope ? ('你只能在 ' + String(t.scope).trim() + ' 这一带活动，别的地方一律不许碰。') : '',
           t.forbid ? ('不许碰：' + String(t.forbid).trim()) : '',
+          purposeNorm === 'verify'
+            ? '【这次是验收】你只读核查，别改任何东西。验收标准：' + String(t.accept || '').trim() + '。要核的是：' + body.slice(0, 400) + '。'
+            : purposeNorm === 'research' ? '【这次只查不改】把查到的证据交回来，别动手改。' : '',
         ].filter(Boolean).join('\n');
-        const reportAsk = [
-          '',
-          '【干完必须交一份汇报】就写这四行，一行一条，别写成文章：',
-          '做了什么：改了哪些文件、跑了什么命令',
-          '凭什么说成了：证据（输出、退出码、行号、截图路径）',
-          '哪儿没做到 / 我没把握的地方',
-          '还剩什么没干',
-        ].join('\n');
+        const reportAsk = purposeNorm === 'verify'
+          ? [
+            '',
+            '【验收完交一份汇报】就写这四行，一行一条，别写成文章：',
+            '核了什么：待验对象 + 用的只读手段',
+            '证据：输出、退出码、行号、截图路径',
+            '哪条没过：逐条对验收标准',
+            '还剩什么没核',
+          ].join('\n')
+          : purposeNorm === 'research'
+            ? [
+              '',
+              '【查完必须交一份汇报】就写这四行，一行一条，别写成文章：',
+              '查了什么：查了哪些文件、跑了哪些命令',
+              '查到的证据：原文、行号、输出、退出码',
+              '哪儿没查清 / 我没把握的地方',
+              '还剩什么没查到',
+            ].join('\n')
+            : [
+              '',
+              '【干完必须交一份汇报】就写这四行，一行一条，别写成文章：',
+              '做了什么：改了哪些文件、跑了什么命令',
+              '凭什么说成了：证据（输出、退出码、行号、截图路径）',
+              '哪儿没做到 / 我没把握的地方',
+              '还剩什么没干',
+            ].join('\n');
         const w = noteWorker(sid, {
           name: nick,
           task: body.slice(0, 200),
           /* 【2026-11-13 子 Agent 续上】同上：brief 存全量 */
           brief: brief + reportAsk,
+          persona: String(t.persona || ''),
+          purpose: purposeNorm,
+          scope: String(t.scope || ''),
           accept: String(t.accept || '').slice(0, 200),
           status: 'running',
         });
-        return { nick, brief: brief + reportAsk, id: String(w.id), renamed };
+        return { nick, brief: brief + reportAsk, id: String(w.id), renamed, persona: String(t.persona || ''), purpose: purposeNorm, scope: String(t.scope || '') };
       });
 
       /* 【2026-11-11 后台派发】每件都登记好了，一起放到后台，立刻返回门牌号。
@@ -3318,7 +3848,7 @@ export const tools = [
        * 这里一根线都不挂 —— 挂了就成了同步等待。 */
       if (background !== false) {
         for (const p of plans) {
-          dispatchWorker({ sessionId: sid, wid: p.id, name: p.nick, brief: p.brief, maxRounds: roundMax });
+          dispatchWorker({ sessionId: sid, wid: p.id, name: p.nick, persona: p.persona, purpose: p.purpose, scope: p.scope, brief: p.brief, maxRounds: roundMax });
         }
         const bgRenamed = plans.filter((p) => p.renamed);
         return '【' + plans.length + ' 件都派出去了，正在后台干】\n'
@@ -3331,6 +3861,7 @@ export const tools = [
       }
 
       const push = ctxNow().pushEvent;
+      const parentSig = ctxNow().signal || null;
       if (typeof push === 'function') {
         try {
           push({ type: 'note', text: '同时派了 ' + plans.length + ' 件活：' + plans.map((p) => p.nick).join('、') });
@@ -3343,16 +3874,51 @@ export const tools = [
           if (typeof push !== 'function') return;
           try { push(Object.assign({ type: 'worker', wid: p.id, name: p.nick, kind, text: String(text || '') }, extra || {})); } catch {}
         };
+        /* 【#813·V3/V5/K3 批量同步补正文/思考/压缩】与 spawn_worker 同步款 + 后台
+         * team.mjs 同口径（见 spawn_worker 段注释）：delta/think 台账直落 kind，
+         * onCompressing 落压缩步；__flushSaid 在返回后冲刷、catch 支同样冲刷。 */
+        let __saidBuf = '';
+        const __flushSaid = () => {
+          const __t = String(__saidBuf || '');
+          __saidBuf = '';
+          if (__t.trim()) {
+            try { __wPush('delta', __t); } catch {}
+            try { noteWorkerProgress(sid, p.id, __t, { kind: 'delta' }); } catch {}
+          }
+        };
+        const __onCompressingSync = (on, info) => {
+          try {
+            if (on === false) {
+              const _i = info && typeof info === 'object' ? info : {};
+              const _what = _i.breaker
+                ? '压缩熔断中：' + String(_i.error || '')
+                : _i.before != null && _i.after != null && Number(_i.before) > 0
+                  ? '压缩完：' + _i.before + ' → ' + _i.after + ' token' + (_i.error ? '（' + _i.error + '）' : '')
+                  : '压缩结束' + (_i.error ? '：' + _i.error : '');
+              __wPush('step', _what);
+            } else {
+              __wPush('step', '压缩上下文中…');
+            }
+          } catch {}
+        };
+        /* 【#833 P1-2】批量同步每件同样注册可停池 + 联动父轮 signal，finally 注销。 */
+        const syncAc = new AbortController();
+        registerWorkerCtrl(sid, p.id, syncAc);
+        const unlinkParentAbort = linkSyncSubAbort(syncAc, parentSig);
         try {
           const { runSubagent } = await import('./subagent.mjs');
           __wPush('start', '开始干：' + String(p.brief || '').slice(0, 120), { startedAt: Date.now() });
-          const r = await runSubagent({
+          const r = await __withFileScope(sid, p.scope || '', p.id, ({ text }) => {
+            try { if (text) __wPush('step', text); } catch {}
+          }, async () => await runSubagent({
             task: p.brief,
             name: p.nick,
+            persona: p.persona,
             /* 【2026-11-10 按会话】同上 */
             sessionId: sid,
+            signal: syncAc.signal,
             maxRounds: roundMax,
-            allowWrite: true,
+            allowWrite: p.purpose !== 'implement' ? false : true,
             pullMails: () => {
               try { const ms = drainWorkerMail(sid, p.id); if (ms && ms.length) __wPush('mail', '收到补话：' + ms.map((m) => m.text).join(' / ').slice(0, 160)); return ms; } catch { return []; }
             },
@@ -3371,22 +3937,45 @@ export const tools = [
             onBeat: (info) => {
               try {
                 const b = info && typeof info === 'object' ? info : {};
-                beatWorker(sid, p.id, { round: b.round, tool: b.tool, lastTool: b.tool });
+                beatWorker(sid, p.id, { round: b.round, tool: b.tool, lastTool: b.tool, __inflight: b.__inflight, inflightSince: b.inflightSince });
               } catch {}
             },
-          });
+            onDelta: (chunk) => {
+              try {
+                __saidBuf += String(chunk || '');
+                if (__saidBuf.length >= 800) __flushSaid();
+              } catch {}
+            },
+            onReasoning: (chunk) => {
+              try { __flushSaid(); } catch {}
+              try {
+                const __r = String(chunk || '');
+                if (__r.trim()) {
+                  const __clipped = __r.length > 20000 ? __r.slice(0, 20000) + '\n…（思考已截断）' : __r;
+                  __wPush('think', __clipped);
+                  try { noteWorkerProgress(sid, p.id, __clipped, { kind: 'think' }); } catch {}
+                }
+              } catch {}
+            },
+            onCompressing: __onCompressingSync,
+          }));
+          try { __flushSaid(); } catch {}
           const text = String(r?.text || '').trim();
-          finishWorker(sid, p.id, { status: r?.ok ? 'reported' : 'failed', rounds: r?.rounds, tools: r?.tools, said: text });
+          finishWorker(sid, p.id, { status: r?.ok ? 'reported' : (r?.aborted ? 'stopped' : 'failed'), rounds: r?.rounds, tools: r?.tools, said: text });
           __wPush('end', '', { status: r?.ok ? 'ok' : 'err', note: text.slice(0, 400) });
           if (typeof push === 'function') {
             try { /* 主人 2026-11-22：静默不推 worker 汇报气泡，正文走返回值给主智能体 */ } catch {}
           }
           return { nick: p.nick, id: p.id, ok: !!r?.ok, text };
         } catch (e) {
+          try { __flushSaid(); } catch {}
           const msg = '子智能体没起来：' + String(e?.message ?? e);
           finishWorker(sid, p.id, { status: 'failed', said: msg });
           try { if (typeof push === 'function') push({ type: 'worker', wid: p.id, name: p.nick, kind: 'end', text: '', status: 'err', note: msg.slice(0, 400), endedAt: Date.now() }); } catch {}
           return { nick: p.nick, id: p.id, ok: false, text: msg };
+        } finally {
+          releaseWorkerCtrl(sid, p.id);
+          unlinkParentAbort();
         }
       };
 
@@ -3430,7 +4019,8 @@ export const tools = [
     description: '给正在干活的 worker 补一句话（改方向、加要求、叫它停手换个做法）。它会在下一个工具循环开头读到。'
       + '\n\n【什么时候用】活派出去之后你才想明白的、或者主人中途改了主意 —— 别等它跑完再说，那已经白干了。'
       + '\n\n【说清楚是「改」还是「加」】「刚才那个方案别用了，换 X」比「注意一下」有用得多。'
-      + '\n\n【它可能已经干到一半】补话是「在你原有基础上」追加，不是重来。真要重来就让它停下、退回给它重做。',
+      + '\n\n【它可能已经干到一半】补话是「在你原有基础上」追加，不是重来。真要重来就让它停下、退回给它重做。'
+      + '\n\n【只对还在跑的有效】已经收工/卡死/被叫停的姑娘会被拒绝（话进不去信箱）——别对已经停了的补话，先 list_workers 看谁还在跑。',
     parameters: {
       type: 'object',
       properties: {
@@ -3445,13 +4035,22 @@ export const tools = [
       const body = String(text || '').trim();
       if (!key) return 'ERROR：没说给哪个 worker（id 是空的）。先用 list_workers 看一眼有谁。';
       if (!body) return '内容是空的。要说什么？';
+      /* 【2027-01-01 加】名册上还挂 running 但其实已卡死（还没被 30 秒清扫器收走）的同样拒：
+       * 用 findStalledWorkers 同一把判据（心跳/工具在飞超时、跨重启），别给死掉的补话。 */
+      try {
+        const _dead = findStalledWorkers(sid).find((d) => String(d.id) === key);
+        if (_dead) {
+          return 'ERROR：#' + key + ' 已经判定不在干活了（' + String(_dead.why || '卡死') + '），这封信没递进去。'
+            + '别对它补话：要它接着干就重新派一个 / 等它被回收后按退回处理。';
+        }
+      } catch {}
       const r = sendWorkerMail(sid, key, body);
       if (!r.ok) return 'ERROR：没递进去：' + String(r.error || '不知道什么原因');
       const push = ctxNow().pushEvent;
       if (typeof push === 'function') {
         try { push({ type: 'note', text: '给 #' + key + ' 补了一句：' + body.slice(0, 80) }); } catch {}
       }
-      return '【已经递到 #' + key + ' 的信箱】它下一轮开头就能吃到（现在信箱里还有 ' + String(r.queued) + ' 句）。'
+      return '【已经递到 #' + key + ' 的信箱（它还在跑）】下一轮开头就能吃到（现在信箱里还有 ' + String(r.queued) + ' 句）。'
         + '\n\n它要是已经快跑完了，这句话可能来不及改变什么 —— 需要的话等它回来再退回给它。';
     },
   },
@@ -3496,15 +4095,18 @@ export const tools = [
       if (!key) {
         const ws = listWorkers(sid);
         if (!ws.length) return '这个会话里还没有 worker。';
-        return ws.map((w) => '· #' + w.id + ' ' + w.name + ' [' + w.status + '] 第 ' + w.rounds + ' 轮 / ' + w.tools + ' 个工具').join('\n');
+        return ws.map((w) => '· #' + w.id + ' ' + w.name + ' [' + workerStatusZh(w.status) + '] 第 ' + w.rounds + ' 轮 / ' + w.tools + ' 个工具').join('\n');
       }
       const d = workerDetail(sid, key);
       if (!d) return 'ERROR：这个会话里没有 #' + key + ' 这个 worker。';
       const lines = [
-        '#' + d.id + ' ' + String(d.name || '') + '  [' + String(d.status || '') + ']',
+        '#' + d.id + ' ' + String(d.name || '') + '  [' + workerStatusZh(d.status) + ']',
         '派给它的活：' + String(d.task || '').slice(0, 200),
         '跑到：第 ' + String(d.rounds || 0) + ' 轮 / 用了 ' + String(d.tools || 0) + ' 个工具',
       ];
+      if (String(d.status || '') !== 'running') {
+        lines.push('它已经不在干活了' + (d.stalledWhy ? '（' + String(d.stalledWhy).slice(0, 120) + '）' : '') + '——别对它 tell_worker 补话。');
+      }
       const pg = Array.isArray(d.progress) ? d.progress.slice(-8) : [];
       if (pg.length) {
         lines.push('最近几步：');
@@ -3522,15 +4124,17 @@ export const tools = [
   },
   {
     name: 'list_workers',
-    description: '看这个会话里有哪些 worker、各自什么状态、上次汇报了什么。派活档里退回活儿要认准同一个 worker。',
+    description: '看这个会话里有哪些 worker、各自什么状态（实时：在跑 / 已收工 / 卡死…）、上次汇报了什么；开头直接给「在跑 N 个」。派活档里退回活儿要认准同一个 worker；想补话先看这里谁还在跑（已收工的补不了）。',
     parameters: { type: 'object', properties: {} },
     async run() {
       const sid = ctxNow().sessionId || 'default';
       const ws = listWorkers(sid);
       if (!ws.length) return '这个会话里还没有 worker。要干活就 spawn_worker 开一个。';
-      const line = (w) => '· #' + w.id + ' ' + String(w.name || '') + ' [' + String(w.status || '') + '] ' + String(w.task || '').slice(0, 60)
+      const running = ws.filter((w) => String(w.status || '') === 'running').length;
+      const line = (w) => '· #' + w.id + ' ' + String(w.name || '') + ' [' + workerStatusZh(w.status) + '] ' + String(w.task || '').slice(0, 60)
         + (w.said ? ('\n   上次汇报：' + String(w.said).slice(0, 120).replace(/\n/g, ' ')) : '');
-      return '【这个会话的 worker】共 ' + ws.length + ' 个\n' + ws.map(line).join('\n');
+      return '【这个会话的 worker】共 ' + ws.length + ' 个 · 在跑 ' + running + ' 个（实时）\n' + ws.map(line).join('\n')
+        + (running === 0 ? '\n（现在一个在跑的都没有：别对它们 tell_worker 补话——补话只对在跑的姑娘有效；要续活就重新派一个。）' : '');
     },
   },
   {
@@ -3880,6 +4484,11 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
           _st = { mtimeMs: _s.mtimeMs, size: _s.size };
         } catch { /* 拿不到 stat 就只记路径 */ }
         noteFileRead(sessionId, p, body ? body.split('\n').length : 0, 'read', _st);
+        /**
+         * 【2026-12-27】读过的区间**不在这里记** —— 已在 read_file 的 run 里、
+         * 返回之前就记好了（那边的顺序是「先记账、再算进度提示」，
+         * 否则第一页的提示里看不到刚读的这段）。这里只留「读过哪个文件」的记账。
+         */
       }
     } catch {
       // 记账失败不该影响工具本身返回什么
@@ -3952,7 +4561,7 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
     '',
     '【工具输出太长，已截断】这次 ' + name + ' 一共返回 ' + text.length + ' 字，超过 ' + cap + ' 字的闸门。',
     where,
-    '要看被省略的部分：用 read_file 带 offset/limit 分段读上面那个文件，别一次全读（不然还会超）。',
+    '要看被省略的部分：只取你真正需要的那一段（用 read_file 带 offset/limit 定位到那几行），别为了补全把同一份东西再整份读一遍；不需要的部分就用你已经看到的接着干活。',
   ].join('\n');
   const clipped = head + note;
 
@@ -3973,9 +4582,38 @@ async function clipToolResult(name, r, sessionId, rawArgs) {
  * ctxNow() 读到的就是新信号，**不碰全局 CTX**，并发会话也不会串。
  */
 /**
- * 【2026-11-26 加·命令策略分类的消费点】
- * 只给成功的 run_command 追加一句提示（不弹窗、不拦截）。放在出口而不是 run_command 内部：
- * 那个工具有七八个 return 分支，逐个加必漏；出口只有一处，且能同时覆盖字符串/对象两种结果。
+ * 【2026-12-28·主人自定义规则表现读（批B：loadUserRules 死接线激活）】
+ * 每次调用现读 <dataDir>/.state/exec-policy.json（文件小、主人随时可能改），
+ * 读失败/坏 JSON 一律按空表降级（内置表照常生效）——分类层绝不许因为规则文件
+ * 坏了就把整条命令链卡住。路径只在 dataDir 拼得出来时才读，读不到返回空数组。
+ */
+let _execPolicyRulesCache = { at: 0, rules: null };
+function _execPolicyUserRules() {
+  try {
+    const now = Date.now();
+    /* 1 秒内复读同一份是浪费（一次命令链里 classify + 事后提示会调两次），
+     * 超过 1 秒重新读盘——主人改文件后最多等 1 秒。 */
+    if (_execPolicyRulesCache.rules !== null && now - _execPolicyRulesCache.at < 1000) {
+      return _execPolicyRulesCache.rules;
+    }
+    const file = userRulesPath(config.dataDir);
+    if (!file) { _execPolicyRulesCache = { at: now, rules: [] }; return []; }
+    const loaded = loadUserRules(file);
+    const rules = loaded && Array.isArray(loaded.rules) ? loaded.rules : [];
+    if (loaded && loaded.error) {
+      try { console.warn('[exec-policy] 用户规则读取有问题，按空表处理：' + loaded.error); } catch {}
+    }
+    _execPolicyRulesCache = { at: now, rules };
+    return rules;
+  } catch { return []; }
+}
+
+/**
+ * 【2026-11-26 加·命令策略分类的消费点；2026-12-28 改】
+ * 只给成功的 run_command 追加一句提示。forbidden 已在执行前真拦（到不了这里），
+ * 能走到这里的只剩 ask 档——那句「需要留意的类别」提示照常贴。放在出口而不是
+ * run_command 内部：那个工具有七八个 return 分支，逐个加必漏；出口只有一处。
+ * 带主人自定义规则表一起分类（与前置拦同一张表，口径一致）。
  */
 function _noteCommandRisk(name, r, rawArgs) {
   if (name !== 'run_command' || !r || r.ok === false) return r;
@@ -3983,10 +4621,11 @@ function _noteCommandRisk(name, r, rawArgs) {
     const args = typeof rawArgs === 'string' ? (rawArgs.trim() ? JSON.parse(rawArgs) : {}) : (rawArgs || {});
     const cmd = String((args && args.command) || '');
     if (!cmd) return r;
-    const note = riskNoteFor(cmd);
+    const _rules = _execPolicyUserRules();
+    const note = riskNoteFor(cmd, { rules: _rules, enforce: false });
     if (!note) return r;
     try { console.warn('[exec-policy] ' + note + ' :: ' + cmd.slice(0, 120)); } catch { /* 日志失败不影响结果 */ }
-    return applyRiskNote(r, cmd);
+    return applyRiskNote(r, cmd, { rules: _rules, enforce: false });
   } catch (e) {
     console.warn('[exec-policy] 分类失败，按无风险处理：' + String((e && e.message) || e));
     return r;
@@ -3997,7 +4636,35 @@ export async function runTool(name, rawArgs, sessionId, overrideSignal) {
   const run = async () => {
     const r = await runToolInner(name, rawArgs, sessionId);
     const clipped = await clipToolResult(name, r, sessionId, rawArgs);
-    return _noteCommandRisk(name, clipped, rawArgs);
+    const noted = _noteCommandRisk(name, clipped, rawArgs);
+    /**
+     * 【1.1.111·工具回图统一登记出口】
+     * 凡工具以 `{text, images:[路径]}` 回图（MCP 截图、video_sheet 等），
+     * 出口就把图登记进本轮 outbox 并落盘挂卡、当场推 sentfile 上屏。
+     * 以前只有 send_file / generate_image 自己登记；MCP 这类外部工具
+     * 回图只进上下文、不进聊天 —— 模型看得到图就在正文里谎称已发出。
+     * 已在工具内登记过的（generate_image）按 key 去重，不会重复挂卡。
+     */
+    try {
+      const _out = noted && noted.output;
+      if (_out && typeof _out === 'object' && Array.isArray(_out.images) && _out.images.length) {
+        const _pubs = await registerToolImagesForOwner(_out.images, '工具截图');
+        if (_pubs.length) {
+          try {
+            const _paths = _pubs.map((x) => x.path).filter(Boolean);
+            const _say = '\n【本工具返回的截图已挂到聊天卡片上（共 ' + _pubs.length + ' 张），主人现在应当能看见；正文里可正常引用路径，但不要重复用 send_file 再发一遍同一份。】';
+            if (typeof _out.text === 'string' && !_out.text.includes('已挂到聊天卡片')) {
+              _out.text = _out.text + _say;
+              noted.output = _out;
+            } else if (typeof _out.text === 'string' && _paths.length && !_out.text.includes(_paths[0])) {
+              _out.text = _out.text + '\n【已挂卡路径：' + _paths.join('；') + '】';
+              noted.output = _out;
+            }
+          } catch {}
+        }
+      }
+    } catch { /* 登记失败不影响工具结果本身 */ }
+    return noted;
   };
   // 【2026-11-08 严检补】sessionId 可能是空的（会话外跑、启动自检）。空的时候别往 ctx 里塞
   // 一个 undefined —— runWithToolContext 里是 { ...CTX, ...ctx }，塞进去会把全局那份好值盖成空。
@@ -4085,7 +4752,7 @@ async function runToolInner(name, rawArgs, sessionId) {
    * 是「假装没记过」。主人要的是前者。
    */
   const memoryReadOnlyHint = '记忆本现在是关着的（只读）：记忆本能看，但不能往里写。要记就先在顶部【功能】里把「记忆本」打开。';
-  if (['memory_add', 'memory_pin'].includes(name) && featureOnFor(sessionId, 'memory') === false) {
+  if (['memory_add', 'memory_pin', 'memory_fix', 'workbook_note'].includes(name) && featureOnFor(sessionId, 'memory') === false) {
     return { ok: false, output: memoryReadOnlyHint };
   }
   /**
@@ -4171,7 +4838,7 @@ async function runToolInner(name, rawArgs, sessionId) {
      *
      * 工具用 `ERROR：` 开头表示"这件事没办成"。以前只有**抛异常**才算失败，
      * 于是这些全被当成成功：restart_self 找不到重启入口、ask_peer 话递不出去、
-     * spawn_worker 不是办事模式、folded_list 不知道是哪个会话、
+     * spawn_worker 不是办事模式、
      * tell_worker 没给 key…… 界面上一片绿 ✓，模型以为办好了，接着往下编。
      *
      * 为什么用前缀而不是给每个工具改返回结构：

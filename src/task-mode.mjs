@@ -44,7 +44,6 @@ export const KEEP_TOOLS = [
   'plan',           // 记任务清单
   'note',           // 记事
   'chronicle_toc', 'chronicle_search', 'chronicle_read', // 翻史书（检查子智能体的说法对不对）
-  'folded_list', 'folded_read',                          // 翻折叠箱（压上下文前先确认原文在）
   /* 【2026-11-06 修·自相矛盾：让它去验收，却不给验收工具】
    *  提示词第 4 条写着「它说改了这个文件，你就真去读那一段」「用只读工具核」，
    *  可白名单里原来只有派活那几个 —— read_file / list_dir 全被收走了。
@@ -328,6 +327,9 @@ export function listWorkers(sessionId) {
       /* 【2026-11-13 子 Agent 续上】brief = 派活时的完整任务原文（含汇报要求），
        * 续跑要靠它接着干 —— task 只留了前 200 字，不够。accept/resumes 同理。 */
       brief: String(w.brief || ''),
+      persona: String(w.persona || ''),
+      purpose: String(w.purpose || 'implement'),
+      scope: String(w.scope || ''),
       accept: String(w.accept || ''),
       resumes: Number(w.resumes) || 0,
       status: String(w.status || 'running'),
@@ -372,6 +374,17 @@ export function noteWorker(sessionId, worker) {
     brief: worker.brief !== undefined
       ? String(worker.brief || '')
       : (at >= 0 ? String(list[at].brief || '') : ''),
+    /* 【1.1.62 验证位次批 persona】派活方这一刻给这一个 worker 写的人设：
+     * 没显式传就继承旧记录 —— 改状态不许把它抹了。与 brief 同模式。 */
+    persona: worker.persona !== undefined
+      ? String(worker.persona || '')
+      : (at >= 0 ? String(list[at].persona || '') : ''),
+    purpose: worker.purpose !== undefined
+      ? String(worker.purpose || 'implement')
+      : (at >= 0 ? String(list[at].purpose || 'implement') : 'implement'),
+    scope: worker.scope !== undefined
+      ? String(worker.scope || '')
+      : (at >= 0 ? String(list[at].scope || '') : ''),
     resumes: worker.resumes !== undefined
       ? Number(worker.resumes) || 0
       : (at >= 0 ? Number(list[at].resumes) || 0 : 0),
@@ -442,6 +455,17 @@ export function sendWorkerMail(sessionId, workerId, text, from = '主智能体')
   const list = readWorkers(sid);
   const at = list.findIndex((w) => String(w.id) === key);
   if (at < 0) return { ok: false, error: '这个会话里没有 #' + key + ' 这个 worker' };
+  /* 【2027-01-01 修·主人报「子Agent已经停了，它还以为在干活，还给子Agent补话」】
+   * 原来越过状态直接塞信箱：对已收工(reported)/卡死(stalled)/被叫停(stopped)的 worker
+   * 也回「已递到信箱，它下一轮就能吃到」—— 信烂在花名册里没人吃，主智能体还当真。
+   * 现场：smy8q2mzgye8w 21:13 对 reported 的 #1 验收鱼补话两次。补话只对「在跑」的有效。 */
+  const _st = String(list[at].status || 'running');
+  if (_st !== 'running') {
+    const _nm = String(list[at].name || ('#' + key));
+    return { ok: false, stopped: true, status: _st,
+      error: '#' + key + ' ' + _nm + ' 已经不在干活了（' + workerStatusZh(_st) + '），这封信没有递进去。'
+        + '想让它继续干：重新派一个（spawn_worker）/退回重做；别对已经停了的姑娘补话。' };
+  }
   const mails = Array.isArray(list[at].mails) ? list[at].mails.slice() : [];
   mails.push({ at: Date.now(), from: String(from || ''), text: body.slice(0, 2000) });
   while (mails.length > MAIL_MAX) mails.shift();
@@ -483,14 +507,28 @@ export function noteWorkerProgress(sessionId, workerId, line, meta) {
   const key = String(workerId || '').trim();
   const body = String(line || '').trim();
   if (!key) return null;
+  /* 【#813·V5 delta/think 直落台账】kind 显式标步的种类（delta=过程正文 / think=思考）。
+   * 以前这两类只活在 live 事件流里，花名册台账只有 line+meta 纯文本/工具步，
+   * 历史快照要靠 server.mjs 收尾时从 liveLogs 补摘才看得见 —— 收尾摘漏了就只剩流水。
+   * 现在调用方在 meta.kind 里显式带 kind 时，台账记录直接带 `kind` 字段落盘，
+   * workersSnapshot 按它原样输出（见下面），收尾补摘退化成兜底不再是唯一来源。
+   * 只认 delta/think/step 三个值，其余一律当普通 step（老调用方零改动、零风险）。 */
+  const _kindRaw = meta && typeof meta === 'object' ? String(meta.kind || '') : '';
+  const _kind = (_kindRaw === 'delta' || _kindRaw === 'think' || _kindRaw === 'step') ? _kindRaw : '';
   /* 纯文本那一路要求真有字；结构化那一路 line 可能只是标题（甚至为空），
    * 只要 meta 里有东西就照收 —— 否则点开抽屉是空的。 */
-  if (!body && !(meta && typeof meta === 'object' && (meta.name || meta.output || meta.args))) return null;
+  if (!body && !(_kind === 'delta' || _kind === 'think') && !(meta && typeof meta === 'object' && (meta.name || meta.output || meta.args))) return null;
   const list = readWorkers(sid);
   const at = list.findIndex((w) => String(w.id) === key);
   if (at < 0) return null;
   const progress = Array.isArray(list[at].progress) ? list[at].progress.slice() : [];
-  const rec = { at: Date.now(), line: body.slice(0, 300) };
+  /* delta/think 的正文原样落盘（只封顶不截头：line 本来就被截到 300 会把正文砍没）。
+   * 上限与 server.mjs appendLiveItem 的 20000 同口径，超了带「已截断」标。 */
+  const _bodyText = (_kind === 'delta' || _kind === 'think')
+    ? (() => { const t = String(line || ''); return t.length > 20000 ? t.slice(0, 20000) + '\n…（已截断，原长 ' + t.length + ' 字）' : t; })()
+    : body.slice(0, 300);
+  const rec = { at: Date.now(), line: _bodyText };
+  if (_kind) rec.kind = _kind;
   if (meta && typeof meta === 'object') {
     const _clip = (v, n) => {
       const t = String(v == null ? '' : v);
@@ -538,6 +576,21 @@ export function beatWorker(sessionId, workerId, patch) {
   if (Number(p.round) > 0) next.rounds = Math.max(Number(next.rounds) || 0, Number(p.round));
   if (p.tool) next.tools = (Number(next.tools) || 0) + 1;
   if (p.lastTool) next.lastTool = String(p.lastTool).slice(0, 60);
+  /* 【1.1.62 验证位次批·心跳真信号】在飞豁免：
+   *   · patch 带 __inflight（subagent 在 runTool await 期间跳）→ inflight=true；
+   *     inflightSince 只在「首次置真」时记，已在飞的续跳绝不刷新 —— 否则长命令
+   *     每 20s 跳一次永不判死，又回到假活。注意在飞跳的 patch 不带 tool 字段，
+   *     走这条单独路径不走上面的 tools+1（一<次>工具落地只能 +1）。
+   *   · patch 不带 __inflight 的普通心跳 = 上一个工具已落地、管线在动 → 清 inflight。 */
+  if (p.__inflight) {
+    if (!next.inflight) next.inflightSince = Number(p.inflightSince) > 0 ? Number(p.inflightSince) : Date.now();
+    next.inflight = true;
+  } else {
+    next.inflight = false;
+    next.inflightSince = 0;
+  }
+  if (p.waitingLock) next.waitingLock = true;
+  else if ('waitingLock' in p) next.waitingLock = false;
   list[at] = next;
   writeWorkers(sid, list);
   return list[at];
@@ -547,6 +600,21 @@ export function beatWorker(sessionId, workerId, patch) {
  *  取 6 分钟：正常一轮里最长的单个工具（跑回归、压包）也有两三分钟，
  *  再留一倍余量；比这更久没动静，基本就是进程没了 / 请求挂死了。 */
 export const STALL_MS = 6 * 60 * 1000;
+
+/** 【2027-01-01 加】worker 状态的中文口径（给 list_workers / watch_worker / tell_worker 回话用）。 */
+export function workerStatusZh(stRaw) {
+  const st = String(stRaw || '').trim();
+  switch (st) {
+    case 'running': return '在跑';
+    case 'reported': return '已收工（已汇报）';
+    case 'done': return '已完成';
+    case 'failed': return '没干成';
+    case 'stopped': return '已被叫停';
+    case 'interrupted': return '被打断';
+    case 'stalled': return '卡死，已自动回收';
+    default: return st || '未知状态';
+  }
+}
 
 /** 找出所有「还标着 running、但已经僵死」的 worker。
  *  三种都算死：
@@ -572,6 +640,20 @@ export function findStalledWorkers(sessionId, opts = {}) {
     const idleMs = now - anchor;
     if (deadByBoot) {
       out.push({ id: w.id, name: w.name || '', deadByBoot: true, idleMs, why: '程序重启过，这个子Agent的进程已经没了' });
+      continue;
+    }
+    if (w.waitingLock) continue;   // 等文件锁排队的算活着（acquire 排队期间有专人 beat）
+    /* 【1.1.62 心跳真信号】在飞豁免：工具在 runTool 的 await 里时 lastBeatAt 会被
+     * 在飞跳顶着不老，但豁免不能是无限的 —— 在飞超过 stallMs（自 inflightSince 起）
+     * 同样判死，防真挂死在 runTool 里永不返回。 */
+    if (w.inflight) {
+      const inflightFor = now - (Number(w.inflightSince) || anchor);
+      if (inflightFor > stallMs) {
+        out.push({
+          id: w.id, name: w.name || '', deadByBoot: false, idleMs: inflightFor,
+          why: `一个工具在飞已经 ${Math.round(inflightFor / 60000)} 分钟没回来，判定卡死`,
+        });
+      }
       continue;
     }
     if (idleMs > stallMs) {
@@ -629,6 +711,14 @@ export function workersSnapshot(sessionId) {
      */
     const steps = Array.isArray(w.progress)
       ? w.progress.slice(-PROGRESS_KEEP_HISTORY).map((x) => {
+        /* 【#813·V5】delta/think 步直接按台账 kind 输出（与 server.mjs appendLiveItem
+         * 落步同形状 kind/t/text/truncated），不再等收尾从 liveLogs 补摘。
+         * 老台账没有 kind 字段 → 照旧当 step。 */
+        const _k = x && typeof x === 'object' ? String(x.kind || '') : '';
+        if (_k === 'delta' || _k === 'think') {
+          const _raw = String((x && x.line) || '');
+          return { kind: _k, t: _raw, text: _raw, truncated: _raw.includes('…（已截断') };
+        }
         /* 【2026-11-26 改·带结构化数据】
          * 每步多带一份 meta（工具名 / 参数 / 完整输出 / 成败 / 耗时）。
          * 有 meta 的步在前端是可点开的抽屉；没有的（2026-11-26 之前的老台账）
@@ -803,8 +893,8 @@ export function taskPromptBlock(sessionId, mainAgentName = '') {
     '   只有「活儿本身变了」才新开一个。',
     '6. 上下文归你管。你要决定：哪一段已经没用了（删掉）、哪一段以后还要用（留下）、',
     '   哪一段该压成一句话（摘要）。压的时候只留「结论、约束、走过的死路」这三类，',
-    '   中间那些试错的过程不要留 —— 但原文本来就在折叠箱里（folded_list / folded_read），',
-    '   删之前先确认真的能翻回来。',
+    '   中间那些试错的过程不要留 —— 被折掉的原文翻不回来，所以摘要里话原样、数、文件、命令必须留全，',
+    '    删之前确认关键细节已经写进摘要了。',
     '7. **干活途中可以随时改指令**：它跑着的时候你想明白了什么，就用 tell_worker 递进去 ——',
     '   不必等它回来。想先看它干到哪儿了，watch_worker。',
     '   互不依赖的几件活要一起开工，用 spawn_workers 一次派出去（它们真的同时干，不是一个一个排队）。',
@@ -882,4 +972,133 @@ export function taskInfo(sessionId) {
 /** 花名册目录（清理/调试用）。 */
 export function workersPath() {
   return resolve(workersDir());
+}
+
+/* ── 【1.1.62 验证位次批·文件范围串行锁】──────────────────────────────
+ *
+ * 新机制，和上面花名册写盘锁（withWriteLock）**不是一回事**，别混：
+ *   · withWriteLock 串的是「往花名册文件落盘」这一瞬间，防两个进程写丢；
+ *   · 这里串的是「两个 worker 同时写同一个文件/目录范围」这一整段干活时间。
+ *
+ * 现状（锁落之前）：spawn_workers 同步分支用 Promise.all 几件同时跑，
+ * scope 写的是同一个文件时必然互踩 —— 两个都在读改写同一个文件，
+ * 谁先写谁赢、另一个的改动整份丢，且不报错。现在按 scope 串行：
+ * 同一 scope 同时只许一个 worker 进 runSubagent，不同 scope 照样并行，
+ * 空 scope 不加锁直接返回（向后兼容现状行为）。
+ *
+ * 落在这个文件而不是 team.mjs：花名册读写（noteWorker/noteWorkerProgress/
+ * beatWorker）全在这里，锁的「等谁」（holder 名字、scope 元数据）要记进
+ * 那个 worker 的记录和 progress 里 —— 落在这里调用时不必反向 import。
+ * team.mjs / tools.mjs 只负责在跑 runSubagent 前后 acquire/release。
+ *
+ * API：acquireFileScope(sessionId, scopeKey, ownerId, onWait?)
+ *      releaseFileScope(sessionId, scopeKey, ownerId)
+ * 模块级 Map：key = sid + '::' + normalizedScope，值 = { owner, queue: [] }，
+ * FIFO promise 队列。normalizedScope = scope 文案归一：trim、反斜杠转斜杠、
+ * 去尾斜杠、转小写（Windows 路径不分大小写）。 */
+const __scopeLockMap = new Map();
+
+export function normalizeScopeKey(scope) {
+  return String(scope || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+export function acquireFileScope(sessionId, scopeKey, ownerId, onWait) {
+  const sid = String(sessionId || 'default');
+  const owner = String(ownerId || '');
+  const norm = normalizeScopeKey(scopeKey);
+  if (!norm) return Promise.resolve(true);   // 空 scope 不加锁（向后兼容）
+  const key = sid + '::' + norm;
+  let ent = __scopeLockMap.get(key);
+  if (!ent) { ent = { owner: '', queue: [] }; __scopeLockMap.set(key, ent); }
+  /* 同一 owner 重入（续跑重派时可能叠加）：视为已持有，直接放行，不断言死锁 */
+  if (!ent.owner || ent.owner === owner) {
+    ent.owner = owner;
+    return Promise.resolve(true);
+  }
+  if (typeof onWait === 'function') {
+    try { onWait({ holder: ent.owner, scope: norm }); } catch {}
+  }
+  return new Promise((resolve) => {
+    ent.queue.push({ owner, resolve });
+  });
+}
+
+export function releaseFileScope(sessionId, scopeKey, ownerId) {
+  const sid = String(sessionId || 'default');
+  const owner = String(ownerId || '');
+  const norm = normalizeScopeKey(scopeKey);
+  if (!norm) return false;
+  const key = sid + '::' + norm;
+  const ent = __scopeLockMap.get(key);
+  if (!ent) return false;
+  /* 不是持有人就放不了锁 —— 宁可漏放也不能放错人的（放错 = 后面排队的
+   * 正经持有人被踹出来，变成无锁状态，比等着更糟）。 */
+  if (ent.owner && owner && ent.owner !== owner) return false;
+  const next = ent.queue.shift();
+  if (next) {
+    ent.owner = next.owner;
+    try { next.resolve(true); } catch {}
+  } else {
+    ent.owner = '';
+    __scopeLockMap.delete(key);
+  }
+  return true;
+}
+
+/** 给自检/门禁看锁状态：{ key: { owner, queued } }。只读，不改。 */
+export function fileScopeLocks() {
+  const out = {};
+  for (const [k, v] of __scopeLockMap.entries()) {
+    out[k] = { owner: v.owner, queued: v.queue.length };
+  }
+  return out;
+}
+
+/**
+ * 【1.1.62 验证位次批·锁的接线助手】—— acquire + 可见性 + 等待保活 + fn + release。
+ *
+ * 等待可见性（回执要求）：key 已被别的 owner 持有时，
+ *   ① 往该 worker 的 progress 记一行「等 <holder> 先写完 <scope>」；
+ *   ② beatWorker(sid, wid, { waitingLock: true }) 置等待标记，
+ *      findStalledWorkers 对 waitingLock 豁免判死；
+ *   ③ 排队期间每 20s 再 beat 一次（waitingLock: true）保活，拿到锁就停。
+ * onWait 可传更近的现成通道（同步路 __wPush、后台路 pushEv）当第二条线，
+ * 不传就纯走 progress + beat。fn 抛错也照样 release（finally）。
+ */
+export async function __withFileScope(sid, scope, ownerId, onWait, fn) {
+  const __sid = String(sid || 'default');
+  const __owner = String(ownerId || '');
+  const __scopeTxt = String(scope || '');
+  const __norm = normalizeScopeKey(__scopeTxt);
+  let __waitTimer = null;
+  let __waiting = false;
+  const __onWait = ({ holder, scope: __sc }) => {
+    __waiting = true;
+    const __msg = '等 ' + String(holder || '?') + ' 先写完 ' + String(__sc || __norm || __scopeTxt) + '（同文件串行排队）';
+    try { noteWorkerProgress(__sid, __owner, __msg); } catch {}
+    try { beatWorker(__sid, __owner, { waitingLock: true }); } catch {}
+    if (typeof onWait === 'function') { try { onWait({ holder, scope: __sc, text: __msg }); } catch {} }
+    __waitTimer = setInterval(() => {
+      try { beatWorker(__sid, __owner, { waitingLock: true }); } catch {}
+    }, 20000);
+    try { __waitTimer.unref?.(); } catch {}
+  };
+  try {
+    await acquireFileScope(__sid, __scopeTxt, __owner, __onWait);
+  } catch {
+    __waiting = false;
+  }
+  if (__waitTimer) { try { clearInterval(__waitTimer); } catch {} __waitTimer = null; }
+  if (__waiting) {
+    try { beatWorker(__sid, __owner, { waitingLock: false }); } catch {}
+  }
+  try {
+    return await fn();
+  } finally {
+    try { releaseFileScope(__sid, __scopeTxt, __owner); } catch {}
+  }
 }

@@ -12400,6 +12400,16 @@ function scheduleSendingRecheck(sid) {
       _sendingRecheckTimer = setTimeout(() => scheduleSendingRecheck(_sid), 2000);
       return;
     }
+    /* 【1.1.140 修·兜底对账】服务端说没在跑了，屏幕却还挂着直播快照（上一轮收尾对账落空）——
+     * 巡检这里每轮顺手把它交回历史（settleLiveHistory 自带切屏/新轮守卫，幂等）。 */
+    if (!still && fetched) {
+      try {
+        const _stRe = window.__logState;
+        if (_stRe && _stRe.live && String(_stRe.sid || '') === _sid) {
+          try { window.settleLiveHistory(_sid).catch(() => {}); } catch (e4) {}
+        }
+      } catch (e3) {}
+    }
     if (still || turnsInFlight.has(_sid)) {
       busy = true;
       try { showSending(at || undefined); } catch {}
@@ -12635,6 +12645,10 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
    * 而 currentTurns 里未必已经有这一句。换主人了（sid 变了）它会让它照常重画，
    * 绝不能把上一个会话的话留在这一屏上。
    */
+  /* 【1.1.140 加·发新消息前先保上一轮】屏幕上若还留着上一轮的直播快照（收尾对账没落定），
+   * 先向服务端要一份权威历史把它接进 turns —— 不然新 live 一上来替换旧 live，
+   * 上一轮的回复和工具链就会整段从屏幕上消失（刷新才回来）。 */
+  try { if (!resume) absorbStaleLiveIntoHistory(turnSession); } catch (e) {}
   try { window.logBeginTurn(turnSession, currentTurns); } catch (e) {}
   try { nudgeLive(turnSession); } catch (e) {}
 
@@ -13291,6 +13305,20 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
               let _j = null;
               try { _j = await fetch('/api/chat/live?sessionId=' + encodeURIComponent(sidDone)).then((r) => r.json()); } catch { return; }
               if (_j && _j.running) { try { attachLive(sidDone); } catch {} return; }
+              /* 【1.1.140 修·轮结束却没对账】服务端说 running:false 了，可屏幕还停在直播快照
+               * （settleFromHistory 第一发撞上摘登记晚半拍落空）→ 这里补一发对账把屏幕交回历史。
+               * 不补的话下一条消息一换 live，上一轮整轮消息（回复+工具链）就从屏幕上消失。 */
+              if (_j && _j.running === false) {
+                try {
+                  const _stNow = window.__logState;
+                  if (_stNow && _stNow.live) {
+                    const _doneOk = await window.settleLiveHistory(sidDone, _j);
+                    if (_doneOk) return;
+                  } else {
+                    return;
+                  }
+                } catch (e) { /* 下一拍再试 */ }
+              }
             }
           })();
           // 这一轮刚答完，主人最想看数字跳一下 —— 服务端在 done 里就把表带过来了
@@ -13549,6 +13577,26 @@ async function runTurn({ resume = false, text = '', attachments: _att = null, _s
  */
 async function settleFromHistory(id) {
   return window.settleLiveHistory(id);
+}
+
+/**
+ * 【1.1.140 加】发新消息前：若屏幕上还留着上一轮的直播快照（running:false 或 awaitingHistory，
+ * 说明收尾对账没落定），先把服务端历史拉回来塞进 turns —— 把上一轮（回复+工具链）永久接进历史，
+ * 再开新 live 就不会把它整段顶掉。幂等、失败静默（就算没拉成，settleLiveHistory 的重试仍会兜）。
+ */
+async function absorbStaleLiveIntoHistory(turnSession) {
+  try {
+    const st = window.__logState;
+    if (!st || !st.live || String(st.sid || '') !== String(turnSession || '')) return;
+    if (st.live.running === true && st.live.awaitingHistory !== true) return; // 真在跑：别乱动
+    const sel = await fetch('/api/sessions/select', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: turnSession }),
+    }).then((r) => (r && r.ok ? r.json() : null)).catch(() => null);
+    if (String(sessionId || '') !== String(turnSession || '')) return;
+    const turns = sel && sel.session && sel.session.turns;
+    if (Array.isArray(turns) && turns.length) window.renderTurns(turns);
+  } catch (e) {}
 }
 
 /** 会话 id -> 后台轮次记录（切走也不停，切回来能接着看）。在下面统一初始化。 */

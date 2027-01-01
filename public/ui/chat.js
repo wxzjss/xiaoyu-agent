@@ -311,6 +311,21 @@ async function finishTurn(id, snap) {
   try { window.hideSending(); } catch (e) {}
   try { window.syncSendBtn(); } catch (e) {}
   try { window.refreshSessions({ silent: true }).catch(() => {}); } catch (e) {}
+  /* 【1.1.127 加·Tab 预测补排队轮】后台 worker 回来把主智能体叫醒的那一轮
+   * （followLive→finishTurn 这条路，不走 runTurn 的 finally）收尾后原来从不去要
+   * Tab 灰字预测；与 runTurn finally 同口径补一发：等 400ms 落盘稳定、若又起了
+   * 下一轮就跳过（交给它自己的收尾）。 */
+  try {
+    const _predSid = id;
+    setTimeout(() => {
+      try {
+        if (window.sessionId !== _predSid) return;
+        if (window.busy) return;
+        if (window.turnsInFlight && window.turnsInFlight.size) return;
+        if (typeof window.fetchPredict === 'function') window.fetchPredict(_predSid);
+      } catch (e) {}
+    }, 400);
+  } catch (e) {}
   if (window.pendingResume) {
     window.pendingResume = false;
     const text = String(window.lastInterjectText || '').trim();
@@ -328,12 +343,32 @@ async function finishTurn(id, snap) {
 }
 
 let settlingLive = null;
+/* 【#799】awaitingHistory 终态低频重试：单轮总时长封顶 10 分钟，成功/切屏即停 */
+const AWAITING_HISTORY_RETRY_MS = 10 * 60 * 1000;
+const AWAITING_HISTORY_RETRY_INTERVAL_MS = 2000;
+let awaitingHistoryRetry = null;
 
 export async function settleLiveHistory(id, snap = null) {
   if (!id || window.sessionId !== id || LOG_STATE.sid !== id) return false;
   const stillCurrent = guardLiveReply(id);
   try {
-    const ended = snap || await fetchLive(id);
+    /* 【1.1.140 修·「发第二条消息，上一轮回复+工具链整段消失、刷新才回来」根因之一】
+     * 服务端发完 done 之后还要 saveSession 才摘运行登记（runningTurns），晚几百毫秒。
+     * 前端 runTurn finally 立刻调的 settleFromHistory 和 done 后 16ms 的 nudgeLive
+     * 经常撞上「服务端还说 running:true」—— 旧代码直接 return false 没有任何重试，
+     * 于是屏幕一直停在直播快照里（LOG_STATE.turns 里没有这一轮）。
+     * 下一条消息一来，新 live 替换旧 live → 上一轮整段消息从屏幕上消失；刷新从盘上
+     * 读历史才回来。这里对 running:true 做短重试（总窗口约 3.5 秒），等摘登记落地。 */
+    let ended = snap;
+    if (!ended || ended.running !== false) {
+      const _waits = [200, 350, 600, 900, 1400];
+      for (let _try = 0; _try <= _waits.length; _try++) {
+        if (_try > 0) await new Promise((r) => setTimeout(r, _waits[_try - 1]));
+        if (window.sessionId !== id || LOG_STATE.sid !== id) return false;
+        try { ended = await fetchLive(id); } catch { ended = null; }
+        if (ended && ended.running === false) break;
+      }
+    }
     if (ended?.running !== false || !stillCurrent(ended)) return false;
     const observed = LOG_STATE.live;
     const record = window.turnsInFlight?.get(id);
@@ -363,6 +398,12 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
     ? ended.items
     : (liveTurnRelation(observed, ended) !== 'different' ? observed?.items : null);
   const lastText = normalize(Array.isArray(liveItems) ? liveItems.findLast((item) => item?.k === 'text' && item.t)?.t : '');
+  const countOccur = (hay, needle) => {
+    if (!needle) return 0;
+    let count = 0;
+    for (let pos = hay.indexOf(needle); pos >= 0; pos = hay.indexOf(needle, pos + needle.length)) count++;
+    return count;
+  };
   const sameObserved = liveTurnRelation(observed, ended) !== 'different';
   const turnId = ended.turnId || (sameObserved ? observed?.turnId : null);
   let readyHistory = null;
@@ -379,11 +420,47 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
     const history = selected?.session?.turns;
     if (Array.isArray(history)) {
       const assistant = history.filter((item) => item?.role === 'assistant' && !item.whale);
-      const matching = turnId ? assistant.filter((item) => item.turn === turnId) : assistant;
+      /* 【1.1.127 修·本轮消息没盖 _turn 时不要误判「历史没接住」】后台叫醒/排队轮落盘的
+       * assistant 有的没带 turn（_turn 缺失），旧逻辑按 turnId 过滤拿到空集，把已落盘的历史
+       * 判成没到位 → 交接失败/闪回；只在历史里确实存在带该 turn 标记的消息时才按轮收窄。
+       * 【1.1.129 修·别把跨轮旧同文当成本轮】历史一条 turn 标记都没有时，只有「历史末尾
+       * assistant 时间戳确实落在本轮 startedAt 之后」才认这轮真落盘了；否则（像门禁里
+       * 没时间戳的上一轮旧同文）宁可 awaitingHistory，绝不拿旧同文顶包。 */
+      const _histLastTs = assistant.reduce((mx, item) => Math.max(mx, Number(item.ts) || 0), 0);
+      const _endedMs = Number(ended?.endedAt) || 0;
+      const freshEnough = !(_endedMs > 0 && _histLastTs > 0 && _histLastTs < _endedMs - 4000);
+      const _anyTurnMark = assistant.some((item) => Boolean(item.turn));
+      const _turnScoped = Boolean(turnId && assistant.some((item) => item.turn === turnId));
+      const _liveStartedMs = Number(ended?.startedAt) || Number(observed?.startedAt) || 0;
+      const _legacyNoTurnOk = Boolean(turnId && !_anyTurnMark && _histLastTs > 0 && (!_liveStartedMs || _histLastTs >= _liveStartedMs - 1000));
+      const matching = _turnScoped
+        ? assistant.filter((item) => item.turn === turnId)
+        : (_legacyNoTurnOk ? assistant : []);
+      const _useScopedRestrict = Boolean(turnId && !(_turnScoped || _legacyNoTurnOk));
       const hasLiveItems = Boolean(liveItems?.length);
-      const historyReady = lastText
-        ? normalize(matching.map((item) => item.text).join('\n')).includes(lastText)
-        : hasLiveItems ? Boolean(turnId && matching.length) : history.length > 0;
+      /* 【#804】插话的 user 直播条（k:'user'）也必须已落进历史才算接住：
+       * 大轮末段若只有工具/子Agent事件、没有新正文，lastText 命中的是本轮早期一段，
+       * 光凭它就交接会把插话气泡连同 live 一起清掉（F5 才回来）。没插话时此项恒真。 */
+      const liveUserTexts = (Array.isArray(liveItems) ? liveItems : [])
+        .filter((item) => item?.k === 'user' && item.t)
+        .map((item) => normalize(item.t)).filter(Boolean);
+      const steerLanded = !liveUserTexts.length || liveUserTexts.every((t) =>
+        normalize(history.filter((item) => item?.role === 'user').map((item) => item.text).join('\n')).includes(t));
+      /* 【#825 同轮重复正文计数/位置对齐】除 lastText 文本匹配外，限定在本轮起点之后
+       * （turnStart 之后，防跨轮旧同文顶包），且该文本出现次数须 >= 本轮 live 已见次数
+       * （防 live seq18 的同文替尚未落盘的 seq68 提前交账）。不足则走 #799 自排重试，
+       * 只延迟交接、不丢正文；正常无重复文本轮计数恒为 1>=1，不误伤。 */
+      const turnStart = (_turnScoped || _useScopedRestrict)
+        ? history.findIndex((item) => item?.turn === turnId)
+        : history.findLastIndex((item) => item?.role === 'user' && !item?.steer);
+      const scopedText = normalize((turnStart >= 0 ? history.slice(turnStart) : history)
+        .filter((item) => item?.role === 'assistant' && !item.whale && (!_useScopedRestrict || item.turn === turnId))
+        .map((item) => item.text).join('\n'));
+      const liveTextAll = normalize((Array.isArray(liveItems) ? liveItems : [])
+        .filter((item) => item?.k === 'text').map((item) => item.t).join('\n'));
+      const historyReady = freshEnough && steerLanded && (lastText
+        ? scopedText.includes(lastText) && countOccur(scopedText, lastText) >= Math.max(1, countOccur(liveTextAll, lastText))
+        : hasLiveItems ? Boolean(turnId && matching.length) : history.length > 0);
       if (historyReady) {
         readyHistory = history;
         break;
@@ -397,6 +474,7 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
     logSetLive(id, null);
   } else if (liveItems?.length) {
     // 已确认结束。历史没接住这一轮时，仍展示已经收到的回复。
+    console.warn('[live-settle-retry] awaitingHistory 进入终态，启动低频重试 turnId=' + String(turnId || '') + ' sid=' + String(id || ''));
     logSetLive(id, {
       ...ended,
       turnId,
@@ -404,12 +482,32 @@ async function readSettledHistory(id, observed, ended, stillCurrent) {
       items: liveItems,
       awaitingHistory: true,
     });
+    scheduleAwaitingHistoryRetry(id, turnId);
   } else {
     logSetLive(id, null);
     window.__logStore?.dropPendingForScreen?.();
   }
   renderLog({ force: true });
   return true;
+}
+
+/* 【#799】awaitingHistory 终态后低频重试拉历史：成功即止、10 分钟硬封顶、切屏即止 */
+function scheduleAwaitingHistoryRetry(id, turnId) {
+  const key = String(id || '') + '|' + String(turnId || '');
+  if (awaitingHistoryRetry && awaitingHistoryRetry.key === key && awaitingHistoryRetry.deadline > Date.now()) return;
+  if (awaitingHistoryRetry?.timer) clearTimeout(awaitingHistoryRetry.timer);
+  const entry = { key, id, turnId, deadline: Date.now() + AWAITING_HISTORY_RETRY_MS, timer: 0 };
+  awaitingHistoryRetry = entry;
+  const tick = async () => {
+    if (awaitingHistoryRetry !== entry) return;
+    if (Date.now() > entry.deadline) { awaitingHistoryRetry = null; return; }
+    if (window.sessionId !== id || LOG_STATE.sid !== id || LOG_STATE.live?.awaitingHistory !== true) { awaitingHistoryRetry = null; return; }
+    await settleLiveHistory(id);
+    if (awaitingHistoryRetry !== entry) return;
+    if (Date.now() > entry.deadline || LOG_STATE.live?.awaitingHistory !== true) { awaitingHistoryRetry = null; return; }
+    entry.timer = setTimeout(tick, AWAITING_HISTORY_RETRY_INTERVAL_MS);
+  };
+  entry.timer = setTimeout(tick, AWAITING_HISTORY_RETRY_INTERVAL_MS);
 }
 
 /**
@@ -483,6 +581,14 @@ export async function switchSessionSafe(id, opts) {
 }
 
 export async function switchSession(id, opts) {
+  /* 【2026-12-25 加】换会话 → 输入框上方那批「下一句」建议属于上一个会话，立刻作废。 */
+  try {
+    window.dispatchEvent(new CustomEvent('xy:session-switch'));
+  } catch {}
+  /* 【2026-12-27 改·Tab灰字按会话保留】切会话开始先把当前灰字收起（只收起画面，
+   * 存档留在原会话名下不删）；切完在 restoreDraft 后调 restorePredict 把目标会话
+   * 自己那份捞回来。只认当前 sessionId 恢复，别会话的灰字不会串进来。 */
+  try { if (typeof window.hidePredict === 'function') window.hidePredict(); } catch {}
   // 换会话 = 换了一份历史，球的数必须跟着换（先清掉旧数字，别让上一份的残留骗人）
   /**
    * 【2026-10-26 主人报：批量删除开了之后，关掉会话、下次打开还是启用状态】
@@ -618,6 +724,9 @@ export async function switchSession(id, opts) {
   window.sessionTitle = r.session.title;
   localStorage.setItem(window.STORE_KEY, window.sessionId);
   try { if (typeof window.restoreDraft === 'function') window.restoreDraft(); } catch { /* 恢复失败就当空白 */ }
+  /* 【2026-12-27】草稿捞完再捞灰字：草稿非空（该会话还有没发出去的字）时 restorePredict
+   * 自己就不画，不会压在草稿上。busy 中（该会话在跑）也不画，等跑完 fetchPredict 给新的。 */
+  try { if (typeof window.restorePredict === 'function') window.restorePredict(); } catch {}
   window.paintSessNow();
   window.paintMemoryFlag(r.memory); // 换会话，顶栏的记忆小字也要跟着换
   // 小鱼/小鲸在不在场也是按会话的 —— 但 2026-11-02 顶栏那两颗按钮删了之后，

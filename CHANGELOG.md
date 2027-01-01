@@ -1,5 +1,17 @@
 # 变更记录
 
+## 1.1.140（2027-01-01）
+
+双端同号 1.1.140（手机 versionCode 159）。
+
+- **电脑版修「发第二条消息，上一轮回复+工具链整段消失，刷新才恢复」**（主人报、创建以来反复出现的顽疾）：
+  根因＝服务端发完 `done` 还要 saveSession 才摘运行登记（晚几百毫秒），前端 `settleFromHistory`/`nudgeLive` 撞上 `running:true` 直接 return 不重试；`done` 后轮询只在「还在跑」时 attachLive，看到「已结束」什么都不做。于是第一轮只活在直播快照里（`turns` 没收进去），下一条消息一来新 live 替换旧 live → 上一轮整轮从屏幕消失；刷新读盘才回来。四层修补：
+  ① `settleLiveHistory` 对 `running:true` 短重试（约 3.5 秒窗口）等摘登记；
+  ② `done` 后轮询看到 `running:false` 且还挂着 live → 补发 `settleLiveHistory`；
+  ③ `scheduleSendingRecheck` 巡检看到没在跑却还挂着 live → 兜底对账；
+  ④ 发新消息前 `absorbStaleLiveIntoHistory` 把残留的上一轮直播快照先吸回历史。
+  门禁 `check-settle-live-retry.mjs`（注入红→恢复绿）。
+
 ## 1.1.139（2027-01-01）
 
 双端同号 1.1.139（手机 versionCode 158）。

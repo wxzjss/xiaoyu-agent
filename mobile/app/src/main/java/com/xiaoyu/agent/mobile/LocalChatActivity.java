@@ -6306,10 +6306,7 @@ public class LocalChatActivity extends Activity {
     }
 
     private void showSessionThinking() {
-        if (activeTurn != null) {
-            Toast.makeText(this, "等这一轮说完再操作", Toast.LENGTH_SHORT).show();
-            return;
-        }
+        /* 【2027-01-01 改·主人报】忙时也允许打开换档（写 override，下一句生效） */
         Session target = activeSession;
         if (target == null || isImageSession(target)) return;
         String base = baseFor(target);
@@ -10507,6 +10504,12 @@ public class LocalChatActivity extends Activity {
 
     private void send() {
         if (activeTurn != null) {
+            /* 【2027-01-01 加·主人报「干活过程中不能发图」】忙时选了图的：保留 pendingImages 暂存，
+             * 轮末由 endLiveTurn 自动作为新消息发出（图不进插话信箱——信箱只收文字）。 */
+            if (!pendingImages.isEmpty()) {
+                Toast.makeText(this, "图先存着，这轮说完自动发出去", Toast.LENGTH_SHORT).show();
+                return;
+            }
             /* 【1.1.90】send() 的其它入口（键盘发送等）忙时同样分流：有草稿当插话，没草稿直接返回 */
             queueSteerIfDraft();
             return;
@@ -11138,6 +11141,11 @@ public class LocalChatActivity extends Activity {
                     + "【默认产出 = APK】主人说「写一个游戏/程序/软件」而没有特别指明形式时，默认就是安卓 APK："
                     + "devkit_new_project 建工程 → 写 Java（android.* / java.*）→ devkit_build_apk 真编出可安装的 APK → "
                     + "要装的话 devkit_install_apk 拉起安装；不要默认给网页版/HTML/电脑程序，除非主人明确要别的形式。"
+                    + "\n【每个 APK 都要有图标（主人报「总不做图标」）】devkit_new_project 新建的工程已自带默认图标"
+                    + "（res/mipmap-xxxhdpi/ic_launcher.png + 清单 android:icon/roundIcon）。"
+                    + "给主人做的东西，开工顺手把图标也做好：用 generate_image 画一张 512×512 PNG（主题贴合应用名字/用途），"
+                    + "覆盖 res/mipmap-xxxhdpi/ic_launcher.png（保持文件名），再 devkit_build_apk（构建前自检会核图标存在）；"
+                    + "别交一个没图标的白板 APK。"
                     + "\n【改自己】主人让你改小鱼自己（提取 APK 改资源/文案，或改代码）时：zip 层的改动用 "
                     + "self_apk_extract 提取 → 改 → self_apk_repack 重签覆盖装；改代码（dex 层）用 DevKit 源码工程真编——"
                     + "self_apk 那条路改不了代码，别硬试。";
@@ -11983,7 +11991,8 @@ public class LocalChatActivity extends Activity {
          */
         drawerBtn.setEnabled(true);
         modelBtn.setEnabled(!busy);
-        thinkingBtn.setEnabled(!busy);
+        /* 【2027-01-01 改·主人报「干活过程中不能换思考档位」】随时可换：选择只写会话 override，下一句生效，不动在途请求 */
+        thinkingBtn.setEnabled(true);
     }
 
     /** 【1.1.13 加】开始一轮：挂到当前界面 + 进程级在途记录，并请前台服务保活（切后台不被冻结）。 */
@@ -11998,6 +12007,18 @@ public class LocalChatActivity extends Activity {
         if (sLiveTurn == turn) sLiveTurn = null;
         if (activeTurn == turn) activeTurn = null;
         com.xiaoyu.agent.mobile.net.TurnService.stop(this);
+        /* 【2027-01-01 加·主人报】轮收尾把忙时暂存的图自动发出去（稍等一拍让收尾落盘完） */
+        if (activeTurn == null && !pendingImages.isEmpty() && !isFinishing() && !isDestroyed()) {
+            ui.postDelayed(() -> {
+                try {
+                    if (activeTurn == null && !pendingImages.isEmpty() && !isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, "这轮说完了，把先前选的图发出去", Toast.LENGTH_SHORT).show();
+                        send();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, 350);
+        }
     }
 
     private void stopTurn() {

@@ -631,6 +631,16 @@ public final class DevKit {
         }
         srcDir.mkdirs();
         new File(dir, "res/values").mkdirs();
+        /* 【2027-01-01 加·主人报「做 APK 总不做图标」】骨架自带默认图标：192px 圆角蓝底+名字首字，
+         * 写到 res/mipmap-xxxhdpi/ic_launcher.png；清单默认引用 android:icon/roundIcon。
+         * 要专属图标：覆盖同名文件（generate_image 画 512 PNG 替换）即可，构建前自检会核文件存在。 */
+        boolean iconOk = false;
+        try {
+            java.io.File iconDir = new File(dir, "res/mipmap-xxxhdpi");
+            iconDir.mkdirs();
+            iconOk = writeDefaultIcon(new File(iconDir, "ic_launcher.png"), shown);
+        } catch (Throwable ignored) {
+        }
 
         /* AndroidManifest.xml —— 【1.1.72 规范】package/versionCode/versionName 在 manifest 根上；
          * icon/roundIcon 指向真实存在的 res/mipmap-<density>/ic_launcher*.png（骨架没带图标文件时
@@ -643,6 +653,7 @@ public final class DevKit {
                 + "    android:versionName=\"1.0\">\n\n"
                 + "    <application\n"
                 + "        android:label=\"@string/app_name\"\n"
+                + (iconOk ? "        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n" : "")
                 + "        android:allowBackup=\"true\">\n"
                 + "        <activity android:name=\".MainActivity\" android:exported=\"true\">\n"
                 + "            <intent-filter>\n"
@@ -1672,4 +1683,31 @@ public final class DevKit {
             /* 配方写不进去不影响工具本身 */
         }
     }
+    /** 【2027-01-01 加】生成默认应用图标：192×192 圆角蓝底 + 名字首字（白）。失败返回 false。 */
+    private static boolean writeDefaultIcon(java.io.File out, String label) {
+        try {
+            int n = 192;
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(n, n, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas cv = new android.graphics.Canvas(bmp);
+            android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setColor(0xFF3B6FE0);
+            cv.drawRoundRect(new android.graphics.RectF(0, 0, n, n), 36, 36, p);
+            p.setColor(0xFFFFFFFF);
+            p.setTextAlign(android.graphics.Paint.Align.CENTER);
+            p.setFakeBoldText(true);
+            p.setTextSize(96f);
+            String ch = (label == null || label.trim().isEmpty()) ? "A" : label.trim().substring(0, 1);
+            android.graphics.Paint.FontMetrics fm = p.getFontMetrics();
+            float y = n / 2f - (fm.ascent + fm.descent) / 2f;
+            cv.drawText(ch, n / 2f, y, p);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(out);
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fo);
+            fo.close();
+            bmp.recycle();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
 }
